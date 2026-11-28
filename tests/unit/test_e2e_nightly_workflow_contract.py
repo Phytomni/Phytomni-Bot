@@ -28,7 +28,9 @@ REQUIRED_FIELDS = (
 
 def _workflow() -> dict:
     """Load the nightly workflow without YAML 1.1 key coercion."""
-    return yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    return yaml.load(
+        WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader
+    )
 
 
 def _steps() -> dict[str, dict]:
@@ -45,27 +47,30 @@ def test_nightly_job_uses_the_protected_e2e_environment() -> None:
     assert _workflow()["jobs"]["e2e"]["environment"] == "e2e-live"
 
 
-def test_validation_and_live_steps_share_the_required_context_mappings() -> None:
+def test_validation_and_live_steps_share_the_required_context_mappings() -> (
+    None
+):
     """Both runtime steps expose the same 44 fields in the right context."""
     steps = _steps()
     validation_env = steps["Validate required CI configuration"]["env"]
     live_env = steps["Run live e2e suite"]["env"]
 
-    assert {
-        name: validation_env[name] for name in REQUIRED_FIELDS
-    } == {
+    assert {name: validation_env[name] for name in REQUIRED_FIELDS} == {
         **{
             name: f"${{{{ vars.{name} }}}}"
-            for name in (*REQUIRED_DEPLOYMENT_FIELDS, *REQUIRED_OUTBOUND_FIELDS)
+            for name in (
+                *REQUIRED_DEPLOYMENT_FIELDS,
+                *REQUIRED_OUTBOUND_FIELDS,
+            )
         },
         **{
             name: f"${{{{ secrets.{name} }}}}"
             for name in REQUIRED_OPERATOR_SECRET_FIELDS
         },
     }
-    assert {
-        name: live_env[name] for name in REQUIRED_FIELDS
-    } == {name: validation_env[name] for name in REQUIRED_FIELDS}
+    assert {name: live_env[name] for name in REQUIRED_FIELDS} == {
+        name: validation_env[name] for name in REQUIRED_FIELDS
+    }
 
 
 def test_preflight_names_match_runtime_tuple_order_exactly() -> None:
@@ -91,8 +96,7 @@ def test_artifacts_are_checked_at_the_output_boundary_before_upload() -> None:
     assert boundary["id"] == "artifact_boundary"
     assert boundary["if"] == "always()"
     assert boundary["run"] == (
-        "python scripts/check_ci_config.py "
-        "--artifact-root e2e/output/"
+        "python scripts/check_ci_config.py " "--artifact-root e2e/output/"
     )
     assert upload["if"] == (
         "always() && steps.artifact_boundary.outcome == 'success'"
