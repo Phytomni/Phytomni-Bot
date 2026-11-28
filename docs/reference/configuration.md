@@ -982,6 +982,40 @@ global socket semaphore, or metric API is added by the logical pools.
 
 ## Live E2E Variables
 
+### Protected `e2e-live` Environment
+
+The nightly/manual workflow uses the protected `e2e-live` Environment on
+selected branch `main`; it does not read local `.env`. Operations owns
+provisioning dedicated non-production resources with cleanup and isolation
+confirmed.
+Environment Variables contain the 16 deployment names and 13 outbound names
+listed below; Environment Secrets contain the 15 operator names. Names and
+categories are the provisioning contract, not values:
+
+- Deployment: `TOKEN_URL`, `RETRIEVE_URL`, `RERANK_URL`, `DATABASE_URL`,
+  `ANALYSIS_URL`, `REPO_ID`, `REPO_ID_DICT`, `WORKSPACE_ID`, `SUBJECT_ID`,
+  `OBS_SERVER`, `SPA_FAQ_URL`, `DATA_REPO_ID`, `TOOL_REPO_ID`,
+  `PROTOCOL_REPO_ID`, `SPA_REPO_ID`, `APP_ID`.
+- Outbound: `OUTBOUND_LLM_CONCURRENCY`, `OUTBOUND_RETRIEVAL_CONCURRENCY`,
+  `OUTBOUND_RERANK_CONCURRENCY`, `OUTBOUND_NL2SQL_CONCURRENCY`,
+  `OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY`,
+  `OUTBOUND_ANALYSIS_STATUS_CONCURRENCY`, `OUTBOUND_IAM_CONCURRENCY`,
+  `OUTBOUND_SPA_FAQ_CONCURRENCY`, `OUTBOUND_BI_CONCURRENCY`,
+  `OUTBOUND_OBS_CONCURRENCY`, `OUTBOUND_RELAY_CONTROL_CONCURRENCY`,
+  `OUTBOUND_INTEROP_CONCURRENCY`, `OUTBOUND_POOL_WAIT_WARN_SECONDS`.
+- Operator Secrets: `DOMAIN_NAME`, `USER_NAME`, `USER_PASSWORD`,
+  `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `BASE_URL`, `MODEL_ID`, `API_KEY`,
+  `GAUSS_DSN`, `CODER_URL`, `CODER_MODEL`, `CODER_API_KEY`, `EMBED_URL`,
+  `EMBED_MODEL`, `EMBED_API_KEY`.
+
+The structured values are JSON strings using placeholders only:
+`REPO_ID_DICT={"<repo_uuid>": <token_budget>}` and
+`APP_ID={"small": "<uuid>", "medium": "<uuid>", "large": "<uuid>"}`.
+The preflight checkpoint `Required CI configuration present: 44 names` means
+configuration readiness only; it does not establish live business acceptance.
+Interpret provider, authorization, timeout, startup, and business-result
+failures separately, and never upload `.env` or credential artifacts.
+
 - **Variable:** `PHYTOMNI_RUN_INTEGRATION`
   **Default:** unset
   **Purpose:** Set to `1` to allow integration tests.

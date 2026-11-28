@@ -83,6 +83,63 @@ Tunables:
 See `e2e/README.md` for the full layout, entry-point rationale, and async
 polling caveats.
 
+### Protected nightly E2E
+
+The protected nightly path is separate from local `.env` runs. It uses the
+exact GitHub Environment `e2e-live`, restricted to the selected branch `main`.
+Operations must provision dedicated non-production resources and confirm
+cleanup and isolation controls before entering any values. The workflow is
+schedule/manual only: it runs on the nightly schedule or `workflow_dispatch`,
+does not run on push or pull request, and does not read a local `.env` file.
+Operations owns Environment provisioning and the first `workflow_dispatch`.
+
+In `e2e-live`, configure Environment Variables with these 16 deployment
+variables and 13 outbound variables:
+
+- Deployment: `TOKEN_URL`, `RETRIEVE_URL`, `RERANK_URL`, `DATABASE_URL`,
+  `ANALYSIS_URL`, `REPO_ID`, `REPO_ID_DICT`, `WORKSPACE_ID`, `SUBJECT_ID`,
+  `OBS_SERVER`, `SPA_FAQ_URL`, `DATA_REPO_ID`, `TOOL_REPO_ID`,
+  `PROTOCOL_REPO_ID`, `SPA_REPO_ID`, `APP_ID`.
+- Outbound: `OUTBOUND_LLM_CONCURRENCY`, `OUTBOUND_RETRIEVAL_CONCURRENCY`,
+  `OUTBOUND_RERANK_CONCURRENCY`, `OUTBOUND_NL2SQL_CONCURRENCY`,
+  `OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY`,
+  `OUTBOUND_ANALYSIS_STATUS_CONCURRENCY`, `OUTBOUND_IAM_CONCURRENCY`,
+  `OUTBOUND_SPA_FAQ_CONCURRENCY`, `OUTBOUND_BI_CONCURRENCY`,
+  `OUTBOUND_OBS_CONCURRENCY`, `OUTBOUND_RELAY_CONTROL_CONCURRENCY`,
+  `OUTBOUND_INTEROP_CONCURRENCY`, `OUTBOUND_POOL_WAIT_WARN_SECONDS`.
+
+Configure these 15 operator fields as Environment Secrets:
+`DOMAIN_NAME`, `USER_NAME`, `USER_PASSWORD`, `ACCESS_KEY_ID`,
+`SECRET_ACCESS_KEY`, `BASE_URL`, `MODEL_ID`, `API_KEY`, `GAUSS_DSN`,
+`CODER_URL`, `CODER_MODEL`, `CODER_API_KEY`, `EMBED_URL`, `EMBED_MODEL`,
+`EMBED_API_KEY`.
+
+`REPO_ID_DICT` and `APP_ID` remain JSON strings; use placeholders only when
+documenting or checking their shape, for example
+`{"<repo_uuid>": <token_budget>}` and
+`{"small": "<uuid>", "medium": "<uuid>", "large": "<uuid>"}`.
+Never paste values into Git, issues, logs, or documentation.
+
+The first checkpoint is the exact value-safe message
+`Required CI configuration present: 44 names`. This proves only that the
+required configuration is present and shaped correctly; it is not live
+business acceptance. Classify failures separately:
+
+- Configuration failure: missing or invalid Environment Variables or Secrets,
+  including invalid JSON or outbound values; the live suite was not accepted
+  as ready.
+- E2E process startup failure: dependency installation, test collection,
+  runner startup, or service health startup failed before business execution.
+- Provider/authorization/timeout failure: a provider, credential, network, or
+  finite-timeout interaction failed during execution.
+- Business-result failure: the E2E process ran and a domain assertion or
+  expected scientific/business result failed.
+
+Only ordinary sanitized JSON/JSONL and other approved `e2e/output/` evidence
+may cross the artifact boundary. Do not upload `.env`, credentials,
+credential artifacts, private keys, or provider response bodies. A passing
+preflight or artifact check must never be reported as live business success.
+
 ## Offline Tests
 
 Default pytest is configured to skip `integration` and `network` tests:
@@ -244,8 +301,10 @@ Three workflows live under `.github/workflows/`:
 - `secret-scan.yml` runs `scripts/scan_secrets.py` over tracked files and
   over each pushed commit range.
 - `e2e-nightly.yml` runs the live `e2e/` suite on a nightly cron and on
-  manual `workflow_dispatch`. It is NOT triggered by push or pull request
-  and uploads any `e2e/output/` artifacts on completion.
+  manual `workflow_dispatch` from the protected `e2e-live` Environment on
+  selected branch `main`. It is NOT triggered by push or pull request, does
+  not read local `.env`, and uploads only artifacts that pass the output
+  boundary check on completion.
 
 The pylint job installs `[dev,demo]` so `demo_data/scripts` imports of
 `reportlab` and `openpyxl` resolve. GitHub workflow files are checked with
