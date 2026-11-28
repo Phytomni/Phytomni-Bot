@@ -83,6 +83,7 @@ def test_preflight_names_match_runtime_tuple_order_exactly() -> None:
 
 def test_artifacts_are_checked_at_the_output_boundary_before_upload() -> None:
     """Only the checked E2E output directory can reach artifact upload."""
+    workflow_steps = _workflow()["jobs"]["e2e"]["steps"]
     steps = _steps()
     boundary = steps["Check e2e output artifact boundary"]
     upload = steps["Upload e2e output artifacts"]
@@ -100,6 +101,10 @@ def test_artifacts_are_checked_at_the_output_boundary_before_upload() -> None:
     assert "config/" not in boundary["run"]
     assert "repository" not in boundary["run"]
     assert boundary["run"].count("--artifact-root") == 1
+    step_names = [step.get("name") for step in workflow_steps]
+    assert step_names.index(boundary["name"]) < step_names.index(
+        upload["name"]
+    )
 
 
 def test_nightly_has_only_scheduled_and_manual_triggers() -> None:
