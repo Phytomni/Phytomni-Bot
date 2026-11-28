@@ -246,3 +246,25 @@ def test_artifact_check_rejects_sensitive_paths_recursively(
     for content in unsafe.values():
         assert content not in result.stdout
         assert content not in result.stderr
+
+
+def test_artifact_check_accepts_json_and_jsonl_evidence_files(
+    tmp_path: Path,
+) -> None:
+    """The artifact boundary accepts value-safe JSON evidence files."""
+    root = tmp_path / "output"
+    root.mkdir()
+    (root / "summary.json").write_text('{"status": "ok"}\n', encoding="utf-8")
+    (root / "records.jsonl").write_text(
+        '{"id": "record-1"}\n', encoding="utf-8"
+    )
+
+    result = _run(
+        "--artifact-root",
+        str(root),
+        env={"PHYTOMNI_TESTING": "1"},
+    )
+
+    assert result.returncode == 0
+    assert result.stdout == "Required CI configuration present: 0 names\n"
+    assert result.stderr == ""

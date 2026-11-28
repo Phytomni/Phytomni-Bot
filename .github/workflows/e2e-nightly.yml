@@ -19,7 +19,8 @@ name: E2E nightly
 # src/mcp_server_phytomni/config/required_env.py. These mirror the operator
 # configuration contract so operators can copy names one-to-one. The workflow
 # does NOT attempt to read .env files; every value flows through env: so
-# GitHub's secret-masking still applies to logs.
+# Environment Secrets receive GitHub's secret masking in logs. The vars.*
+# values are protected by Environment access control, not by secret masking.
 "on":
   schedule:
     - cron: "0 3 * * *"
