@@ -1014,7 +1014,9 @@ The structured values are JSON strings using placeholders only:
 The preflight checkpoint `Required CI configuration present: 44 names` means
 configuration readiness only; it does not establish live business acceptance.
 Interpret provider, authorization, timeout, startup, and business-result
-failures separately, and never upload `.env` or credential artifacts.
+failures separately. The standard workflow must not invoke provider-body
+diagnostic writers; optional writers must remain sanitized and summary-only
+under `e2e/output/`. Never upload `.env` or credential artifacts.
 
 - **Variable:** `PHYTOMNI_RUN_INTEGRATION`
   **Default:** unset

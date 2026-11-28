@@ -135,10 +135,27 @@ business acceptance. Classify failures separately:
 - Business-result failure: the E2E process ran and a domain assertion or
   expected scientific/business result failed.
 
-Only ordinary sanitized JSON/JSONL and other approved `e2e/output/` evidence
-may cross the artifact boundary. Do not upload `.env`, credentials,
+Only sanitized, summary-only JSON/JSONL and equivalent summary evidence under
+`e2e/output/` may cross the artifact boundary. The standard workflow must not
+invoke provider-body diagnostic writers; any optional diagnostic writer must
+remain summary-only under `e2e/output/`. Do not upload `.env`, credentials,
 credential artifacts, private keys, or provider response bodies. A passing
 preflight or artifact check must never be reported as live business success.
+
+Recovery and acceptance handoff:
+
+1. Provision or verify `e2e-live` on selected branch `main`, with dedicated
+   non-production resources and confirmed cleanup/isolation controls.
+2. Enter the 16 deployment variables and 13 outbound variables as Environment
+   Variables and the 15 operator fields as Environment Secrets.
+3. Dispatch from `main` and verify the exact checkpoint
+   `Required CI configuration present: 44 names`.
+4. Verify that the live E2E step actually ran rather than was skipped.
+5. Confirm artifact-boundary success separately from the E2E result, and retain
+   only sanitized summary evidence.
+6. Classify provider or scientific-result failures separately from configuration
+   readiness, then verify that the next scheduled run uses the intended
+   workflow revision.
 
 ## Offline Tests
 
