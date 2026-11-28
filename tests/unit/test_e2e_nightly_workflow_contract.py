@@ -1,0 +1,111 @@
+# Copyright (c) Biotechnology Research Institute,
+# Chinese Academy of Agricultural Sciences. 2024-2026. All rights reserved.
+# Author: xieshang (xieshang0608@gmail.com)
+#         guxiaofeng (guxiaofeng@caas.cn)
+"""Offline contract tests for the protected nightly E2E workflow."""
+
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+
+from mcp_server_phytomni.config.required_env import (
+    REQUIRED_DEPLOYMENT_FIELDS,
+    REQUIRED_OPERATOR_SECRET_FIELDS,
+    REQUIRED_OUTBOUND_FIELDS,
+)
+
+pytestmark = pytest.mark.unit
+
+WORKFLOW = Path(".github/workflows/e2e-nightly.yml")
+REQUIRED_FIELDS = (
+    *REQUIRED_DEPLOYMENT_FIELDS,
+    *REQUIRED_OUTBOUND_FIELDS,
+    *REQUIRED_OPERATOR_SECRET_FIELDS,
+)
+
+
+def _workflow() -> dict:
+    """Load the nightly workflow without YAML 1.1 key coercion."""
+    return yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+
+
+def _steps() -> dict[str, dict]:
+    """Return workflow steps keyed by their names."""
+    return {
+        step["name"]: step
+        for step in _workflow()["jobs"]["e2e"]["steps"]
+        if "name" in step
+    }
+
+
+def test_nightly_job_uses_the_protected_e2e_environment() -> None:
+    """The nightly job is bound to the protected environment by name."""
+    assert _workflow()["jobs"]["e2e"]["environment"] == "e2e-live"
+
+
+def test_validation_and_live_steps_share_the_required_context_mappings() -> None:
+    """Both runtime steps expose the same 44 fields in the right context."""
+    steps = _steps()
+    validation_env = steps["Validate required CI configuration"]["env"]
+    live_env = steps["Run live e2e suite"]["env"]
+
+    assert {
+        name: validation_env[name] for name in REQUIRED_FIELDS
+    } == {
+        **{
+            name: f"${{{{ vars.{name} }}}}"
+            for name in (*REQUIRED_DEPLOYMENT_FIELDS, *REQUIRED_OUTBOUND_FIELDS)
+        },
+        **{
+            name: f"${{{{ secrets.{name} }}}}"
+            for name in REQUIRED_OPERATOR_SECRET_FIELDS
+        },
+    }
+    assert {
+        name: live_env[name] for name in REQUIRED_FIELDS
+    } == {name: validation_env[name] for name in REQUIRED_FIELDS}
+
+
+def test_preflight_names_match_runtime_tuple_order_exactly() -> None:
+    """The checker receives the ordered concatenation of all runtime tuples."""
+    command = _steps()["Validate required CI configuration"]["run"]
+    names = re.findall(
+        r"(?:^|\s)([A-Z][A-Z0-9_]+)(?=\s|$)",
+        command.split("python scripts/check_ci_config.py", 1)[1],
+    )
+
+    assert names == list(REQUIRED_FIELDS)
+    assert len(names) == 44
+    assert len(set(names)) == len(names)
+
+
+def test_artifacts_are_checked_at_the_output_boundary_before_upload() -> None:
+    """Only the checked E2E output directory can reach artifact upload."""
+    steps = _steps()
+    boundary = steps["Check e2e output artifact boundary"]
+    upload = steps["Upload e2e output artifacts"]
+
+    assert boundary["id"] == "artifact_boundary"
+    assert boundary["if"] == "always()"
+    assert boundary["run"] == (
+        "python scripts/check_ci_config.py "
+        "--artifact-root e2e/output/"
+    )
+    assert upload["if"] == (
+        "always() && steps.artifact_boundary.outcome == 'success'"
+    )
+    assert upload["with"]["path"] == "e2e/output/"
+    assert "config/" not in boundary["run"]
+    assert "repository" not in boundary["run"]
+    assert boundary["run"].count("--artifact-root") == 1
+
+
+def test_nightly_has_only_scheduled_and_manual_triggers() -> None:
+    """The live workflow cannot be activated by pushes or pull requests."""
+    triggers = _workflow()["on"]
+
+    assert set(triggers) == {"schedule", "workflow_dispatch"}
+    assert "push" not in triggers
+    assert "pull_request" not in triggers
