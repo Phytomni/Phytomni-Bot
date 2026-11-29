@@ -77,6 +77,9 @@ def test_outbound_required_fields_are_documented_and_seeded_for_tests() -> (
     documentation = (
         _REPOSITORY_ROOT / "docs/reference/configuration.md"
     ).read_text(encoding="utf-8")
+    logical_pool_section = documentation.split(
+        "## Outbound Logical Pool Variables", 1
+    )[1].split("\n## ", 1)[0]
     test_environment = (_REPOSITORY_ROOT / "conftest.py").read_text(
         encoding="utf-8"
     )
@@ -85,7 +88,7 @@ def test_outbound_required_fields_are_documented_and_seeded_for_tests() -> (
         assert (
             len(re.findall(rf"^{name}=", env_example, flags=re.MULTILINE)) == 1
         )
-        assert documentation.count(f"`{name}`") == 1
+        assert logical_pool_section.count(f"`{name}`") == 1
         assert len(re.findall(rf'"{name}":', test_environment)) == 1
     assert set(ANALYST_REQUIRED_ENDPOINT_FIELDS) <= set(
         REQUIRED_DEPLOYMENT_FIELDS
