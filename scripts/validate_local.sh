@@ -18,7 +18,16 @@ run python3 scripts/validate_commit_messages.py --not-on-remotes HEAD
 run uv run python -m compileall src tests e2e scripts
 run git diff --check
 run git diff --cached --check
-run uv run black --check .
+set --
+while IFS= read -r pyfile; do
+    if [ -n "$pyfile" ]; then
+        set -- "$@" "$pyfile"
+    fi
+done <<EOF
+$(git ls-files '*.py' '*.pyi')
+$(git ls-files --others --exclude-standard -- '*.py' '*.pyi')
+EOF
+run uv run black --check "$@"
 run uv run ruff check .
 run uv run flake8 src tests e2e scripts
 run uv run mypy src tests e2e scripts
