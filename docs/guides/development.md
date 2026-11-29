@@ -146,14 +146,14 @@ Recovery and acceptance handoff:
 
 1. Provision or verify `e2e-live` on selected branch `main`, with dedicated
    non-production resources and confirmed cleanup/isolation controls.
-2. Enter the 16 deployment variables and 13 outbound variables as Environment
+1. Enter the 16 deployment variables and 13 outbound variables as Environment
    Variables and the 15 operator fields as Environment Secrets.
-3. Dispatch from `main` and verify the exact checkpoint
+1. Dispatch from `main` and verify the exact checkpoint
    `Required CI configuration present: 44 names`.
-4. Verify that the live E2E step actually ran rather than was skipped.
-5. Confirm artifact-boundary success separately from the E2E result, and retain
+1. Verify that the live E2E step actually ran rather than was skipped.
+1. Confirm artifact-boundary success separately from the E2E result, and retain
    only sanitized summary evidence.
-6. Classify provider or scientific-result failures separately from configuration
+1. Classify provider or scientific-result failures separately from configuration
    readiness, then verify that the next scheduled run uses the intended
    workflow revision.
 
