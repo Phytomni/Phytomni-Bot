@@ -84,9 +84,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install uv
-          uv pip install --system -e ".[dev]"
+          uv sync --extra dev
       - name: Check code formatting with black
-        run: black --check .
+        run: uv run --extra dev black --check .
 
   ruff:
     runs-on: ubuntu-latest
@@ -100,9 +100,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install uv
-          uv pip install --system -e ".[dev]"
+          uv sync --extra dev
       - name: Lint with ruff
-        run: ruff check --config pyproject.toml .
+        run: uv run --extra dev ruff check --config pyproject.toml .
 
   flake8:
     runs-on: ubuntu-latest
@@ -116,9 +116,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install uv
-          uv pip install --system -e ".[dev]"
+          uv sync --extra dev
       - name: Lint with flake8
-        run: flake8 src tests e2e scripts
+        run: uv run --extra dev flake8 src tests e2e scripts
 
   mypy:
     runs-on: ubuntu-latest
@@ -136,13 +136,13 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install uv
-          uv pip install --system -e ".[dev]"
+          uv sync --extra dev
       - name: Type check with mypy
         run: |
-          python --version
-          uv pip list --system --format freeze
-          mypy --python-version ${{ matrix.python-version }} \
-            src tests e2e scripts
+          uv run --extra dev python --version
+          uv run --extra dev uv pip list --format freeze
+          uv run --extra dev mypy --python-version \
+            ${{ matrix.python-version }} src tests e2e scripts
 
   pyright:
     runs-on: ubuntu-latest
@@ -160,9 +160,11 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install uv
-          uv pip install --system -e ".[dev]"
+          uv sync --extra dev
       - name: Type check with pyright
-        run: pyright --pythonversion ${{ matrix.python-version }} src scripts
+        run: >-
+          uv run --extra dev pyright --pythonversion
+          ${{ matrix.python-version }} src scripts
 
   pylint:
     runs-on: ubuntu-latest
@@ -180,7 +182,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install uv
-          uv pip install --system -e ".[dev,demo]"
+          uv sync --extra dev --extra demo
       - name: Analyse code and exact exemptions with pylint
         run: >-
           uv run --extra dev --extra demo python
@@ -201,15 +203,15 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install uv
-          uv pip install --system -e ".[dev,demo]"
+          uv sync --extra dev --extra demo
       - name: Check static-analysis registry
         run: >-
-          uv run --extra dev python
+          uv run --extra dev --extra demo python
           scripts/check_static_analysis_exemptions.py
           check --scope full
       - name: Check generated static-analysis ledger
         run: >-
-          uv run --extra dev python
+          uv run --extra dev --extra demo python
           scripts/check_static_analysis_exemptions.py
           render-docs --check
 
@@ -231,7 +233,7 @@ jobs:
           sudo apt-get install --yes ffmpeg
           python -m pip install --upgrade pip
           pip install uv
-          uv pip install --system -e ".[dev]"
+          uv sync --extra dev
       - name: Run offline tests with coverage
         env:
           # Several agents/* modules call SensitiveConfig.load() at
@@ -258,15 +260,15 @@ jobs:
           EMBED_API_KEY: pytest-embed-api-key
           GAUSS_DSN: postgresql://pytest:pytest@localhost:5432/pytest
         run: |
-          python --version
-          uv pip list --system --format freeze
-          pytest \
+          uv run --extra dev python --version
+          uv run --extra dev uv pip list --format freeze
+          uv run --extra dev pytest \
             --cov=mcp_server_phytomni \
             --cov=mcp_client_phytomni \
             --cov-report=term-missing \
             --cov-report=xml \
             --cov-report=json:coverage.json
-          python scripts/check_module_coverage.py
+          uv run --extra dev python scripts/check_module_coverage.py
       - name: Upload coverage report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -288,9 +290,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install uv
-          uv pip install --system -e ".[dev]"
+          uv sync --extra dev
       - name: Lint YAML files with yamllint
-        run: yamllint .
+        run: uv run --extra dev yamllint .
 
   actionlint:
     runs-on: ubuntu-latest
@@ -308,11 +310,11 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install uv
-          uv pip install --system -e ".[dev]"
+          uv sync --extra dev
       - name: Lint workflows with actionlint
         run: |
           git ls-files -z '.github/workflows/*' \
-            | xargs -0 -r scripts/actionlint_runner.sh
+            | xargs -0 -r uv run --extra dev scripts/actionlint_runner.sh
 
   markdown:
     runs-on: ubuntu-latest
@@ -326,15 +328,16 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install uv
-          uv pip install --system -e ".[dev]"
+          uv sync --extra dev
       - name: Check Markdown formatting with mdformat
         run: |
           git ls-files -z '*.md' ':!:demo_data/' \
-            | xargs -0 -r mdformat --check
+            | xargs -0 -r uv run --extra dev mdformat --check
       - name: Lint Markdown with pymarkdown
-        run: |
-          git ls-files -z '*.md' ':!:demo_data/' \
-            | xargs -0 -r pymarkdown --config pyproject.toml scan
+        run: >-
+          git ls-files -z '*.md' ':!:demo_data/'
+          | xargs -0 -r uv run --extra dev pymarkdown --config
+          pyproject.toml scan
 
   toml:
     runs-on: ubuntu-latest
@@ -348,15 +351,15 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install uv
-          uv pip install --system -e ".[dev]"
+          uv sync --extra dev
       - name: Check TOML formatting with toml-sort
         run: |
           git ls-files -z '*.toml' \
-            | xargs -0 -r toml-sort --check
+            | xargs -0 -r uv run --extra dev toml-sort --check
       - name: Validate pyproject.toml schemas
         run: |
           git ls-files -z '*pyproject.toml' \
-            | xargs -0 -r validate-pyproject
+            | xargs -0 -r uv run --extra dev validate-pyproject
 
   shellcheck:
     runs-on: ubuntu-latest
@@ -374,14 +377,15 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install uv
-          uv pip install --system -e ".[dev]"
+          uv sync --extra dev
       - name: Lint shell scripts with shellcheck
         run: |
-          git ls-files -z '*.sh' .githooks | xargs -0 -r shellcheck
+          git ls-files -z '*.sh' .githooks \
+            | xargs -0 -r uv run --extra dev shellcheck
       - name: Format-check shell scripts with shfmt
         run: |
           git ls-files -z '*.sh' .githooks \
-            | xargs -0 -r scripts/shfmt_runner.sh -d -i 4
+            | xargs -0 -r uv run --extra dev scripts/shfmt_runner.sh -d -i 4
 
   jsonlint:
     runs-on: ubuntu-latest
@@ -407,5 +411,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install uv
+          uv sync --extra dev
       - name: Check config JSON normalization with normalize_json.py
-        run: python scripts/normalize_json.py --check
+        run: uv run --extra dev python scripts/normalize_json.py --check

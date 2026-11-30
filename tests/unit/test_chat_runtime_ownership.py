@@ -62,7 +62,9 @@ async def test_cache_adapter_rejects_provider_ownership_override(
     field: str,
 ) -> None:
     """The typed cache seam rejects obsolete provider ownership fields."""
-    required_keys = getattr(chat_service.ChatCacheCall, "__required_keys__")
+    required_keys = cast(
+        set[str], set(getattr(chat_service.ChatCacheCall, "__required_keys__"))
+    )
     assert field not in required_keys
     call = dict(_cache_call())
     call[field] = "obsolete"
