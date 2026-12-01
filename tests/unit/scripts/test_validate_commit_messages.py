@@ -19,6 +19,23 @@ pytestmark = pytest.mark.unit
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / "scripts" / "validate_commit_messages.py"
 HOOK = ROOT / ".githooks" / "commit-msg"
+GIT_LOCAL_ENVIRONMENT = (
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+)
 VALID_MESSAGE = """\
 📄 Contracts: Enforce commit message style
 
@@ -31,9 +48,10 @@ VALID_MESSAGE = """\
 
 
 def _subprocess_environment() -> dict[str, str]:
-    """Keep temporary Git repositories independent of the caller's index."""
+    """Keep temporary Git repositories independent of caller Git state."""
     environment = os.environ.copy()
-    environment.pop("GIT_INDEX_FILE", None)
+    for variable in GIT_LOCAL_ENVIRONMENT:
+        environment.pop(variable, None)
     return environment
 
 
@@ -248,6 +266,7 @@ def test_not_on_remotes_checks_only_unpublished_commits(
     _init_repository(repository)
     subprocess.run(
         ["git", "init", "--quiet", "--bare", str(remote)],
+        env=_subprocess_environment(),
         check=True,
         capture_output=True,
         text=True,
