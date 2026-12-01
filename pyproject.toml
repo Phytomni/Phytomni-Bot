@@ -3,7 +3,7 @@ name = "mcp_server_phytomni"
 version = "0.1.4"
 description = "Phytomni MCP server, FastAPI HTTP API, and stdio CLI client packaging LangGraph agents for plant-science research workflows."
 readme = "README.md"
-license = {file = "LICENSE"}
+license = { file = "LICENSE" }
 keywords = [
     "mcp",
     "langgraph",
@@ -17,7 +17,7 @@ keywords = [
     "cli",
 ]
 authors = [
-    {name = "Shang Xie", email = "xieshang0608@gmail.com"},
+    { name = "Shang Xie", email = "xieshang0608@gmail.com" },
 ]
 requires-python = ">=3.12,<3.15"
 classifiers = [

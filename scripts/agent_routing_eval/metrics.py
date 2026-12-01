@@ -831,9 +831,7 @@ def _validate_threshold_header(
         tuple[int, int, int], values
     )
     valid = (
-        case_count > 0
-        and planned_runs == case_count * 3
-        and completed_records == planned_runs
+        case_count > 0 and completed_records == planned_runs == case_count * 3
     )
     return (case_count, planned_runs) if valid else None
 
