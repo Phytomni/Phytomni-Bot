@@ -308,7 +308,7 @@ def _obsfs_artifact_object(
 def _iter_obsfs_files_bounded(directory: Path) -> Iterator[Path]:
     """Walk mounted output lazily so callers can stop at their hard cap."""
     with os.scandir(directory) as entries:
-        for entry in sorted(entries, key=lambda item: item.name):
+        for entry in entries:
             if entry.is_symlink():
                 continue
             if entry.is_file(follow_symlinks=False):

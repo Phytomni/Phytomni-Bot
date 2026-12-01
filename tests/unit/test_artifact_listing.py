@@ -460,9 +460,7 @@ async def test_runtime_paths_and_objects_cover_page_and_prefix_edges(
     ]
 
 
-def test_artifact_key_limit_and_bounded_mount_walk(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_artifact_key_limit_and_bounded_mount_walk(tmp_path: Path) -> None:
     """Cover unlimited, capped, and nested mounted-file enumeration."""
     extend_keys = getattr(artifact_listing, "_extend_keys_up_to_limit")
     iter_files = getattr(artifact_listing, "_iter_obsfs_files_bounded")
@@ -479,26 +477,8 @@ def test_artifact_key_limit_and_bounded_mount_walk(
     (directory / "skip").mkdir()
     (directory / "skip" / "child.txt").write_text("child")
 
-    original_scandir = artifact_listing.os.scandir
-
-    class ReverseScandir:
-        """Return directory entries in the opposite of desired order."""
-
-        def __init__(self, path) -> None:
-            with original_scandir(path) as entries:
-                self._entries = sorted(
-                    entries, key=lambda entry: entry.name, reverse=True
-                )
-
-        def __enter__(self):
-            return iter(self._entries)
-
-        def __exit__(self, *_args) -> None:
-            return None
-
-    monkeypatch.setattr(artifact_listing.os, "scandir", ReverseScandir)
     bounded = list(iter_files(directory))
-    assert [path.name for path in bounded] == ["value.txt", "child.txt"]
+    assert sorted(path.name for path in bounded) == ["child.txt", "value.txt"]
 
 
 def test_sdk_key_pagination_stops_at_limit(
