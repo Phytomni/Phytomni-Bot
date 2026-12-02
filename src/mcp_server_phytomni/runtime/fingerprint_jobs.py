@@ -13,6 +13,7 @@ failed generation is skipped so the next submit relaunches.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
@@ -217,12 +218,15 @@ def _select_latest(
     connection: object, fingerprint: str
 ) -> FingerprintJob | None:
     """Return the newest generation for ``fingerprint``, if any."""
-    row = getattr(connection, "execute")(
-        "SELECT fingerprint, generation, ei_task_id, status, output_dir "
-        "FROM fingerprint_jobs WHERE fingerprint = ? "
-        "ORDER BY generation DESC LIMIT 1",
-        (fingerprint,),
-    ).fetchone()
+    with closing(
+        getattr(connection, "execute")(
+            "SELECT fingerprint, generation, ei_task_id, status, output_dir "
+            "FROM fingerprint_jobs WHERE fingerprint = ? "
+            "ORDER BY generation DESC LIMIT 1",
+            (fingerprint,),
+        )
+    ) as cursor:
+        row = cursor.fetchone()
     if row is None:
         return None
     return _row_to_job(row)
@@ -453,14 +457,14 @@ def _fetch_active_run_claims(
     connection: object, run_id: str, user_id: str
 ) -> list[tuple[object, object, object]]:
     """Return active claims for one owner run, joining tasks when present."""
-    tables = {
-        str(row[0])
-        for row in getattr(connection, "execute")(
+    with closing(
+        getattr(connection, "execute")(
             "SELECT name FROM sqlite_master WHERE type = 'table'"
         )
-    }
+    ) as cursor:
+        tables = {str(row[0]) for row in cursor}
     if "tasks" in tables:
-        return list(
+        with closing(
             getattr(connection, "execute")(
                 "SELECT claimant_task_id, fingerprint, generation "
                 "FROM fingerprint_job_claims "
@@ -469,27 +473,32 @@ def _fetch_active_run_claims(
                 "SELECT task_id FROM tasks WHERE run_id = ? "
                 "AND user_id = ?))",
                 (ACTIVE_CLAIM, run_id, user_id, run_id, user_id),
-            ).fetchall()
-        )
-    return list(
+            )
+        ) as cursor:
+            return list(cursor.fetchall())
+    with closing(
         getattr(connection, "execute")(
             "SELECT claimant_task_id, fingerprint, generation "
             "FROM fingerprint_job_claims "
             "WHERE run_id = ? AND user_id = ? AND claim_state = ?",
             (run_id, user_id, ACTIVE_CLAIM),
-        ).fetchall()
-    )
+        )
+    ) as cursor:
+        return list(cursor.fetchall())
 
 
 def _active_claim_count(
     connection: object, fingerprint: str, generation: int
 ) -> int:
     """Count still-active claims on one generation."""
-    row = getattr(connection, "execute")(
-        "SELECT COUNT(*) FROM fingerprint_job_claims "
-        "WHERE fingerprint = ? AND generation = ? AND claim_state = ?",
-        (fingerprint, generation, ACTIVE_CLAIM),
-    ).fetchone()
+    with closing(
+        getattr(connection, "execute")(
+            "SELECT COUNT(*) FROM fingerprint_job_claims "
+            "WHERE fingerprint = ? AND generation = ? AND claim_state = ?",
+            (fingerprint, generation, ACTIVE_CLAIM),
+        )
+    ) as cursor:
+        row = cursor.fetchone()
     if row is None:
         return 0
     return int(row[0])
@@ -532,29 +541,35 @@ def _mark_zero_claim_jobs_cancelling(
     for fingerprint, generation in touched:
         if _active_claim_count(connection, fingerprint, generation) > 0:
             continue
-        job = execute(
-            "SELECT ei_task_id, status FROM fingerprint_jobs "
-            "WHERE fingerprint = ? AND generation = ?",
-            (fingerprint, generation),
-        ).fetchone()
+        with closing(
+            execute(
+                "SELECT ei_task_id, status FROM fingerprint_jobs "
+                "WHERE fingerprint = ? AND generation = ?",
+                (fingerprint, generation),
+            )
+        ) as cursor:
+            job = cursor.fetchone()
         if job is None:
             continue
         ei_task_id, status = str(job[0]), str(job[1])
         if status != _JOB_RUNNING:
             continue
-        updated = execute(
-            "UPDATE fingerprint_jobs SET status = ?, "
-            "updated_at = ? WHERE fingerprint = ? "
-            "AND generation = ? AND status = ?",
-            (
-                _JOB_CANCELLING,
-                now,
-                fingerprint,
-                generation,
-                _JOB_RUNNING,
-            ),
-        )
-        if int(updated.rowcount) == 1:
+        with closing(
+            execute(
+                "UPDATE fingerprint_jobs SET status = ?, "
+                "updated_at = ? WHERE fingerprint = ? "
+                "AND generation = ? AND status = ?",
+                (
+                    _JOB_CANCELLING,
+                    now,
+                    fingerprint,
+                    generation,
+                    _JOB_RUNNING,
+                ),
+            )
+        ) as cursor:
+            rowcount = int(cursor.rowcount)
+        if rowcount == 1:
             terminate.append(ei_task_id)
     return terminate
 
