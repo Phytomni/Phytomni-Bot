@@ -270,6 +270,14 @@ _EXPECTED_CLOSE_OWNERS: dict[str, Counter[str]] = {
             "SQLiteExecutionEventStore.get_projection": 1,
         }
     ),
+    "mcp_server_phytomni/runtime/fingerprint_jobs.py": Counter(
+        {
+            "_select_latest": 1,
+            "_fetch_active_run_claims": 3,
+            "_active_claim_count": 1,
+            "_mark_zero_claim_jobs_cancelling": 2,
+        }
+    ),
     "mcp_server_phytomni/runtime/langgraph_runner.py": Counter(
         {"stream_graph": 1}
     ),
@@ -391,6 +399,7 @@ _EXPECTED_CLOSE_PATH_DISPOSITIONS: dict[str, _CloseDisposition] = {
     "mcp_server_phytomni/runtime/execution_event_store.py": (
         "local_not_outbound"
     ),
+    "mcp_server_phytomni/runtime/fingerprint_jobs.py": "local_not_outbound",
     "mcp_server_phytomni/runtime/langgraph_runner.py": ("downstream_iterator"),
     "mcp_server_phytomni/runtime/memory/sqlite.py": "local_not_outbound",
     "mcp_server_phytomni/runtime/outbound/http.py": "server_outbound_owner",
