@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from tests.support.execution_supervisor_v2 import mark_work_unit_succeeded
+from tests.support.sqlite import closed_sqlite_connection
 
 from mcp_server_phytomni.runtime.execution_journal_store_v2 import (
     SQLiteExecutionJournal,
@@ -234,7 +235,7 @@ def test_supervisor_advances_attempts_and_exhausts_retry_budget(
     work = _seed(tmp_path / "budget.db", count=1, clock=clock)
     unit = work.get_work_unit("turn-supervisor", "work-0", owner="alice")
     # This Driver declares two total attempts.
-    with __import__("sqlite3").connect(work.db_path) as connection:
+    with closed_sqlite_connection(work.db_path) as connection:
         connection.execute(
             "UPDATE execution_work_units SET max_attempts = 2 "
             "WHERE work_unit_id = ?",
@@ -273,7 +274,7 @@ def test_supervisor_times_out_expired_work_before_calling_driver(
         return now[0]
 
     work = _seed(tmp_path / "deadline.db", count=1, clock=clock)
-    with __import__("sqlite3").connect(work.db_path) as connection:
+    with closed_sqlite_connection(work.db_path) as connection:
         connection.execute(
             "UPDATE runs SET execution_deadline_at = ? "
             "WHERE execution_id = ?",
