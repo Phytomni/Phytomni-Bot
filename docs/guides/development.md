@@ -93,8 +93,7 @@ schedule/manual only: it runs on the nightly schedule or `workflow_dispatch`,
 does not run on push or pull request, and does not read a local `.env` file.
 Operations owns Environment provisioning and the first `workflow_dispatch`.
 
-In `e2e-live`, configure Environment Variables with these 16 deployment
-variables and 13 outbound variables:
+In `e2e-live`, configure all 44 required fields as Environment Secrets:
 
 - Deployment: `TOKEN_URL`, `RETRIEVE_URL`, `RERANK_URL`, `DATABASE_URL`,
   `ANALYSIS_URL`, `REPO_ID`, `REPO_ID_DICT`, `WORKSPACE_ID`, `SUBJECT_ID`,
@@ -108,7 +107,8 @@ variables and 13 outbound variables:
   `OUTBOUND_OBS_CONCURRENCY`, `OUTBOUND_RELAY_CONTROL_CONCURRENCY`,
   `OUTBOUND_INTEROP_CONCURRENCY`, `OUTBOUND_POOL_WAIT_WARN_SECONDS`.
 
-Configure these 15 operator fields as Environment Secrets:
+Configure the 15 operator fields below as Environment Secrets alongside the
+deployment and outbound fields above:
 `DOMAIN_NAME`, `USER_NAME`, `USER_PASSWORD`, `ACCESS_KEY_ID`,
 `SECRET_ACCESS_KEY`, `BASE_URL`, `MODEL_ID`, `API_KEY`, `GAUSS_DSN`,
 `CODER_URL`, `CODER_MODEL`, `CODER_API_KEY`, `EMBED_URL`, `EMBED_MODEL`,
@@ -125,7 +125,7 @@ The first checkpoint is the exact value-safe message
 required configuration is present and shaped correctly; it is not live
 business acceptance. Classify failures separately:
 
-- Configuration failure: missing or invalid Environment Variables or Secrets,
+- Configuration failure: missing or invalid Environment Secrets,
   including invalid JSON or outbound values; the live suite was not accepted
   as ready.
 - E2E process startup failure: dependency installation, test collection,
@@ -146,8 +146,7 @@ Recovery and acceptance handoff:
 
 1. Provision or verify `e2e-live` on selected branch `main`, with dedicated
    non-production resources and confirmed cleanup/isolation controls.
-1. Enter the 16 deployment variables and 13 outbound variables as Environment
-   Variables and the 15 operator fields as Environment Secrets.
+1. Enter all 44 required fields as Environment Secrets.
 1. Dispatch from `main` and verify the exact checkpoint
    `Required CI configuration present: 44 names`.
 1. Verify that the live E2E step actually ran rather than was skipped.

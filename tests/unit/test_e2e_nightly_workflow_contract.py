@@ -57,7 +57,7 @@ def test_validation_and_live_steps_share_the_required_context_mappings() -> (
 
     assert {name: validation_env[name] for name in REQUIRED_FIELDS} == {
         **{
-            name: f"${{{{ vars.{name} }}}}"
+            name: f"${{{{ secrets.{name} }}}}"
             for name in (
                 *REQUIRED_DEPLOYMENT_FIELDS,
                 *REQUIRED_OUTBOUND_FIELDS,

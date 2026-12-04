@@ -9,18 +9,17 @@ name: E2E nightly
 # - schedule: 03:00 UTC daily (11:00 Asia/Shanghai), low-traffic window
 # - workflow_dispatch: manual on-demand from the Actions tab
 #
-# Required operator secrets (set under the protected e2e-live Environment):
+# Required Environment Secrets (set under the protected e2e-live Environment):
 #   DOMAIN_NAME, USER_NAME, USER_PASSWORD, ACCESS_KEY_ID,
 #   SECRET_ACCESS_KEY, BASE_URL, MODEL_ID, API_KEY, CODER_URL,
 #   CODER_MODEL, CODER_API_KEY, GAUSS_DSN, EMBED_URL, EMBED_MODEL,
 #   EMBED_API_KEY
-# Required Environment variables contain the sixteen deployment endpoint and
+# The Environment Secrets also contain the sixteen deployment endpoint and
 # thirteen outbound-pool fields listed in
 # src/mcp_server_phytomni/config/required_env.py. These mirror the operator
 # configuration contract so operators can copy names one-to-one. The workflow
 # does NOT attempt to read .env files; every value flows through env: so
-# Environment Secrets receive GitHub's secret masking in logs. The vars.*
-# values are protected by Environment access control, not by secret masking.
+# Environment Secrets receive GitHub's secret masking in logs.
 "on":
   schedule:
     - cron: "0 3 * * *"
@@ -44,36 +43,36 @@ jobs:
           uv pip install --system -e ".[dev,demo]"
       - name: Validate required CI configuration
         env:
-          TOKEN_URL: ${{ vars.TOKEN_URL }}
-          RETRIEVE_URL: ${{ vars.RETRIEVE_URL }}
-          RERANK_URL: ${{ vars.RERANK_URL }}
-          SPA_FAQ_URL: ${{ vars.SPA_FAQ_URL }}
-          DATABASE_URL: ${{ vars.DATABASE_URL }}
-          ANALYSIS_URL: ${{ vars.ANALYSIS_URL }}
-          OBS_SERVER: ${{ vars.OBS_SERVER }}
-          REPO_ID: ${{ vars.REPO_ID }}
-          REPO_ID_DICT: ${{ vars.REPO_ID_DICT }}
-          WORKSPACE_ID: ${{ vars.WORKSPACE_ID }}
-          SUBJECT_ID: ${{ vars.SUBJECT_ID }}
-          DATA_REPO_ID: ${{ vars.DATA_REPO_ID }}
-          TOOL_REPO_ID: ${{ vars.TOOL_REPO_ID }}
-          PROTOCOL_REPO_ID: ${{ vars.PROTOCOL_REPO_ID }}
-          SPA_REPO_ID: ${{ vars.SPA_REPO_ID }}
-          APP_ID: ${{ vars.APP_ID }}
+          TOKEN_URL: ${{ secrets.TOKEN_URL }}
+          RETRIEVE_URL: ${{ secrets.RETRIEVE_URL }}
+          RERANK_URL: ${{ secrets.RERANK_URL }}
+          SPA_FAQ_URL: ${{ secrets.SPA_FAQ_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          ANALYSIS_URL: ${{ secrets.ANALYSIS_URL }}
+          OBS_SERVER: ${{ secrets.OBS_SERVER }}
+          REPO_ID: ${{ secrets.REPO_ID }}
+          REPO_ID_DICT: ${{ secrets.REPO_ID_DICT }}
+          WORKSPACE_ID: ${{ secrets.WORKSPACE_ID }}
+          SUBJECT_ID: ${{ secrets.SUBJECT_ID }}
+          DATA_REPO_ID: ${{ secrets.DATA_REPO_ID }}
+          TOOL_REPO_ID: ${{ secrets.TOOL_REPO_ID }}
+          PROTOCOL_REPO_ID: ${{ secrets.PROTOCOL_REPO_ID }}
+          SPA_REPO_ID: ${{ secrets.SPA_REPO_ID }}
+          APP_ID: ${{ secrets.APP_ID }}
           # yamllint disable rule:line-length
-          OUTBOUND_LLM_CONCURRENCY: ${{ vars.OUTBOUND_LLM_CONCURRENCY }}
-          OUTBOUND_RETRIEVAL_CONCURRENCY: ${{ vars.OUTBOUND_RETRIEVAL_CONCURRENCY }}
-          OUTBOUND_RERANK_CONCURRENCY: ${{ vars.OUTBOUND_RERANK_CONCURRENCY }}
-          OUTBOUND_NL2SQL_CONCURRENCY: ${{ vars.OUTBOUND_NL2SQL_CONCURRENCY }}
-          OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY: ${{ vars.OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY }}
-          OUTBOUND_ANALYSIS_STATUS_CONCURRENCY: ${{ vars.OUTBOUND_ANALYSIS_STATUS_CONCURRENCY }}
-          OUTBOUND_IAM_CONCURRENCY: ${{ vars.OUTBOUND_IAM_CONCURRENCY }}
-          OUTBOUND_SPA_FAQ_CONCURRENCY: ${{ vars.OUTBOUND_SPA_FAQ_CONCURRENCY }}
-          OUTBOUND_BI_CONCURRENCY: ${{ vars.OUTBOUND_BI_CONCURRENCY }}
-          OUTBOUND_OBS_CONCURRENCY: ${{ vars.OUTBOUND_OBS_CONCURRENCY }}
-          OUTBOUND_RELAY_CONTROL_CONCURRENCY: ${{ vars.OUTBOUND_RELAY_CONTROL_CONCURRENCY }}
-          OUTBOUND_INTEROP_CONCURRENCY: ${{ vars.OUTBOUND_INTEROP_CONCURRENCY }}
-          OUTBOUND_POOL_WAIT_WARN_SECONDS: ${{ vars.OUTBOUND_POOL_WAIT_WARN_SECONDS }}
+          OUTBOUND_LLM_CONCURRENCY: ${{ secrets.OUTBOUND_LLM_CONCURRENCY }}
+          OUTBOUND_RETRIEVAL_CONCURRENCY: ${{ secrets.OUTBOUND_RETRIEVAL_CONCURRENCY }}
+          OUTBOUND_RERANK_CONCURRENCY: ${{ secrets.OUTBOUND_RERANK_CONCURRENCY }}
+          OUTBOUND_NL2SQL_CONCURRENCY: ${{ secrets.OUTBOUND_NL2SQL_CONCURRENCY }}
+          OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY: ${{ secrets.OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY }}
+          OUTBOUND_ANALYSIS_STATUS_CONCURRENCY: ${{ secrets.OUTBOUND_ANALYSIS_STATUS_CONCURRENCY }}
+          OUTBOUND_IAM_CONCURRENCY: ${{ secrets.OUTBOUND_IAM_CONCURRENCY }}
+          OUTBOUND_SPA_FAQ_CONCURRENCY: ${{ secrets.OUTBOUND_SPA_FAQ_CONCURRENCY }}
+          OUTBOUND_BI_CONCURRENCY: ${{ secrets.OUTBOUND_BI_CONCURRENCY }}
+          OUTBOUND_OBS_CONCURRENCY: ${{ secrets.OUTBOUND_OBS_CONCURRENCY }}
+          OUTBOUND_RELAY_CONTROL_CONCURRENCY: ${{ secrets.OUTBOUND_RELAY_CONTROL_CONCURRENCY }}
+          OUTBOUND_INTEROP_CONCURRENCY: ${{ secrets.OUTBOUND_INTEROP_CONCURRENCY }}
+          OUTBOUND_POOL_WAIT_WARN_SECONDS: ${{ secrets.OUTBOUND_POOL_WAIT_WARN_SECONDS }}
           # yamllint enable rule:line-length
           DOMAIN_NAME: ${{ secrets.DOMAIN_NAME }}
           USER_NAME: ${{ secrets.USER_NAME }}
@@ -113,40 +112,40 @@ jobs:
           # "block_external_http" / "integration deselect" guards.
           PHYTOMNI_RUN_INTEGRATION: "1"
           PHYTOMNI_ALLOW_NETWORK: "1"
-          # Deployment fields. Each value is a protected Environment variable;
+          # Deployment fields. Each value is a protected Environment secret;
           # the preflight above checks that none are missing or blank.
-          TOKEN_URL: ${{ vars.TOKEN_URL }}
-          RETRIEVE_URL: ${{ vars.RETRIEVE_URL }}
-          RERANK_URL: ${{ vars.RERANK_URL }}
-          SPA_FAQ_URL: ${{ vars.SPA_FAQ_URL }}
-          DATABASE_URL: ${{ vars.DATABASE_URL }}
-          ANALYSIS_URL: ${{ vars.ANALYSIS_URL }}
-          OBS_SERVER: ${{ vars.OBS_SERVER }}
-          REPO_ID: ${{ vars.REPO_ID }}
-          REPO_ID_DICT: ${{ vars.REPO_ID_DICT }}
-          WORKSPACE_ID: ${{ vars.WORKSPACE_ID }}
-          SUBJECT_ID: ${{ vars.SUBJECT_ID }}
-          DATA_REPO_ID: ${{ vars.DATA_REPO_ID }}
-          TOOL_REPO_ID: ${{ vars.TOOL_REPO_ID }}
-          PROTOCOL_REPO_ID: ${{ vars.PROTOCOL_REPO_ID }}
-          SPA_REPO_ID: ${{ vars.SPA_REPO_ID }}
-          APP_ID: ${{ vars.APP_ID }}
+          TOKEN_URL: ${{ secrets.TOKEN_URL }}
+          RETRIEVE_URL: ${{ secrets.RETRIEVE_URL }}
+          RERANK_URL: ${{ secrets.RERANK_URL }}
+          SPA_FAQ_URL: ${{ secrets.SPA_FAQ_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          ANALYSIS_URL: ${{ secrets.ANALYSIS_URL }}
+          OBS_SERVER: ${{ secrets.OBS_SERVER }}
+          REPO_ID: ${{ secrets.REPO_ID }}
+          REPO_ID_DICT: ${{ secrets.REPO_ID_DICT }}
+          WORKSPACE_ID: ${{ secrets.WORKSPACE_ID }}
+          SUBJECT_ID: ${{ secrets.SUBJECT_ID }}
+          DATA_REPO_ID: ${{ secrets.DATA_REPO_ID }}
+          TOOL_REPO_ID: ${{ secrets.TOOL_REPO_ID }}
+          PROTOCOL_REPO_ID: ${{ secrets.PROTOCOL_REPO_ID }}
+          SPA_REPO_ID: ${{ secrets.SPA_REPO_ID }}
+          APP_ID: ${{ secrets.APP_ID }}
           # yamllint disable rule:line-length
-          OUTBOUND_LLM_CONCURRENCY: ${{ vars.OUTBOUND_LLM_CONCURRENCY }}
-          OUTBOUND_RETRIEVAL_CONCURRENCY: ${{ vars.OUTBOUND_RETRIEVAL_CONCURRENCY }}
-          OUTBOUND_RERANK_CONCURRENCY: ${{ vars.OUTBOUND_RERANK_CONCURRENCY }}
-          OUTBOUND_NL2SQL_CONCURRENCY: ${{ vars.OUTBOUND_NL2SQL_CONCURRENCY }}
-          OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY: ${{ vars.OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY }}
-          OUTBOUND_ANALYSIS_STATUS_CONCURRENCY: ${{ vars.OUTBOUND_ANALYSIS_STATUS_CONCURRENCY }}
-          OUTBOUND_IAM_CONCURRENCY: ${{ vars.OUTBOUND_IAM_CONCURRENCY }}
-          OUTBOUND_SPA_FAQ_CONCURRENCY: ${{ vars.OUTBOUND_SPA_FAQ_CONCURRENCY }}
-          OUTBOUND_BI_CONCURRENCY: ${{ vars.OUTBOUND_BI_CONCURRENCY }}
-          OUTBOUND_OBS_CONCURRENCY: ${{ vars.OUTBOUND_OBS_CONCURRENCY }}
-          OUTBOUND_RELAY_CONTROL_CONCURRENCY: ${{ vars.OUTBOUND_RELAY_CONTROL_CONCURRENCY }}
-          OUTBOUND_INTEROP_CONCURRENCY: ${{ vars.OUTBOUND_INTEROP_CONCURRENCY }}
-          OUTBOUND_POOL_WAIT_WARN_SECONDS: ${{ vars.OUTBOUND_POOL_WAIT_WARN_SECONDS }}
+          OUTBOUND_LLM_CONCURRENCY: ${{ secrets.OUTBOUND_LLM_CONCURRENCY }}
+          OUTBOUND_RETRIEVAL_CONCURRENCY: ${{ secrets.OUTBOUND_RETRIEVAL_CONCURRENCY }}
+          OUTBOUND_RERANK_CONCURRENCY: ${{ secrets.OUTBOUND_RERANK_CONCURRENCY }}
+          OUTBOUND_NL2SQL_CONCURRENCY: ${{ secrets.OUTBOUND_NL2SQL_CONCURRENCY }}
+          OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY: ${{ secrets.OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY }}
+          OUTBOUND_ANALYSIS_STATUS_CONCURRENCY: ${{ secrets.OUTBOUND_ANALYSIS_STATUS_CONCURRENCY }}
+          OUTBOUND_IAM_CONCURRENCY: ${{ secrets.OUTBOUND_IAM_CONCURRENCY }}
+          OUTBOUND_SPA_FAQ_CONCURRENCY: ${{ secrets.OUTBOUND_SPA_FAQ_CONCURRENCY }}
+          OUTBOUND_BI_CONCURRENCY: ${{ secrets.OUTBOUND_BI_CONCURRENCY }}
+          OUTBOUND_OBS_CONCURRENCY: ${{ secrets.OUTBOUND_OBS_CONCURRENCY }}
+          OUTBOUND_RELAY_CONTROL_CONCURRENCY: ${{ secrets.OUTBOUND_RELAY_CONTROL_CONCURRENCY }}
+          OUTBOUND_INTEROP_CONCURRENCY: ${{ secrets.OUTBOUND_INTEROP_CONCURRENCY }}
+          OUTBOUND_POOL_WAIT_WARN_SECONDS: ${{ secrets.OUTBOUND_POOL_WAIT_WARN_SECONDS }}
           # yamllint enable rule:line-length
-          # Backend secrets. Each value is a protected Environment secret;
+          # All required fields are protected Environment secrets;
           # the preflight above checks that none are missing or blank.
           DOMAIN_NAME: ${{ secrets.DOMAIN_NAME }}
           USER_NAME: ${{ secrets.USER_NAME }}

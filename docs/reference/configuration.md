@@ -988,8 +988,7 @@ The nightly/manual workflow uses the protected `e2e-live` Environment on
 selected branch `main`; it does not read local `.env`. Operations owns
 provisioning dedicated non-production resources with cleanup and isolation
 confirmed.
-Environment Variables contain the 16 deployment names and 13 outbound names
-listed below; Environment Secrets contain the 15 operator names. Names and
+Environment Secrets contain all 44 required names listed below. Names and
 categories are the provisioning contract, not values:
 
 - Deployment: `TOKEN_URL`, `RETRIEVE_URL`, `RERANK_URL`, `DATABASE_URL`,
