@@ -377,6 +377,8 @@ def test_no_source_raises_runtime_error(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "ENV_PATH", tmp_path / "absent.env")
     monkeypatch.delenv("PHYTOMNI_TESTING", raising=False)
     monkeypatch.delenv("PHYTOMNI_LICENSE_KEY", raising=False)
+    for name in settings.DIRECT_ENV_FIELDS:
+        monkeypatch.delenv(name, raising=False)
 
     with pytest.raises(RuntimeError) as excinfo:
         settings.load_env_file()
@@ -384,6 +386,26 @@ def test_no_source_raises_runtime_error(tmp_path, monkeypatch):
     assert "PHYTOMNI_TESTING" in message
     assert "PHYTOMNI_LICENSE_KEY" in message
     assert ".env.example" in message
+
+
+def test_direct_environment_is_a_configuration_source(tmp_path, monkeypatch):
+    """Verify injected environment values work without a config file.
+
+    Args:
+        tmp_path: Temporary directory fixture for file I/O.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    monkeypatch.setattr(
+        settings, "ENCRYPTED_ENV_PATH", tmp_path / "absent.encrypted"
+    )
+    monkeypatch.setattr(settings, "ENV_PATH", tmp_path / "absent.env")
+    monkeypatch.delenv("PHYTOMNI_TESTING", raising=False)
+    monkeypatch.delenv("PHYTOMNI_LICENSE_KEY", raising=False)
+    for name in settings.DIRECT_ENV_FIELDS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("DOMAIN_NAME", "injected-domain")
+
+    assert settings.load_env_file() is True
 
 
 def test_plaintext_loads_env_when_sole_source(tmp_path, monkeypatch):
@@ -520,6 +542,8 @@ def test_empty_license_key_file_is_treated_as_absent(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "ENV_PATH", tmp_path / "absent.env")
     monkeypatch.delenv("PHYTOMNI_TESTING", raising=False)
     monkeypatch.delenv("PHYTOMNI_LICENSE_KEY", raising=False)
+    for name in settings.DIRECT_ENV_FIELDS:
+        monkeypatch.delenv(name, raising=False)
     # Precondition: reach the encrypted fallback, not plaintext.
     assert not settings.ENV_PATH.exists()
 
