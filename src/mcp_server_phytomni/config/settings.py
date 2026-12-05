@@ -18,7 +18,11 @@ from pydantic import AliasChoices, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .relay_mode import relay_mode_enabled
-from .required_env import REQUIRED_OPERATOR_SECRET_FIELDS
+from .required_env import (
+    REQUIRED_DEPLOYMENT_FIELDS,
+    REQUIRED_OPERATOR_SECRET_FIELDS,
+    REQUIRED_OUTBOUND_FIELDS,
+)
 from .secret_envelope import decrypt_env_blob
 
 _current_dir = Path(__file__).parent
@@ -35,6 +39,16 @@ LICENSE_KEY_PATH = PROJECT_ROOT / "config/.license_key"
 # per process even though SensitiveConfig.load() is called at import
 # time in 9+ modules. Tests reset it via monkeypatch.
 _ENV_DECRYPT_MEMO = {"done": False}
+DIRECT_ENV_FIELDS = (
+    *REQUIRED_DEPLOYMENT_FIELDS,
+    *REQUIRED_OUTBOUND_FIELDS,
+    *REQUIRED_OPERATOR_SECRET_FIELDS,
+)
+
+
+def _direct_environment_source_present() -> bool:
+    """Return whether configuration was injected into the process env."""
+    return any(os.getenv(name, "").strip() for name in DIRECT_ENV_FIELDS)
 
 
 def _resolve_license_key() -> str | None:
@@ -95,13 +109,15 @@ def load_env_file() -> bool:
            only the envelope; ``.dockerignore`` blocks plaintext
            ``.env`` from build contexts, so this branch is reached
            unconditionally on customer images.
+        4. Direct process environment — CI and container runtimes may
+           inject the configuration without creating a plaintext file.
 
     Raises:
         SecretEnvelopeError: If the encrypted envelope is reached
             and cannot be opened (wrong license key or corrupted
             file). Propagated uncaught so the process refuses to
             start rather than booting with empty secrets.
-        RuntimeError: If none of the three provisioning paths apply.
+        RuntimeError: If none of the four provisioning paths apply.
 
     Returns:
         bool: True if environment variables were successfully loaded.
@@ -122,6 +138,8 @@ def load_env_file() -> bool:
             decrypted.clear()
             _ENV_DECRYPT_MEMO["done"] = True
         return True
+    if _direct_environment_source_present():
+        return True
     raise RuntimeError(
         "No configuration source found. Provide exactly one of:\n"
         "  1. PHYTOMNI_TESTING=1 (test suites inject dummy secrets)"
@@ -130,7 +148,9 @@ def load_env_file() -> bool:
         f"{PROJECT_ROOT}/config/.env.example)\n"
         f"  3. {LICENSE_KEY_ENV}=<license-key> (or the key in "
         f"{LICENSE_KEY_PATH}) with an encrypted envelope at "
-        f"{ENCRYPTED_ENV_PATH}"
+        f"{ENCRYPTED_ENV_PATH}\n"
+        "  4. injected deployment, outbound, and operator environment "
+        "variables"
     )
 
 
