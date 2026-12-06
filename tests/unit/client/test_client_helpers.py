@@ -87,6 +87,26 @@ def test_build_server_env_forwards_injected_configuration(
     assert {name: env[name] for name in names} == values
 
 
+def test_build_server_env_forwards_citation_database_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify citation database paths reach the spawned server child.
+
+    Args:
+        monkeypatch: Pytest fixture used to set the process env.
+    """
+    values = {
+        "CITATION_DB_PATH": "/tmp/e2e-citations.sqlite",
+        "PHYTOMNI_CITATION_DB_PATH": "/tmp/prefixed-citations.sqlite",
+    }
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+
+    env = _build_server_env(None)
+
+    assert {name: env[name] for name in values} == values
+
+
 def test_build_server_env_is_a_narrow_allowlist(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
