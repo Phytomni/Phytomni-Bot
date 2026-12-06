@@ -17,6 +17,11 @@ from mcp_client_phytomni.client import (
     parse_tool_payload,
     server_command_from_target,
 )
+from mcp_server_phytomni.config.required_env import (
+    REQUIRED_DEPLOYMENT_FIELDS,
+    REQUIRED_OPERATOR_SECRET_FIELDS,
+    REQUIRED_OUTBOUND_FIELDS,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -58,6 +63,28 @@ def test_build_server_env_forwards_license_key(
     env = _build_server_env(None)
 
     assert env["PHYTOMNI_LICENSE_KEY"] == "cust-key-001"
+
+
+def test_build_server_env_forwards_injected_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify direct configuration reaches the spawned server child.
+
+    Args:
+        monkeypatch: Pytest fixture used to set the process env.
+    """
+    names = (
+        *REQUIRED_DEPLOYMENT_FIELDS,
+        *REQUIRED_OUTBOUND_FIELDS,
+        *REQUIRED_OPERATOR_SECRET_FIELDS,
+    )
+    values = {name: f"value-for-{name}" for name in names}
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+
+    env = _build_server_env(None)
+
+    assert {name: env[name] for name in names} == values
 
 
 def test_build_server_env_is_a_narrow_allowlist(
