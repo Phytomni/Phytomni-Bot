@@ -23,6 +23,12 @@ from mcp.client.stdio import get_default_environment, stdio_client
 from mcp.types import ElicitResult, Tool
 from openai import AsyncOpenAI
 
+from mcp_server_phytomni.config.required_env import (
+    REQUIRED_DEPLOYMENT_FIELDS,
+    REQUIRED_OPERATOR_SECRET_FIELDS,
+    REQUIRED_OUTBOUND_FIELDS,
+)
+
 from .tool_result_formatters import (
     FormattedToolResult,
     parse_formatted_result,
@@ -37,10 +43,18 @@ DEFAULT_TOOL_TIMEOUT_SECONDS = 36000
 # encrypted-.env distribution path needs PHYTOMNI_LICENSE_KEY to reach
 # the server (the MCP stdio transport otherwise sanitizes it away),
 # and PHYTOMNI_TESTING must propagate so spawned-server test runs stay
-# offline. A blanket os.environ passthrough is intentionally NOT done:
-# it would defeat the transport's deliberate environment sanitization
-# and leak unrelated host variables into the child.
-_FORWARDED_ENV_VARS = ("PHYTOMNI_LICENSE_KEY", "PHYTOMNI_TESTING")
+# offline. Directly injected deployment, outbound, and operator fields are
+# also allowlisted so a fileless CI/container configuration reaches the child.
+# A blanket os.environ passthrough is intentionally NOT done: it would defeat
+# the transport's deliberate environment sanitization and leak unrelated host
+# variables into the child.
+_FORWARDED_ENV_VARS = (
+    "PHYTOMNI_LICENSE_KEY",
+    "PHYTOMNI_TESTING",
+    *REQUIRED_DEPLOYMENT_FIELDS,
+    *REQUIRED_OUTBOUND_FIELDS,
+    *REQUIRED_OPERATOR_SECRET_FIELDS,
+)
 
 
 def _resolve_call_options(
