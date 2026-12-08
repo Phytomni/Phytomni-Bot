@@ -9,7 +9,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -40,14 +40,26 @@ class _ScriptedCssTransport(httpx.AsyncBaseTransport):
         blocked_service: str | None = None,
         entered_target: int = 1,
     ) -> None:
-        self.blocked_service = blocked_service
-        self.entered_target = entered_target
         self.operations: list[str] = []
         self.requests: list[tuple[str, dict[str, Any]]] = []
-        self.entered = 0
-        self.all_entered = asyncio.Event()
-        self.release = asyncio.Event()
         self.search_doc_count = 2
+        self._gate: dict[str, Any] = {
+            "blocked_service": blocked_service,
+            "entered_target": entered_target,
+            "entered": 0,
+            "all_entered": asyncio.Event(),
+            "release": asyncio.Event(),
+        }
+
+    @property
+    def all_entered(self) -> asyncio.Event:
+        """Expose gate entry synchronization event."""
+        return cast(asyncio.Event, self._gate["all_entered"])
+
+    @property
+    def release(self) -> asyncio.Event:
+        """Expose gate release synchronization event."""
+        return cast(asyncio.Event, self._gate["release"])
 
     async def handle_async_request(
         self,
@@ -60,9 +72,9 @@ class _ScriptedCssTransport(httpx.AsyncBaseTransport):
         body = json.loads(request.content.decode("utf-8"))
         self.requests.append((service, body))
 
-        if service == self.blocked_service:
-            self.entered += 1
-            if self.entered >= self.entered_target:
+        if service == self._gate["blocked_service"]:
+            self._gate["entered"] += 1
+            if self._gate["entered"] >= self._gate["entered_target"]:
                 self.all_entered.set()
             await self.release.wait()
 
@@ -138,7 +150,7 @@ def test_clear_retrieval_caches_invokes_css_layer(
     """Clearing retrieval caches resets the memoized CSS retrieval core."""
     calls: list[str] = []
     monkeypatch.setattr(
-        css_retrieval._retrieve_css_cached,
+        getattr(css_retrieval, "_retrieve_css_cached"),
         "cache_clear",
         lambda: calls.append("css"),
     )

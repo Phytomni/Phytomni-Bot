@@ -10,12 +10,12 @@ import logging
 import math
 import re
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
-if TYPE_CHECKING:
-    from ..config.models.base import ServerConfig
+from ..config.models.agents import AnalystConfig, DataConfig, DeepGenomeConfig
+from ..config.models.base import ServerConfig
 
 logger = logging.getLogger(__name__)
 
@@ -196,21 +196,19 @@ def css_basic_auth_headers(username: str, password: str) -> dict[str, str]:
     return {"Authorization": f"Basic {encoded}"}
 
 
+_DEFAULT_ROLE_CONFIG_FACTORIES: dict[str, type[ServerConfig]] = {
+    "CSS_DATA_KB_ID": DataConfig,
+    "CSS_TOOL_KB_ID": AnalystConfig,
+    "CSS_PROTOCOL_KB_ID": DeepGenomeConfig,
+}
+
+
 def _default_role_kb_id(attr: str) -> str:
     """Resolve a role-specific KB ID when caller passes plain base config."""
-    if attr == "CSS_DATA_KB_ID":
-        from ..config.models.agents import DataConfig
-
-        return str(DataConfig().CSS_DATA_KB_ID).strip()
-    if attr == "CSS_TOOL_KB_ID":
-        from ..config.models.agents import AnalystConfig
-
-        return str(AnalystConfig().CSS_TOOL_KB_ID).strip()
-    if attr == "CSS_PROTOCOL_KB_ID":
-        from ..config.models.agents import DeepGenomeConfig
-
-        return str(DeepGenomeConfig().CSS_PROTOCOL_KB_ID).strip()
-    return ""
+    factory = _DEFAULT_ROLE_CONFIG_FACTORIES.get(attr)
+    if factory is None:
+        return ""
+    return str(getattr(factory(), attr, "")).strip()
 
 
 def resolve_css_kb_ids(
@@ -240,6 +238,55 @@ def resolve_css_kb_ids(
     )
 
 
+def _parse_css_doc_item(item: Any) -> dict[str, Any] | None:
+    """Parse one raw CSS result entry or return ``None`` when blank."""
+    if not isinstance(item, Mapping):
+        raise CssProtocolError("Invalid CSS search result entry")
+    content = _first_non_empty_str(
+        item.get("chunk_text"),
+        item.get("faq_answer"),
+        item.get("chunk_summary"),
+    )
+    if not content:
+        return None
+    doc_id = _first_non_empty_str(item.get("doc_id"))
+    faq_id = _first_non_empty_str(item.get("faq_id"))
+    chunk_id = _first_non_empty_str(item.get("chunk_id"), doc_id, faq_id)
+    if not chunk_id:
+        raise CssProtocolError("CSS search result missing chunk identifier")
+    title = (
+        _first_non_empty_str(
+            item.get("chunk_source"),
+            item.get("faq_question"),
+            doc_id,
+            chunk_id,
+        )
+        or "Untitled"
+    )
+    raw_score = item.get("score")
+    if raw_score is not None and not _is_finite_number(raw_score):
+        raise CssProtocolError("CSS search result score must be finite")
+    doc: dict[str, Any] = {
+        "chunk_id": chunk_id,
+        "title": title,
+        "content": content,
+        "score": float(raw_score) if raw_score is not None else 0.0,
+    }
+    file_id = doc_id or faq_id or chunk_id
+    if file_id:
+        doc["file_id"] = file_id
+    if doc_id:
+        doc["doc_id"] = doc_id
+    for key in ("kb_tag", "chunk_type", "chunk_seq", "faq_id"):
+        value = item.get(key)
+        if value is not None:
+            doc[key] = value
+    faq_question = _first_non_empty_str(item.get("faq_question"))
+    if faq_question:
+        doc["faq_question"] = faq_question
+    return doc
+
+
 def parse_css_search_response(payload: Any) -> list[dict[str, Any]]:
     """Parse CSS ``SearchKnowledgeBases`` JSON into canonical Bot doc dicts."""
     if not isinstance(payload, Mapping) or "results" not in payload:
@@ -250,55 +297,9 @@ def parse_css_search_response(payload: Any) -> list[dict[str, Any]]:
 
     docs: list[dict[str, Any]] = []
     for item in raw_results:
-        if not isinstance(item, Mapping):
-            raise CssProtocolError("Invalid CSS search result entry")
-        content = _first_non_empty_str(
-            item.get("chunk_text"),
-            item.get("faq_answer"),
-            item.get("chunk_summary"),
-        )
-        if not content:
-            continue
-        doc_id = _first_non_empty_str(item.get("doc_id"))
-        faq_id = _first_non_empty_str(item.get("faq_id"))
-        chunk_id = _first_non_empty_str(item.get("chunk_id"), doc_id, faq_id)
-        if not chunk_id:
-            raise CssProtocolError(
-                "CSS search result missing chunk identifier"
-            )
-        title = (
-            _first_non_empty_str(
-                item.get("chunk_source"),
-                item.get("faq_question"),
-                doc_id,
-                chunk_id,
-            )
-            or "Untitled"
-        )
-        raw_score = item.get("score")
-        if raw_score is not None and not _is_finite_number(raw_score):
-            raise CssProtocolError("CSS search result score must be finite")
-        score = float(raw_score) if raw_score is not None else 0.0
-
-        doc: dict[str, Any] = {
-            "chunk_id": chunk_id,
-            "title": title,
-            "content": content,
-            "score": score,
-        }
-        file_id = doc_id or faq_id or chunk_id
-        if file_id:
-            doc["file_id"] = file_id
-        if doc_id:
-            doc["doc_id"] = doc_id
-        for key in ("kb_tag", "chunk_type", "chunk_seq", "faq_id"):
-            value = item.get(key)
-            if value is not None:
-                doc[key] = value
-        faq_question = _first_non_empty_str(item.get("faq_question"))
-        if faq_question:
-            doc["faq_question"] = faq_question
-        docs.append(doc)
+        parsed = _parse_css_doc_item(item)
+        if parsed is not None:
+            docs.append(parsed)
     return docs
 
 

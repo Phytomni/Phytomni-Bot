@@ -62,6 +62,7 @@ async def test_stream_phyto_knowledge_emits_agui_frames(
         ] = CITATION_STATUS_MISSING
 
     monkeypatch.setattr(mcp_app, "_maybe_enrich_cited", _mark_missing)
+    monkeypatch.setenv("CITATION_OMIT_UNMATCHED", "true")
     response = await chat_completion(
         api_client, issued_api_key, model="phyto-knowledge", stream=True
     )

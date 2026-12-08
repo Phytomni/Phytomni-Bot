@@ -27,6 +27,7 @@ from mcp_server_phytomni.agents.knowledge import (
 )
 from mcp_server_phytomni.agents.knowledge.css_retrieval import (
     _CssRetrievalCacheKey,
+    _make_cache_key,
     _retrieve_css_cached,
     resolve_css_retrieve_options,
 )
@@ -72,30 +73,17 @@ def _css_raw_result(chunk_id: str, *, score: float = 0.8) -> dict[str, Any]:
 
 def _cache_key(query: str, *, limit: int = 3) -> _CssRetrievalCacheKey:
     """Build a current-version cache key for CSS retrieval tests."""
-    return _CssRetrievalCacheKey(
-        version=2,
-        relay_mode=False,
-        role="general",
-        kb_ids=("pytest-css-general-kb-id",),
-        extra_kb_ids=None,
-        query=query,
-        image=None,
+    options = resolve_css_retrieve_options(
         limit=limit,
-        window_size=None,
-        filter_json=None,
-        doc_id_list=None,
-        query_type="hybrid",
-        rerank_enable=True,
-        profile=False,
-        llm_summary=False,
-        score_explain=False,
-        system_prompt=None,
         top_n=limit,
-        score_threshold=None,
         css_url="http://example.invalid/css",
         rerank_url="",
-        rerank_model="Qwen3-Reranker-8B",
-        rerank_batch_size=128,
+    )
+    return _make_cache_key(
+        query,
+        options,
+        is_relay=False,
+        resolved_kb_ids=("pytest-css-general-kb-id",),
     )
 
 
@@ -130,34 +118,26 @@ async def _run_css(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    (
-        "search_outcome",
-        "rerank_outcome",
-        "rerank_url",
-        "expected_outcome",
-        "expected_doc_count",
-    ),
+    ("search_outcome", "rerank_case", "expected"),
     [
-        (_css_raw_result("doc"), None, "", "complete", 1),
-        ({"results": []}, None, "", "no_match", 0),
+        (_css_raw_result("doc"), (None, ""), ("complete", 1)),
+        ({"results": []}, (None, ""), ("no_match", 0)),
         (
             _css_raw_result("doc"),
-            TimeoutException("hidden"),
-            "http://rerank.invalid",
-            "partial",
-            1,
+            (TimeoutException("hidden"), "http://rerank.invalid"),
+            ("partial", 1),
         ),
     ],
 )
 async def test_css_retrieval_outcomes(
     monkeypatch: pytest.MonkeyPatch,
     search_outcome: Any,
-    rerank_outcome: Any,
-    rerank_url: str,
-    expected_outcome: str,
-    expected_doc_count: int,
+    rerank_case: tuple[Any, str],
+    expected: tuple[str, int],
 ) -> None:
     """Classify complete, no-match, and partial rerank-fallback outcomes."""
+    rerank_outcome, rerank_url = rerank_case
+    expected_outcome, expected_doc_count = expected
     result = await _run_css(
         monkeypatch,
         search_outcome=search_outcome,

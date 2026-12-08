@@ -92,7 +92,7 @@ def test_sensitive_config_ignores_server_config_dotenv_keys(tmp_path):
     """
     shared_env = tmp_path / "shared.env"
     shared_env.write_text(
-        "CSS_URL=http://example.invalid/css\n" 'APP_ID={"small":"x"}\n',
+        "CSS_URL=http://example.invalid/css\n" + 'APP_ID={"small":"x"}\n',
         encoding="utf-8",
     )
 

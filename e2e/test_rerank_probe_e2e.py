@@ -29,6 +29,7 @@ from mcp_server_phytomni.common.css_transport import (
     direct_css_rerank_batch,
     rerank_documents_with_bisection,
 )
+from mcp_server_phytomni.common.http import JsonPostRetry
 from mcp_server_phytomni.runtime.outbound import (
     aclose_outbound_runtime,
     init_outbound_runtime,
@@ -78,9 +79,12 @@ async def test_rerank_probe_ranks_seed_docs() -> None:
             docs,
             rerank_url=score_endpoint,
             model=model_name,
-            request_timeout=KNOWLEDGE_CONFIG.TIMEOUT,
-            max_retries=KNOWLEDGE_CONFIG.MAX_RETRIES,
-            retriable_codes=retriable_codes,
+            retry=JsonPostRetry(
+                timeout=KNOWLEDGE_CONFIG.TIMEOUT,
+                max_retries=KNOWLEDGE_CONFIG.MAX_RETRIES,
+                retriable_codes=retriable_codes,
+                message="CSS external rerank request failed",
+            ),
         )
 
     await init_outbound_runtime()

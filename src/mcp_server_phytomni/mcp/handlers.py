@@ -243,9 +243,11 @@ async def handle_data_agent(args: DataAgent) -> HandlerResult:
     )
     result = await rewrite_nl2sql(
         user_query=args.user_query,
-        **retrieve_kwargs(data_config),
-        css_data_kb_id=data_config.CSS_DATA_KB_ID,
-        page_size=data_config.DATA_PAGE_SIZE,
+        **{
+            **retrieve_kwargs(data_config),
+            "css_data_kb_id": data_config.CSS_DATA_KB_ID,
+            "page_size": data_config.DATA_PAGE_SIZE,
+        },
         database_url=data_config.DATABASE_URL,
         workspace_id=data_config.WORKSPACE_ID,
         subject_id=data_config.SUBJECT_ID,
