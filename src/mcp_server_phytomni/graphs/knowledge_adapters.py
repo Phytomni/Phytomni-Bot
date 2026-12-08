@@ -67,7 +67,9 @@ def make_knowledge_input_adapter(
             "is_follow_up": False,
             "locale": resolve_agent_locale(locale),
         }
-        effective_limit = limit_override if limit_override is not None else limit
+        effective_limit = (
+            limit_override if limit_override is not None else limit
+        )
         if effective_limit is not None:
             payload["retrieval_limit"] = effective_limit
         return cast(KnowledgeInput, payload)

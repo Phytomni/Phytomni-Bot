@@ -29,7 +29,7 @@ from mcp_server_phytomni.agents.data.agent import DataAgent
 from mcp_server_phytomni.agents.knowledge.agent import KnowledgeAgent
 from mcp_server_phytomni.agents.knowledge.retrieval_result import (
     RetrievalResult,
-    require_retrieval_result,
+    empty_retrieval_result,
 )
 from mcp_server_phytomni.agents.review.agent import DeepResearchAgent
 
@@ -122,14 +122,7 @@ async def test_knowledge_retrieve_node_emits_progress(
     seen = _install_writer(monkeypatch)
 
     async def _fake_retrieve(**_k: Any) -> RetrievalResult:
-        return require_retrieval_result(
-            {
-                "doc_list": [],
-                "total": 0,
-                "outcome": "no_match",
-                "failures": [],
-            }
-        )
+        return empty_retrieval_result()
 
     monkeypatch.setattr(
         "mcp_server_phytomni.agents.knowledge.agent.retrieve",

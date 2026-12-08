@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -12,6 +13,7 @@ from mcp.shared.exceptions import McpError
 from mcp.types import INTERNAL_ERROR, ErrorData
 
 from mcp_server_phytomni.agents.knowledge import css_retrieval
+from mcp_server_phytomni.common.css import CssSearchRequest
 from mcp_server_phytomni.common.http import UpstreamTimeoutError
 from mcp_server_phytomni.config.defaults import DataConfig, KnowledgeConfig
 
@@ -102,7 +104,9 @@ async def test_route2_direct_external_rerank_success_and_partial_degradation(
         if fail_rerank:
             raise _timeout_mcp_error("rerank timed out")
         assert len(docs) == 2
-        return {"data": [{"index": 0, "score": 0.95}, {"index": 1, "score": 0.1}]}
+        return {
+            "data": [{"index": 0, "score": 0.95}, {"index": 1, "score": 0.1}]
+        }
 
     monkeypatch.setattr(css_retrieval, "direct_css_search", fake_search)
     monkeypatch.setattr(css_retrieval, "direct_css_rerank_batch", fake_rerank)
@@ -126,7 +130,7 @@ async def test_route2_direct_external_rerank_success_and_partial_degradation(
 async def test_css_retrieval_empty_query_no_match_and_unavailable_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Blank queries short-circuit; empty results aren't cached; outages fail."""
+    """Blank queries short-circuit; empty results skip cache; outages fail."""
     calls = 0
     return_error = False
 
@@ -140,7 +144,9 @@ async def test_css_retrieval_empty_query_no_match_and_unavailable_error(
     monkeypatch.setattr(css_retrieval, "direct_css_search", fake_search)
     monkeypatch.setenv("RELAY_MODE", "0")
 
-    blank = await css_retrieval.retrieve_css("   ", config=DataConfig(), role="data")
+    blank = await css_retrieval.retrieve_css(
+        "   ", config=DataConfig(), role="data"
+    )
     assert blank == {
         "doc_list": [],
         "total": 0,
@@ -149,12 +155,16 @@ async def test_css_retrieval_empty_query_no_match_and_unavailable_error(
     }
     assert calls == 0
 
-    assert (await css_retrieval.retrieve_css("none", config=DataConfig(), role="data"))[
-        "outcome"
-    ] == "no_match"
-    assert (await css_retrieval.retrieve_css("none", config=DataConfig(), role="data"))[
-        "outcome"
-    ] == "no_match"
+    assert (
+        await css_retrieval.retrieve_css(
+            "none", config=DataConfig(), role="data"
+        )
+    )["outcome"] == "no_match"
+    assert (
+        await css_retrieval.retrieve_css(
+            "none", config=DataConfig(), role="data"
+        )
+    )["outcome"] == "no_match"
     assert calls == 2
 
     return_error = True
@@ -170,29 +180,29 @@ async def test_css_retrieval_relay_mode_uses_operator_external_rerank_flag(
     relay_calls: list[tuple[str, dict[str, Any]]] = []
     rerank_flag = False
 
-    class FakeRelayClient:
-        async def post_json(
-            self,
-            relay_path: str,
-            json_body: dict[str, Any],
-            *,
-            pool: Any,
-            options: Any,
-        ) -> Any:
-            del pool, options
-            relay_calls.append((relay_path, json_body))
-            if relay_path == "css/search":
-                out = _raw_css_hits(1)
-                out["external_rerank_available"] = rerank_flag
-                return out
-            if relay_path == "css/rerank":
-                return {"data": [{"index": 0, "score": 0.99}]}
-            raise AssertionError(f"unexpected relay path {relay_path}")
+    async def fake_post_json(
+        relay_path: str,
+        json_body: dict[str, Any],
+        *,
+        pool: Any,
+        options: Any,
+    ) -> Any:
+        del pool, options
+        relay_calls.append((relay_path, json_body))
+        if relay_path == "css/search":
+            out = _raw_css_hits(1)
+            out["external_rerank_available"] = rerank_flag
+            return out
+        if relay_path == "css/rerank":
+            return {"data": [{"index": 0, "score": 0.99}]}
+        raise AssertionError(f"unexpected relay path {relay_path}")
 
     monkeypatch.setenv("RELAY_MODE", "1")
     monkeypatch.setenv("RELAY_BASE_URL", "https://relay.invalid")
     monkeypatch.setattr(
-        css_retrieval, "current_relay_client", lambda: FakeRelayClient()
+        css_retrieval,
+        "current_relay_client",
+        lambda: SimpleNamespace(post_json=fake_post_json),
     )
 
     cfg = KnowledgeConfig()
@@ -202,13 +212,7 @@ async def test_css_retrieval_relay_mode_uses_operator_external_rerank_flag(
         (
             "css/search",
             {
-                "query": "q1",
-                "limit": 32,
-                "query_type": "hybrid",
-                "rerank_enable": True,
-                "profile": False,
-                "llm_summary": False,
-                "score_explain": False,
+                **CssSearchRequest(query="q1", limit=32).to_wire_payload(),
                 "role": "tool",
             },
         )

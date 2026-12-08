@@ -73,9 +73,7 @@ def test_relay_url_strips_leading_slash_on_path():
 
 def test_relay_url_appends_query():
     """Query mappings are URL-encoded onto the relay path."""
-    url = _client().relay_url(
-        "obs/list", {"prefix": "x y", "max_keys": "1"}
-    )
+    url = _client().relay_url("obs/list", {"prefix": "x y", "max_keys": "1"})
     assert url.startswith("https://relay.test/v1/relay/obs/list?")
     assert "prefix=x+y" in url
     assert "max_keys=1" in url

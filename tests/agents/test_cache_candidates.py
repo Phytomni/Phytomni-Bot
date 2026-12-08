@@ -13,6 +13,7 @@ results, each call hitting the backend).
 
 import json
 from collections.abc import Iterator
+from dataclasses import replace
 from typing import Any, cast
 
 import pytest
@@ -34,7 +35,7 @@ from mcp_server_phytomni.agents.knowledge import (
 )
 from mcp_server_phytomni.agents.knowledge.agent import KnowledgeAgent
 from mcp_server_phytomni.agents.knowledge.css_retrieval import (
-    _CssRetrievalCacheKey,
+    _make_cache_key,
     resolve_css_retrieve_options,
 )
 from mcp_server_phytomni.agents.shared.analysis_storage import get_data_list
@@ -281,30 +282,14 @@ async def test_public_retrieve_does_not_read_legacy_contract_key(
         CSS_RERANK_URL="",
     )
     options = resolve_css_retrieve_options(cfg, limit=3, top_n=3)
-    legacy_key = _CssRetrievalCacheKey(
+    legacy_key = replace(
+        _make_cache_key(
+            "versioned-query",
+            options,
+            is_relay=False,
+            resolved_kb_ids=("kb-gen",),
+        ),
         version=1,
-        relay_mode=False,
-        role="general",
-        kb_ids=("kb-gen",),
-        extra_kb_ids=None,
-        query="versioned-query",
-        image=None,
-        limit=3,
-        window_size=None,
-        filter_json=None,
-        doc_id_list=None,
-        query_type="hybrid",
-        rerank_enable=True,
-        profile=False,
-        llm_summary=False,
-        score_explain=False,
-        system_prompt=None,
-        top_n=3,
-        score_threshold=None,
-        css_url="http://example.invalid/css",
-        rerank_url="",
-        rerank_model="Qwen3-Reranker-8B",
-        rerank_batch_size=128,
     )
     cache = isolated_retrieval_caches["retrieve"]
     runtime = _cache_runtime(cache)
@@ -365,30 +350,11 @@ async def test_rejected_cached_partial_is_evicted_and_recomputed(
         CSS_RERANK_URL="",
     )
     options = resolve_css_retrieve_options(cfg, limit=3, top_n=3)
-    key = _CssRetrievalCacheKey(
-        version=2,
-        relay_mode=False,
-        role="general",
-        kb_ids=("kb-gen",),
-        extra_kb_ids=None,
-        query="evict-partial",
-        image=None,
-        limit=3,
-        window_size=None,
-        filter_json=None,
-        doc_id_list=None,
-        query_type="hybrid",
-        rerank_enable=True,
-        profile=False,
-        llm_summary=False,
-        score_explain=False,
-        system_prompt=None,
-        top_n=3,
-        score_threshold=None,
-        css_url="http://example.invalid/css",
-        rerank_url="",
-        rerank_model="Qwen3-Reranker-8B",
-        rerank_batch_size=128,
+    key = _make_cache_key(
+        "evict-partial",
+        options,
+        is_relay=False,
+        resolved_kb_ids=("kb-gen",),
     )
     rejected = {
         "doc_list": [
@@ -460,9 +426,15 @@ async def test_role_retrieve_dedupes_via_css_cache(
     outbound_runtime.transport.enqueue(content=encoded)
     outbound_runtime.transport.enqueue(content=encoded)
 
-    await knowledge_retrieval.retrieve("multi-role", role="general", rerank_url="")
-    await knowledge_retrieval.retrieve("multi-role", role="general", rerank_url="")
-    await knowledge_retrieval.retrieve("multi-role", role="data", rerank_url="")
+    await knowledge_retrieval.retrieve(
+        "multi-role", role="general", rerank_url=""
+    )
+    await knowledge_retrieval.retrieve(
+        "multi-role", role="general", rerank_url=""
+    )
+    await knowledge_retrieval.retrieve(
+        "multi-role", role="data", rerank_url=""
+    )
 
     assert len(outbound_runtime.transport.requests) == 2
     assert isolated_retrieval_caches["retrieve"].cache_info()["count"] == 2

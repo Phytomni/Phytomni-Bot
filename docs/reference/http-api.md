@@ -452,16 +452,19 @@ keeps operator probes and does not repeat the full list.
   key and replaces `model` with operator `EMBED_MODEL` (OpenAI shape, OQ-001).
 
 - **Method:** `POST`
-  **Path:** `/v1/relay/retrieve/search`
+  **Path:** `/v1/relay/css/search`
   **Auth:** relay
-  **Purpose:** Knowledge retrieve relay (envelope); no operator credential
-  injected.
+  **Purpose:** Huawei CSS knowledge search relay (envelope); injects
+  operator `CSS_USERNAME` / `CSS_PASSWORD` Basic Auth headers, resolves
+  `kb_id` from logical `role` when omitted, and records metadata-only audit
+  fields.
 
 - **Method:** `POST`
-  **Path:** `/v1/relay/rerank/rank`
+  **Path:** `/v1/relay/css/rerank`
   **Auth:** relay
-  **Purpose:** Knowledge rerank relay (envelope); no operator credential
-  injected.
+  **Purpose:** Optional external `/v1/score` rerank relay (envelope);
+  forwards `{query, documents}` when operator `CSS_RERANK_URL` is configured
+  (returns 503 if unconfigured) and records metadata-only audit fields.
 
 - **Method:** `POST`
   **Path:** `/v1/relay/database/nl2sql`
@@ -528,14 +531,6 @@ keeps operator probes and does not repeat the full list.
   **Auth:** relay
   **Purpose:** Analysis task-terminate relay (envelope); validates the task id
   and injects the operator IAM `X-Auth-Token`.
-
-- **Method:** `GET`
-  **Path:** `/v1/relay/spa-faq/{repo_id}`
-  **Auth:** relay
-  **Purpose:** SPA-FAQ relay (envelope); validates the repo id, injects the
-  operator IAM `X-Auth-Token`, forwards only
-  `question`/`page_size`/`page_num`,
-  and bypasses the host proxy.
 
 `GET /v1/agents` returns one row per registered native slug; each
 row carries a `legacy_aliases: list[str]` carrying the historical
@@ -1587,17 +1582,16 @@ title), `so` (source/journal), `vl` (volume), `bp`/`ep` (begin/end page), `ar`
 id). `doi_missing: true` is included only when no valid DOI link can be
 formed; it is omitted when a valid link exists. Fields are additive; clients
 must treat bibliographic keys as optional and keep rendering from `title`
-when they are absent. By default (`CITATION_OMIT_UNMATCHED` true), a missing
-or quarantined selected record is not listed: its citation markers are
-removed from the formatted answer, remaining references are reindexed, and
-that omission does not set `metadata.citation_metadata_degraded`. A bounded
-lookup failure still keeps the answer usable, degrades the selected
-references to a cleaned title-only `formatted_citation`, and sets
-`metadata.citation_metadata_degraded: true`. Setting
-`CITATION_OMIT_UNMATCHED` false restores the previous title-only miss
-behavior: a missing or quarantined selected record keeps a cleaned
-title-only `formatted_citation` and adds the same degradation flag. A
-missing DOI alone does not set that degradation flag.
+when they are absent. By default (`CITATION_OMIT_UNMATCHED` false), a missing
+or quarantined selected record keeps a cleaned title-only `formatted_citation`
+and sets `metadata.citation_metadata_degraded: true`. Setting
+`CITATION_OMIT_UNMATCHED` true omits missing or quarantined selected records,
+removes their citation markers from the formatted answer, and reindexes the
+remaining references without setting that degradation flag. A bounded lookup
+failure always keeps the answer usable, degrades selected references to a
+cleaned title-only `formatted_citation`, and sets
+`metadata.citation_metadata_degraded: true`. A missing DOI alone does not
+set that degradation flag.
 
 `formatted_citation` is one escaped Markdown string assembled from the
 available metadata in Nature order:

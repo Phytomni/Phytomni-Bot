@@ -120,7 +120,7 @@ come from environment variables documented in
 ```bash
 phytomni-api-key create --user-id alice --name laptop
 phytomni-api-key create --user-id alice --name short-lived --expires-days 30
-phytomni-api-key create --user-id cust --scope relay:llm --scope relay:retrieve
+phytomni-api-key create --user-id cust --scope relay:llm --scope relay:css-search
 phytomni-api-key list
 phytomni-api-key list --user-id alice
 phytomni-api-key revoke --prefix ptm_xxxxxxxx

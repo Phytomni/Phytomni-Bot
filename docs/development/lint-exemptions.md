@@ -70,7 +70,7 @@ uv run python scripts/check_static_analysis_exemptions.py render-docs
 - Symbol:
   `DeepGenomeConfig`
 - Fingerprint:
-  `sha256:1c9a1090da72affd029ae135fe0dc870ae1964e7c743eaea171f02ec89442f1a`
+  `sha256:7f44acab58020bda88228415af5390afbce2878e811325cb33c902aa031b2c73`
 - Owner:
   `bot-maintainers`
 - Introduced:

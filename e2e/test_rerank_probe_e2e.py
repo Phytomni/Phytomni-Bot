@@ -1,29 +1,15 @@
 # Copyright (c) Biotechnology Research Institute,
 # Chinese Academy of Agricultural Sciences. 2024-2026. All rights reserved.
 # Author: xieshang (xieshang0608@gmail.com)
-"""Live e2e probe isolating the rerank hop from the retrieve hop.
+"""Live e2e probe isolating the optional external CSS rerank hop.
 
-The KnowledgeAgent path runs ``retrieve -> rerank -> LLM``. When that
-chain is slow or returns a gateway error it is hard to tell which hop
-is at fault; ``rerank`` itself has no dedicated coverage in the suite
-(``codegraph`` reports no covering tests for ``rerank`` /
-``_rank_docs`` / ``_rerank_docs``).
-
-This probe calls :func:`rerank` directly against the configured
-``RERANK_URL`` (or the operator relay when relay mode is on) using a
-committed, desensitized ``doc_list`` captured from one real retrieve
-response. Because the retrieve hop is replaced by the fixture, a
-failure here points squarely at the rerank service / relay / network,
-not at retrieve. A pass confirms the rerank backend accepts the real
-document shape and returns ranked, threshold-filtered results.
-
-The fixture ``fixtures/rerank_seed_docs.json`` keeps only the fields
-``_rerank_docs`` consumes (``chunk_id`` / ``title`` /
-``big_content`` || ``content``); deployment identifiers (``repo_id`` /
-``file_path`` / ``file_id`` / ``indexId`` and the backend chunk hash)
-are stripped, and the titles/abstract snippets are from already-public
-papers. One doc carries ``big_content`` so the probe also exercises
-the ``big_content`` precedence branch in ``_rerank_docs``.
+Route 2 leaves ``CSS_RERANK_URL`` unset by default so Huawei CSS built-in
+``rerank_enable=true`` handles reranking inside ``/knowledgebases/search``.
+When an operator supplies ``CSS_RERANK_URL`` (an OpenAI-style ``/v1/score``
+server such as ``Qwen3-Reranker-8B``), this probe calls
+:func:`rerank_documents_with_bisection` directly with a committed,
+desensitized ``doc_list`` fixture (``fixtures/rerank_seed_docs.json``) to
+verify the external rerank hop independently of CSS search.
 """
 
 from __future__ import annotations
@@ -34,7 +20,15 @@ from typing import Any
 
 import pytest
 
-from mcp_server_phytomni.agents.knowledge.retrieval import rerank
+from mcp_server_phytomni.agents.knowledge.css_retrieval import KNOWLEDGE_CONFIG
+from mcp_server_phytomni.common.css import (
+    css_rerank_url,
+    finalize_css_documents,
+)
+from mcp_server_phytomni.common.css_transport import (
+    direct_css_rerank_batch,
+    rerank_documents_with_bisection,
+)
 from mcp_server_phytomni.runtime.outbound import (
     aclose_outbound_runtime,
     init_outbound_runtime,
@@ -63,27 +57,48 @@ def _seed_docs() -> list[dict[str, Any]]:
 
 
 async def test_rerank_probe_ranks_seed_docs() -> None:
-    """``rerank`` returns ranked, threshold-filtered docs for the seed.
-
-    Sends the committed ``doc_list`` straight to the live rerank
-    endpoint with ``score_threshold=0`` (no doc is filtered out so a
-    healthy backend round-trips every input) and asserts the merged
-    output preserves the document identity and attaches a numeric
-    score. A 502 / gateway failure here surfaces as the ``McpError``
-    raised by the retry-exhausted HTTP helper, isolating the rerank hop.
-
-    Raises:
-        AssertionError: When the rerank output is empty, drops a
-            document, or omits the rerank score.
-    """
+    """External CSS rerank returns ranked docs when CSS_RERANK_URL is set."""
+    configured_url = KNOWLEDGE_CONFIG.CSS_RERANK_URL.strip()
+    if not configured_url:
+        pytest.skip(
+            "CSS_RERANK_URL is empty; Route 2 uses CSS built-in reranking"
+        )
     seed = _seed_docs()
+    score_endpoint = css_rerank_url(configured_url)
+    model_name = KNOWLEDGE_CONFIG.CSS_RERANK_MODEL
+    texts = [
+        str(doc.get("big_content") or doc.get("content") or doc.get("title"))
+        for doc in seed
+    ]
+    retriable_codes = tuple(KNOWLEDGE_CONFIG.RETRIABLE_CODES)
+
+    async def _post_score(query: str, docs: list[str]) -> Any:
+        return await direct_css_rerank_batch(
+            query,
+            docs,
+            rerank_url=score_endpoint,
+            model=model_name,
+            request_timeout=KNOWLEDGE_CONFIG.TIMEOUT,
+            max_retries=KNOWLEDGE_CONFIG.MAX_RETRIES,
+            retriable_codes=retriable_codes,
+        )
 
     await init_outbound_runtime()
     try:
-        ranked = await rerank(
-            user_query=_SEED_QUERY,
-            doc_list=seed,
-            score_threshold=0,
+        scores = await rerank_documents_with_bisection(
+            query=_SEED_QUERY,
+            documents=texts,
+            batch_size=KNOWLEDGE_CONFIG.CSS_RERANK_BATCH_SIZE,
+            score_batch=_post_score,
+        )
+        scored = [
+            {**doc, "score": float(score)}
+            for doc, score in zip(seed, scores, strict=True)
+        ]
+        ranked = finalize_css_documents(
+            scored,
+            top_n=len(scored),
+            score_threshold=None,
         )
     finally:
         await aclose_outbound_runtime()

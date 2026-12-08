@@ -93,35 +93,34 @@ schedule/manual only: it runs on the nightly schedule or `workflow_dispatch`,
 does not run on push or pull request, and does not read a local `.env` file.
 Operations owns Environment provisioning and the first `workflow_dispatch`.
 
-In `e2e-live`, configure Environment Variables with these 16 deployment
-variables and 13 outbound variables:
+In `e2e-live`, configure Environment Variables with these 13 deployment
+variables and 12 outbound variables:
 
-- Deployment: `TOKEN_URL`, `RETRIEVE_URL`, `RERANK_URL`, `DATABASE_URL`,
-  `ANALYSIS_URL`, `REPO_ID`, `REPO_ID_DICT`, `WORKSPACE_ID`, `SUBJECT_ID`,
-  `OBS_SERVER`, `SPA_FAQ_URL`, `DATA_REPO_ID`, `TOOL_REPO_ID`,
-  `PROTOCOL_REPO_ID`, `SPA_REPO_ID`, `APP_ID`.
-- Outbound: `OUTBOUND_LLM_CONCURRENCY`, `OUTBOUND_RETRIEVAL_CONCURRENCY`,
-  `OUTBOUND_RERANK_CONCURRENCY`, `OUTBOUND_NL2SQL_CONCURRENCY`,
-  `OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY`,
+- Deployment: `TOKEN_URL`, `CSS_URL`, `CSS_USERNAME`,
+  `CSS_GENERAL_KB_ID`, `DATABASE_URL`, `ANALYSIS_URL`, `WORKSPACE_ID`,
+  `SUBJECT_ID`, `OBS_SERVER`, `CSS_DATA_KB_ID`, `CSS_TOOL_KB_ID`, `APP_ID`,
+  `CSS_PROTOCOL_KB_ID`.
+- Outbound: `OUTBOUND_LLM_CONCURRENCY`,
+  `OUTBOUND_CSS_SEARCH_CONCURRENCY`, `OUTBOUND_CSS_RERANK_CONCURRENCY`,
+  `OUTBOUND_NL2SQL_CONCURRENCY`, `OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY`,
   `OUTBOUND_ANALYSIS_STATUS_CONCURRENCY`, `OUTBOUND_IAM_CONCURRENCY`,
-  `OUTBOUND_SPA_FAQ_CONCURRENCY`, `OUTBOUND_BI_CONCURRENCY`,
-  `OUTBOUND_OBS_CONCURRENCY`, `OUTBOUND_RELAY_CONTROL_CONCURRENCY`,
-  `OUTBOUND_INTEROP_CONCURRENCY`, `OUTBOUND_POOL_WAIT_WARN_SECONDS`.
+  `OUTBOUND_BI_CONCURRENCY`, `OUTBOUND_OBS_CONCURRENCY`,
+  `OUTBOUND_RELAY_CONTROL_CONCURRENCY`, `OUTBOUND_INTEROP_CONCURRENCY`,
+  `OUTBOUND_POOL_WAIT_WARN_SECONDS`.
 
-Configure these 15 operator fields as Environment Secrets:
-`DOMAIN_NAME`, `USER_NAME`, `USER_PASSWORD`, `ACCESS_KEY_ID`,
-`SECRET_ACCESS_KEY`, `BASE_URL`, `MODEL_ID`, `API_KEY`, `GAUSS_DSN`,
-`CODER_URL`, `CODER_MODEL`, `CODER_API_KEY`, `EMBED_URL`, `EMBED_MODEL`,
-`EMBED_API_KEY`.
+Configure these 16 operator fields as Environment Secrets:
+`DOMAIN_NAME`, `USER_NAME`, `USER_PASSWORD`, `CSS_PASSWORD`,
+`ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `BASE_URL`, `MODEL_ID`, `API_KEY`,
+`GAUSS_DSN`, `CODER_URL`, `CODER_MODEL`, `CODER_API_KEY`, `EMBED_URL`,
+`EMBED_MODEL`, `EMBED_API_KEY`.
 
-`REPO_ID_DICT` and `APP_ID` remain JSON strings; use placeholders only when
-documenting or checking their shape, for example
-`{"<repo_uuid>": <token_budget>}` and
+`APP_ID` remains a JSON string; use placeholders only when documenting or
+checking its shape, for example
 `{"small": "<uuid>", "medium": "<uuid>", "large": "<uuid>"}`.
 Never paste values into Git, issues, logs, or documentation.
 
 The first checkpoint is the exact value-safe message
-`Required CI configuration present: 44 names`. This proves only that the
+`Required CI configuration present: 41 names`. This proves only that the
 required configuration is present and shaped correctly; it is not live
 business acceptance. Classify failures separately:
 

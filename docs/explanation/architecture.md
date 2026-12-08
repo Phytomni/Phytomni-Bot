@@ -171,12 +171,12 @@ prompts, never instruction authority.
 ## Outbound request runtime
 
 `init_outbound_runtime` builds one process-owned runtime at MCP stdio
-startup and again in the HTTP API lifespan. It owns twelve
-`OutboundPoolName` families (`llm`, `retrieval`, `rerank`, `nl2sql`,
-`analysis_control`, `analysis_status`, `iam`, `spa_faq`, `bi`, `obs`,
-`relay_control`, `interop`), two httpx profiles (`trusted` and
-`direct_upstream`), one `AsyncOpenAI` client with `max_retries=0`, the
-OBS SDK client, and optional Interop resources.
+startup and again in the HTTP API lifespan. It owns eleven
+`OutboundPoolName` families (`llm`, `css_search`, `css_rerank`, `nl2sql`,
+`analysis_control`, `analysis_status`, `iam`, `bi`, `obs`,
+`relay_control`, `interop`), three httpx profiles (`trusted`,
+`direct_upstream`, `css`), one `AsyncOpenAI` client with `max_retries=0`,
+the OBS SDK client, and optional Interop resources.
 
 A pool capacity of `0` is unlimited in that process. A positive value
 uses an AnyIO limiter. LLM completions and token streams share `llm`.
@@ -273,8 +273,8 @@ Current cache scope:
   `agents/chat/service.py:run_phyto_chat_cached`; the decorated cache
   primitive is `_run_chat_completion_cached` and keys only on the semantic
   message list and response format.
-- Knowledge retrieval across `_multi_retrieve`, `_retrieve_cached`, and
-  `_retrieve_scope_docs`.
+- Knowledge retrieval across
+  `agents/knowledge/css_retrieval.py:_retrieve_css_cached`.
 - NL2SQL at `agents/data/nl2sql.py:_execute_nl2sql_cached`.
 
 Every cached primitive uses `func_cache.LONG_TTL_SECONDS`, currently about

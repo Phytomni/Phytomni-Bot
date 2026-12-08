@@ -71,7 +71,7 @@ def normalize_retrieve_overrides(
         target = _OPTION_ALIASES.get(key)
         if target is None:
             continue
-        # Explicit short key (e.g. limit) takes precedence over alias page_size.
+        # Explicit short key (e.g. limit) overrides alias page_size.
         if key == "limit" or target not in normalized:
             normalized[target] = value
     return normalized

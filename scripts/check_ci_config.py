@@ -31,23 +31,19 @@ else:
     SENSITIVE_SUFFIXES = _scan_secrets.SENSITIVE_SUFFIXES
 
 
-_STRUCTURED_FIELDS = ("REPO_ID_DICT", "APP_ID")
+_STRUCTURED_FIELDS = ("APP_ID",)
 _APP_ID_KEYS = {"small", "medium", "large"}
 
 
 def _valid_json_object(field: str, value: str) -> bool:
     """Return whether a structured runtime field has its required shape."""
+    del field
     try:
         parsed = json.loads(value)
     except (TypeError, ValueError):
         return False
     if not isinstance(parsed, dict) or not parsed:
         return False
-    if field == "REPO_ID_DICT":
-        return all(
-            isinstance(item, int) and not isinstance(item, bool)
-            for item in parsed.values()
-        )
     return set(parsed) == _APP_ID_KEYS and all(
         isinstance(item, str) and bool(item.strip())
         for item in parsed.values()

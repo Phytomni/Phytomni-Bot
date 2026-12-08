@@ -194,6 +194,16 @@ def retrieval_unavailable_error() -> McpError:
     )
 
 
+def empty_retrieval_result() -> RetrievalResult:
+    """Return the canonical typed zero-match retrieval result."""
+    return {
+        "doc_list": [],
+        "total": 0,
+        "outcome": "no_match",
+        "failures": [],
+    }
+
+
 def cacheable_retrieval_result(result: Any) -> bool:
     """Return whether a complete non-empty result is safe to memoize."""
     try:
@@ -212,6 +222,7 @@ __all__ = [
     "RetrievalResult",
     "cacheable_retrieval_result",
     "classify_retrieval_failure",
+    "empty_retrieval_result",
     "require_retrieval_docs",
     "require_retrieval_result",
     "retrieval_unavailable_error",

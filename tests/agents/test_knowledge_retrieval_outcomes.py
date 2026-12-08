@@ -33,6 +33,7 @@ from mcp_server_phytomni.agents.knowledge.css_retrieval import (
 from mcp_server_phytomni.agents.knowledge.retrieval_result import (
     RETRIEVAL_UNAVAILABLE_MESSAGE,
     RetrievalProtocolError,
+    RetrievalResult,
     cacheable_retrieval_result,
     classify_retrieval_failure,
     require_retrieval_docs,
@@ -69,9 +70,7 @@ def _css_raw_result(chunk_id: str, *, score: float = 0.8) -> dict[str, Any]:
     }
 
 
-def _cache_key(
-    query: str, *, limit: int = 3
-) -> _CssRetrievalCacheKey:
+def _cache_key(query: str, *, limit: int = 3) -> _CssRetrievalCacheKey:
     """Build a current-version cache key for CSS retrieval tests."""
     return _CssRetrievalCacheKey(
         version=2,
@@ -106,7 +105,7 @@ async def _run_css(
     search_outcome: Any,
     rerank_outcome: Any = None,
     rerank_url: str = "",
-) -> dict[str, Any]:
+) -> RetrievalResult:
     async def fake_search(*_args: Any, **_kwargs: Any) -> Any:
         if isinstance(search_outcome, BaseException):
             raise search_outcome
@@ -118,9 +117,7 @@ async def _run_css(
         return rerank_outcome
 
     monkeypatch.setattr(css_retrieval, "direct_css_search", fake_search)
-    monkeypatch.setattr(
-        css_retrieval, "direct_css_rerank_batch", fake_rerank
-    )
+    monkeypatch.setattr(css_retrieval, "direct_css_rerank_batch", fake_rerank)
     monkeypatch.setenv("RELAY_MODE", "0")
     retrieval_mod.clear_retrieval_caches()
     return await retrieval_mod.retrieve(
@@ -133,7 +130,13 @@ async def _run_css(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("search_outcome", "rerank_outcome", "rerank_url", "expected_outcome", "expected_doc_count"),
+    (
+        "search_outcome",
+        "rerank_outcome",
+        "rerank_url",
+        "expected_outcome",
+        "expected_doc_count",
+    ),
     [
         (_css_raw_result("doc"), None, "", "complete", 1),
         ({"results": []}, None, "", "no_match", 0),
@@ -406,9 +409,7 @@ async def test_cancelled_search_is_re_raised_unchanged(
     async def cancelled_search(*_args: Any, **_kwargs: Any) -> Any:
         raise asyncio.CancelledError("cancel")
 
-    monkeypatch.setattr(
-        css_retrieval, "direct_css_search", cancelled_search
-    )
+    monkeypatch.setattr(css_retrieval, "direct_css_search", cancelled_search)
     retrieval_mod.clear_retrieval_caches()
 
     with pytest.raises(asyncio.CancelledError):

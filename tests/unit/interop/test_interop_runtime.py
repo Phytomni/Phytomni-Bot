@@ -99,6 +99,7 @@ def _sensitive() -> SensitiveConfig:
         DOMAIN_NAME="test-domain",
         USER_NAME="test-user",
         USER_PASSWORD=SecretStr("test-password"),
+        CSS_PASSWORD=SecretStr("test-css-password"),
         ACCESS_KEY_ID=SecretStr("test-access-key"),
         SECRET_ACCESS_KEY=SecretStr("test-secret-key"),
         BASE_URL="https://llm.example.test",

@@ -19,7 +19,6 @@ from starlette.requests import Request
 
 from ...common.css import (
     CssProtocolError,
-    CssQueryType,
     CssRole,
     CssSearchRequest,
     normalize_css_query,
@@ -39,33 +38,11 @@ from .deps import read_relay_body, require_relay_access
 type RouteHandler = Callable[..., Awaitable[Response]]
 
 
-class _RelayCssSearchRequest(BaseModel):
+class _RelayCssSearchRequest(CssSearchRequest):
     """Strict internal payload parsed inside ``_css_search_handler``."""
-
-    model_config = ConfigDict(extra="forbid")
 
     role: CssRole = "general"
     extra_kb_ids: list[str] | None = None
-    kb_id: list[str] | None = None
-    query: str
-    image: str | None = None
-    limit: int | None = None
-    window_size: int | None = None
-    filter: dict[str, Any] | None = None
-    doc_id_list: list[str] | None = None
-    query_type: CssQueryType = "hybrid"
-    rerank_enable: bool = True
-    profile: bool = False
-    llm_summary: bool = False
-    score_explain: bool = False
-    system_prompt: str | None = None
-
-    @field_validator("query", mode="before")
-    @classmethod
-    def _validate_query(cls, value: Any) -> str:
-        if not isinstance(value, str):
-            raise ValueError("query must be a string")
-        return normalize_css_query(value)
 
 
 class _RelayCssRerankRequest(BaseModel):
@@ -119,6 +96,20 @@ def _record_audit(
     get_audit_store(config.RELAY_AUDIT_DB_PATH).record(entry)
 
 
+async def _parse_relay_json[ModelT: BaseModel](
+    request: Request, model_cls: type[ModelT], detail: str
+) -> tuple[ApiConfig, float, ModelT]:
+    """Read bounded JSON body and validate against ``model_cls``."""
+    started = time.monotonic()
+    config = ApiConfig()
+    body = await read_relay_body(request, config.RELAY_REQUEST_MAX_BYTES)
+    try:
+        payload = model_cls.model_validate_json(body)
+    except ValidationError as exc:
+        raise HTTPException(status_code=400, detail=detail) from exc
+    return config, started, payload
+
+
 def _css_search_handler() -> RouteHandler:
     """Build the server-terminated CSS knowledge-base search relay handler."""
 
@@ -126,15 +117,9 @@ def _css_search_handler() -> RouteHandler:
         request: Request,
         principal: ApiPrincipal = Depends(require_relay_access("css-search")),
     ) -> Response:
-        started = time.monotonic()
-        config = ApiConfig()
-        body = await read_relay_body(request, config.RELAY_REQUEST_MAX_BYTES)
-        try:
-            payload = _RelayCssSearchRequest.model_validate_json(body)
-        except ValidationError as exc:
-            raise HTTPException(
-                status_code=400, detail="invalid css search request"
-            ) from exc
+        config, started, payload = await _parse_relay_json(
+            request, _RelayCssSearchRequest, "invalid css search request"
+        )
 
         platform = DeepGenomeConfig()
         try:
@@ -144,21 +129,9 @@ def _css_search_handler() -> RouteHandler:
                 extra_kb_ids=payload.extra_kb_ids,
                 kb_id_override=payload.kb_id,
             )
-            css_request = CssSearchRequest(
-                kb_id=kb_ids,
-                query=payload.query,
-                image=payload.image,
-                limit=payload.limit,
-                window_size=payload.window_size,
-                filter=payload.filter,
-                doc_id_list=payload.doc_id_list,
-                query_type=payload.query_type,
-                rerank_enable=payload.rerank_enable,
-                profile=payload.profile,
-                llm_summary=payload.llm_summary,
-                score_explain=payload.score_explain,
-                system_prompt=payload.system_prompt,
-            )
+            fields = payload.model_dump(exclude={"role", "extra_kb_ids"})
+            fields["kb_id"] = kb_ids
+            css_request = CssSearchRequest(**fields)
         except ValueError as exc:
             raise HTTPException(
                 status_code=400, detail="invalid css search request"
@@ -220,15 +193,9 @@ def _css_rerank_handler() -> RouteHandler:
         request: Request,
         principal: ApiPrincipal = Depends(require_relay_access("css-rerank")),
     ) -> Response:
-        started = time.monotonic()
-        config = ApiConfig()
-        body = await read_relay_body(request, config.RELAY_REQUEST_MAX_BYTES)
-        try:
-            payload = _RelayCssRerankRequest.model_validate_json(body)
-        except ValidationError as exc:
-            raise HTTPException(
-                status_code=400, detail="invalid css rerank request"
-            ) from exc
+        config, started, payload = await _parse_relay_json(
+            request, _RelayCssRerankRequest, "invalid css rerank request"
+        )
 
         platform = ServerConfig()
         rerank_url = platform.CSS_RERANK_URL.strip()
@@ -236,9 +203,7 @@ def _css_rerank_handler() -> RouteHandler:
             raise HTTPException(
                 status_code=503, detail="css external rerank not configured"
             )
-        effective_model = (
-            payload.model or platform.CSS_RERANK_MODEL
-        ).strip()
+        effective_model = (payload.model or platform.CSS_RERANK_MODEL).strip()
         if not effective_model:
             raise HTTPException(
                 status_code=400, detail="invalid css rerank model"
@@ -325,8 +290,12 @@ def _css_rerank_handler() -> RouteHandler:
 
 def add_css_routes(router: APIRouter) -> None:
     """Register CSS search and external rerank routes on ``router``."""
-    router.add_api_route("/css/search", _css_search_handler(), methods=["POST"])
-    router.add_api_route("/css/rerank", _css_rerank_handler(), methods=["POST"])
+    router.add_api_route(
+        "/css/search", _css_search_handler(), methods=["POST"]
+    )
+    router.add_api_route(
+        "/css/rerank", _css_rerank_handler(), methods=["POST"]
+    )
 
 
 __all__ = ["add_css_routes"]

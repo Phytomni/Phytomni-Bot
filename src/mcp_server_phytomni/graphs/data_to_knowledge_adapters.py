@@ -4,8 +4,8 @@
 #         guxiaofeng (guxiaofeng@caas.cn)
 """Pure mapping helpers from DataAgent state to knowledge subgraph IO.
 
-DataAgent's ``retrieve_node`` calls ``retrieve(...)`` (single-repo)
-against ``DataConfig.DATA_REPO_ID`` to fetch database-scenario
+DataAgent's ``retrieve_node`` calls ``retrieve(...)`` with ``role="data"``
+against ``DataConfig.CSS_DATA_KB_ID`` to fetch database-scenario
 context for the NL2SQL rewrite step. The structural wire replaces
 that inline call with a ``knowledge`` node hop into a per-instance
 compiled KnowledgeAgent app; this module supplies the

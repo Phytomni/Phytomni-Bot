@@ -21,8 +21,7 @@ async def test_target_taxids_returns_all_without_spa_lookup() -> None:
     """PS #2 skips external SPA lookup and defaults target_taxids to All."""
     assert not hasattr(evolution_agent, "find_spa_taxids")
     assert (
-        await evolution_agent.target_taxids("Arabidopsis drought", {})
-        == "All"
+        await evolution_agent.target_taxids("Arabidopsis drought", {}) == "All"
     )
 
 
@@ -36,9 +35,7 @@ async def test_evo_test_analysis_forwards_default_all_taxids_to_submit(
     monkeypatch.setattr(
         evolution_graph,
         "_submit_evolution_via_subgraph",
-        AsyncMock(
-            return_value={"task_id": "evo-1", "output_dir": "/obs/out"}
-        ),
+        AsyncMock(return_value={"task_id": "evo-1", "output_dir": "/obs/out"}),
     )
     monkeypatch.setattr(
         evolution_graph, "evolution_submit_kwargs", lambda *a, **k: {}

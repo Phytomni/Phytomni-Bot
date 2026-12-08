@@ -87,9 +87,7 @@ async def direct_css_rerank_batch(
         client,
         JsonPostRequest(
             url=css_rerank_url(rerank_url),
-            json_body=build_css_rerank_payload(
-                query, documents, model=model
-            ),
+            json_body=build_css_rerank_payload(query, documents, model=model),
             headers={"Content-Type": "application/json"},
         ),
         JsonPostRetry(
@@ -153,10 +151,7 @@ async def _score_batch_with_bisection(
                     query, current[mid:], score_batch=score_batch
                 )
                 return [*left, *right]
-            if (
-                trims_remaining <= 0
-                or len(current[0]) <= _MIN_TRIMMED_CHARS
-            ):
+            if trims_remaining <= 0 or len(current[0]) <= _MIN_TRIMMED_CHARS:
                 raise
             current = [_trim_single_document(current[0], body_text)]
             trims_remaining -= 1
@@ -177,7 +172,8 @@ async def rerank_documents_with_bisection(
     scores: list[float] = []
     items = list(documents)
     for start in range(0, len(items), batch_size):
-        batch = items[start : start + batch_size]
+        end = start + batch_size
+        batch = items[start:end]
         batch_scores = await _score_batch_with_bisection(
             query, batch, score_batch=score_batch
         )
