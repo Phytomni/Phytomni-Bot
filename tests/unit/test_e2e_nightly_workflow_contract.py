@@ -50,7 +50,7 @@ def test_nightly_job_uses_the_protected_e2e_environment() -> None:
 def test_validation_and_live_steps_share_the_required_context_mappings() -> (
     None
 ):
-    """Both runtime steps expose the same 44 fields in the right context."""
+    """Both runtime steps expose the same 41 fields in the right context."""
     steps = _steps()
     validation_env = steps["Validate required CI configuration"]["env"]
     live_env = steps["Run live e2e suite"]["env"]
@@ -82,7 +82,7 @@ def test_preflight_names_match_runtime_tuple_order_exactly() -> None:
     )
 
     assert names == list(REQUIRED_FIELDS)
-    assert len(names) == 44
+    assert len(names) == 41
     assert len(set(names)) == len(names)
 
 

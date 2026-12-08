@@ -41,6 +41,7 @@ from .retrieval_result import (
     RetrievalResult,
     cacheable_retrieval_result,
     classify_retrieval_failure,
+    empty_retrieval_result,
     require_retrieval_result,
     retrieval_unavailable_error,
 )
@@ -115,7 +116,7 @@ def resolve_css_retrieve_options(
     config: KnowledgeConfig | None = None,
     **overrides: Any,
 ) -> CssRetrieveOptions:
-    """Build concrete ``CssRetrieveOptions`` from config plus call overrides."""
+    """Build concrete ``CssRetrieveOptions`` from config and overrides."""
     cfg = config if config is not None else KNOWLEDGE_CONFIG
 
     def _pick(name: str, default: Any) -> Any:
@@ -292,7 +293,9 @@ async def _apply_optional_rerank(
 ) -> tuple[list[dict[str, Any]], list[RetrievalFailure]]:
     """Run external Route-2 reranking when configured; degrade cleanly."""
     rerank_active = (
-        relay_rerank_available if is_relay else bool(options.rerank_url.strip())
+        relay_rerank_available
+        if is_relay
+        else bool(options.rerank_url.strip())
     )
     if not rerank_active or not docs:
         finalized = finalize_css_documents(
@@ -400,12 +403,7 @@ async def _execute_css_retrieval(
         raise retrieval_unavailable_error() from exc
 
     if not docs:
-        return {
-            "doc_list": [],
-            "total": 0,
-            "outcome": "no_match",
-            "failures": [],
-        }
+        return empty_retrieval_result()
 
     finalized, failures = await _apply_optional_rerank(
         normalized_query,
@@ -429,12 +427,7 @@ async def _execute_css_retrieval(
                     "failures": failures,
                 }
             )
-        return {
-            "doc_list": [],
-            "total": 0,
-            "outcome": "no_match",
-            "failures": [],
-        }
+        return empty_retrieval_result()
 
     outcome = "partial" if failures else "complete"
     return require_retrieval_result(
@@ -479,12 +472,7 @@ async def retrieve_css(
 ) -> RetrievalResult:
     """Retrieve and optionally rerank CSS evidence for one query."""
     if not isinstance(user_query, str) or not user_query.strip():
-        return {
-            "doc_list": [],
-            "total": 0,
-            "outcome": "no_match",
-            "failures": [],
-        }
+        return empty_retrieval_result()
 
     normalized_query = normalize_css_query(user_query)
     cfg = config if config is not None else KNOWLEDGE_CONFIG

@@ -29,6 +29,12 @@ from mcp_server_phytomni.api.relay import forward as forward_module
 from mcp_server_phytomni.api.relay import routes as routes_module
 from mcp_server_phytomni.common.http import UpstreamTimeoutError
 from mcp_server_phytomni.config.defaults import DeepGenomeConfig
+from mcp_server_phytomni.config.required_env import (
+    ANALYST_REQUIRED_ENDPOINT_FIELDS,
+    DATA_REQUIRED_ENDPOINT_FIELDS,
+    DEEP_GENOME_REQUIRED_ENDPOINT_FIELDS,
+    SERVER_REQUIRED_ENDPOINT_FIELDS,
+)
 
 pytestmark = pytest.mark.server
 
@@ -37,13 +43,18 @@ def test_platform_config_aggregates_every_endpoint() -> None:
     """The real config the platform/CSS routes read exposes every field."""
     config = DeepGenomeConfig()
 
+    required_css = (
+        f
+        for f in (
+            *SERVER_REQUIRED_ENDPOINT_FIELDS,
+            *DATA_REQUIRED_ENDPOINT_FIELDS,
+            *ANALYST_REQUIRED_ENDPOINT_FIELDS,
+            *DEEP_GENOME_REQUIRED_ENDPOINT_FIELDS,
+        )
+        if f.startswith("CSS_")
+    )
     for attr in (
-        "CSS_URL",
-        "CSS_USERNAME",
-        "CSS_GENERAL_KB_ID",
-        "CSS_DATA_KB_ID",
-        "CSS_TOOL_KB_ID",
-        "CSS_PROTOCOL_KB_ID",
+        *required_css,
         "CSS_RERANK_MODEL",
         "DATABASE_URL",
         "ANALYSIS_URL",
@@ -114,12 +125,14 @@ async def test_css_search_route_resolves_role_injects_auth_and_audits(
     relay_key: Callable[[str], str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """css/search terminates server-side, resolves role KB, and omits secrets."""
+    """css/search resolves role KB server-side, adds auth, omits secrets."""
     seen: list[dict[str, Any]] = []
     recorded_audit: list[Any] = []
     platform = _PLATFORM_URLS
 
-    async def fake_direct_search(css_req: Any, **kwargs: Any) -> dict[str, Any]:
+    async def fake_direct_search(
+        css_req: Any, **kwargs: Any
+    ) -> dict[str, Any]:
         seen.append({"req": css_req.to_wire_payload(), **kwargs})
         return {
             "results": [
@@ -133,10 +146,6 @@ async def test_css_search_route_resolves_role_injects_auth_and_audits(
             ]
         }
 
-    class _RecordingAudit:
-        def record(self, entry: Any) -> None:
-            recorded_audit.append(entry)
-
     monkeypatch.setattr(css_module, "DeepGenomeConfig", lambda: platform)
     monkeypatch.setattr(
         css_module,
@@ -145,7 +154,9 @@ async def test_css_search_route_resolves_role_injects_auth_and_audits(
     )
     monkeypatch.setattr(css_module, "direct_css_search", fake_direct_search)
     monkeypatch.setattr(
-        css_module, "get_audit_store", lambda _path: _RecordingAudit()
+        css_module,
+        "get_audit_store",
+        lambda _path: SimpleNamespace(record=recorded_audit.append),
     )
 
     response = await client.post(
@@ -160,7 +171,9 @@ async def test_css_search_route_resolves_role_injects_auth_and_audits(
     assert seen[0]["req"]["kb_id"] == ["op-data-kb"]
     assert seen[0]["req"]["limit"] == 5
     assert seen[0]["password"] == "secret-css-pass"
-    assert "private drought query" not in (recorded_audit[0].request_body or "")
+    assert "private drought query" not in (
+        recorded_audit[0].request_body or ""
+    )
     assert "secret-css-pass" not in (recorded_audit[0].request_body or "")
 
     platform_with_rerank = SimpleNamespace(
@@ -184,7 +197,7 @@ async def test_css_search_route_rejects_bad_payload_and_sanitizes_502(
     relay_key: Callable[[str], str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """css/search returns 400 on invalid JSON and safe 502 on upstream failure."""
+    """css/search rejects invalid JSON with 400 and sanitizes 502 errors."""
     monkeypatch.setattr(css_module, "DeepGenomeConfig", lambda: _PLATFORM_URLS)
     monkeypatch.setattr(
         css_module,
@@ -256,7 +269,9 @@ async def test_css_rerank_route_forwards_scores_and_overflow_400(
         text="maximum context length is 4096 tokens, requested 6000 tokens",
     )
     err_400 = McpError(ErrorData(code=INTERNAL_ERROR, message="400"))
-    err_400.__cause__ = httpx.HTTPStatusError("400", request=req, response=resp)
+    err_400.__cause__ = httpx.HTTPStatusError(
+        "400", request=req, response=resp
+    )
 
     async def fail_400(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         raise err_400

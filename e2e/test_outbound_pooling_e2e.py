@@ -250,7 +250,7 @@ async def test_knowledge_and_data_agents_use_platform_pools(
     outbound_api_client: httpx.AsyncClient,
     outbound_api_server: Any,
 ) -> None:
-    """Exercise retrieve/rerank and NL2SQL on the same API runtime."""
+    """Exercise CSS search/rerank and NL2SQL on the same API runtime."""
     knowledge_query = (
         "How do epigenetic modifications, such as DNA methylation and "
         "histone modifications, regulate adaptive responses to drought "

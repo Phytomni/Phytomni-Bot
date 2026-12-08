@@ -27,6 +27,7 @@ from mcp_server_phytomni.agents.knowledge.conversation import (
 )
 from mcp_server_phytomni.agents.knowledge.retrieval_result import (
     RetrievalResult,
+    empty_retrieval_result,
     require_retrieval_result,
 )
 from mcp_server_phytomni.agents.knowledge.state import KnowledgeState
@@ -131,14 +132,9 @@ async def test_retrieve_node_uses_retrieval_query_only(
     """Retrieval receives the standalone query, not transcript text."""
     captured: dict[str, Any] = {}
 
-    async def fake_retrieve(**kwargs: Any) -> dict[str, Any]:
+    async def fake_retrieve(**kwargs: Any) -> RetrievalResult:
         captured.update(kwargs)
-        return {
-            "doc_list": [],
-            "total": 0,
-            "outcome": "no_match",
-            "failures": [],
-        }
+        return empty_retrieval_result()
 
     monkeypatch.setattr(knowledge_agent, "retrieve", fake_retrieve)
     agent = KnowledgeAgent(
@@ -189,8 +185,8 @@ async def test_retrieve_node_preserves_partial_evidence_without_warning(
                 "outcome": "partial",
                 "failures": [
                     {
-                        "source": "repository-1",
-                        "kind": "timeout",
+                        "source": "kb-conv",
+                        "kind": "transport",
                         "retryable": True,
                     }
                 ],

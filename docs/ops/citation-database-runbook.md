@@ -102,8 +102,9 @@ artifact. Do not copy these counts to a different source without a new audit.
 Conflicts are quality evidence, not an automatic build failure. The builder
 quarantines every row for an ID with more than one canonical variant; runtime
 lookup then treats that ID as a metadata miss. With
-`CITATION_OMIT_UNMATCHED` true (the default), that miss is omitted from the
-formatted answer and reference list rather than rendered title-only.
+`CITATION_OMIT_UNMATCHED` false (the default), that miss stays title-only
+with `citation_metadata_degraded=true`; setting it true omits the miss and
+reindexes remaining citations.
 
 Inspect at most 100 selected conflict summaries explicitly, using an
 operator-supplied ID list, without placing the list in default CLI output:
@@ -179,13 +180,14 @@ Authors. Title. *Source* **Volume,** pages-or-article (Year). [DOI label](DOI UR
 Absent fragments are omitted, pages take precedence over `ar`, and a valid
 `di` takes precedence over a valid DOI-host `dl`. A missing or invalid DOI
 sets `doi_missing: true` and does not by itself set
-`citation_metadata_degraded`. With `CITATION_OMIT_UNMATCHED` true (the
-default), a missing or quarantined selected record is omitted from the
-formatted answer and reference list without setting the degradation flag.
-A failed lookup still uses exactly the cleaned retrieval title and sets
-`citation_metadata_degraded=true`. Setting `CITATION_OMIT_UNMATCHED` false
-restores title-only formatting for missing selected records. The display
-string never contains `file_id`; the structured reference may retain it.
+`citation_metadata_degraded`. With `CITATION_OMIT_UNMATCHED` false (the
+default), a missing or quarantined selected record keeps a cleaned title-only
+`formatted_citation` and sets `citation_metadata_degraded=true`. A failed
+lookup also uses exactly the cleaned retrieval title and sets
+`citation_metadata_degraded=true`. Setting `CITATION_OMIT_UNMATCHED` true
+omits missing or quarantined selected records without setting the
+degradation flag. The display string never contains `file_id`; the
+structured reference may retain it.
 
 ## Disposable startup and cited smokes
 

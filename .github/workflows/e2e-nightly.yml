@@ -10,12 +10,11 @@ name: E2E nightly
 # - workflow_dispatch: manual on-demand from the Actions tab
 #
 # Required Environment Secrets (set under the protected e2e-live Environment):
-#   DOMAIN_NAME, USER_NAME, USER_PASSWORD, ACCESS_KEY_ID,
-#   SECRET_ACCESS_KEY, BASE_URL, MODEL_ID, API_KEY, CODER_URL,
-#   CODER_MODEL, CODER_API_KEY, GAUSS_DSN, EMBED_URL, EMBED_MODEL,
-#   EMBED_API_KEY
-# The Environment Secrets also contain the sixteen deployment endpoint and
-# thirteen outbound-pool fields listed in
+#   DOMAIN_NAME, USER_NAME, USER_PASSWORD, CSS_PASSWORD, ACCESS_KEY_ID,
+#   SECRET_ACCESS_KEY, BASE_URL, MODEL_ID, API_KEY, GAUSS_DSN, CODER_URL,
+#   CODER_MODEL, CODER_API_KEY, EMBED_URL, EMBED_MODEL, EMBED_API_KEY
+# The Environment Secrets also contain the thirteen deployment endpoint and
+# twelve outbound-pool fields listed in
 # src/mcp_server_phytomni/config/required_env.py. These mirror the operator
 # configuration contract so operators can copy names one-to-one. The workflow
 # does NOT attempt to read .env files; every value flows through env: so
@@ -44,30 +43,26 @@ jobs:
       - name: Validate required CI configuration
         env:
           TOKEN_URL: ${{ secrets.TOKEN_URL }}
-          RETRIEVE_URL: ${{ secrets.RETRIEVE_URL }}
-          RERANK_URL: ${{ secrets.RERANK_URL }}
-          SPA_FAQ_URL: ${{ secrets.SPA_FAQ_URL }}
+          CSS_URL: ${{ secrets.CSS_URL }}
+          CSS_USERNAME: ${{ secrets.CSS_USERNAME }}
+          CSS_GENERAL_KB_ID: ${{ secrets.CSS_GENERAL_KB_ID }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           ANALYSIS_URL: ${{ secrets.ANALYSIS_URL }}
-          OBS_SERVER: ${{ secrets.OBS_SERVER }}
-          REPO_ID: ${{ secrets.REPO_ID }}
-          REPO_ID_DICT: ${{ secrets.REPO_ID_DICT }}
           WORKSPACE_ID: ${{ secrets.WORKSPACE_ID }}
           SUBJECT_ID: ${{ secrets.SUBJECT_ID }}
-          DATA_REPO_ID: ${{ secrets.DATA_REPO_ID }}
-          TOOL_REPO_ID: ${{ secrets.TOOL_REPO_ID }}
-          PROTOCOL_REPO_ID: ${{ secrets.PROTOCOL_REPO_ID }}
-          SPA_REPO_ID: ${{ secrets.SPA_REPO_ID }}
+          OBS_SERVER: ${{ secrets.OBS_SERVER }}
+          CSS_DATA_KB_ID: ${{ secrets.CSS_DATA_KB_ID }}
+          CSS_TOOL_KB_ID: ${{ secrets.CSS_TOOL_KB_ID }}
           APP_ID: ${{ secrets.APP_ID }}
+          CSS_PROTOCOL_KB_ID: ${{ secrets.CSS_PROTOCOL_KB_ID }}
           # yamllint disable rule:line-length
           OUTBOUND_LLM_CONCURRENCY: ${{ secrets.OUTBOUND_LLM_CONCURRENCY }}
-          OUTBOUND_RETRIEVAL_CONCURRENCY: ${{ secrets.OUTBOUND_RETRIEVAL_CONCURRENCY }}
-          OUTBOUND_RERANK_CONCURRENCY: ${{ secrets.OUTBOUND_RERANK_CONCURRENCY }}
+          OUTBOUND_CSS_SEARCH_CONCURRENCY: ${{ secrets.OUTBOUND_CSS_SEARCH_CONCURRENCY }}
+          OUTBOUND_CSS_RERANK_CONCURRENCY: ${{ secrets.OUTBOUND_CSS_RERANK_CONCURRENCY }}
           OUTBOUND_NL2SQL_CONCURRENCY: ${{ secrets.OUTBOUND_NL2SQL_CONCURRENCY }}
           OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY: ${{ secrets.OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY }}
           OUTBOUND_ANALYSIS_STATUS_CONCURRENCY: ${{ secrets.OUTBOUND_ANALYSIS_STATUS_CONCURRENCY }}
           OUTBOUND_IAM_CONCURRENCY: ${{ secrets.OUTBOUND_IAM_CONCURRENCY }}
-          OUTBOUND_SPA_FAQ_CONCURRENCY: ${{ secrets.OUTBOUND_SPA_FAQ_CONCURRENCY }}
           OUTBOUND_BI_CONCURRENCY: ${{ secrets.OUTBOUND_BI_CONCURRENCY }}
           OUTBOUND_OBS_CONCURRENCY: ${{ secrets.OUTBOUND_OBS_CONCURRENCY }}
           OUTBOUND_RELAY_CONTROL_CONCURRENCY: ${{ secrets.OUTBOUND_RELAY_CONTROL_CONCURRENCY }}
@@ -77,6 +72,7 @@ jobs:
           DOMAIN_NAME: ${{ secrets.DOMAIN_NAME }}
           USER_NAME: ${{ secrets.USER_NAME }}
           USER_PASSWORD: ${{ secrets.USER_PASSWORD }}
+          CSS_PASSWORD: ${{ secrets.CSS_PASSWORD }}
           ACCESS_KEY_ID: ${{ secrets.ACCESS_KEY_ID }}
           SECRET_ACCESS_KEY: ${{ secrets.SECRET_ACCESS_KEY }}
           BASE_URL: ${{ secrets.BASE_URL }}
@@ -91,18 +87,17 @@ jobs:
           EMBED_API_KEY: ${{ secrets.EMBED_API_KEY }}
         run: |
           python scripts/check_ci_config.py \
-            TOKEN_URL RETRIEVE_URL RERANK_URL DATABASE_URL ANALYSIS_URL \
-            REPO_ID REPO_ID_DICT WORKSPACE_ID SUBJECT_ID OBS_SERVER \
-            SPA_FAQ_URL DATA_REPO_ID TOOL_REPO_ID PROTOCOL_REPO_ID \
-            SPA_REPO_ID APP_ID \
-            OUTBOUND_LLM_CONCURRENCY OUTBOUND_RETRIEVAL_CONCURRENCY \
-            OUTBOUND_RERANK_CONCURRENCY OUTBOUND_NL2SQL_CONCURRENCY \
+            TOKEN_URL CSS_URL CSS_USERNAME CSS_GENERAL_KB_ID DATABASE_URL \
+            ANALYSIS_URL WORKSPACE_ID SUBJECT_ID OBS_SERVER \
+            CSS_DATA_KB_ID CSS_TOOL_KB_ID APP_ID CSS_PROTOCOL_KB_ID \
+            OUTBOUND_LLM_CONCURRENCY OUTBOUND_CSS_SEARCH_CONCURRENCY \
+            OUTBOUND_CSS_RERANK_CONCURRENCY OUTBOUND_NL2SQL_CONCURRENCY \
             OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY \
             OUTBOUND_ANALYSIS_STATUS_CONCURRENCY OUTBOUND_IAM_CONCURRENCY \
-            OUTBOUND_SPA_FAQ_CONCURRENCY OUTBOUND_BI_CONCURRENCY \
-            OUTBOUND_OBS_CONCURRENCY OUTBOUND_RELAY_CONTROL_CONCURRENCY \
-            OUTBOUND_INTEROP_CONCURRENCY OUTBOUND_POOL_WAIT_WARN_SECONDS \
-            DOMAIN_NAME USER_NAME USER_PASSWORD ACCESS_KEY_ID \
+            OUTBOUND_BI_CONCURRENCY OUTBOUND_OBS_CONCURRENCY \
+            OUTBOUND_RELAY_CONTROL_CONCURRENCY OUTBOUND_INTEROP_CONCURRENCY \
+            OUTBOUND_POOL_WAIT_WARN_SECONDS \
+            DOMAIN_NAME USER_NAME USER_PASSWORD CSS_PASSWORD ACCESS_KEY_ID \
             SECRET_ACCESS_KEY BASE_URL MODEL_ID API_KEY GAUSS_DSN \
             CODER_URL CODER_MODEL CODER_API_KEY EMBED_URL EMBED_MODEL \
             EMBED_API_KEY
@@ -115,30 +110,26 @@ jobs:
           # Deployment fields. Each value is a protected Environment secret;
           # the preflight above checks that none are missing or blank.
           TOKEN_URL: ${{ secrets.TOKEN_URL }}
-          RETRIEVE_URL: ${{ secrets.RETRIEVE_URL }}
-          RERANK_URL: ${{ secrets.RERANK_URL }}
-          SPA_FAQ_URL: ${{ secrets.SPA_FAQ_URL }}
+          CSS_URL: ${{ secrets.CSS_URL }}
+          CSS_USERNAME: ${{ secrets.CSS_USERNAME }}
+          CSS_GENERAL_KB_ID: ${{ secrets.CSS_GENERAL_KB_ID }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           ANALYSIS_URL: ${{ secrets.ANALYSIS_URL }}
-          OBS_SERVER: ${{ secrets.OBS_SERVER }}
-          REPO_ID: ${{ secrets.REPO_ID }}
-          REPO_ID_DICT: ${{ secrets.REPO_ID_DICT }}
           WORKSPACE_ID: ${{ secrets.WORKSPACE_ID }}
           SUBJECT_ID: ${{ secrets.SUBJECT_ID }}
-          DATA_REPO_ID: ${{ secrets.DATA_REPO_ID }}
-          TOOL_REPO_ID: ${{ secrets.TOOL_REPO_ID }}
-          PROTOCOL_REPO_ID: ${{ secrets.PROTOCOL_REPO_ID }}
-          SPA_REPO_ID: ${{ secrets.SPA_REPO_ID }}
+          OBS_SERVER: ${{ secrets.OBS_SERVER }}
+          CSS_DATA_KB_ID: ${{ secrets.CSS_DATA_KB_ID }}
+          CSS_TOOL_KB_ID: ${{ secrets.CSS_TOOL_KB_ID }}
           APP_ID: ${{ secrets.APP_ID }}
+          CSS_PROTOCOL_KB_ID: ${{ secrets.CSS_PROTOCOL_KB_ID }}
           # yamllint disable rule:line-length
           OUTBOUND_LLM_CONCURRENCY: ${{ secrets.OUTBOUND_LLM_CONCURRENCY }}
-          OUTBOUND_RETRIEVAL_CONCURRENCY: ${{ secrets.OUTBOUND_RETRIEVAL_CONCURRENCY }}
-          OUTBOUND_RERANK_CONCURRENCY: ${{ secrets.OUTBOUND_RERANK_CONCURRENCY }}
+          OUTBOUND_CSS_SEARCH_CONCURRENCY: ${{ secrets.OUTBOUND_CSS_SEARCH_CONCURRENCY }}
+          OUTBOUND_CSS_RERANK_CONCURRENCY: ${{ secrets.OUTBOUND_CSS_RERANK_CONCURRENCY }}
           OUTBOUND_NL2SQL_CONCURRENCY: ${{ secrets.OUTBOUND_NL2SQL_CONCURRENCY }}
           OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY: ${{ secrets.OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY }}
           OUTBOUND_ANALYSIS_STATUS_CONCURRENCY: ${{ secrets.OUTBOUND_ANALYSIS_STATUS_CONCURRENCY }}
           OUTBOUND_IAM_CONCURRENCY: ${{ secrets.OUTBOUND_IAM_CONCURRENCY }}
-          OUTBOUND_SPA_FAQ_CONCURRENCY: ${{ secrets.OUTBOUND_SPA_FAQ_CONCURRENCY }}
           OUTBOUND_BI_CONCURRENCY: ${{ secrets.OUTBOUND_BI_CONCURRENCY }}
           OUTBOUND_OBS_CONCURRENCY: ${{ secrets.OUTBOUND_OBS_CONCURRENCY }}
           OUTBOUND_RELAY_CONTROL_CONCURRENCY: ${{ secrets.OUTBOUND_RELAY_CONTROL_CONCURRENCY }}
@@ -150,6 +141,7 @@ jobs:
           DOMAIN_NAME: ${{ secrets.DOMAIN_NAME }}
           USER_NAME: ${{ secrets.USER_NAME }}
           USER_PASSWORD: ${{ secrets.USER_PASSWORD }}
+          CSS_PASSWORD: ${{ secrets.CSS_PASSWORD }}
           ACCESS_KEY_ID: ${{ secrets.ACCESS_KEY_ID }}
           SECRET_ACCESS_KEY: ${{ secrets.SECRET_ACCESS_KEY }}
           BASE_URL: ${{ secrets.BASE_URL }}

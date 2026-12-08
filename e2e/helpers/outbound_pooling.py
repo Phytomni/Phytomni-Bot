@@ -52,13 +52,12 @@ MISSING_LIVE_GATE_REASON = (
 )
 _LIVE_POOL_SUFFIXES = (
     "LLM",
-    "RETRIEVAL",
-    "RERANK",
+    "CSS_SEARCH",
+    "CSS_RERANK",
     "NL2SQL",
     "ANALYSIS_CONTROL",
     "ANALYSIS_STATUS",
     "IAM",
-    "SPA_FAQ",
     "BI",
     "OBS",
     "RELAY_CONTROL",

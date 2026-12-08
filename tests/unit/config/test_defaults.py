@@ -7,8 +7,7 @@
 Covers the happy-path defaults, the env-required ``ValidationError``
 contract that ``_require_non_empty_endpoint`` enforces on every
 externalised endpoint / UUID / regional host, the ``PHYTOMNI_*``
-alias path, and the JSON-string parsing of the two ``Dict``-valued
-fields (``REPO_ID_DICT`` and ``APP_ID``).
+alias path, and the JSON-string parsing of ``APP_ID``.
 """
 
 from pathlib import Path
@@ -545,7 +544,9 @@ def test_legacy_rerank_concurrency_cannot_satisfy_outbound_capacity(
 ) -> None:
     """The removed rerank setting cannot mask the required pool capacity."""
     monkeypatch.delenv("OUTBOUND_CSS_RERANK_CONCURRENCY", raising=False)
-    monkeypatch.delenv("PHYTOMNI_OUTBOUND_CSS_RERANK_CONCURRENCY", raising=False)
+    monkeypatch.delenv(
+        "PHYTOMNI_OUTBOUND_CSS_RERANK_CONCURRENCY", raising=False
+    )
     monkeypatch.setenv("RERANK_CONCURRENCY", "16")
 
     with pytest.raises(

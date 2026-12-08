@@ -79,8 +79,8 @@ def test_normalize_css_query_truncates_safely_without_logging_text(
     assert secret_token not in caplog.text
 
 
-def test_css_search_request_supports_and_validates_all_13_pdf_fields() -> None:
-    """Every CSS SearchKnowledgeBases field serializes cleanly and validates."""
+def test_css_search_request_supports_all_13_pdf_fields() -> None:
+    """All 13 CSS SearchKnowledgeBases fields validate and serialize."""
     full = CssSearchRequest(
         kb_id=["kb-1", "kb-1", " kb-2 "],
         query="  CRISPR gene editing  ",
@@ -165,7 +165,9 @@ def test_url_auth_and_kb_resolution_helpers() -> None:
         css_basic_auth_headers("", "pw")
 
     dg = DeepGenomeConfig()
-    assert resolve_css_kb_ids(dg, role="general", extra_kb_ids=["kb-extra"]) == [
+    assert resolve_css_kb_ids(
+        dg, role="general", extra_kb_ids=["kb-extra"]
+    ) == [
         "pytest-css-general-kb-id",
         "kb-extra",
     ]
@@ -193,7 +195,9 @@ def test_url_auth_and_kb_resolution_helpers() -> None:
         resolve_css_kb_ids(ServerConfig(), role=cast(Any, "unknown"))
 
 
-def test_parse_css_search_response_maps_fields_and_skips_empty_chunks() -> None:
+def test_parse_css_search_response_maps_fields_and_skips_empty_chunks() -> (
+    None
+):
     """CSS SearchResult entries map cleanly to canonical doc_list dicts."""
     payload = {
         "results": [
@@ -234,7 +238,7 @@ def test_parse_css_search_response_maps_fields_and_skips_empty_chunks() -> None:
 
     assert parse_css_search_response({"results": []}) == []
 
-    for bad in (
+    bad_search_inputs: tuple[Any, ...] = (
         [],
         {},
         {"results": "not-list"},
@@ -246,7 +250,8 @@ def test_parse_css_search_response_maps_fields_and_skips_empty_chunks() -> None:
                 {"chunk_id": "c", "chunk_text": "hi", "score": float("nan")}
             ]
         },
-    ):
+    )
+    for bad in bad_search_inputs:
         with pytest.raises(CssProtocolError):
             parse_css_search_response(bad)
 
@@ -275,24 +280,22 @@ def test_rerank_payload_parser_overflow_regex_and_finalize() -> None:
     )
     assert scores == [0.2, 0.9]
 
-    for bad in (
+    bad_rerank_inputs: tuple[Any, ...] = (
         {},
         {"data": []},
         {"data": ["bad", "bad"]},
         {"data": [{"index": 0, "score": 0.1}, {"index": 0, "score": 0.2}]},
         {"data": [{"index": True, "score": 0.1}, {"index": 1, "score": 0.2}]},
         {"data": [{"index": 0, "score": False}, {"index": 1, "score": 0.2}]},
-    ):
+    )
+    for bad in bad_rerank_inputs:
         with pytest.raises(CssProtocolError):
             parse_css_rerank_response(bad, expected_count=2)
 
-    assert (
-        parse_context_length_overflow(
-            "This model's maximum context length is 8192 tokens, "
-            "however you requested 10400 tokens."
-        )
-        == (8192, 10400)
-    )
+    assert parse_context_length_overflow(
+        "This model's maximum context length is 8192 tokens, "
+        "however you requested 10400 tokens."
+    ) == (8192, 10400)
     assert parse_context_length_overflow("unrelated error") is None
 
     ranked = finalize_css_documents(
@@ -325,14 +328,14 @@ async def test_direct_css_search_and_rerank_transport() -> None:
         content=json.dumps({"data": [{"index": 0, "score": 0.88}]}).encode()
     )
     resources = RecordingResources(transport=transport)
-    config = ServerConfig(
-        OUTBOUND_CSS_SEARCH_CONCURRENCY=1,
-        OUTBOUND_CSS_RERANK_CONCURRENCY=1,
+    config = ServerConfig().model_copy(
+        update={
+            "OUTBOUND_CSS_SEARCH_CONCURRENCY": 1,
+            "OUTBOUND_CSS_RERANK_CONCURRENCY": 1,
+        }
     )
 
-    async with recording_outbound_runtime(
-        config=config, resources=resources
-    ):
+    async with recording_outbound_runtime(config=config, resources=resources):
         search_res = await direct_css_search(
             CssSearchRequest(kb_id=["kb-1"], query="rice"),
             css_url="http://css.invalid",

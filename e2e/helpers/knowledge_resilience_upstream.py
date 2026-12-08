@@ -160,7 +160,7 @@ class _ScenarioState:
             self.cancellation["started"] += 1
             self.cancellation["active"] += 1
         try:
-            yield b'{"doc_list":['
+            yield b'{"results":['
             await asyncio.Future()
         finally:
             async with self.lock:
@@ -185,13 +185,14 @@ def _require_child_environment(mode: str) -> KnowledgeScenarioMode:
     return _validate_mode(configured)
 
 
-def _valid_document(repo_id: str) -> dict[str, Any]:
-    """Build one deterministic retrieval document."""
-    source_number = {"repo-a": 1, "repo-b": 2}.get(repo_id, 0)
+def _valid_document(kb_id: str) -> dict[str, Any]:
+    """Build one deterministic CSS search document."""
+    source_number = {"synthetic-kb": 1}.get(kb_id, 1)
     return {
         "chunk_id": f"synthetic-chunk-{source_number}",
-        "title": f"Synthetic evidence {source_number}",
-        "content": "Synthetic evidence supports the protein design answer.",
+        "doc_id": f"synthetic-doc-{source_number}",
+        "chunk_source": f"Synthetic evidence {source_number}",
+        "chunk_text": "Synthetic evidence supports the protein design answer.",
         "score": 0.91,
     }
 
@@ -216,39 +217,34 @@ def _contains_prompt_marker(
 
 def _retrieve_response(
     state: _ScenarioState,
-    repo_id: str,
-    content: str,
-    call_number: int,
+    kb_key: str,
+    query: str,
 ) -> JSONResponse | StreamingResponse | dict[str, Any]:
-    """Resolve one deterministic retrieval response after validation."""
-    if content in {_CANCELLATION_QUERY, _CONCURRENT_CANCELLATION_QUERY}:
+    """Resolve one deterministic CSS search response after validation."""
+    if query in {_CANCELLATION_QUERY, _CONCURRENT_CANCELLATION_QUERY}:
         response: JSONResponse | StreamingResponse | dict[str, Any] = (
             StreamingResponse(
                 state.cancellation_stream(), media_type="application/json"
             )
         )
-    elif content == _NO_MATCH_QUERY:
-        response = {"doc_list": []}
-    elif (
-        state.mode == "partial_then_complete"
-        and repo_id == "repo-b"
-        and call_number == 1
-    ):
-        response = JSONResponse({"error": _SECRET_MARKER}, status_code=503)
+    elif query == _NO_MATCH_QUERY:
+        response = {"results": []}
     elif state.mode == "all_failed":
-        response = (
-            {"doc_list": []}
-            if "valid-empty" in content and repo_id == "repo-a"
-            else JSONResponse({"error": _SECRET_MARKER}, status_code=503)
-        )
-    elif state.mode == "malformed" and "malformed-retrieve" in content:
+        response = JSONResponse({"error": _SECRET_MARKER}, status_code=503)
+    elif state.mode == "malformed" and "malformed-retrieve" in query:
         response = {
-            "doc_list": [
-                {"chunk_id": f"{repo_id}-malformed", "title": "broken"}
+            "results": [
+                {
+                    "chunk_id": f"{kb_key}-malformed",
+                    "doc_id": "synthetic-doc-malformed",
+                    "chunk_source": "broken",
+                    "chunk_text": "broken body",
+                    "score": "not-a-number",
+                }
             ]
         }
     else:
-        response = {"doc_list": [_valid_document(repo_id)]}
+        response = {"results": [_valid_document(kb_key)]}
     return response
 
 
@@ -282,52 +278,55 @@ def create_app(mode: str | None = None) -> FastAPI:
         async with state.lock:
             return state.snapshot()
 
-    @application.post("/retrieve", response_model=None)
-    async def retrieve(
+    @application.post("/knowledgebases/search", response_model=None)
+    async def search_knowledgebases(
         request: Request,
     ) -> JSONResponse | StreamingResponse | dict[str, Any]:
-        """Serve deterministic per-repository retrieve outcomes."""
+        """Serve deterministic Huawei CSS SearchKnowledgeBases outcomes."""
         payload = await request.json()
-        repo_id = payload.get("repo_id")
-        content = payload.get("content")
-        scope = payload.get("scope")
+        kb_ids = payload.get("kb_id")
+        query = payload.get("query")
         if (
-            not isinstance(repo_id, str)
-            or not isinstance(content, str)
-            or scope != "doc"
+            not isinstance(kb_ids, list)
+            or not kb_ids
+            or not all(isinstance(item, str) and item for item in kb_ids)
+            or not isinstance(query, str)
         ):
             return JSONResponse({"error": _SECRET_MARKER}, status_code=400)
-
+        kb_key = ",".join(kb_ids)
         async with state.lock:
-            call_number = state.retrieve.record(repo_id, content)
-        return _retrieve_response(state, repo_id, content, call_number)
+            state.retrieve.record(kb_key, query)
+        return _retrieve_response(state, kb_key, query)
 
-    @application.post("/rerank", response_model=None)
-    async def rerank(request: Request) -> JSONResponse | dict[str, Any]:
-        """Return valid scores or one deliberately invalid rank payload."""
+    @application.post("/v1/score", response_model=None)
+    async def score_documents(
+        request: Request,
+    ) -> JSONResponse | dict[str, Any]:
+        """Return valid OpenAI-style /v1/score data or deterministic fault."""
         payload = await request.json()
-        query = payload.get("query")
-        docs = payload.get("docs")
-        if not isinstance(query, str) or not isinstance(docs, list):
+        query = payload.get("text_1")
+        docs = payload.get("text_2")
+        if (
+            not isinstance(payload.get("model"), str)
+            or not isinstance(query, str)
+            or not isinstance(docs, list)
+        ):
             return JSONResponse({"error": _SECRET_MARKER}, status_code=400)
-        ids: list[str] = []
-        for item in docs:
-            if not isinstance(item, dict):
-                continue
-            identifier = item.get("id")
-            if isinstance(identifier, str):
-                ids.append(identifier)
+        ids = [f"doc-{index}" for index in range(len(docs))]
         async with state.lock:
             state.rerank.record(ids)
+            call_count = state.rerank.calls
+        if state.mode == "partial_then_complete" and call_count == 1:
+            return JSONResponse({"error": _SECRET_MARKER}, status_code=503)
         if state.mode == "malformed" and "malformed-rerank" in query:
             return {
-                "rank_result": [{"id": "unknown-synthetic-id", "score": 0.91}],
+                "data": [{"index": 99, "score": 0.91}],
                 "error": _SECRET_MARKER,
             }
         return {
-            "rank_result": [
-                {"id": item_id, "score": 0.91 - index * 0.01}
-                for index, item_id in enumerate(ids)
+            "data": [
+                {"index": index, "score": 0.91 - index * 0.01}
+                for index in range(len(docs))
             ]
         }
 

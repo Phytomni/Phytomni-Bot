@@ -165,7 +165,7 @@ Additional knobs read by the polling path:
   non-default working directory.
 - `PHYTOMNI_E2E_RUN_KA_UPLOAD` — set to `1` to also run the
   KnowledgeAgent uploaded-document variant; skipped by default because
-  the retrieve→rerank→LLM fan-out with an attached document is
+  the CSS search -> LLM fan-out with an attached document or extra KB is
   backend-bound and can exceed 20-30 min on a degraded tier.
 
 ### HTTP API e2e
@@ -272,15 +272,13 @@ not finish within the configured business timeout remains `Needs Verification`.
 
 ### Rerank isolation probe
 
-`test_rerank_probe_e2e.py` isolates the rerank hop of the
-`retrieve → rerank → LLM` chain so a gateway failure (e.g. 502) can be
-pinned on rerank rather than retrieve. It is a deliberate one-layer
-drop from the "enter through `PhytomniMcpClient`" policy (like
-`helpers/polling.py` reading `server_tasks.db` directly): it imports
-`rerank` and feeds it a committed, desensitized pre-rerank `doc_list`
-captured from one real retrieve response
-([`fixtures/rerank_seed_docs.json`](fixtures/rerank_seed_docs.json)),
-so the retrieve hop is replaced by the fixture and only rerank makes a
+`test_rerank_probe_e2e.py` isolates the optional external `/v1/score`
+rerank hop when `CSS_RERANK_URL` is configured (Route 2 defaults to CSS
+built-in `rerank_enable=true`, in which case this probe skips cleanly).
+It calls `rerank_documents_with_bisection` with a committed,
+desensitized pre-rerank `doc_list` captured from one real retrieve
+response ([`fixtures/rerank_seed_docs.json`](fixtures/rerank_seed_docs.json)),
+so the search hop is replaced by the fixture and only `/v1/score` makes a
 live call. It runs in ~1 s:
 
 ```bash

@@ -54,9 +54,7 @@ class _ScriptedCssTransport(httpx.AsyncBaseTransport):
         request: httpx.Request,
     ) -> httpx.Response:
         service = (
-            "css_rerank"
-            if request.url.host == "rerank.test"
-            else "css_search"
+            "css_rerank" if request.url.host == "rerank.test" else "css_search"
         )
         self.operations.append(service)
         body = json.loads(request.content.decode("utf-8"))
@@ -102,9 +100,11 @@ async def _outbound_env(
         entered_target=entered_target,
     )
     resources = RecordingResources(transport=transport)
-    config = ServerConfig(
-        OUTBOUND_CSS_SEARCH_CONCURRENCY=css_search_capacity,
-        OUTBOUND_CSS_RERANK_CONCURRENCY=css_rerank_capacity,
+    config = ServerConfig().model_copy(
+        update={
+            "OUTBOUND_CSS_SEARCH_CONCURRENCY": css_search_capacity,
+            "OUTBOUND_CSS_RERANK_CONCURRENCY": css_rerank_capacity,
+        }
     )
     async with recording_outbound_runtime(
         config=config, resources=resources
@@ -126,7 +126,7 @@ async def _wait_for_waiters(
 
 
 def test_retrieval_facade_reexports_css_symbols_only() -> None:
-    """Facade exports CSS retrieve helpers and drops legacy KooSearch symbols."""
+    """Facade exports CSS retrieve helpers without KooSearch symbols."""
     assert retrieval_mod.CssRetrieveOptions is CssRetrieveOptions
     assert not hasattr(retrieval_mod, "multi_retrieve")
     assert not hasattr(retrieval_mod, "rerank")
@@ -149,9 +149,7 @@ def test_clear_retrieval_caches_invokes_css_layer(
 
 
 @pytest.mark.asyncio
-async def test_public_retrieve_uses_css_search_then_optional_rerank_pools() -> (
-    None
-):
+async def test_public_retrieve_css_search_then_optional_rerank_pools() -> None:
     """When CSS_RERANK_URL is set, CSS_SEARCH completes before CSS_RERANK."""
     clear_retrieval_caches()
     cfg = KnowledgeConfig(
@@ -199,15 +197,13 @@ async def test_public_retrieve_without_rerank_url_hits_only_css_search() -> (
 
         assert result["outcome"] == "complete"
         assert transport.operations == ["css_search"]
-        assert_started_pool_attempts(
-            runtime, {OutboundPoolName.CSS_SEARCH: 1}
-        )
+        assert_started_pool_attempts(runtime, {OutboundPoolName.CSS_SEARCH: 1})
     clear_retrieval_caches()
 
 
 @pytest.mark.asyncio
 async def test_public_retrieve_css_search_capacity_serializes_calls() -> None:
-    """Two concurrent CSS searches respect OUTBOUND_CSS_SEARCH_CONCURRENCY=1."""
+    """Concurrent CSS searches respect OUTBOUND_CSS_SEARCH_CONCURRENCY=1."""
     clear_retrieval_caches()
     cfg = KnowledgeConfig(
         CSS_URL="http://css.test",

@@ -10,7 +10,7 @@ import logging
 import math
 import re
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
@@ -261,11 +261,11 @@ def parse_css_search_response(payload: Any) -> list[dict[str, Any]]:
             continue
         doc_id = _first_non_empty_str(item.get("doc_id"))
         faq_id = _first_non_empty_str(item.get("faq_id"))
-        chunk_id = _first_non_empty_str(
-            item.get("chunk_id"), doc_id, faq_id
-        )
+        chunk_id = _first_non_empty_str(item.get("chunk_id"), doc_id, faq_id)
         if not chunk_id:
-            raise CssProtocolError("CSS search result missing chunk identifier")
+            raise CssProtocolError(
+                "CSS search result missing chunk identifier"
+            )
         title = (
             _first_non_empty_str(
                 item.get("chunk_source"),
@@ -347,7 +347,7 @@ def parse_css_rerank_response(
             raise CssProtocolError("Invalid CSS rerank entry index")
         if not _is_finite_number(raw_score):
             raise CssProtocolError("Invalid CSS rerank score value")
-        scores[idx] = float(raw_score)
+        scores[idx] = float(cast(float | int, raw_score))
 
     return [score for score in scores if score is not None]
 

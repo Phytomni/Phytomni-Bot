@@ -105,7 +105,6 @@ def _valid_runtime_environment() -> dict[str, str]:
     """Return value-safe valid structured and outbound settings."""
     return {
         "PHYTOMNI_TESTING": "1",
-        "REPO_ID_DICT": json.dumps({"repo": 128}),
         "APP_ID": json.dumps(
             {
                 "small": "small-app",
@@ -121,7 +120,7 @@ def _valid_runtime_environment() -> dict[str, str]:
 def test_checker_accepts_valid_structured_configuration() -> None:
     """Valid structured and outbound values pass with a count only."""
     env = _valid_runtime_environment()
-    names = ("REPO_ID_DICT", "APP_ID", *REQUIRED_OUTBOUND_FIELDS)
+    names = ("APP_ID", *REQUIRED_OUTBOUND_FIELDS)
 
     result = _run(*names, env=env)
 
@@ -136,7 +135,6 @@ def test_checker_accepts_valid_structured_configuration() -> None:
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        ("REPO_ID_DICT", '{"repo":'),
         ("APP_ID", '{"small":'),
     ],
 )
@@ -158,9 +156,7 @@ def test_checker_rejects_malformed_json_without_values(
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        ("REPO_ID_DICT", "[]"),
-        ("REPO_ID_DICT", '{"repo": 1.5}'),
-        ("REPO_ID_DICT", '{"repo": true}'),
+        ("APP_ID", "[]"),
         ("APP_ID", '{"small": "small-app", "medium": "medium-app"}'),
     ],
 )

@@ -691,9 +691,9 @@ the rollback because a disabled A2A client cannot send their resume payload.
 
 ### Outbound logical pool operations
 
-The outbound runtime owns 12 typed logical pools: `llm`, `retrieval`,
-`rerank`, `nl2sql`, `analysis_control`, `analysis_status`, `iam`, `spa_faq`,
-`bi`, `obs`, `relay_control`, and `interop`. Each capacity is process-local;
+The outbound runtime owns 11 typed logical pools: `llm`, `css_search`,
+`css_rerank`, `nl2sql`, `analysis_control`, `analysis_status`, `iam`, `bi`,
+`obs`, `relay_control`, and `interop`. Each capacity is process-local;
 `0` means unlimited and a positive value is an AnyIO admission budget. A
 deployment with multiple workers or replicas multiplies the possible
 borrowers, so choose each value from the upstream quota, request duration,

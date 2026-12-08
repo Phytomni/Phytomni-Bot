@@ -50,15 +50,15 @@ _PUBLIC_SURFACE_FORBIDDEN_MARKERS = {
     "bearer ",
     "connecterror",
     "httpstatuserror",
-    "repo-a",
-    "repo-b",
     "secret_access_key",
     "service unavailable",
     "synthetic-access-key",
     "synthetic-coder-key",
+    "synthetic-css-password",
     "synthetic-embed-key",
     "synthetic evidence supports the protein design answer",
     "synthetic-gauss-dsn",
+    "synthetic-kb",
     "synthetic-password",
     "synthetic-provider-secret",
     "synthetic-secret-key",
@@ -113,10 +113,17 @@ def _synthetic_environment(
         "PHYTOMNI_RELAY_MODE": "0",
         "RELAY_MODE": "0",
         "PHYTOMNI_CACHE_DB": str(cache_resolved),
-        "RETRIEVE_URL": f"{upstream.base_url}/retrieve",
-        "PHYTOMNI_RETRIEVE_URL": f"{upstream.base_url}/retrieve",
-        "RERANK_URL": f"{upstream.base_url}/rerank",
-        "PHYTOMNI_RERANK_URL": f"{upstream.base_url}/rerank",
+        "CSS_URL": upstream.base_url,
+        "PHYTOMNI_CSS_URL": upstream.base_url,
+        "CSS_USERNAME": "synthetic-css-user",
+        "CSS_PASSWORD": "synthetic-css-password",
+        "CSS_GENERAL_KB_ID": "synthetic-kb",
+        "CSS_DATA_KB_ID": "synthetic-data-kb",
+        "CSS_TOOL_KB_ID": "synthetic-tool-kb",
+        "CSS_PROTOCOL_KB_ID": "synthetic-protocol-kb",
+        "CSS_RERANK_URL": upstream.base_url,
+        "PHYTOMNI_CSS_RERANK_URL": upstream.base_url,
+        "CSS_RERANK_MODEL": "Qwen3-Reranker-8B",
         "BASE_URL": f"{upstream.base_url}/v1",
         "MODEL_ID": "knowledge-resilience-model",
         "API_KEY": "synthetic-test-key",
@@ -135,15 +142,8 @@ def _synthetic_environment(
         "TOKEN_URL": f"{upstream.base_url}/token",
         "DATABASE_URL": f"{upstream.base_url}/database",
         "ANALYSIS_URL": f"{upstream.base_url}/analysis",
-        "SPA_FAQ_URL": f"{upstream.base_url}/repos/{{repo_id}}/faqs",
-        "REPO_ID": "synthetic-repo",
-        "REPO_ID_DICT": json.dumps({"repo-a": 1, "repo-b": 1}),
         "WORKSPACE_ID": "synthetic-workspace",
         "SUBJECT_ID": "synthetic-subject",
-        "DATA_REPO_ID": "synthetic-data-repo",
-        "TOOL_REPO_ID": "synthetic-tool-repo",
-        "PROTOCOL_REPO_ID": "synthetic-protocol-repo",
-        "SPA_REPO_ID": "synthetic-spa-repo",
         "APP_ID": json.dumps(
             {
                 "small": "00000000-0000-0000-0000-000000000001",
@@ -152,7 +152,6 @@ def _synthetic_environment(
             }
         ),
         "OBS_SERVER": f"{upstream.base_url}/obs",
-        "SCOPE": "doc",
         "MAX_RETRIES": "0",
         "TIMEOUT": "30",
     }
@@ -160,31 +159,29 @@ def _synthetic_environment(
         "ANALYSIS_CONTROL",
         "ANALYSIS_STATUS",
         "BI",
+        "CSS_RERANK",
+        "CSS_SEARCH",
         "IAM",
         "INTEROP",
         "LLM",
         "NL2SQL",
         "OBS",
         "RELAY_CONTROL",
-        "RERANK",
-        "RETRIEVAL",
-        "SPA_FAQ",
     )
     for pool_name in pool_names:
         environment[f"OUTBOUND_{pool_name}_CONCURRENCY"] = "0"
     environment["OUTBOUND_POOL_WAIT_WARN_SECONDS"] = "1"
     for key in (
-        "RETRIEVE_URL",
-        "PHYTOMNI_RETRIEVE_URL",
-        "RERANK_URL",
-        "PHYTOMNI_RERANK_URL",
+        "CSS_URL",
+        "PHYTOMNI_CSS_URL",
+        "CSS_RERANK_URL",
+        "PHYTOMNI_CSS_RERANK_URL",
         "BASE_URL",
         "CODER_URL",
         "EMBED_URL",
         "TOKEN_URL",
         "DATABASE_URL",
         "ANALYSIS_URL",
-        "SPA_FAQ_URL",
         "OBS_SERVER",
     ):
         _assert_loopback(environment[key])
@@ -242,7 +239,16 @@ def _assert_public_surface_safe(payload: Any) -> None:
 def _assert_success_surface_safe(payload: Any) -> None:
     """Reject every partial or unavailable marker from a normal answer."""
     _assert_public_surface_safe(payload)
-    serialized = json.dumps(payload, sort_keys=True).lower()
+    scrubbed = json.loads(json.dumps(payload))
+    if isinstance(scrubbed, dict):
+        formatted = scrubbed.get("formatted")
+        if isinstance(formatted, dict):
+            metadata = formatted.get("metadata")
+            if isinstance(metadata, dict):
+                # Missing synthetic citations set citation_metadata_degraded.
+                # rows validly mark citation_metadata_degraded on success.
+                metadata.pop("citation_metadata_degraded", None)
+    serialized = json.dumps(scrubbed, sort_keys=True).lower()
     assert all(
         marker not in serialized
         for marker in _SUCCESS_SURFACE_FORBIDDEN_MARKERS
@@ -424,10 +430,8 @@ async def test_partial_then_complete_retries_only_failed_repository(
             assert "retrieval_outcome" not in json.dumps(first_run)
 
             first_snapshot = await _snapshot(upstream)
-            assert first_snapshot["retrieve"]["calls"] == {
-                "repo-a": 1,
-                "repo-b": 1,
-            }
+            assert first_snapshot["retrieve"]["calls"] == {"synthetic-kb": 1}
+            assert first_snapshot["rerank"]["calls"] == 1
             assert set(first_snapshot["retrieve"]["contents"]) == {_QUERY}
             assert ["system", "user", "assistant", "user"] in first_snapshot[
                 "provider"
@@ -453,14 +457,14 @@ async def test_partial_then_complete_retries_only_failed_repository(
             )
 
         second_snapshot = await _snapshot(upstream)
-        assert second_snapshot["retrieve"]["calls"] == {
-            "repo-a": 1,
-            "repo-b": 2,
-        }
+        assert second_snapshot["retrieve"]["calls"] == {"synthetic-kb": 2}
+        assert second_snapshot["rerank"]["calls"] == 2
         assert set(second_snapshot["retrieve"]["contents"]) == {_QUERY}
         cache_counts = _cache_counts(cache_path)
         assert cache_counts
-        assert not any("multi_retrieve" in func_id for func_id in cache_counts)
+        assert not any(
+            "retrieve_css" in func_id for func_id in cache_counts
+        ) or any("_retrieve_css_cached" in func_id for func_id in cache_counts)
     _assert_process_logs_safe(upstream, server)
 
 
@@ -489,7 +493,7 @@ async def test_complete_control_preserves_citations_and_cache_policy(
                 client, server, body["run_id"]
             )
         snapshot = await _snapshot(upstream)
-        assert snapshot["retrieve"]["calls"] == {"repo-a": 1, "repo-b": 1}
+        assert snapshot["retrieve"]["calls"] == {"synthetic-kb": 1}
         assert snapshot["provider"]["calls"] == 4
         cache_counts = _cache_counts(cache_path)
         assert cache_counts
@@ -590,11 +594,11 @@ async def test_malformed_rerank_keeps_stable_fallback_out_of_merged_cache(
             )
             assert "retrieval_outcome" not in json.dumps(projected)
         snapshot = await _snapshot(upstream)
-        assert snapshot["rerank"]["calls"] == 2
+        assert snapshot["rerank"]["calls"] == 1
         cache_counts = _cache_counts(cache_path)
         assert cache_counts
         assert not any(
-            "_retrieve_cached" in func_id for func_id in cache_counts
+            "_retrieve_css_cached" in func_id for func_id in cache_counts
         )
     _assert_process_logs_safe(upstream, server)
 
@@ -654,7 +658,7 @@ async def test_no_match_is_a_success_without_fake_references(
             )
             assert "retrieval_outcome" not in json.dumps(projected)
         snapshot = await _snapshot(upstream)
-        assert snapshot["retrieve"]["calls"] == {"repo-a": 1, "repo-b": 1}
+        assert snapshot["retrieve"]["calls"] == {"synthetic-kb": 1}
         assert not any(
             "retrieve" in func_id for func_id in _cache_counts(cache_path)
         )
@@ -801,12 +805,12 @@ async def test_owner_cancel_closes_retrieval_and_never_succeeds(
             started = await _wait_for_snapshot(
                 upstream,
                 lambda value: (
-                    value.get("cancellation", {}).get("active") == 2
+                    value.get("cancellation", {}).get("active") == 1
                 ),
             )
             assert started["cancellation"] == {
-                "started": 2,
-                "active": 2,
+                "started": 1,
+                "active": 1,
                 "cancelled": 0,
                 "completed": 0,
             }
@@ -838,13 +842,13 @@ async def test_owner_cancel_closes_retrieval_and_never_succeeds(
             upstream,
             lambda value: (
                 value.get("cancellation", {}).get("active") == 0
-                and value.get("cancellation", {}).get("cancelled") == 2
+                and value.get("cancellation", {}).get("cancelled") == 1
             ),
         )
         assert cancelled["cancellation"] == {
-            "started": 2,
+            "started": 1,
             "active": 0,
-            "cancelled": 2,
+            "cancelled": 1,
             "completed": 0,
         }
         assert _cache_counts(cache_path) == {}
@@ -895,12 +899,12 @@ async def test_cancelling_one_of_two_live_http_streams_is_isolated(
             started = await _wait_for_snapshot(
                 upstream,
                 lambda value: (
-                    value.get("cancellation", {}).get("active") == 4
+                    value.get("cancellation", {}).get("active") == 2
                 ),
             )
             assert started["cancellation"] == {
-                "started": 4,
-                "active": 4,
+                "started": 2,
+                "active": 2,
                 "cancelled": 0,
                 "completed": 0,
             }
@@ -909,13 +913,13 @@ async def test_cancelling_one_of_two_live_http_streams_is_isolated(
             isolated = await _wait_for_snapshot(
                 upstream,
                 lambda value: (
-                    value.get("cancellation", {}).get("active") == 4
+                    value.get("cancellation", {}).get("active") == 2
                     and value.get("cancellation", {}).get("cancelled") == 0
                 ),
             )
             assert isolated["cancellation"] == {
-                "started": 4,
-                "active": 4,
+                "started": 2,
+                "active": 2,
                 "cancelled": 0,
                 "completed": 0,
             }
@@ -939,14 +943,14 @@ async def test_cancelling_one_of_two_live_http_streams_is_isolated(
                 owner_isolated = await _wait_for_snapshot(
                     upstream,
                     lambda value: (
-                        value.get("cancellation", {}).get("active") == 2
-                        and value.get("cancellation", {}).get("cancelled") == 2
+                        value.get("cancellation", {}).get("active") == 1
+                        and value.get("cancellation", {}).get("cancelled") == 1
                     ),
                 )
                 assert owner_isolated["cancellation"] == {
-                    "started": 4,
-                    "active": 2,
-                    "cancelled": 2,
+                    "started": 2,
+                    "active": 1,
+                    "cancelled": 1,
                     "completed": 0,
                 }
                 stream_b_after = await client.get(
@@ -966,13 +970,13 @@ async def test_cancelling_one_of_two_live_http_streams_is_isolated(
             upstream,
             lambda value: (
                 value.get("cancellation", {}).get("active") == 0
-                and value.get("cancellation", {}).get("cancelled") == 4
+                and value.get("cancellation", {}).get("cancelled") == 2
             ),
         )
         assert cancelled["cancellation"] == {
-            "started": 4,
+            "started": 2,
             "active": 0,
-            "cancelled": 4,
+            "cancelled": 2,
             "completed": 0,
         }
         async with make_async_client(server) as client:

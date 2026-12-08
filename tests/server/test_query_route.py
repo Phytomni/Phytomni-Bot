@@ -385,9 +385,14 @@ def _data_route_config() -> SimpleNamespace:
         CSS_DOC_ID_LIST=None,
         CSS_QUERY_TYPE="hybrid",
         CSS_RERANK_ENABLE=True,
-        CSS_PROFILE=False,
-        CSS_LLM_SUMMARY=False,
-        CSS_SCORE_EXPLAIN=False,
+        **{
+            key: False
+            for key in (
+                "CSS_PROFILE",
+                "CSS_LLM_SUMMARY",
+                "CSS_SCORE_EXPLAIN",
+            )
+        },
         CSS_SYSTEM_PROMPT=None,
         CSS_RERANK_URL="",
         CSS_RERANK_MODEL="Qwen3-Reranker-8B",

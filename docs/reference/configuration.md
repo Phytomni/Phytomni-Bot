@@ -100,12 +100,13 @@ runtime citation lookup has no GaussDB fallback. `GAUSS_DSN` and relay BI
 remain configuration for unrelated database paths.
 
 `CITATION_OMIT_UNMATCHED` / `PHYTOMNI_CITATION_OMIT_UNMATCHED` is a boolean
-that defaults to **true**. When true, selected SQLite misses, including
-quarantined or conflict IDs, are omitted from the formatted answer and
-reference list, and remaining citations are reindexed. When false, selected
-misses stay title-only with `citation_metadata_degraded`. A bounded
-`lookup_failed` result is always title-only with that degradation flag.
-This switch does not relax `CITATION_DB_PATH` serving startup.
+that defaults to **false**. When false (the default), selected SQLite
+misses, including quarantined or conflict IDs, stay title-only with
+`citation_metadata_degraded`. When true, selected SQLite misses are omitted
+from the formatted answer and reference list, and remaining citations are
+reindexed. A bounded `lookup_failed` result is always title-only with that
+degradation flag. This switch does not relax `CITATION_DB_PATH` serving
+startup.
 
 Legacy `AccessKeyID` and `SecretAccessKey` aliases are still accepted for
 compatibility. New local configuration should use `ACCESS_KEY_ID` and
@@ -154,24 +155,23 @@ disk.
 
 ## Deployment Endpoints and UUIDs
 
-Sixteen per-deployment endpoints and repository identifiers that
-used to live as hardcoded defaults in `config/defaults.py` are now
-required-via-env so a customer image never ships with another
-customer's IPs, UUIDs, regional cloud-platform hosts, or workspace
-ids baked in. Each accepts an unprefixed or `PHYTOMNI_`-prefixed
-alias and validates non-empty at startup; a missing or empty value
-raises a `ValidationError` naming the field so an operator sees the
-env-var label they need to set, rather than a downstream `404` /
+Thirteen per-deployment endpoints, credentials, and knowledge-base or
+workspace identifiers are required-via-env so a customer image never
+ships with another customer's hosts, UUIDs, regional cloud-platform
+endpoints, or workspace ids baked in. Each accepts an unprefixed or
+`PHYTOMNI_`-prefixed alias and validates non-empty at startup; a missing or
+empty value raises a `ValidationError` naming the field so an operator sees
+the env-var label they need to set, rather than a downstream `404` /
 `KeyError` at first agent call.
 
 This fail-fast non-empty validation is normal-mode only. In customer
 relay mode (`PHYTOMNI_RELAY_MODE=1`) the `_require_non_empty_endpoint`
-validator short-circuits, so a relay-mode child Bot boots with all 16
-operator endpoints empty; it instead routes every dependency through the
-upstream relay via `RELAY_BASE_URL` / `RELAY_API_KEY`, and roots its OBS
-object paths under the operator-assigned tenant id `RELAY_USER_ID` (which
-must match the user id the operator bound to the relay key, since the
-operator's OBS relay confines each key to its own tenant namespace). See
+validator short-circuits, so a relay-mode child Bot boots with all 13
+operator deployment settings empty; it instead routes every dependency
+through the upstream relay via `RELAY_BASE_URL` / `RELAY_API_KEY`, and roots
+its OBS object paths under the operator-assigned tenant id `RELAY_USER_ID`
+(which must match the user id the operator bound to the relay key, since
+the operator's OBS relay confines each key to its own tenant namespace). See
 `config/.env.customer.example` for the minimal child variable set.
 
 - **Variable:** `TOKEN_URL`
@@ -179,20 +179,22 @@ operator's OBS relay confines each key to its own tenant namespace). See
   **Purpose:** IAM token-acquisition endpoint (legacy default:
   `iam.cn-southwest-2.myhuaweicloud.com/v3/auth/tokens`).
 
-- **Variable:** `RETRIEVE_URL`
-  **Aliased as:** `PHYTOMNI_RETRIEVE_URL`
-  **Purpose:** Document-retrieval endpoint used by KnowledgeAgent / DataAgent /
-  AnalystAgent.
+- **Variable:** `CSS_URL`
+  **Aliased as:** `PHYTOMNI_CSS_URL`
+  **Purpose:** Huawei CSS Knowledge Base base URL or full
+  `/knowledgebases/search` endpoint used by KnowledgeAgent, DataAgent,
+  AnalystAgent, ReviewAgent, BriefGeneAgent, and DeepGenomeAgent.
+  Optionally paired with `CSS_TLS_VERIFY` (boolean/CA path) and
+  `CSS_PASSWORD` (Basic Auth password secret).
 
-- **Variable:** `RERANK_URL`
-  **Aliased as:** `PHYTOMNI_RERANK_URL`
-  **Purpose:** Document-reranking endpoint used downstream of `RETRIEVE_URL`.
+- **Variable:** `CSS_USERNAME`
+  **Aliased as:** `PHYTOMNI_CSS_USERNAME`
+  **Purpose:** Huawei CSS Basic Auth username paired with `CSS_PASSWORD`.
 
-- **Variable:** `SPA_FAQ_URL`
-  **Aliased as:** `PHYTOMNI_SPA_FAQ_URL`
-  **Purpose:** Species-taxonomy FAQ template (Latin name to NCBI taxid) used
-  by Evolution and DeepGenome; expects `{repo_id}` substitution. Not a web
-  single-page app.
+- **Variable:** `CSS_GENERAL_KB_ID`
+  **Aliased as:** `PHYTOMNI_CSS_GENERAL_KB_ID`
+  **Purpose:** Primary Huawei CSS knowledge base UUID used for general
+  literature retrieval (`Knowledge`, `Review`, `BriefGene`, `Design`).
 
 - **Variable:** `DATABASE_URL`
   **Aliased as:** `PHYTOMNI_DATABASE_URL`
@@ -209,15 +211,6 @@ operator's OBS relay confines each key to its own tenant namespace). See
   **Purpose:** OBS regional host (legacy default:
   `obs.cn-east-3.myhuaweicloud.com`).
 
-- **Variable:** `REPO_ID`
-  **Aliased as:** `PHYTOMNI_REPO_ID`
-  **Purpose:** Primary knowledge-repo UUID.
-
-- **Variable:** `REPO_ID_DICT`
-  **Aliased as:** `PHYTOMNI_REPO_ID_DICT`
-  **Purpose:** JSON-string `{ "<repo_uuid>": <token_budget>, ... }`; parsed into
-  a `Dict[str, int]` by pydantic-settings.
-
 - **Variable:** `WORKSPACE_ID`
   **Aliased as:** `PHYTOMNI_WORKSPACE_ID`
   **Purpose:** Workspace UUID used by NL-query and analysis paths.
@@ -226,22 +219,19 @@ operator's OBS relay confines each key to its own tenant namespace). See
   **Aliased as:** `PHYTOMNI_SUBJECT_ID`
   **Purpose:** NL-query database subject / schema UUID.
 
-- **Variable:** `DATA_REPO_ID`
-  **Aliased as:** `PHYTOMNI_DATA_REPO_ID`
-  **Purpose:** DataAgent retrieval repo UUID.
+- **Variable:** `CSS_DATA_KB_ID`
+  **Aliased as:** `PHYTOMNI_CSS_DATA_KB_ID`
+  **Purpose:** Huawei CSS knowledge base UUID for DataAgent retrieval.
 
-- **Variable:** `TOOL_REPO_ID`
-  **Aliased as:** `PHYTOMNI_TOOL_REPO_ID`
-  **Purpose:** Analyst tool-retrieval repo UUID.
+- **Variable:** `CSS_TOOL_KB_ID`
+  **Aliased as:** `PHYTOMNI_CSS_TOOL_KB_ID`
+  **Purpose:** Huawei CSS knowledge base UUID for AnalystAgent tool
+  retrieval.
 
-- **Variable:** `PROTOCOL_REPO_ID`
-  **Aliased as:** `PHYTOMNI_PROTOCOL_REPO_ID`
-  **Purpose:** DeepGenome protocol-retrieval repo UUID.
-
-- **Variable:** `SPA_REPO_ID`
-  **Aliased as:** `PHYTOMNI_SPA_REPO_ID`
-  **Purpose:** Species-taxonomy FAQ repository UUID substituted into
-  `SPA_FAQ_URL` for Evolution and DeepGenome.
+- **Variable:** `CSS_PROTOCOL_KB_ID`
+  **Aliased as:** `PHYTOMNI_CSS_PROTOCOL_KB_ID`
+  **Purpose:** Huawei CSS knowledge base UUID for DeepGenomeAgent protocol
+  retrieval.
 
 - **Variable:** `APP_ID`
   **Aliased as:** `PHYTOMNI_APP_ID`
@@ -249,11 +239,25 @@ operator's OBS relay confines each key to its own tenant namespace). See
   `"large": "<uuid>" }`; Huawei analysis-app UUID map. It does not set
   CPU or memory; those come from `AnalystConfig.RESOURCE` below.
 
+Optional Huawei CSS retrieval tuning (Route 2 leaves `CSS_RERANK_URL` empty
+by default so Huawei CSS built-in `rerank_enable=true` performs reranking
+without an extra HTTP hop):
+
+- `CSS_RERANK_URL` / `PHYTOMNI_CSS_RERANK_URL` — optional external
+  OpenAI-compatible `/v1/score` reranker base URL or endpoint (default `""`).
+- `CSS_RERANK_MODEL` / `PHYTOMNI_CSS_RERANK_MODEL` — model sent to
+  `CSS_RERANK_URL` (default `Qwen3-Reranker-8B`).
+- `CSS_RERANK_BATCH_SIZE` / `PHYTOMNI_CSS_RERANK_BATCH_SIZE` — maximum batch
+  size sent per `/v1/score` request (default `128`).
+- `CSS_EXTRA_KB_IDS`, `CSS_WINDOW_SIZE`, `CSS_QUERY_TYPE`, `CSS_FILTER_JSON`,
+  `CSS_RERANK_ENABLE`, `CSS_SCORE_THRESHOLD`, `CSS_PROFILE`, `CSS_LLM_SUMMARY`,
+  `CSS_SCORE_EXPLAIN`, `CSS_SYSTEM_PROMPT`, `CSS_IMAGE` — optional per-agent
+  CSS `SearchKnowledgeBases` defaults.
+
 The aliasing matches the existing `PHYTOMNI_TLS_VERIFY` / `PHYTOMNI_CA_BUNDLE`
 convention so deployments may use the prefixed form when other `PHYTOMNI_*`
-variables already dominate the runtime environment. The two `Dict`-valued
-entries (`REPO_ID_DICT` and `APP_ID`) ship as JSON strings (e.g.
-`PHYTOMNI_REPO_ID_DICT='{"a34b...77b":128,"ec3...b":64}'`,
+variables already dominate the runtime environment. The `Dict`-valued
+`APP_ID` entry ships as a JSON string (e.g.
 `PHYTOMNI_APP_ID='{"small":"<uuid>","medium":"<uuid>","large":"<uuid>"}'`) so a
 single env var carries the full map.
 
@@ -938,26 +942,26 @@ These are `ServerConfig` fields read once at startup. `GAUSS_COMMAND_TIMEOUT`
 bounds each direct GaussDB query so a stuck backend cannot hold a pooled
 connection indefinitely; `HTTP_MAX_CONNECTIONS` / `HTTP_MAX_KEEPALIVE` set
 the `httpx.Limits` handed to the shared `AsyncClient` so heavy
-`multi_retrieve` x `rerank` x relay fan-out reuses connections instead of
-churning TCP/TLS handshakes. Leave them unset to accept the defaults.
+CSS search, optional external rerank, and relay fan-out reuses connections
+instead of churning TCP/TLS handshakes. Leave them unset to accept the
+defaults.
 
 ## Outbound Logical Pool Variables
 
-The following 13 required `ServerConfig` variables define independent,
-logical per-process request budgets: 12 service capacities plus the wait
+The following 12 required `ServerConfig` variables define independent,
+logical per-process request budgets: 11 service capacities plus the wait
 warning threshold. Every variable also accepts a `PHYTOMNI_`-prefixed alias.
 A capacity of `0` is unlimited; positive values use an AnyIO capacity limiter.
 These budgets neither configure HTTP socket pools nor impose request
 timeouts, and a full pool waits until a borrower releases its lease.
 
 - **Variable:** `OUTBOUND_LLM_CONCURRENCY`
-- **Variable:** `OUTBOUND_RETRIEVAL_CONCURRENCY`
-- **Variable:** `OUTBOUND_RERANK_CONCURRENCY`
+- **Variable:** `OUTBOUND_CSS_SEARCH_CONCURRENCY`
+- **Variable:** `OUTBOUND_CSS_RERANK_CONCURRENCY`
 - **Variable:** `OUTBOUND_NL2SQL_CONCURRENCY`
 - **Variable:** `OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY`
 - **Variable:** `OUTBOUND_ANALYSIS_STATUS_CONCURRENCY`
 - **Variable:** `OUTBOUND_IAM_CONCURRENCY`
-- **Variable:** `OUTBOUND_SPA_FAQ_CONCURRENCY`
 - **Variable:** `OUTBOUND_BI_CONCURRENCY`
 - **Variable:** `OUTBOUND_OBS_CONCURRENCY`
 - **Variable:** `OUTBOUND_RELAY_CONTROL_CONCURRENCY`
@@ -976,7 +980,7 @@ per-process budget when reviewing the deployment-wide limit.
 
 These logical budgets do not replace `HTTP_MAX_CONNECTIONS` or
 `HTTP_MAX_KEEPALIVE`. The HTTP settings remain physical limits on each active
-trusted, direct-upstream, or OpenAI-owned client profile, so the possible
+trusted, direct-upstream, CSS, or OpenAI-owned client profile, so the possible
 sum of profile connections is still part of deployment sizing. No endpoint,
 global socket semaphore, or metric API is added by the logical pools.
 
@@ -988,29 +992,28 @@ The nightly/manual workflow uses the protected `e2e-live` Environment on
 selected branch `main`; it does not read local `.env`. Operations owns
 provisioning dedicated non-production resources with cleanup and isolation
 confirmed.
-Environment Secrets contain all 44 required names listed below. Names and
+Environment Secrets contain all 41 required names listed below. Names and
 categories are the provisioning contract, not values:
 
-- Deployment: `TOKEN_URL`, `RETRIEVE_URL`, `RERANK_URL`, `DATABASE_URL`,
-  `ANALYSIS_URL`, `REPO_ID`, `REPO_ID_DICT`, `WORKSPACE_ID`, `SUBJECT_ID`,
-  `OBS_SERVER`, `SPA_FAQ_URL`, `DATA_REPO_ID`, `TOOL_REPO_ID`,
-  `PROTOCOL_REPO_ID`, `SPA_REPO_ID`, `APP_ID`.
-- Outbound: `OUTBOUND_LLM_CONCURRENCY`, `OUTBOUND_RETRIEVAL_CONCURRENCY`,
-  `OUTBOUND_RERANK_CONCURRENCY`, `OUTBOUND_NL2SQL_CONCURRENCY`,
-  `OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY`,
+- Deployment: `TOKEN_URL`, `CSS_URL`, `CSS_USERNAME`,
+  `CSS_GENERAL_KB_ID`, `DATABASE_URL`, `ANALYSIS_URL`, `WORKSPACE_ID`,
+  `SUBJECT_ID`, `OBS_SERVER`, `CSS_DATA_KB_ID`, `CSS_TOOL_KB_ID`, `APP_ID`,
+  `CSS_PROTOCOL_KB_ID`.
+- Outbound: `OUTBOUND_LLM_CONCURRENCY`,
+  `OUTBOUND_CSS_SEARCH_CONCURRENCY`, `OUTBOUND_CSS_RERANK_CONCURRENCY`,
+  `OUTBOUND_NL2SQL_CONCURRENCY`, `OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY`,
   `OUTBOUND_ANALYSIS_STATUS_CONCURRENCY`, `OUTBOUND_IAM_CONCURRENCY`,
-  `OUTBOUND_SPA_FAQ_CONCURRENCY`, `OUTBOUND_BI_CONCURRENCY`,
-  `OUTBOUND_OBS_CONCURRENCY`, `OUTBOUND_RELAY_CONTROL_CONCURRENCY`,
-  `OUTBOUND_INTEROP_CONCURRENCY`, `OUTBOUND_POOL_WAIT_WARN_SECONDS`.
+  `OUTBOUND_BI_CONCURRENCY`, `OUTBOUND_OBS_CONCURRENCY`,
+  `OUTBOUND_RELAY_CONTROL_CONCURRENCY`, `OUTBOUND_INTEROP_CONCURRENCY`,
+  `OUTBOUND_POOL_WAIT_WARN_SECONDS`.
 - Operator Secrets: `DOMAIN_NAME`, `USER_NAME`, `USER_PASSWORD`,
-  `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `BASE_URL`, `MODEL_ID`, `API_KEY`,
-  `GAUSS_DSN`, `CODER_URL`, `CODER_MODEL`, `CODER_API_KEY`, `EMBED_URL`,
-  `EMBED_MODEL`, `EMBED_API_KEY`.
+  `CSS_PASSWORD`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `BASE_URL`, `MODEL_ID`,
+  `API_KEY`, `GAUSS_DSN`, `CODER_URL`, `CODER_MODEL`, `CODER_API_KEY`,
+  `EMBED_URL`, `EMBED_MODEL`, `EMBED_API_KEY`.
 
-The structured values are JSON strings using placeholders only:
-`REPO_ID_DICT={"<repo_uuid>": <token_budget>}` and
+Structured values are JSON strings using placeholders only:
 `APP_ID={"small": "<uuid>", "medium": "<uuid>", "large": "<uuid>"}`.
-The preflight checkpoint `Required CI configuration present: 44 names` means
+The preflight checkpoint `Required CI configuration present: 41 names` means
 configuration readiness only; it does not establish live business acceptance.
 Interpret provider, authorization, timeout, startup, and business-result
 failures separately. The standard workflow must not invoke provider-body

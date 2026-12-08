@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import importlib
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -191,40 +192,40 @@ async def test_css_rerank_routes_through_relay_when_available(monkeypatch):
     monkeypatch.setenv("PHYTOMNI_RELAY_BASE_URL", "https://relay.invalid")
     calls: list[dict[str, Any]] = []
 
-    class MultiRelay:
-        async def post_json(
-            self,
-            path: str,
-            json_body: dict[str, Any],
-            *,
-            pool: OutboundPoolName,
-            options: RelayRequestOptions,
-        ) -> Any:
-            calls.append(
-                {
-                    "path": path,
-                    "body": json_body,
-                    "pool": pool,
-                    "timeout": options.request_timeout,
-                }
-            )
-            if path == "css/search":
-                return {
-                    "results": [
-                        {
-                            "chunk_id": "c1",
-                            "chunk_source": "Paper",
-                            "chunk_text": "Content",
-                            "doc_id": "d1",
-                            "score": 0.1,
-                        }
-                    ],
-                    "external_rerank_available": True,
-                }
-            return {"data": [{"index": 0, "score": 0.95}]}
+    async def _post_json(
+        path: str,
+        json_body: dict[str, Any],
+        *,
+        pool: OutboundPoolName,
+        options: RelayRequestOptions,
+    ) -> Any:
+        calls.append(
+            {
+                "path": path,
+                "body": json_body,
+                "pool": pool,
+                "timeout": options.request_timeout,
+            }
+        )
+        if path == "css/search":
+            return {
+                "results": [
+                    {
+                        "chunk_id": "c1",
+                        "chunk_source": "Paper",
+                        "chunk_text": "Content",
+                        "doc_id": "d1",
+                        "score": 0.1,
+                    }
+                ],
+                "external_rerank_available": True,
+            }
+        return {"data": [{"index": 0, "score": 0.95}]}
 
     monkeypatch.setattr(
-        css_retrieval, "current_relay_client", lambda: MultiRelay()
+        css_retrieval,
+        "current_relay_client",
+        lambda: SimpleNamespace(post_json=_post_json),
     )
 
     result = await css_retrieval.retrieve_css(
