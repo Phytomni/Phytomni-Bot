@@ -13,6 +13,7 @@ import httpx
 import pytest
 from mcp.shared.exceptions import McpError
 from mcp.types import INTERNAL_ERROR, ErrorData
+from tests.support.logging_helpers import capture_non_propagating_logger
 from tests.support.outbound_fakes import (
     QueueTransport,
     RecordingResources,
@@ -39,6 +40,7 @@ from mcp_server_phytomni.common.css_transport import (
     direct_css_search,
     rerank_documents_with_bisection,
 )
+from mcp_server_phytomni.common.http import JsonPostRetry
 from mcp_server_phytomni.config.defaults import (
     AnalystConfig,
     DataConfig,
@@ -70,8 +72,11 @@ def test_normalize_css_query_truncates_safely_without_logging_text(
 
     secret_token = "SECRET-BOTANICAL-QUERY-TEXT"
     oversized = secret_token + ("x" * (CSS_MAX_QUERY_CHARS + 50))
-    caplog.set_level(logging.WARNING)
-    truncated = normalize_css_query(oversized)
+    caplog.set_level(logging.WARNING, logger="mcp_server_phytomni.common.css")
+    with capture_non_propagating_logger(
+        "mcp_server_phytomni.common.css", caplog.handler
+    ):
+        truncated = normalize_css_query(oversized)
 
     assert len(truncated) == CSS_MAX_QUERY_CHARS
     assert truncated.startswith(secret_token)
@@ -236,7 +241,7 @@ def test_parse_css_search_response_maps_fields_and_skips_empty_chunks() -> (
     assert docs[1]["title"] == "How to run blast?"
     assert docs[1]["content"] == "Use blastn command."
 
-    assert parse_css_search_response({"results": []}) == []
+    assert not parse_css_search_response({"results": []})
 
     bad_search_inputs: tuple[Any, ...] = (
         [],
@@ -336,14 +341,18 @@ async def test_direct_css_search_and_rerank_transport() -> None:
     )
 
     async with recording_outbound_runtime(config=config, resources=resources):
+        retry = JsonPostRetry(
+            timeout=5.0,
+            max_retries=0,
+            retriable_codes=(),
+            message="test request failed",
+        )
         search_res = await direct_css_search(
             CssSearchRequest(kb_id=["kb-1"], query="rice"),
             css_url="http://css.invalid",
             username="u1",
             password="pw1",
-            request_timeout=5.0,
-            max_retries=0,
-            retriable_codes=(),
+            retry=retry,
         )
         assert len(search_res["results"]) == 1
 
@@ -352,9 +361,7 @@ async def test_direct_css_search_and_rerank_transport() -> None:
             ["doc"],
             rerank_url="http://rerank.invalid",
             model="Qwen3-Reranker-8B",
-            request_timeout=5.0,
-            max_retries=0,
-            retriable_codes=(),
+            retry=retry,
         )
         assert rerank_res["data"][0]["score"] == 0.88
 

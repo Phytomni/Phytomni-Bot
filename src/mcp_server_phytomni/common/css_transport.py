@@ -39,9 +39,7 @@ async def direct_css_search(
     css_url: str,
     username: str,
     password: str,
-    request_timeout: float,
-    max_retries: int,
-    retriable_codes: tuple[int, ...],
+    retry: JsonPostRetry,
 ) -> Any:
     """Execute one direct CSS ``POST /knowledgebases/search`` request."""
     client = current_outbound_runtime().http.for_pool(
@@ -59,12 +57,7 @@ async def direct_css_search(
             json_body=request.to_wire_payload(),
             headers=headers,
         ),
-        JsonPostRetry(
-            timeout=request_timeout,
-            max_retries=max_retries,
-            retriable_codes=retriable_codes,
-            message="CSS knowledge-base search request failed",
-        ),
+        retry,
     )
 
 
@@ -74,9 +67,7 @@ async def direct_css_rerank_batch(
     *,
     rerank_url: str,
     model: str,
-    request_timeout: float,
-    max_retries: int,
-    retriable_codes: tuple[int, ...],
+    retry: JsonPostRetry,
 ) -> Any:
     """Execute one direct external ``POST /v1/score`` batch request."""
     client = current_outbound_runtime().http.for_pool(
@@ -90,16 +81,11 @@ async def direct_css_rerank_batch(
             json_body=build_css_rerank_payload(query, documents, model=model),
             headers={"Content-Type": "application/json"},
         ),
-        JsonPostRetry(
-            timeout=request_timeout,
-            max_retries=max_retries,
-            retriable_codes=retriable_codes,
-            message="CSS external rerank request failed",
-        ),
+        retry,
     )
 
 
-def _http_400_body(exc: BaseException) -> str | None:
+def http_400_body(exc: BaseException) -> str | None:
     """Return body text when ``exc`` wraps an HTTP 400 status error."""
     cause = exc.__cause__
     if (
@@ -139,7 +125,7 @@ async def _score_batch_with_bisection(
                 payload, expected_count=len(current)
             )
         except McpError as exc:
-            body_text = _http_400_body(exc)
+            body_text = http_400_body(exc)
             if body_text is None:
                 raise
             if len(current) > 1:
@@ -185,5 +171,6 @@ __all__ = [
     "BatchScorer",
     "direct_css_rerank_batch",
     "direct_css_search",
+    "http_400_body",
     "rerank_documents_with_bisection",
 ]

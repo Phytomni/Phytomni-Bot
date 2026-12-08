@@ -8,9 +8,9 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
-import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse, Response
 from mcp.shared.exceptions import McpError
@@ -27,7 +27,12 @@ from ...common.css import (
     parse_css_search_response,
     resolve_css_kb_ids,
 )
-from ...common.css_transport import direct_css_rerank_batch, direct_css_search
+from ...common.css_transport import (
+    direct_css_rerank_batch,
+    direct_css_search,
+    http_400_body,
+)
+from ...common.http import JsonPostRetry
 from ...config.defaults import ApiConfig, DeepGenomeConfig, ServerConfig
 from ...config.settings import get_sensitive_config
 from ...runtime.request_context import current_request_id
@@ -71,15 +76,21 @@ class _RelayCssRerankRequest(BaseModel):
         return value
 
 
+@dataclass(frozen=True, slots=True)
+class _CssAuditOutcome:
+    """Metadata-only outcome recorded per CSS relay invocation."""
+
+    operation: str
+    status_code: int | None
+    meta: dict[str, Any]
+    error_type: str | None = None
+
+
 def _record_audit(
     config: ApiConfig,
     principal: ApiPrincipal,
-    *,
-    operation: str,
     started: float,
-    status_code: int | None,
-    meta: dict[str, Any],
-    error_type: str | None = None,
+    outcome: _CssAuditOutcome,
 ) -> None:
     """Persist metadata-only audit entry for CSS relay requests."""
     entry = RelayAuditRecord(
@@ -87,11 +98,11 @@ def _record_audit(
         user_id=principal.user_id,
         key_prefix=principal.key_prefix,
         service="css",
-        operation=operation,
-        status_code=status_code,
+        operation=outcome.operation,
+        status_code=outcome.status_code,
         duration_ms=int((time.monotonic() - started) * 1000),
-        request_body=json.dumps(meta),
-        error_type=error_type,
+        request_body=json.dumps(outcome.meta),
+        error_type=outcome.error_type,
     )
     get_audit_store(config.RELAY_AUDIT_DB_PATH).record(entry)
 
@@ -150,20 +161,20 @@ def _css_search_handler() -> RouteHandler:
                 css_url=platform.CSS_URL,
                 username=platform.CSS_USERNAME,
                 password=password,
-                request_timeout=platform.TIMEOUT,
-                max_retries=platform.MAX_RETRIES,
-                retriable_codes=tuple(platform.RETRIABLE_CODES),
+                retry=JsonPostRetry(
+                    timeout=platform.TIMEOUT,
+                    max_retries=platform.MAX_RETRIES,
+                    retriable_codes=tuple(platform.RETRIABLE_CODES),
+                    message="CSS knowledge-base search request failed",
+                ),
             )
             parse_css_search_response(upstream_payload)
         except (McpError, CssProtocolError, ValueError) as exc:
             _record_audit(
                 config,
                 principal,
-                operation="css_search",
-                started=started,
-                status_code=502,
-                meta=meta,
-                error_type=type(exc).__name__,
+                started,
+                _CssAuditOutcome("css_search", 502, meta, type(exc).__name__),
             )
             raise HTTPException(
                 status_code=502, detail="upstream css search failed"
@@ -176,10 +187,8 @@ def _css_search_handler() -> RouteHandler:
         _record_audit(
             config,
             principal,
-            operation="css_search",
-            started=started,
-            status_code=200,
-            meta=meta,
+            started,
+            _CssAuditOutcome("css_search", 200, meta),
         )
         return JSONResponse(response_payload)
 
@@ -219,20 +228,19 @@ def _css_rerank_handler() -> RouteHandler:
                 payload.text_2,
                 rerank_url=rerank_url,
                 model=effective_model,
-                request_timeout=platform.TIMEOUT,
-                max_retries=platform.MAX_RETRIES,
-                retriable_codes=tuple(platform.RETRIABLE_CODES),
+                retry=JsonPostRetry(
+                    timeout=platform.TIMEOUT,
+                    max_retries=platform.MAX_RETRIES,
+                    retriable_codes=tuple(platform.RETRIABLE_CODES),
+                    message="CSS external rerank request failed",
+                ),
             )
             parse_css_rerank_response(
                 upstream_payload, expected_count=len(payload.text_2)
             )
         except McpError as exc:
-            cause = exc.__cause__
-            if (
-                isinstance(cause, httpx.HTTPStatusError)
-                and cause.response.status_code == 400
-            ):
-                overflow = parse_context_length_overflow(cause.response.text)
+            if (body_text := http_400_body(exc)) is not None:
+                overflow = parse_context_length_overflow(body_text)
                 detail = (
                     f"maximum context length is {overflow[0]} tokens, "
                     f"requested {overflow[1]} tokens"
@@ -242,21 +250,17 @@ def _css_rerank_handler() -> RouteHandler:
                 _record_audit(
                     config,
                     principal,
-                    operation="css_rerank",
-                    started=started,
-                    status_code=400,
-                    meta=meta,
-                    error_type="HTTPStatusError",
+                    started,
+                    _CssAuditOutcome(
+                        "css_rerank", 400, meta, "HTTPStatusError"
+                    ),
                 )
                 raise HTTPException(status_code=400, detail=detail) from exc
             _record_audit(
                 config,
                 principal,
-                operation="css_rerank",
-                started=started,
-                status_code=502,
-                meta=meta,
-                error_type=type(exc).__name__,
+                started,
+                _CssAuditOutcome("css_rerank", 502, meta, type(exc).__name__),
             )
             raise HTTPException(
                 status_code=502, detail="upstream css rerank failed"
@@ -265,11 +269,8 @@ def _css_rerank_handler() -> RouteHandler:
             _record_audit(
                 config,
                 principal,
-                operation="css_rerank",
-                started=started,
-                status_code=502,
-                meta=meta,
-                error_type=type(exc).__name__,
+                started,
+                _CssAuditOutcome("css_rerank", 502, meta, type(exc).__name__),
             )
             raise HTTPException(
                 status_code=502, detail="upstream css rerank failed"
@@ -278,10 +279,8 @@ def _css_rerank_handler() -> RouteHandler:
         _record_audit(
             config,
             principal,
-            operation="css_rerank",
-            started=started,
-            status_code=200,
-            meta=meta,
+            started,
+            _CssAuditOutcome("css_rerank", 200, meta),
         )
         return JSONResponse(dict(upstream_payload))
 

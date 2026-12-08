@@ -29,7 +29,7 @@ async def test_evo_test_analysis_forwards_default_all_taxids_to_submit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Evolution graph resolves target_taxids='All' and submits cleanly."""
-    evolution_agent._cached_evolution_app.cache_clear()
+    getattr(evolution_agent, "_cached_evolution_app").cache_clear()
     submit_stub = AsyncMock(return_value={"task_id": "evo-1"})
 
     monkeypatch.setattr(
@@ -69,4 +69,4 @@ async def test_evo_test_analysis_forwards_default_all_taxids_to_submit(
             "output_dir": "/obs/out",
         }
     }
-    evolution_agent._cached_evolution_app.cache_clear()
+    getattr(evolution_agent, "_cached_evolution_app").cache_clear()

@@ -682,29 +682,35 @@ def test_missing_status_forces_clean_title_only(status: str) -> None:
     assert payload["ti"] == "Stale publication"
 
 
-def test_selected_metadata_miss_sets_degradation_and_sanitizes_raw() -> None:
-    """Selected SQLite-miss citations drop silently under default omit."""
-    payload = {
-        "choices": [
-            {
-                "message": {
-                    "content": "Selected [1].",
-                    "doc_list": [
-                        {
-                            "file_id": "f1",
-                            "title": "Selected.pdf",
-                            CITATION_STATUS_KEY: CITATION_STATUS_MISSING,
-                        },
-                        {
-                            "file_id": "f2",
-                            "title": "Uncited.pdf",
-                            CITATION_STATUS_KEY: CITATION_STATUS_MISSING,
-                        },
-                    ],
-                }
-            }
-        ]
+def _doc_payload(
+    content: str, doc_list: list[dict[str, str]]
+) -> dict[str, object]:
+    """Build one single-choice citation formatting payload."""
+    return {
+        "choices": [{"message": {"content": content, "doc_list": doc_list}}]
     }
+
+
+def test_selected_metadata_miss_sets_degradation_and_sanitizes_raw(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Selected SQLite-miss citations drop cleanly when omit is enabled."""
+    monkeypatch.setenv("CITATION_OMIT_UNMATCHED", "true")
+    payload = _doc_payload(
+        "Selected [1].",
+        [
+            {
+                "file_id": "f1",
+                "title": "Selected.pdf",
+                CITATION_STATUS_KEY: CITATION_STATUS_MISSING,
+            },
+            {
+                "file_id": "f2",
+                "title": "Uncited.pdf",
+                CITATION_STATUS_KEY: CITATION_STATUS_MISSING,
+            },
+        ],
+    )
 
     envelope = build_tool_result_envelope("KnowledgeAgent", payload)
 
@@ -719,27 +725,21 @@ def test_omit_unmatched_off_restores_title_only_miss(
 ) -> None:
     """Switch-off keeps a selected miss as title-only and degraded."""
     monkeypatch.setenv("CITATION_OMIT_UNMATCHED", "false")
-    payload = {
-        "choices": [
+    payload = _doc_payload(
+        "Selected [1].",
+        [
             {
-                "message": {
-                    "content": "Selected [1].",
-                    "doc_list": [
-                        {
-                            "file_id": "f1",
-                            "title": "Selected.pdf",
-                            CITATION_STATUS_KEY: CITATION_STATUS_MISSING,
-                        },
-                        {
-                            "file_id": "f2",
-                            "title": "Uncited.pdf",
-                            CITATION_STATUS_KEY: CITATION_STATUS_MISSING,
-                        },
-                    ],
-                }
-            }
-        ]
-    }
+                "file_id": "f1",
+                "title": "Selected.pdf",
+                CITATION_STATUS_KEY: CITATION_STATUS_MISSING,
+            },
+            {
+                "file_id": "f2",
+                "title": "Uncited.pdf",
+                CITATION_STATUS_KEY: CITATION_STATUS_MISSING,
+            },
+        ],
+    )
 
     envelope = build_tool_result_envelope("KnowledgeAgent", payload)
 
@@ -748,28 +748,25 @@ def test_omit_unmatched_off_restores_title_only_miss(
     assert envelope.formatted.metadata["citation_metadata_degraded"] is True
 
 
-def test_mixed_omit_remaps_remaining_indices() -> None:
+def test_mixed_omit_remaps_remaining_indices(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Missing middle docs drop and remaining indices compact to 1..N."""
+    monkeypatch.setenv("CITATION_OMIT_UNMATCHED", "true")
     result = format_tool_result(
         "KnowledgeAgent",
-        {
-            "choices": [
+        _doc_payload(
+            "claim [1,2,3]",
+            [
+                {"file_id": "d1", "title": "One"},
                 {
-                    "message": {
-                        "content": "claim [1,2,3]",
-                        "doc_list": [
-                            {"file_id": "d1", "title": "One"},
-                            {
-                                "file_id": "d2",
-                                "title": "Two",
-                                CITATION_STATUS_KEY: CITATION_STATUS_MISSING,
-                            },
-                            {"file_id": "d3", "title": "Three"},
-                        ],
-                    }
-                }
-            ]
-        },
+                    "file_id": "d2",
+                    "title": "Two",
+                    CITATION_STATUS_KEY: CITATION_STATUS_MISSING,
+                },
+                {"file_id": "d3", "title": "Three"},
+            ],
+        ),
     )
 
     assert result.answer == "claim <sup>1,2</sup>"
@@ -777,27 +774,24 @@ def test_mixed_omit_remaps_remaining_indices() -> None:
     assert "citation_metadata_degraded" not in result.metadata
 
 
-def test_first_appearance_after_omit_keeps_matched() -> None:
+def test_first_appearance_after_omit_keeps_matched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A later matched cite becomes <sup>1</sup> after an earlier miss."""
+    monkeypatch.setenv("CITATION_OMIT_UNMATCHED", "true")
     result = format_tool_result(
         "KnowledgeAgent",
-        {
-            "choices": [
+        _doc_payload(
+            "First [2] then [1].",
+            [
+                {"file_id": "d1", "title": "One"},
                 {
-                    "message": {
-                        "content": "First [2] then [1].",
-                        "doc_list": [
-                            {"file_id": "d1", "title": "One"},
-                            {
-                                "file_id": "d2",
-                                "title": "Two",
-                                CITATION_STATUS_KEY: CITATION_STATUS_MISSING,
-                            },
-                        ],
-                    }
-                }
-            ]
-        },
+                    "file_id": "d2",
+                    "title": "Two",
+                    CITATION_STATUS_KEY: CITATION_STATUS_MISSING,
+                },
+            ],
+        ),
     )
 
     assert result.answer == "First then <sup>1</sup>."
@@ -809,24 +803,16 @@ def test_lookup_failed_still_degrades_with_omit_on() -> None:
     """lookup_failed stays title-only and degraded when omit is on."""
     envelope = build_tool_result_envelope(
         "KnowledgeAgent",
-        {
-            "choices": [
+        _doc_payload(
+            "Selected [1].",
+            [
                 {
-                    "message": {
-                        "content": "Selected [1].",
-                        "doc_list": [
-                            {
-                                "file_id": "f1",
-                                "title": "Selected.pdf",
-                                CITATION_STATUS_KEY: (
-                                    CITATION_STATUS_LOOKUP_FAILED
-                                ),
-                            }
-                        ],
-                    }
+                    "file_id": "f1",
+                    "title": "Selected.pdf",
+                    CITATION_STATUS_KEY: CITATION_STATUS_LOOKUP_FAILED,
                 }
-            ]
-        },
+            ],
+        ),
     )
 
     assert envelope.formatted.answer == "Selected <sup>1</sup>."

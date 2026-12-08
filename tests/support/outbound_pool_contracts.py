@@ -56,7 +56,7 @@ class OperatorServerTerminatedRoute:
 RELAY_GENERIC_CALLS = (
     RelayGenericCall(
         "agents/knowledge/css_retrieval.py",
-        "_execute_css_retrieval",
+        "_perform_css_search",
         "post_json",
         "css/search",
         OutboundPoolName.CSS_SEARCH,

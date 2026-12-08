@@ -56,6 +56,7 @@ KNOWN_UNREFERENCED: frozenset[str] = frozenset(
         # Foreign WIP: added but not yet wired into any agent.
         "user/deeploc",
         "user/deeploc_meta",
+        "user/get_taxid_meta",
         "user/virtual_knockout",
         "user/virtual_knockout_meta",
     }

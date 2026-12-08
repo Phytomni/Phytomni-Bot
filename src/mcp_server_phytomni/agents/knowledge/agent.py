@@ -731,8 +731,6 @@ def _knowledge_sensitive_config_with_overrides(**kwargs: Any):
 async def multi_retrieve_generate(
     user_query: str,
     obs_file_list: list[str] | None = None,
-    role: CssRole = "general",
-    limit: int | None = None,
     is_generate: bool = True,
     is_follow_up: bool = True,
     **kwargs: Any,
@@ -742,15 +740,15 @@ async def multi_retrieve_generate(
     Args:
         user_query: User question or instruction for retrieval generation.
         obs_file_list: Optional OBS paths for uploaded context files.
-        role: Logical CSS corpus role (defaults to ``"general"``).
-        limit: Optional override for CSS ``limit``.
         is_generate: Whether to generate an answer after retrieval.
         is_follow_up: Whether to generate follow-up questions.
-        **kwargs: Keyword-compatible config and sensitive overrides.
+        **kwargs: Keyword config, sensitive, ``role``, and ``limit``.
 
     Returns:
         KnowledgeAgent final response or retrieved documents.
     """
+    role: CssRole = kwargs.get("role") or "general"
+    limit: int | None = kwargs.get("limit")
     effective_locale = resolve_agent_locale(kwargs.get("locale"))
     knowledge_config = _knowledge_config_with_overrides(**kwargs)
     sensitive_config = _knowledge_sensitive_config_with_overrides(**kwargs)

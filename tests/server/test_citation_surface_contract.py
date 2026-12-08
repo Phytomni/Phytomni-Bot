@@ -421,7 +421,7 @@ async def test_cited_metadata_failures_degrade_blocking_and_stream(
     case: _CitedSurfaceCase,
     failure_mode: str,
 ) -> None:
-    """SQLite misses omit silently; lookup failures stay title-only."""
+    """SQLite misses and lookup failures stay title-only under default."""
     _ = tasks_db_path
     _forbid_non_sqlite_calls(monkeypatch)
     _install_handler(monkeypatch, case.tool_name)
@@ -452,20 +452,12 @@ async def test_cited_metadata_failures_degrade_blocking_and_stream(
     envelope = await mcp_app.invoke_tool_enveloped(
         case.tool_name, _ARGUMENTS[case.slug]
     )
-    omit_miss = failure_mode in {"missing", "quarantined"}
     (
         stream_answer,
         stream_reference,
         stream_metadata,
     ) = await _terminal_projection(monkeypatch, case)
     assert stream_answer == envelope.formatted.answer
-    if omit_miss:
-        assert envelope.formatted.answer == "Claim."
-        assert envelope.formatted.references == ()
-        assert "citation_metadata_degraded" not in envelope.formatted.metadata
-        assert stream_reference == {}
-        assert stream_metadata == {}
-        return
 
     expected_reference = {
         "file_id": "f1",
