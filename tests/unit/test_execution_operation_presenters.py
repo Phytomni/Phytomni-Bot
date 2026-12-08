@@ -25,10 +25,9 @@ def test_registry_resolves_known_and_unknown_presenters() -> None:
     assert known.operation_key == "knowledge.search"
     assert known.fallback_label == "Search knowledge"
     assert known.allowed_detail_fields == {
-        "repository_count": "integer",
         "result_count": "integer",
     }
-    assert known.counter_units == ("repositories", "results")
+    assert known.counter_units == ("results",)
 
     unknown = OPERATION_PRESENTER_REGISTRY.resolve("private.dynamic.operation")
     assert unknown.operation_key == "operation.unknown"
@@ -49,14 +48,14 @@ def test_registry_sanitizes_metadata_counters_and_targets() -> None:
             "query": "private query",
             "source_passage": "private evidence",
         },
-        progress={"completed": 2, "total": 3, "unit": "repositories"},
+        progress={"completed": 2, "total": 8, "unit": "results"},
         target={"kind": "artifact", "id": "must-not-pass"},
     )
-    assert knowledge.detail == {"repository_count": 3, "result_count": 8}
+    assert knowledge.detail == {"result_count": 8}
     assert knowledge.progress == {
         "completed": 2,
-        "total": 3,
-        "unit": "repositories",
+        "total": 8,
+        "unit": "results",
     }
     assert knowledge.target is None
 

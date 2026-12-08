@@ -92,7 +92,6 @@ def test_safe_operation_boundary_publishes_only_presenter_fields(
     assert succeeded.public_payload.model_dump(exclude_none=True)[
         "detail"
     ] == {
-        "repository_count": 2,
         "result_count": 1,
     }
     public_text = str([event.to_public_dict() for event in operation_events])
@@ -121,18 +120,22 @@ async def test_knowledge_retrieve_uses_safe_operation_counts(
         operation_key: str,
         call: Any,
         *,
-        detail: dict[str, Any],
-        detail_from_result: Any,
+        detail: dict[str, Any] | None = None,
+        detail_from_result: Any = None,
     ) -> dict[str, Any]:
         result = await call()
         captured.update(
             operation_key=operation_key,
             detail=detail,
-            result_detail=detail_from_result(result),
+            result_detail=(
+                detail_from_result(result)
+                if detail_from_result is not None
+                else None
+            ),
         )
         return result
 
-    monkeypatch.setattr(retrieval, "_retrieve_cached", fake_cached)
+    monkeypatch.setattr(retrieval, "retrieve_css", fake_cached)
     monkeypatch.setattr(
         retrieval,
         "instrument_operation_invocation",
@@ -142,14 +145,13 @@ async def test_knowledge_retrieve_uses_safe_operation_counts(
 
     result = await retrieval.retrieve(
         "private retrieval query",
-        repo_id="repo-private-name",
-        extra_repo_ids=["repo-second-private-name"],
+        css_kb_ids=["kb-private-a", "kb-private-b"],
     )
 
     assert result["total"] == 1
     assert captured == {
         "operation_key": "knowledge.search",
-        "detail": {"repository_count": 2},
+        "detail": None,
         "result_detail": {"result_count": 1},
     }
 

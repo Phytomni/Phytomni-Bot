@@ -258,8 +258,8 @@ OPERATION_PRESENTER_CATALOG = (
         "knowledge.search",
         "execution.operation.knowledge.search",
         "Search knowledge",
-        {"repository_count": "integer", "result_count": "integer"},
-        ("repositories", "results"),
+        {"result_count": "integer"},
+        ("results",),
     ),
     OperationPresenterCapability(
         "model.generate",

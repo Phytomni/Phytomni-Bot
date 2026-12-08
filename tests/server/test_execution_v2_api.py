@@ -233,7 +233,7 @@ async def test_v2_snapshot_and_operation_detail_expose_grouped_projection(
                 },
                 "public_payload": {
                     "operation_key": "knowledge.search",
-                    "detail": {"repository_count": 2},
+                    "detail": {"result_count": 2},
                 },
             }
         ),
@@ -255,7 +255,7 @@ async def test_v2_snapshot_and_operation_detail_expose_grouped_projection(
 
     assert snapshot.status_code == 200
     assert operation["operation_key"] == "knowledge.search"
-    assert operation["detail"] == {"repository_count": 2}
+    assert operation["detail"] == {"result_count": 2}
     assert snapshot.json()["execution_stage"]["stage"] == "consolidation"
     assert detail.status_code == 200
     assert detail.json() == operation

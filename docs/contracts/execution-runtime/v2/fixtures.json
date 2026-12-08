@@ -489,11 +489,9 @@
           "fallback_label": "Search knowledge",
           "semantic_kind": "operation",
           "allowed_detail_fields": {
-            "repository_count": "integer",
             "result_count": "integer"
           },
           "counter_units": [
-            "repositories",
             "results"
           ],
           "target_kinds": []

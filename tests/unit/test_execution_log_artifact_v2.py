@@ -78,8 +78,7 @@ def test_terminal_runtime_publishes_owner_scoped_execution_log(
         result = await instrument_operation_invocation(
             "knowledge.search",
             lambda: asyncio.sleep(0, result=["private evidence"]),
-            detail={"repository_count": 2},
-            detail_from_result=lambda value: {"result_count": len(value)},
+            detail={"result_count": 1},
         )
         assert result == ["private evidence"]
         return DriverOutcome.succeeded(
