@@ -569,14 +569,18 @@ Operator probes used in the deployment checklist:
   `EMBED_MODEL` replaces the caller model (OQ-001).
 
 - **Method:** `POST`
-  **Path:** `/v1/relay/retrieve/search`
+  **Path:** `/v1/relay/css/search`
   **Auth:** relay
-  **Operational use:** Knowledge retrieve relay (envelope, no credential).
+  **Operational use:** Huawei CSS knowledge search relay (envelope); injects
+  operator `CSS_USERNAME` / `CSS_PASSWORD` Basic Auth headers, resolves `kb_id`
+  from `role`, and records metadata-only audit fields.
 
 - **Method:** `POST`
-  **Path:** `/v1/relay/rerank/rank`
+  **Path:** `/v1/relay/css/rerank`
   **Auth:** relay
-  **Operational use:** Knowledge rerank relay (envelope, no credential).
+  **Operational use:** Optional external `/v1/score` rerank relay (envelope);
+  forwards `{query, documents}` when operator `CSS_RERANK_URL` is configured
+  (returns 503 if unconfigured) and records metadata-only audit fields.
 
 - **Method:** `POST`
   **Path:** `/v1/relay/database/nl2sql`
@@ -639,13 +643,6 @@ Operator probes used in the deployment checklist:
   **Auth:** relay
   **Operational use:** Analysis task-terminate relay (envelope, IAM
   `X-Auth-Token`; task id validated).
-
-- **Method:** `GET`
-  **Path:** `/v1/relay/spa-faq/{repo_id}`
-  **Auth:** relay
-  **Operational use:** SPA-FAQ relay (envelope, IAM `X-Auth-Token`; repo id
-  validated; proxy-bypass;
-  `question`/`page_size`/`page_num` only).
 
 ### Native agent capability discovery
 
