@@ -29,6 +29,7 @@ FULL_ENV = (
     "DOMAIN_NAME=key-domain\n"
     "USER_NAME=key-user\n"
     "USER_PASSWORD=key-password\n"
+    "CSS_PASSWORD=key-css-password\n"
     "ACCESS_KEY_ID=key-access-key\n"
     "SECRET_ACCESS_KEY=key-secret-key\n"
     "BASE_URL=https://key.example/llm\n"

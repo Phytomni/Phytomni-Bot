@@ -116,7 +116,7 @@ class RelayClient:
 
         Args:
             relay_path: Path under the fixed ``/v1/relay`` prefix, e.g.
-                ``"retrieve/search"`` or ``f"analysis/{task_id}"``. A
+                ``"css/search"`` or ``f"analysis/{task_id}"``. A
                 leading slash is tolerated.
             query: Optional query parameters to URL-encode onto the URL.
 

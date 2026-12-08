@@ -2,37 +2,28 @@
 # Chinese Academy of Agricultural Sciences. 2024-2026. All rights reserved.
 # Author: xieshang (xieshang0608@gmail.com)
 #         guxiaofeng (guxiaofeng@caas.cn)
-"""Public IO schemas for the KnowledgeAgent subgraph.
+"""State schema for KnowledgeAgent.
 
-``KnowledgeInput`` is the narrow request shape a parent graph
-supplies; ``KnowledgeOutput`` carries both answer paths plus the
-retrieval outcome; ``KnowledgeState`` is
-the full working dict and stays binary-compatible with the legacy
-``KnowledgeAgentState`` alias so internal node annotations remain
-valid.
+Note on annotations: do NOT enable ``from __future__ import annotations``
+here. Pydantic / LangGraph schema inspection evaluates ``Required`` and
+field annotations cleanly on live types.
 """
 
-# NOTE: ``from __future__ import annotations`` is deliberately
-# omitted. PEP 705 ``Required[]`` markers are erased by lazy
-# annotations and ``TypedDict.__required_keys__`` is computed at
-# class-definition time, so future annotations would silently drop
-# every ``Required[]`` marker on ``KnowledgeInput`` and
-# ``KnowledgeState``.
+from typing import Any, Required
 
-from typing import Any, Required, TypedDict
+from typing_extensions import TypedDict
 
+from ...common.css import CssRole
 from ...runtime.locale import SupportedLocale
 from .retrieval_result import RetrievalOutcome
 
 
 class KnowledgeInput(TypedDict, total=False):
-    """Request fields a parent graph supplies when mounting knowledge.
+    """Input surface accepted by the compiled KnowledgeAgent subgraph.
 
-    ``user_query`` is the only Required key so a parent owes the
-    subgraph one field; remaining keys default in ``arun`` or the
-    relevant node when absent. ``is_generate`` toggles the
-    retrieve-only versus retrieve-plus-generate path and
-    ``is_follow_up`` gates the trailing follow-up-question call.
+    Only ``user_query`` is required. All remaining keys have runtime
+    defaults populated by :meth:`KnowledgeAgent.retrieve_node` or
+    inherited from the parent config when omitted.
     """
 
     user_query: Required[str]
@@ -41,7 +32,8 @@ class KnowledgeInput(TypedDict, total=False):
     conversation_messages: list[dict[str, str]]
     retrieval_query: str
     answer_context: str
-    repo_id_dict: dict[str, int] | None
+    retrieval_role: CssRole
+    retrieval_limit: int | None
     is_generate: bool
     is_follow_up: bool
 
@@ -79,7 +71,8 @@ class KnowledgeState(TypedDict):
     conversation_messages: list[dict[str, str]]
     retrieval_query: str
     answer_context: str
-    repo_id_dict: dict[str, int] | None
+    retrieval_role: CssRole
+    retrieval_limit: int | None
     upload_context: str
     retrieved_docs: list[dict[str, Any]]
     retrieval_outcome: RetrievalOutcome

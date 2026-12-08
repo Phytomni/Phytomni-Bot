@@ -76,7 +76,7 @@ async def test_knowledge_arun_consumes_private_history_in_chat_subgraph_input(
     """Knowledge's mounted chat subgraph receives ordered native history."""
     captured: dict[str, Any] = {}
 
-    async def fake_multi_retrieve(**_kwargs: Any) -> dict[str, Any]:
+    async def fake_retrieve(**_kwargs: Any) -> dict[str, Any]:
         return {
             "doc_list": [
                 {
@@ -97,8 +97,8 @@ async def test_knowledge_arun_consumes_private_history_in_chat_subgraph_input(
         return {"response": {"choices": [{"message": {"content": "ok"}}]}}
 
     monkeypatch.setattr(
-        "mcp_server_phytomni.agents.knowledge.agent.multi_retrieve",
-        fake_multi_retrieve,
+        "mcp_server_phytomni.agents.knowledge.agent.retrieve",
+        fake_retrieve,
     )
     monkeypatch.setattr(
         "mcp_server_phytomni.agents.shared.chat_subgraph.CHAT_APP",
@@ -159,8 +159,8 @@ async def test_knowledge_compatibility_wrappers_forward_history(
     )
     await retrieve_generate(
         "second query",
-        repo_id="repo-1",
-        page_size=3,
+        role="data",
+        limit=3,
         conversation_messages=(
             {"role": "user", "content": "Other U"},
             {"role": "assistant", "content": "Other A"},
@@ -173,5 +173,6 @@ async def test_knowledge_compatibility_wrappers_forward_history(
         {"role": "user", "content": "Other U"},
         {"role": "assistant", "content": "Other A"},
     )
-    assert fake_agent.calls[1]["repo_id_dict"] == {"repo-1": 3}
+    assert fake_agent.calls[1]["role"] == "data"
+    assert fake_agent.calls[1]["limit"] == 3
     assert "conversation_messages" not in fake_agent.calls[2]

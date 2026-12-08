@@ -24,39 +24,21 @@ from .knowledge_adapters import (
     make_knowledge_output_adapter,
 )
 
-_build_input = make_knowledge_input_adapter("user_query", "repo_id_dict")
+_build_input = make_knowledge_input_adapter("user_query", role="general")
 _extract_output = make_knowledge_output_adapter("retrieved_docs")
 
 
 def build_review_knowledge_input(
     dimension: str,
-    repo_id_dict: Mapping[str, int],
+    limit: int | None = None,
     locale: SupportedLocale | None = None,
 ) -> KnowledgeInput:
     """Wrap a per-dimension retrieve call into a ``KnowledgeInput`` dict.
 
     ReviewAgent's ``retrieve_node`` retrieves in retrieve-only mode (no
-    generate / no follow-up) because the drafting step consumes raw
-    retrieved doc fragments. The legacy ``ka.arun`` call passes a
-    single user query (the research dimension string); the worker
-    expresses the same call through the KnowledgeAgent multi-repo API
-    via ``repo_id_dict``, preserving the per-repo page-size budget
-    already encoded in the config's ``REPO_ID_DICT``.
-
-    Args:
-        dimension: One research dimension string used as the retrieve
-            query (matches the legacy node's ``user_query`` argument).
-        repo_id_dict: The review-config multi-repo token budget map
-            (``REPO_ID_DICT``) driving parallel retrieval. Matches
-            what the legacy ``ka.arun`` reads from the agent config.
-
-    Returns:
-        ``KnowledgeInput`` containing the required ``dimension`` string
-        as ``user_query`` plus the review-scoped ``repo_id_dict``
-        override and the two flag overrides that pin the retrieve-only
-        path (``is_generate=False``, ``is_follow_up=False``).
+    generate / no follow-up) against CSS role ``"general"``.
     """
-    return _build_input(dimension, repo_id_dict, locale)
+    return _build_input(dimension, locale, limit_override=limit)
 
 
 def extract_review_knowledge_response(

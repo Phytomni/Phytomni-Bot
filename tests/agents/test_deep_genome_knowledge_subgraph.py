@@ -63,7 +63,8 @@ async def test_dispatch_knowledge_uses_subgraph() -> None:
     )(
         mixin,
         user_query="experiment-stub",
-        repo_id_dict={"repo": 1},
+        role="protocol",
+        limit=32,
     )
 
     assert result == {"choices": [{"message": {"content": "subgraph"}}]}

@@ -44,11 +44,11 @@ type _ResourceDisposition = Literal[
 _LOCAL_STORAGE_DISPOSITION: _ResourceDisposition = "local_not_outbound"
 
 _EXPECTED_CAPACITY_FIELD_TEXT = """
-OUTBOUND_LLM_CONCURRENCY OUTBOUND_RETRIEVAL_CONCURRENCY
-OUTBOUND_RERANK_CONCURRENCY OUTBOUND_NL2SQL_CONCURRENCY
+OUTBOUND_LLM_CONCURRENCY OUTBOUND_CSS_SEARCH_CONCURRENCY
+OUTBOUND_CSS_RERANK_CONCURRENCY OUTBOUND_NL2SQL_CONCURRENCY
 OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY
 OUTBOUND_ANALYSIS_STATUS_CONCURRENCY OUTBOUND_IAM_CONCURRENCY
-OUTBOUND_SPA_FAQ_CONCURRENCY OUTBOUND_BI_CONCURRENCY
+OUTBOUND_BI_CONCURRENCY
 OUTBOUND_OBS_CONCURRENCY OUTBOUND_RELAY_CONTROL_CONCURRENCY
 OUTBOUND_INTEROP_CONCURRENCY
 """
@@ -70,6 +70,11 @@ _EXPECTED_OUTBOUND_CONSTRUCTORS: dict[_CallSite, _ResourceDisposition] = {
         "mcp_server_phytomni/runtime/outbound/http.py",
         "build_outbound_http_runtime",
         "resolved_factories.direct_upstream",
+    ): "server_outbound_runtime",
+    (
+        "mcp_server_phytomni/runtime/outbound/http.py",
+        "build_outbound_http_runtime",
+        "resolved_factories.css",
     ): "server_outbound_runtime",
     (
         "mcp_server_phytomni/runtime/outbound/lifecycle.py",
@@ -156,6 +161,7 @@ _EXPECTED_OUTBOUND_CONSTRUCTORS: dict[_CallSite, _ResourceDisposition] = {
 _DIRECT_FACTORY_CALLS = frozenset(
     {
         "factories.openai",
+        "resolved_factories.css",
         "resolved_factories.direct_upstream",
         "resolved_factories.interop",
         "resolved_factories.trusted",
@@ -436,28 +442,22 @@ _EXPECTED_DIRECT_POOL_BINDINGS: Counter[_PoolBindingSite] = Counter(
             OutboundPoolName.ANALYSIS_CONTROL,
         ),
         (
-            "mcp_server_phytomni/agents/knowledge/retrieval.py",
-            "_retrieve_raw_docs",
+            "mcp_server_phytomni/common/css_transport.py",
+            "direct_css_search",
             "current_outbound_runtime().http.for_pool",
-            OutboundPoolName.RETRIEVAL,
+            OutboundPoolName.CSS_SEARCH,
         ),
         (
-            "mcp_server_phytomni/agents/knowledge/retrieval.py",
-            "rerank",
+            "mcp_server_phytomni/common/css_transport.py",
+            "direct_css_rerank_batch",
             "current_outbound_runtime().http.for_pool",
-            OutboundPoolName.RERANK,
+            OutboundPoolName.CSS_RERANK,
         ),
         (
             "mcp_server_phytomni/agents/data/nl2sql.py",
             "_execute_nl2sql_uncached",
             "runtime.http.for_pool",
             OutboundPoolName.NL2SQL,
-        ),
-        (
-            "mcp_server_phytomni/agents/evolution/agent.py",
-            "find_spa_taxids",
-            "current_outbound_runtime().http.for_pool",
-            OutboundPoolName.SPA_FAQ,
         ),
         (
             "mcp_server_phytomni/agents/chat/service.py",
@@ -846,6 +846,7 @@ def test_relay_operation_tables_have_one_nonduplicated_role() -> None:
     assert {row.owner for row in OPERATOR_SERVER_TERMINATED_ROUTES} == {
         "bi",
         "control",
+        "css",
         "local",
         "obs",
     }

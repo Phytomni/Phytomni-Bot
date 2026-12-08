@@ -21,9 +21,9 @@ from mcp_server_phytomni.agents.brief_gene.render import (
 )
 from mcp_server_phytomni.agents.data.agent import DataAgent
 from mcp_server_phytomni.agents.knowledge.agent import KnowledgeAgent
-from mcp_server_phytomni.agents.knowledge.retrieval import _retrieval_result
 from mcp_server_phytomni.agents.knowledge.retrieval_result import (
     RetrievalResult,
+    require_retrieval_result,
 )
 from mcp_server_phytomni.agents.review.agent import DeepResearchAgent
 
@@ -51,12 +51,19 @@ async def test_knowledge_retrieve_node_emits_progress(
     """KnowledgeAgent.retrieve_node emits a 'retrieving' tick."""
     seen = _install_writer(monkeypatch)
 
-    async def _fake_multi_retrieve(**_k: Any) -> RetrievalResult:
-        return _retrieval_result([], [])
+    async def _fake_retrieve(**_k: Any) -> RetrievalResult:
+        return require_retrieval_result(
+            {
+                "doc_list": [],
+                "total": 0,
+                "outcome": "no_match",
+                "failures": [],
+            }
+        )
 
     monkeypatch.setattr(
-        "mcp_server_phytomni.agents.knowledge.agent.multi_retrieve",
-        _fake_multi_retrieve,
+        "mcp_server_phytomni.agents.knowledge.agent.retrieve",
+        _fake_retrieve,
     )
 
     agent = KnowledgeAgent()
@@ -64,7 +71,7 @@ async def test_knowledge_retrieve_node_emits_progress(
         Any,
         {
             "user_query": "q",
-            "repo_id_dict": {},
+            "retrieval_role": "general",
             "upload_context": "",
         },
     )

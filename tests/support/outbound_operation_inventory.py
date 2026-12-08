@@ -43,11 +43,6 @@ _EXPECTED_NETWORK_OPERATIONS: Counter[_CallSite] = Counter(
             "client.request",
         ): 1,
         (
-            "mcp_server_phytomni/agents/evolution/agent.py",
-            "find_spa_taxids",
-            "client.request",
-        ): 1,
-        (
             "mcp_server_phytomni/common/relay_client.py",
             "RelayClient.get_obs_object_to_path",
             "http_runtime.stream",

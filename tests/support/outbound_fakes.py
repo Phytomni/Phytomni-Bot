@@ -230,7 +230,7 @@ class ControlledByteStream(httpx.AsyncByteStream):
 
 @dataclass
 class RecordingResources:
-    """Construct two HTTP clients and record close order and kwargs."""
+    """Construct three HTTP clients and record close order and kwargs."""
 
     transport: (
         httpx.AsyncBaseTransport
@@ -287,6 +287,7 @@ class RecordingResources:
             http=OutboundHttpFactories(
                 trusted=self.factory("trusted"),
                 direct_upstream=self.factory("direct_upstream"),
+                css=self.factory("css"),
             ),
             openai=self.openai_factory or AsyncOpenAI,
             obs=build_obs,

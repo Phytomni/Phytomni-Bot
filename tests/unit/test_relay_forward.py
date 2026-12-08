@@ -399,9 +399,9 @@ async def _forward_with_trust_env(
     upstream = RelayUpstream(
         url="https://x.test",
         error_mode=RelayErrorMode.ENVELOPE,
-        service="spa_faq",
+        service="nl2sql",
         inject_headers=_noinject,
-        pool=OutboundPoolName.SPA_FAQ,
+        pool=OutboundPoolName.NL2SQL,
         trust_env=trust_env,
     )
     response = await forward_relay_request(
@@ -411,7 +411,7 @@ async def _forward_with_trust_env(
         principal=ApiPrincipal(
             user_id="u",
             key_prefix="ptm_x",
-            scopes=frozenset({"relay:spa_faq"}),
+            scopes=frozenset({"relay:nl2sql"}),
         ),
         audit_store=audit_store,
     )

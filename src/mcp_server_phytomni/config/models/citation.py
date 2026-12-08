@@ -19,7 +19,7 @@ class CitationConfig(BaseSettings):
         ),
     )
     CITATION_OMIT_UNMATCHED: bool = Field(
-        default=True,
+        default=False,
         validation_alias=AliasChoices(
             "CITATION_OMIT_UNMATCHED",
             "PHYTOMNI_CITATION_OMIT_UNMATCHED",

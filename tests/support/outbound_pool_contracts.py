@@ -11,7 +11,7 @@ from typing import Literal
 from mcp_server_phytomni.runtime.outbound import OutboundPoolName
 
 type RelayJsonMethod = Literal["GET", "POST", "PUT"]
-type ServerTerminatedOwner = Literal["local", "control", "bi", "obs"]
+type ServerTerminatedOwner = Literal["local", "control", "bi", "css", "obs"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,25 +55,18 @@ class OperatorServerTerminatedRoute:
 
 RELAY_GENERIC_CALLS = (
     RelayGenericCall(
-        "agents/evolution/agent.py",
-        "find_spa_taxids",
-        "get_json",
-        "spa-faq/{}",
-        OutboundPoolName.SPA_FAQ,
+        "agents/knowledge/css_retrieval.py",
+        "_execute_css_retrieval",
+        "post_json",
+        "css/search",
+        OutboundPoolName.CSS_SEARCH,
     ),
     RelayGenericCall(
-        "agents/knowledge/retrieval.py",
-        "_retrieve_scope_docs",
+        "agents/knowledge/css_retrieval.py",
+        "_relay_css_rerank_batch",
         "post_json",
-        "retrieve/search",
-        OutboundPoolName.RETRIEVAL,
-    ),
-    RelayGenericCall(
-        "agents/knowledge/retrieval.py",
-        "_rerank_batch",
-        "post_json",
-        "rerank/rank",
-        OutboundPoolName.RERANK,
+        "css/rerank",
+        OutboundPoolName.CSS_RERANK,
     ),
     RelayGenericCall(
         "agents/data/nl2sql.py",
@@ -230,16 +223,6 @@ OPERATOR_FORWARD_ROUTES = (
         OutboundPoolName.LLM,
     ),
     OperatorForwardRoute(
-        "/v1/relay/retrieve/search",
-        "POST",
-        OutboundPoolName.RETRIEVAL,
-    ),
-    OperatorForwardRoute(
-        "/v1/relay/rerank/rank",
-        "POST",
-        OutboundPoolName.RERANK,
-    ),
-    OperatorForwardRoute(
         "/v1/relay/database/nl2sql",
         "POST",
         OutboundPoolName.NL2SQL,
@@ -264,11 +247,6 @@ OPERATOR_FORWARD_ROUTES = (
         "POST",
         OutboundPoolName.ANALYSIS_CONTROL,
     ),
-    OperatorForwardRoute(
-        "/v1/relay/spa-faq/{repo_id}",
-        "GET",
-        OutboundPoolName.SPA_FAQ,
-    ),
 )
 
 
@@ -285,6 +263,8 @@ OPERATOR_SERVER_TERMINATED_ROUTES = (
         "/v1/relay/research-input/object-grants/revoke", "POST", "control"
     ),
     OperatorServerTerminatedRoute("/v1/relay/bi/query", "POST", "bi"),
+    OperatorServerTerminatedRoute("/v1/relay/css/search", "POST", "css"),
+    OperatorServerTerminatedRoute("/v1/relay/css/rerank", "POST", "css"),
     OperatorServerTerminatedRoute("/v1/relay/obs/object", "PUT", "obs"),
     OperatorServerTerminatedRoute("/v1/relay/obs/object", "GET", "obs"),
     OperatorServerTerminatedRoute("/v1/relay/obs/list", "GET", "obs"),

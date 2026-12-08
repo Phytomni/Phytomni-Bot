@@ -419,7 +419,7 @@ async def test_cancel_scope_closes_buffered_upstream_response() -> None:
         config=ServerConfig(),
         resources=resources,
     ) as runtime:
-        client = runtime.http.for_pool(OutboundPoolName.RETRIEVAL)
+        client = runtime.http.for_pool(OutboundPoolName.CSS_SEARCH)
 
         async def request() -> None:
             await client.request("GET", "https://upstream.invalid/body")

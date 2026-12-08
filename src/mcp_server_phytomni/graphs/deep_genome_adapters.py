@@ -14,8 +14,6 @@ against the dispatch site's expectations.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-
 from ..agents.deep_genome.formatting import SPECIES_CODE_MAP
 from ..agents.knowledge.state import KnowledgeInput
 from ..agents.shared.options import resolve_agent_locale
@@ -25,40 +23,18 @@ from ..runtime.locale import SupportedLocale
 def map_deepgenome_to_knowledge_input(
     gene_symbol: str,
     species_code: str,
-    repo_id_dict: Mapping[str, int],
+    limit: int | None = None,
     locale: SupportedLocale | None = None,
 ) -> KnowledgeInput:
-    """Build a ``KnowledgeInput`` for the DeepGenome literature step.
-
-    Mirrors the ``user_query`` construction inside
-    :meth:`agents.deep_genome.dispatch.DeepGenomeDispatch._run_knowledge_agent`:
-    the literature query joins the resolved gene symbol with the
-    human-readable species name (defaulting to the raw species code
-    when no display name is registered in ``SPECIES_CODE_MAP``), and
-    the retrieve-only / no-follow-up toggles let the DeepGenome
-    workflow stay in pure-retrieval mode through the knowledge
-    subgraph.
-
-    Args:
-        gene_symbol: Resolved primary gene symbol (caller handles
-            the gene-id-fallback already; see ``_gene_symbol`` in
-            the dispatch module).
-        species_code: Internal species code; used to look up the
-            human-readable species name.
-        repo_id_dict: Per-repository token budget map the
-            DeepGenome config carries on ``REPO_ID_DICT``.
-
-    Returns:
-        ``KnowledgeInput`` ready to feed the knowledge subgraph
-        through ``adapter_node`` or
-        ``parent.add_node("knowledge", child_app)``.
-    """
+    """Build a ``KnowledgeInput`` for the DeepGenome literature step."""
     species_name = SPECIES_CODE_MAP.get(species_code, species_code)
     user_query = f"{gene_symbol}\n{species_name}?"
-    return KnowledgeInput(
+    payload: KnowledgeInput = KnowledgeInput(
         user_query=user_query,
-        repo_id_dict=dict(repo_id_dict),
+        retrieval_role="general",
+        retrieval_limit=limit,
         is_generate=False,
         is_follow_up=False,
         locale=resolve_agent_locale(locale),
     )
+    return payload

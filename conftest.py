@@ -37,6 +37,7 @@ _TEST_ENV = {
     "DOMAIN_NAME": "pytest-domain",
     "USER_NAME": "pytest-user",
     "USER_PASSWORD": "pytest-password",
+    "CSS_PASSWORD": "pytest-css-password",
     "ACCESS_KEY_ID": "pytest-access-key-id",
     "SECRET_ACCESS_KEY": "pytest-secret-access-key",
     "BASE_URL": "https://example.invalid/llm",
@@ -49,13 +50,12 @@ _TEST_ENV = {
     "EMBED_MODEL": "pytest-embed-model",
     "EMBED_API_KEY": "pytest-embed-api-key",
     "OUTBOUND_LLM_CONCURRENCY": "0",
-    "OUTBOUND_RETRIEVAL_CONCURRENCY": "0",
-    "OUTBOUND_RERANK_CONCURRENCY": "0",
+    "OUTBOUND_CSS_SEARCH_CONCURRENCY": "0",
+    "OUTBOUND_CSS_RERANK_CONCURRENCY": "0",
     "OUTBOUND_NL2SQL_CONCURRENCY": "0",
     "OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY": "0",
     "OUTBOUND_ANALYSIS_STATUS_CONCURRENCY": "0",
     "OUTBOUND_IAM_CONCURRENCY": "0",
-    "OUTBOUND_SPA_FAQ_CONCURRENCY": "0",
     "OUTBOUND_BI_CONCURRENCY": "0",
     "OUTBOUND_OBS_CONCURRENCY": "0",
     "OUTBOUND_RELAY_CONTROL_CONCURRENCY": "0",
@@ -65,22 +65,17 @@ _TEST_ENV = {
     # Empty defaults in config/defaults.py force operators to set these
     # per-deployment. Tests use example.invalid hosts so a stray network
     # call fails closed instead of leaking to a public endpoint.
-    "RETRIEVE_URL": "https://example.invalid/retrieve",
-    "RERANK_URL": "https://example.invalid/rerank",
-    "SPA_FAQ_URL": "https://example.invalid/repos/{repo_id}/faqs",
+    "CSS_URL": "http://example.invalid/css",
+    "CSS_USERNAME": "pytest-css-user",
+    "CSS_GENERAL_KB_ID": "pytest-css-general-kb-id",
     # Empty defaults force operators to set per-deployment. Tests use
     # opaque ``pytest-<name>-id`` strings so a cross-tenant id leak
     # shows up clearly in logs / assertions.
-    # REPO_ID_DICT ships as a JSON string env value; pydantic-settings
-    # parses it into Dict[str, int] automatically.
-    "REPO_ID": "pytest-repo-id",
-    "REPO_ID_DICT": '{"pytest-repo-id": 128}',
     "WORKSPACE_ID": "pytest-workspace-id",
     "SUBJECT_ID": "pytest-subject-id",
-    "DATA_REPO_ID": "pytest-data-repo-id",
-    "TOOL_REPO_ID": "pytest-tool-repo-id",
-    "PROTOCOL_REPO_ID": "pytest-protocol-repo-id",
-    "SPA_REPO_ID": "pytest-spa-repo-id",
+    "CSS_DATA_KB_ID": "pytest-css-data-kb-id",
+    "CSS_TOOL_KB_ID": "pytest-css-tool-kb-id",
+    "CSS_PROTOCOL_KB_ID": "pytest-css-protocol-kb-id",
     # Embedded-UUID URLs (DATABASE_URL / ANALYSIS_URL): empty
     # defaults in config/defaults.py mean these env vars are required
     # in every deployment — operators stamp them per environment

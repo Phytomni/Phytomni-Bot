@@ -61,10 +61,10 @@ async def test_retrieve_node_maps_protocol_error_to_unavailable(
 ) -> None:
     """An invalid retrieval payload becomes the fixed unavailable error."""
 
-    async def fake_multi_retrieve(**_kwargs: Any) -> str:
+    async def fake_retrieve(**_kwargs: Any) -> str:
         return "not-a-retrieval-payload"
 
-    monkeypatch.setattr(knowledge_mod, "multi_retrieve", fake_multi_retrieve)
+    monkeypatch.setattr(knowledge_mod, "retrieve", fake_retrieve)
     agent = _build_agent()
 
     with pytest.raises(McpError, match=RETRIEVAL_UNAVAILABLE_MESSAGE):

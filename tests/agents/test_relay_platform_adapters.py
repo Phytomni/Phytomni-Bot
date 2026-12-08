@@ -13,7 +13,6 @@ exercise them without a protected-access access expression.
 
 from __future__ import annotations
 
-import asyncio
 import importlib
 from dataclasses import dataclass, field
 from typing import Any
@@ -31,26 +30,13 @@ from mcp_server_phytomni.agents.deep_genome.dispatch import (
     DeepGenomeDispatchMixin,
 )
 from mcp_server_phytomni.agents.deep_genome.profile import _post_bi_sql
-from mcp_server_phytomni.agents.evolution import agent as evolution_agent
-from mcp_server_phytomni.agents.evolution.agent import find_spa_taxids
-from mcp_server_phytomni.agents.knowledge import retrieval
-from mcp_server_phytomni.agents.knowledge.retrieval import (
-    _rerank_batch,
-    _RerankBatchRequest,
-    _retrieve_scope_docs,
-    _RetrieveScopeKey,
-    _RetrieveScopeRequest,
-)
+from mcp_server_phytomni.agents.knowledge import css_retrieval
 from mcp_server_phytomni.agents.shared import sql as shared_sql
 from mcp_server_phytomni.agents.shared.sql import relay_bi_query
 from mcp_server_phytomni.common.http import JsonPostRetry
 from mcp_server_phytomni.common.relay_client import RelayRequestOptions
+from mcp_server_phytomni.config.defaults import KnowledgeConfig
 from mcp_server_phytomni.runtime.outbound import OutboundPoolName
-from tests.support.outbound_fakes import (
-    bounded_await,
-    bounded_wait_for_event,
-    managed_async_task,
-)
 
 pytestmark = pytest.mark.agent
 
@@ -155,86 +141,107 @@ def _patch_relay(monkeypatch, module: Any, response: Any) -> _FakeRelay:
     return relay
 
 
-async def test_retrieve_scope_docs_routes_through_relay(monkeypatch):
-    """Relay mode posts the retrieve body to /v1/relay/retrieve/search."""
-    _retrieve_scope_docs.cache_clear()
+async def test_css_search_routes_through_relay_and_skips_rerank_by_default(
+    monkeypatch,
+):
+    """Relay mode posts CSS search to /v1/relay/css/search."""
+    css_retrieval.clear_css_retrieval_cache()
     monkeypatch.setenv("PHYTOMNI_RELAY_MODE", "1")
+    monkeypatch.setenv("PHYTOMNI_RELAY_BASE_URL", "https://relay.invalid")
     relay = _patch_relay(
         monkeypatch,
-        retrieval,
+        css_retrieval,
         {
-            "doc_list": [
+            "results": [
                 {
                     "chunk_id": "d1",
-                    "title": "Title",
-                    "content": "Content",
+                    "chunk_source": "Title",
+                    "chunk_text": "Content",
+                    "doc_id": "doc-1",
+                    "score": 0.9,
                 }
-            ]
+            ],
+            "external_rerank_available": False,
         },
     )
 
-    docs = await _retrieve_scope_docs(
-        _RetrieveScopeKey(
-            contract_version=2,
-            user_query="leaf growth",
-            repo_id="repo-1",
-            scope="document",
-            page_num=1,
-            page_size=3,
-            filter_string=None,
-            extra_repo_ids=(),
-        ),
-        _RetrieveScopeRequest(
-            client=_UNUSED_CLIENT,
-            retrieve_url="https://operator.invalid/search",
-            timeout=1.0,
-            max_retries=0,
-            retriable_codes=(503,),
-        ),
+    result = await css_retrieval.retrieve_css(
+        "leaf growth",
+        config=KnowledgeConfig(),
+        role="general",
+        limit=3,
+        timeout=1.0,
     )
 
-    assert docs == [
-        {
-            "chunk_id": "d1",
-            "title": "Title",
-            "content": "Content",
-        }
-    ]
-    assert relay.calls[0]["path"] == "retrieve/search"
-    assert relay.calls[0]["pool"] is OutboundPoolName.RETRIEVAL
-    assert relay.calls[0]["body"]["repo_id"] == "repo-1"
-    assert relay.calls[0]["body"]["content"] == "leaf growth"
-    assert relay.calls[0]["timeout"] == 1.0
-
-
-async def test_rerank_batch_routes_through_relay(monkeypatch):
-    """Relay mode posts the rerank body to /v1/relay/rerank/rank."""
-    monkeypatch.setenv("PHYTOMNI_RELAY_MODE", "1")
-    relay = _patch_relay(
-        monkeypatch, retrieval, {"rank_result": [{"id": "d1", "score": 0.9}]}
-    )
-
-    ranked = await _rerank_batch(
-        _UNUSED_CLIENT,
-        _RerankBatchRequest(
-            user_query="leaf growth",
-            docs_batch=[{"id": "d1", "title": "Title", "content": "Content"}],
-            rerank_url="https://operator.invalid/rerank",
-            top_n=3,
-            timeout=1.0,
-            max_retries=0,
-            retriable_codes=(503,),
-        ),
-    )
-
-    assert ranked == [{"id": "d1", "score": 0.9}]
-    assert relay.calls[0]["path"] == "rerank/rank"
-    assert relay.calls[0]["pool"] is OutboundPoolName.RERANK
+    assert result["outcome"] == "complete"
+    assert result["doc_list"][0]["file_id"] == "doc-1"
+    assert len(relay.calls) == 1
+    assert relay.calls[0]["path"] == "css/search"
+    assert relay.calls[0]["pool"] is OutboundPoolName.CSS_SEARCH
+    assert relay.calls[0]["body"]["role"] == "general"
+    assert relay.calls[0]["body"]["limit"] == 3
     assert relay.calls[0]["body"]["query"] == "leaf growth"
-    assert relay.calls[0]["body"]["docs"] == [
-        {"id": "d1", "title": "Title", "content": "Content"}
-    ]
     assert relay.calls[0]["timeout"] == 1.0
+
+
+async def test_css_rerank_routes_through_relay_when_available(monkeypatch):
+    """When operator advertises external_rerank_available, css/rerank runs."""
+    css_retrieval.clear_css_retrieval_cache()
+    monkeypatch.setenv("PHYTOMNI_RELAY_MODE", "1")
+    monkeypatch.setenv("PHYTOMNI_RELAY_BASE_URL", "https://relay.invalid")
+    calls: list[dict[str, Any]] = []
+
+    class MultiRelay:
+        async def post_json(
+            self,
+            path: str,
+            json_body: dict[str, Any],
+            *,
+            pool: OutboundPoolName,
+            options: RelayRequestOptions,
+        ) -> Any:
+            calls.append(
+                {
+                    "path": path,
+                    "body": json_body,
+                    "pool": pool,
+                    "timeout": options.request_timeout,
+                }
+            )
+            if path == "css/search":
+                return {
+                    "results": [
+                        {
+                            "chunk_id": "c1",
+                            "chunk_source": "Paper",
+                            "chunk_text": "Content",
+                            "doc_id": "d1",
+                            "score": 0.1,
+                        }
+                    ],
+                    "external_rerank_available": True,
+                }
+            return {"data": [{"index": 0, "score": 0.95}]}
+
+    monkeypatch.setattr(
+        css_retrieval, "current_relay_client", lambda: MultiRelay()
+    )
+
+    result = await css_retrieval.retrieve_css(
+        "leaf growth",
+        config=KnowledgeConfig(),
+        role="data",
+        limit=3,
+        timeout=1.0,
+    )
+
+    assert result["outcome"] == "complete"
+    assert result["doc_list"][0]["score"] == 0.95
+    assert [call["path"] for call in calls] == ["css/search", "css/rerank"]
+    assert calls[1]["pool"] is OutboundPoolName.CSS_RERANK
+    assert calls[1]["body"]["text_1"] == "leaf growth"
+    assert calls[1]["body"]["text_2"] == ["Content"]
+    assert calls[1]["timeout"] == 1.0
 
 
 async def test_nl2sql_routes_through_relay_with_workspace_header(monkeypatch):
@@ -244,6 +251,7 @@ async def test_nl2sql_routes_through_relay_with_workspace_header(monkeypatch):
     (the relay injects it); the body carries the resolved payload.
     """
     monkeypatch.setenv("PHYTOMNI_RELAY_MODE", "1")
+    monkeypatch.setenv("PHYTOMNI_RELAY_BASE_URL", "https://relay.invalid")
     relay = _patch_relay(
         monkeypatch, nl2sql_mod, {"data": [{"sql": "SELECT 1"}]}
     )
@@ -268,6 +276,7 @@ async def test_nl2sql_routes_through_relay_with_workspace_header(monkeypatch):
 async def test_task_status_routes_through_relay(monkeypatch):
     """Relay-mode task status GETs /v1/relay/analysis/{task_id}."""
     monkeypatch.setenv("PHYTOMNI_RELAY_MODE", "1")
+    monkeypatch.setenv("PHYTOMNI_RELAY_BASE_URL", "https://relay.invalid")
     relay = _patch_relay(monkeypatch, task_ops, {"status": "running"})
 
     result = await task_ops.task_status("task-9")
@@ -286,6 +295,7 @@ async def test_analyst_submit_routes_through_relay(monkeypatch):
     the operator ANALYSIS_URL.
     """
     monkeypatch.setenv("PHYTOMNI_RELAY_MODE", "1")
+    monkeypatch.setenv("PHYTOMNI_RELAY_BASE_URL", "https://relay.invalid")
     relay = _patch_relay(monkeypatch, analyst_graph, {"id": "task-abc"})
 
     async def _no_token(**_kwargs: Any) -> str:
@@ -320,6 +330,7 @@ async def test_analyst_submit_routes_through_relay(monkeypatch):
 async def test_task_log_routes_through_relay_with_task_name_query(monkeypatch):
     """Relay-mode task log GETs /v1/relay/analysis/{id}/logs with query."""
     monkeypatch.setenv("PHYTOMNI_RELAY_MODE", "1")
+    monkeypatch.setenv("PHYTOMNI_RELAY_BASE_URL", "https://relay.invalid")
     relay = _patch_relay(monkeypatch, task_ops, {"log": "ok"})
 
     result = await task_ops.task_log("task-9", compute_resource="small")
@@ -333,6 +344,7 @@ async def test_task_log_routes_through_relay_with_task_name_query(monkeypatch):
 async def test_task_delete_routes_through_relay(monkeypatch):
     """Relay-mode terminate POSTs /v1/relay/analysis/{id}/terminate."""
     monkeypatch.setenv("PHYTOMNI_RELAY_MODE", "1")
+    monkeypatch.setenv("PHYTOMNI_RELAY_BASE_URL", "https://relay.invalid")
     relay = _patch_relay(monkeypatch, task_ops, {"ok": True})
 
     result = await task_ops.task_delete("task-9")
@@ -347,6 +359,7 @@ async def test_task_delete_routes_through_relay(monkeypatch):
 async def test_relay_bi_query_posts_to_bi_query_route(monkeypatch):
     """The shared BI relay seam posts the SQL body to /v1/relay/bi/query."""
     monkeypatch.setenv("PHYTOMNI_RELAY_MODE", "1")
+    monkeypatch.setenv("PHYTOMNI_RELAY_BASE_URL", "https://relay.invalid")
     relay = _patch_relay(monkeypatch, shared_sql, {"rows": [1]})
 
     result = await relay_bi_query("SELECT 1", message="BI query failed")
@@ -360,6 +373,7 @@ async def test_relay_bi_query_posts_to_bi_query_route(monkeypatch):
 async def test_run_bi_api_routes_through_relay(monkeypatch):
     """brief_gene run_bi_api routes BI through the relay in relay mode."""
     monkeypatch.setenv("PHYTOMNI_RELAY_MODE", "1")
+    monkeypatch.setenv("PHYTOMNI_RELAY_BASE_URL", "https://relay.invalid")
     relay = _patch_relay(monkeypatch, shared_sql, {"data": "x"})
 
     result = await run_bi_api("SELECT 2")
@@ -372,6 +386,7 @@ async def test_run_bi_api_routes_through_relay(monkeypatch):
 async def test_post_bi_sql_routes_through_relay(monkeypatch):
     """deep_genome _post_bi_sql routes BI through the relay in relay mode."""
     monkeypatch.setenv("PHYTOMNI_RELAY_MODE", "1")
+    monkeypatch.setenv("PHYTOMNI_RELAY_BASE_URL", "https://relay.invalid")
     relay = _patch_relay(monkeypatch, shared_sql, {"records": []})
 
     result = await _post_bi_sql("SELECT 3", request_timeout=1.0)
@@ -384,6 +399,7 @@ async def test_post_bi_sql_routes_through_relay(monkeypatch):
 async def test_bi_json_routes_through_relay(monkeypatch):
     """deep_genome dispatch _bi_json routes BI through the relay."""
     monkeypatch.setenv("PHYTOMNI_RELAY_MODE", "1")
+    monkeypatch.setenv("PHYTOMNI_RELAY_BASE_URL", "https://relay.invalid")
     relay = _patch_relay(monkeypatch, shared_sql, {"value": 1})
 
     class _BiProbe(DeepGenomeDispatchMixin):
@@ -398,60 +414,6 @@ async def test_bi_json_routes_through_relay(monkeypatch):
     assert result == {"value": 1}
     assert relay.calls[0]["path"] == "bi/query"
     assert relay.calls[0]["body"]["sql"] == "SELECT 4"
-
-
-async def test_find_spa_taxids_routes_through_relay(monkeypatch):
-    """Relay-mode SPA-FAQ GETs /v1/relay/spa-faq/{repo_id} with query."""
-    monkeypatch.setenv("PHYTOMNI_RELAY_MODE", "1")
-    relay = _patch_relay(
-        monkeypatch,
-        evolution_agent,
-        {"total": 1, "records": [{"answer": "9606.1"}]},
-    )
-
-    taxids = await find_spa_taxids("Arabidopsis", request_timeout=1.0)
-
-    assert taxids == ["9606"]
-    assert relay.calls[0]["method"] == "GET"
-    assert relay.calls[0]["path"].startswith("spa-faq/")
-    assert relay.calls[0]["pool"] is OutboundPoolName.SPA_FAQ
-    assert relay.calls[0]["query"]["question"] == "Arabidopsis"
-    assert relay.calls[0]["query"]["page_size"] == "10"
-    assert relay.calls[0]["timeout"] == 1.0
-
-
-async def test_spa_faq_waits_for_iam_before_target_pool(
-    monkeypatch: pytest.MonkeyPatch,
-    outbound_runtime: Any,
-) -> None:
-    """A direct SPA lookup does not occupy capacity while IAM is pending."""
-    iam_entered = asyncio.Event()
-    release_iam = asyncio.Event()
-
-    async def blocked_token(**_kwargs: Any) -> str:
-        iam_entered.set()
-        await release_iam.wait()
-        return "test-token"
-
-    monkeypatch.setattr(evolution_agent, "get_token", blocked_token)
-    monkeypatch.setattr(evolution_agent, "relay_mode_enabled", lambda: False)
-    outbound_runtime.transport.enqueue(
-        content=b'{"total":1,"records":[{"answer":"9606.1"}]}'
-    )
-    async with managed_async_task(
-        find_spa_taxids("Arabidopsis", request_timeout=1.0),
-        release_events=(release_iam,),
-    ) as task:
-        await bounded_wait_for_event(iam_entered, task=task)
-        snapshot = outbound_runtime.runtime.pools.snapshot(
-            OutboundPoolName.SPA_FAQ
-        )
-        assert snapshot.started == 0
-        assert snapshot.in_use == 0
-        assert snapshot.waiting == 0
-
-        release_iam.set()
-        assert await bounded_await(task) == ["9606"]
 
 
 async def test_bi_query_operator_mode_runs_gauss_query(monkeypatch):

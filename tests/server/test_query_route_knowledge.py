@@ -125,7 +125,8 @@ async def test_context_expert_knowledge_turn_separates_retrieval_context(
         {
             "user_query": "What evidence supports that?",
             "obs_file_list": [],
-            "repo_id_dict": None,
+            "role": "general",
+            "limit": None,
             "is_generate": True,
             "is_follow_up": True,
             "locale": "en-US",

@@ -67,11 +67,13 @@ class _ReportEdges(DeepGenomeReportMixin):
     async def _dispatch_knowledge_retrieve(
         self,
         user_query: str,
-        repo_id_dict: dict[str, int],
+        *,
+        role: str = "protocol",
+        limit: int | None = None,
         locale: SupportedLocale | None = None,
     ) -> dict[str, Any]:
         """Record one protocol retrieve and return canned steps."""
-        del repo_id_dict, locale
+        del role, limit, locale
         self.knowledge_calls.append(user_query)
         return {
             "choices": [{"message": {"content": f"steps for {user_query}"}}]
@@ -162,7 +164,7 @@ async def test_public_dispatch_wrappers_reach_private_seams() -> None:
     """Public report seams forward to the private chat and knowledge paths."""
     host = _ReportEdges()
     knowledge = await host.dispatch_knowledge_retrieve(
-        "protocol query", {"repo": 3}, "en-US"
+        "protocol query", role="protocol", limit=3, locale="en-US"
     )
     chat = await host.dispatch_chat("chat query", "zh-CN")
     assert knowledge is not None

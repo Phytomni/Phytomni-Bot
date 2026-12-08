@@ -176,6 +176,7 @@ class SensitiveConfig(BaseSettings):
         USER_PASSWORD (SecretStr): Encrypted user password or credentials for
             API access or service authentication. `SecretStr` helps prevent
             accidental exposure.
+        CSS_PASSWORD (SecretStr): Password for CSS Basic authentication.
         ACCESS_KEY_ID (SecretStr): OBS access key id; the legacy
             ``AccessKeyID`` alias is accepted for backward compatibility.
         SECRET_ACCESS_KEY (SecretStr): OBS secret access key; the legacy
@@ -207,6 +208,7 @@ class SensitiveConfig(BaseSettings):
     DOMAIN_NAME: str
     USER_NAME: str
     USER_PASSWORD: SecretStr
+    CSS_PASSWORD: SecretStr
     ACCESS_KEY_ID: Annotated[
         SecretStr,
         Field(validation_alias=AliasChoices("ACCESS_KEY_ID", "AccessKeyID")),
@@ -260,7 +262,7 @@ class SensitiveConfig(BaseSettings):
         env_file=ENV_PATH,
         env_file_encoding="utf-8",
         # The shared .env also carries the ServerConfig deployment
-        # endpoints (RETRIEVE_URL, TOKEN_URL, APP_ID, ...). pydantic
+        # endpoints (CSS_URL, TOKEN_URL, APP_ID, ...). pydantic
         # forbids unknown keys read from a dotenv file by default, so
         # ignore the ones that belong to ServerConfig instead of
         # failing validation on this secrets-only model.
@@ -354,8 +356,8 @@ def get_sensitive_config() -> SensitiveConfig:
     # binding _env_file=None keeps a stray plaintext (which does
     # not exist here) from ever shadowing them.
     # Passing _env_file=ENV_PATH explicitly is load-bearing on dev
-    # hosts where .env carries the full production shape (RETRIEVE_URL,
-    # REPO_ID_DICT, APP_ID, and the rest of the 19 externalised
+    # hosts where .env carries the full production shape (CSS_URL,
+    # CSS_GENERAL_KB_ID, APP_ID, and the rest of the externalised
     # endpoints). The bare settings_cls() form lets pydantic-settings
     # treat those ServerConfig-domain keys as extra_forbidden against
     # SensitiveConfig; pinning _env_file= routes the same keys through

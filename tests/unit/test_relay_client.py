@@ -58,8 +58,8 @@ def _client(api_key: str = "relay-secret-value") -> rc.RelayClient:
 def test_relay_url_builds_v1_relay_path():
     """``relay_url`` joins the base under the fixed ``/v1/relay`` prefix."""
     assert (
-        _client().relay_url("retrieve/search")
-        == "https://relay.test/v1/relay/retrieve/search"
+        _client().relay_url("css/search")
+        == "https://relay.test/v1/relay/css/search"
     )
 
 
@@ -74,11 +74,11 @@ def test_relay_url_strips_leading_slash_on_path():
 def test_relay_url_appends_query():
     """Query mappings are URL-encoded onto the relay path."""
     url = _client().relay_url(
-        "spa-faq/repo1", {"question": "x y", "page_num": "1"}
+        "obs/list", {"prefix": "x y", "max_keys": "1"}
     )
-    assert url.startswith("https://relay.test/v1/relay/spa-faq/repo1?")
-    assert "question=x+y" in url
-    assert "page_num=1" in url
+    assert url.startswith("https://relay.test/v1/relay/obs/list?")
+    assert "prefix=x+y" in url
+    assert "max_keys=1" in url
 
 
 def test_repr_masks_api_key():
@@ -91,16 +91,16 @@ async def test_post_json_sends_bearer_and_body(outbound_runtime: Any):
     outbound_runtime.transport.enqueue(content=b'{"hits": []}')
 
     result = await _client("k9").post_json(
-        "retrieve/search",
+        "css/search",
         {"q": "gene"},
-        pool=OutboundPoolName.RETRIEVAL,
-        options=rc.RelayRequestOptions(message="relay retrieve failed"),
+        pool=OutboundPoolName.CSS_SEARCH,
+        options=rc.RelayRequestOptions(message="relay css search failed"),
     )
 
     assert result == {"hits": []}
     request = outbound_runtime.transport.requests[0]
     assert request.method == "POST"
-    assert str(request.url) == "https://relay.test/v1/relay/retrieve/search"
+    assert str(request.url) == "https://relay.test/v1/relay/css/search"
     assert request.headers["Authorization"] == "Bearer k9"
     assert json.loads(request.content) == {"q": "gene"}
 
@@ -129,11 +129,11 @@ async def test_post_json_accepts_request_timeout_override(
     outbound_runtime.transport.enqueue(content=b'{"ok": true}')
 
     result = await _client("k9").post_json(
-        "retrieve/search",
+        "css/search",
         {"q": "gene"},
-        pool=OutboundPoolName.RETRIEVAL,
+        pool=OutboundPoolName.CSS_SEARCH,
         options=rc.RelayRequestOptions(
-            message="relay retrieve failed",
+            message="relay css search failed",
             request_timeout=2.5,
         ),
     )
@@ -151,10 +151,10 @@ async def test_non_retriable_status_raises_mcperror_without_key(
 
     with pytest.raises(McpError) as excinfo:
         await _client("super-secret").post_json(
-            "retrieve/search",
+            "css/search",
             {},
-            pool=OutboundPoolName.RETRIEVAL,
-            options=rc.RelayRequestOptions(message="relay retrieve failed"),
+            pool=OutboundPoolName.CSS_SEARCH,
+            options=rc.RelayRequestOptions(message="relay css search failed"),
         )
 
     assert "super-secret" not in str(excinfo.value)

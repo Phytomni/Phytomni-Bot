@@ -14,7 +14,6 @@ from ..required_env import (
     DEEP_GENOME_REQUIRED_ENDPOINT_FIELDS,
 )
 from .base import (
-    _MAX_TOKENS,
     DOWNLOAD_PATH,
     PRE_PREPARED_DATA_PATH,
     PRE_PREPARED_REGION_PATH,
@@ -74,14 +73,21 @@ class KnowledgeConfig(ChatConfig):
 
     RELAY_TIMEOUT_PROFILE: ClassVar[str | None] = "phyto-knowledge"
     TIMEOUT: float = 15000.0
-    PAGE_NUM: int = 1
-    PAGE_SIZE: int = int(_MAX_TOKENS / 512)
-    TOP_N: int = int(_MAX_TOKENS / 512)
-    FILTER_STRING: str | None = None
-    SCOPE: Literal["both", "doc", "keyword"] = "both"
-    EXTRA_REPO_IDS: list[str] | None = None
-    SCORE_THRESHOLD: float = 0
-    RERANK_BATCH_SIZE: int = 128
+    PAGE_SIZE: int = Field(default=32, ge=1)
+    TOP_N: int = Field(default=32, ge=1)
+    CSS_IMAGE: str | None = None
+    CSS_WINDOW_SIZE: int | None = Field(default=None, ge=1)
+    CSS_FILTER: dict[str, Any] | None = None
+    CSS_DOC_ID_LIST: list[str] | None = None
+    CSS_QUERY_TYPE: Literal["keyword", "vector", "hybrid"] = "hybrid"
+    CSS_RERANK_ENABLE: bool = True
+    CSS_PROFILE: bool = False
+    CSS_LLM_SUMMARY: bool = False
+    CSS_SCORE_EXPLAIN: bool = False
+    CSS_SYSTEM_PROMPT: str | None = None
+    CSS_EXTRA_KB_IDS: list[str] | None = None
+    CSS_SCORE_THRESHOLD: float | None = None
+    CSS_RERANK_BATCH_SIZE: int = Field(default=128, ge=1)
 
 
 class DataConfig(KnowledgeConfig):
@@ -92,18 +98,18 @@ class DataConfig(KnowledgeConfig):
     NEED_INSIGHT: bool = False
     SIMPLIFY_RESPONSE: bool = True
     DIALOG_ID: str = ""
-    DATA_REPO_ID: Annotated[
+    CSS_DATA_KB_ID: Annotated[
         str,
         Field(
             default="",
             validation_alias=AliasChoices(
-                "DATA_REPO_ID", "PHYTOMNI_DATA_REPO_ID"
+                "CSS_DATA_KB_ID", "PHYTOMNI_CSS_DATA_KB_ID"
             ),
         ),
     ] = ""
-    DATA_PAGE_SIZE: int = 3
+    DATA_PAGE_SIZE: int = Field(default=3, ge=1)
 
-    _validate_data_repo_id = field_validator(
+    _validate_data_kb_id = field_validator(
         *DATA_REQUIRED_ENDPOINT_FIELDS,
         mode="after",
     )(_require_non_empty_endpoint)
@@ -120,19 +126,18 @@ class AnalystConfig(KnowledgeConfig):
 
     RELAY_TIMEOUT_PROFILE: ClassVar[str | None] = None
     TIMEOUT: float = 600.0
-    TOOL_REPO_ID: Annotated[
+    CSS_TOOL_KB_ID: Annotated[
         str,
         Field(
             default="",
             validation_alias=AliasChoices(
-                "TOOL_REPO_ID", "PHYTOMNI_TOOL_REPO_ID"
+                "CSS_TOOL_KB_ID", "PHYTOMNI_CSS_TOOL_KB_ID"
             ),
         ),
     ] = ""
-    TOOL_PAGE_NUM: int = 1
-    TOOL_PAGE_SIZE: int = 2
+    TOOL_PAGE_SIZE: int = Field(default=2, ge=1)
 
-    _validate_tool_repo_id = field_validator(
+    _validate_tool_kb_id = field_validator(
         *ANALYST_REQUIRED_ENDPOINT_FIELDS,
         mode="after",
     )(_require_non_empty_endpoint)
@@ -181,7 +186,7 @@ class ReviewConfig(KnowledgeConfig):
 
     RELAY_TIMEOUT_PROFILE: ClassVar[str | None] = "phyto-review"
     TIMEOUT: float = 30000.0
-    TOP_N: int = int(_MAX_TOKENS / 2048)
+    TOP_N: int = Field(default=32, ge=1)
 
 
 class BriefGeneConfig(KnowledgeConfig):
@@ -189,7 +194,7 @@ class BriefGeneConfig(KnowledgeConfig):
 
     RELAY_TIMEOUT_PROFILE: ClassVar[str | None] = "phyto-brief-gene"
     TIMEOUT: float = 30000.0
-    TOP_N: int = int(_MAX_TOKENS / 2048)
+    TOP_N: int = Field(default=32, ge=1)
 
 
 class GeneNetworkConfig(AnalystConfig):
@@ -202,10 +207,8 @@ class GeneNetworkConfig(AnalystConfig):
 class DeepGenomeConfig(DataConfig, AnalystConfig):
     """Configuration settings specific to gene function analysis tasks.
 
-    ``SPA_FAQ_URL`` / ``SPA_REPO_ID`` are the species-taxonomy FAQ
-    (Latin name to NCBI taxid) used by Evolution and DeepGenome, not a
-    web SPA. ``COMPUTE_RESOURCE_BY_TYPE`` raises evolution and protein
-    analyses to ``medium``.
+    ``COMPUTE_RESOURCE_BY_TYPE`` raises evolution and protein analyses
+    to ``medium``.
     """
 
     RELAY_TIMEOUT_PROFILE: ClassVar[str | None] = None
@@ -220,42 +223,16 @@ class DeepGenomeConfig(DataConfig, AnalystConfig):
     DEEPGENOME_OUT: str = str(DOWNLOAD_PATH)
     BATCH: bool = True
     EPIC_TYPE: str = "6mA"
-    PROTOCOL_REPO_ID: Annotated[
+    CSS_PROTOCOL_KB_ID: Annotated[
         str,
         Field(
             default="",
             validation_alias=AliasChoices(
-                "PROTOCOL_REPO_ID", "PHYTOMNI_PROTOCOL_REPO_ID"
+                "CSS_PROTOCOL_KB_ID", "PHYTOMNI_CSS_PROTOCOL_KB_ID"
             ),
         ),
     ] = ""
-    PROTOCOL_PAGE_SIZE: int = 128
-    SPA_REPO_ID: Annotated[
-        str,
-        Field(
-            default="",
-            validation_alias=AliasChoices(
-                "SPA_REPO_ID", "PHYTOMNI_SPA_REPO_ID"
-            ),
-            description=(
-                "Species-taxonomy FAQ repository id for Latin-name "
-                "to NCBI taxid lookup. Not a web frontend id."
-            ),
-        ),
-    ] = ""
-    SPA_FAQ_URL: Annotated[
-        str,
-        Field(
-            default="",
-            validation_alias=AliasChoices(
-                "SPA_FAQ_URL", "PHYTOMNI_SPA_FAQ_URL"
-            ),
-            description=(
-                "Species-taxonomy FAQ URL template. Format with "
-                "repo_id=SPA_REPO_ID. Not a web SPA origin."
-            ),
-        ),
-    ] = ""
+    PROTOCOL_PAGE_SIZE: int = Field(default=32, ge=1)
 
     _validate_dg_endpoints = field_validator(
         *DEEP_GENOME_REQUIRED_ENDPOINT_FIELDS,

@@ -25,9 +25,9 @@ from mcp_server_phytomni.agents.knowledge.conversation import (
     _standalone_query,
     _topic_entity_removals,
 )
-from mcp_server_phytomni.agents.knowledge.retrieval import _retrieval_result
 from mcp_server_phytomni.agents.knowledge.retrieval_result import (
     RetrievalResult,
+    require_retrieval_result,
 )
 from mcp_server_phytomni.agents.knowledge.state import KnowledgeState
 from mcp_server_phytomni.config.defaults import KnowledgeConfig
@@ -131,7 +131,7 @@ async def test_retrieve_node_uses_retrieval_query_only(
     """Retrieval receives the standalone query, not transcript text."""
     captured: dict[str, Any] = {}
 
-    async def fake_multi_retrieve(**kwargs: Any) -> dict[str, Any]:
+    async def fake_retrieve(**kwargs: Any) -> dict[str, Any]:
         captured.update(kwargs)
         return {
             "doc_list": [],
@@ -140,7 +140,7 @@ async def test_retrieve_node_uses_retrieval_query_only(
             "failures": [],
         }
 
-    monkeypatch.setattr(knowledge_agent, "multi_retrieve", fake_multi_retrieve)
+    monkeypatch.setattr(knowledge_agent, "retrieve", fake_retrieve)
     agent = KnowledgeAgent(
         knowledge_config=KnowledgeConfig(),
         sensitive_config=_sensitive_config(),
@@ -181,19 +181,23 @@ async def test_retrieve_node_preserves_partial_evidence_without_warning(
         }
     ]
 
-    async def fake_multi_retrieve(**_kwargs: Any) -> RetrievalResult:
-        return _retrieval_result(
-            docs,
-            [
-                {
-                    "source": "repository-1",
-                    "kind": "timeout",
-                    "retryable": True,
-                }
-            ],
+    async def fake_retrieve(**_kwargs: Any) -> RetrievalResult:
+        return require_retrieval_result(
+            {
+                "doc_list": docs,
+                "total": len(docs),
+                "outcome": "partial",
+                "failures": [
+                    {
+                        "source": "repository-1",
+                        "kind": "timeout",
+                        "retryable": True,
+                    }
+                ],
+            }
         )
 
-    monkeypatch.setattr(knowledge_agent, "multi_retrieve", fake_multi_retrieve)
+    monkeypatch.setattr(knowledge_agent, "retrieve", fake_retrieve)
     agent = KnowledgeAgent(
         knowledge_config=KnowledgeConfig(),
         sensitive_config=_sensitive_config(),

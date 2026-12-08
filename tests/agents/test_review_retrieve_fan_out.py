@@ -172,7 +172,7 @@ async def test_retrieve_worker_node_success_writes_indexed_result(
                 "user_query": "auxin signalling",
                 "is_generate": False,
                 "is_follow_up": False,
-                "repo_id_dict": {},
+                "retrieval_role": "general",
             },
         },
     )

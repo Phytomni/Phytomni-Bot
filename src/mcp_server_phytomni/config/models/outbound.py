@@ -12,8 +12,8 @@ class OutboundConfig(BaseSettings):
 
     Each field is the capacity of one ``OutboundPoolName``. Expert
     routing and the dispatched agent share the LLM pool, so one routed
-    HTTP turn can hold two LLM leases. SPA_FAQ is the species-taxonomy
-    lookup, not a web frontend.
+    HTTP turn can hold two LLM leases. CSS search and optional external
+    reranking keep dedicated outbound concurrency pools.
     """
 
     OUTBOUND_LLM_CONCURRENCY: int = Field(
@@ -24,22 +24,22 @@ class OutboundConfig(BaseSettings):
             "OUTBOUND_LLM_CONCURRENCY", "PHYTOMNI_OUTBOUND_LLM_CONCURRENCY"
         ),
     )
-    OUTBOUND_RETRIEVAL_CONCURRENCY: int = Field(
+    OUTBOUND_CSS_SEARCH_CONCURRENCY: int = Field(
         init=False,
         ge=0,
-        description="Capacity of the knowledge retrieval pool.",
+        description="Capacity of CSS knowledge-base search calls.",
         validation_alias=AliasChoices(
-            "OUTBOUND_RETRIEVAL_CONCURRENCY",
-            "PHYTOMNI_OUTBOUND_RETRIEVAL_CONCURRENCY",
+            "OUTBOUND_CSS_SEARCH_CONCURRENCY",
+            "PHYTOMNI_OUTBOUND_CSS_SEARCH_CONCURRENCY",
         ),
     )
-    OUTBOUND_RERANK_CONCURRENCY: int = Field(
+    OUTBOUND_CSS_RERANK_CONCURRENCY: int = Field(
         init=False,
         ge=0,
-        description="Capacity of the rerank pool.",
+        description="Capacity of optional external CSS rerank calls.",
         validation_alias=AliasChoices(
-            "OUTBOUND_RERANK_CONCURRENCY",
-            "PHYTOMNI_OUTBOUND_RERANK_CONCURRENCY",
+            "OUTBOUND_CSS_RERANK_CONCURRENCY",
+            "PHYTOMNI_OUTBOUND_CSS_RERANK_CONCURRENCY",
         ),
     )
     OUTBOUND_NL2SQL_CONCURRENCY: int = Field(
@@ -75,18 +75,6 @@ class OutboundConfig(BaseSettings):
         description="Capacity of IAM token fetches.",
         validation_alias=AliasChoices(
             "OUTBOUND_IAM_CONCURRENCY", "PHYTOMNI_OUTBOUND_IAM_CONCURRENCY"
-        ),
-    )
-    OUTBOUND_SPA_FAQ_CONCURRENCY: int = Field(
-        init=False,
-        ge=0,
-        description=(
-            "Capacity of species-taxonomy FAQ lookups (Latin name "
-            "to NCBI taxid), not a web SPA."
-        ),
-        validation_alias=AliasChoices(
-            "OUTBOUND_SPA_FAQ_CONCURRENCY",
-            "PHYTOMNI_OUTBOUND_SPA_FAQ_CONCURRENCY",
         ),
     )
     OUTBOUND_BI_CONCURRENCY: int = Field(

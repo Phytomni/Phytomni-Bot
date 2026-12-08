@@ -58,7 +58,7 @@ _REAL_ASYNC_REQUEST = httpx.AsyncClient.request
 # Network dropped ``obs_file_list``. ``_normalized_openapi`` removes
 # only unstable version/server fields.
 _OPENAPI_HASH = (
-    "7a90c10b6687b800883b07f74c0768d0865371d0180eac64b11d11cc775d12db"
+    "3db419a93d31311f2c35bd8fb87e44fb17d75d2d84150560bf26bd3bc8ccdc3d"
 )
 
 
@@ -395,22 +395,6 @@ _DEFAULT_ROUTES = (
         "_handler",
     ),
     _route(
-        "/v1/relay/retrieve/search",
-        ("POST",),
-        200,
-        None,
-        ("relay:retrieve", "relay_enabled"),
-        "_handler",
-    ),
-    _route(
-        "/v1/relay/rerank/rank",
-        ("POST",),
-        200,
-        None,
-        ("relay:rerank", "relay_enabled"),
-        "_handler",
-    ),
-    _route(
         "/v1/relay/database/nl2sql",
         ("POST",),
         200,
@@ -459,11 +443,19 @@ _DEFAULT_ROUTES = (
         "_handler",
     ),
     _route(
-        "/v1/relay/spa-faq/{repo_id}",
-        ("GET",),
+        "/v1/relay/css/search",
+        ("POST",),
         200,
         None,
-        ("relay:spa-faq", "relay_enabled"),
+        ("relay:css-search", "relay_enabled"),
+        "_handler",
+    ),
+    _route(
+        "/v1/relay/css/rerank",
+        ("POST",),
+        200,
+        None,
+        ("relay:css-rerank", "relay_enabled"),
         "_handler",
     ),
     _route(
@@ -627,7 +619,7 @@ def test_default_application_contract_is_literal() -> None:
     document = _normalized_openapi(app)
     if os.environ.get("PHYTOMNI_DEPENDENCY_FLOOR") != "1":
         assert _openapi_hash(app) == _OPENAPI_HASH
-    assert len(document["paths"]) == 47
+    assert len(document["paths"]) == 46
     assert len(document["components"]["schemas"]) == 29
     assert all(
         operation.get("operationId")
@@ -654,7 +646,7 @@ def test_optional_application_contract_is_literal(
     app = create_app()
 
     assert _route_manifest(app) == _all_flag_routes()
-    assert len(app.openapi()["paths"]) == 53
+    assert len(app.openapi()["paths"]) == 52
     assert _original_lifespan_name(app) == "_http_lifespan"
 
 

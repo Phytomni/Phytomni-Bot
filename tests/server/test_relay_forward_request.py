@@ -82,8 +82,8 @@ def _upstream(
         "llm": OutboundPoolName.LLM,
         "coder": OutboundPoolName.LLM,
         "embed": OutboundPoolName.LLM,
-        "retrieve": OutboundPoolName.RETRIEVAL,
-        "spa_faq": OutboundPoolName.SPA_FAQ,
+        "database": OutboundPoolName.NL2SQL,
+        "analysis": OutboundPoolName.ANALYSIS_CONTROL,
     }.get(service, OutboundPoolName.RELAY_CONTROL)
     return RelayUpstream(
         url=url,
@@ -237,7 +237,7 @@ async def test_transparent_2xx_streams_with_upstream_status(
             id="embed",
         ),
         pytest.param(
-            _upstream(RelayErrorMode.ENVELOPE, service="retrieve"),
+            _upstream(RelayErrorMode.ENVELOPE, service="database"),
             b'{"model":"phyto-review"}',
             600.0,
             id="platform",
@@ -407,7 +407,7 @@ async def test_response_audit_redacts_credentials(
     response = await _forward(
         store,
         _make_request({}),
-        _upstream(RelayErrorMode.ENVELOPE, service="retrieve"),
+        _upstream(RelayErrorMode.ENVELOPE, service="database"),
     )
 
     assert response.status_code == 200
@@ -481,8 +481,8 @@ async def test_envelope_non2xx_raises_http_exception(
             _make_request({}),
             _upstream(
                 RelayErrorMode.ENVELOPE,
-                url="https://upstream.test/retrieve",
-                service="retrieve",
+                url="https://upstream.test/database",
+                service="database",
             ),
         )
 
@@ -539,8 +539,8 @@ async def test_inject_failure_fails_closed(
             _make_request({}),
             _upstream(
                 RelayErrorMode.ENVELOPE,
-                url="https://upstream.test/retrieve",
-                service="retrieve",
+                url="https://upstream.test/database",
+                service="database",
                 inject=_failing_inject,
             ),
         )

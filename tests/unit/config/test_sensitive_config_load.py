@@ -38,6 +38,7 @@ FULL_ENV = (
     "DOMAIN_NAME=enc-domain\n"
     "USER_NAME=enc-user\n"
     "USER_PASSWORD=enc-password\n"
+    "CSS_PASSWORD=enc-css-password\n"
     "ACCESS_KEY_ID=enc-access-key\n"
     "SECRET_ACCESS_KEY=enc-secret-key\n"
     "BASE_URL=https://enc.example/llm\n"

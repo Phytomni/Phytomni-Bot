@@ -52,8 +52,8 @@ def _keys_fixture(
     store = ApiKeyStore(str(db))
     return {
         "llm": store.create(user_id="c", scopes=["relay:llm"]).api_key,
-        "retrieve": store.create(
-            user_id="c", scopes=["relay:retrieve"]
+        "css_search": store.create(
+            user_id="c", scopes=["relay:css-search"]
         ).api_key,
         "all_access": store.create(user_id="admin").api_key,
     }
@@ -96,9 +96,9 @@ async def test_matching_relay_scope_allowed(
 async def test_wrong_relay_scope_forbidden(
     client: httpx.AsyncClient, keys: dict[str, str]
 ) -> None:
-    """A relay:retrieve key cannot reach a relay:llm route."""
+    """A relay:css-search key cannot reach a relay:llm route."""
     response = await client.get(
-        "/probe", headers={"Authorization": f"Bearer {keys['retrieve']}"}
+        "/probe", headers={"Authorization": f"Bearer {keys['css_search']}"}
     )
     assert response.status_code == 403
 

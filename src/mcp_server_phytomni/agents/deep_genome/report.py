@@ -20,6 +20,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from ...common.css import CssRole
 from ...common.prompts import get_prompt
 from ...common.responses import (
     message_content,
@@ -308,12 +309,14 @@ class DeepGenomeReportMixin:
     async def dispatch_knowledge_retrieve(
         self: Any,
         user_query: str,
-        repo_id_dict: dict[str, int],
+        *,
+        role: CssRole = "protocol",
+        limit: int | None = None,
         locale: SupportedLocale | None = None,
     ) -> dict[str, Any] | None:
         """Retrieve one protocol context through the report seam."""
         return await self._dispatch_knowledge_retrieve(
-            user_query, repo_id_dict, locale
+            user_query, role=role, limit=limit, locale=locale
         )
 
     async def dispatch_chat(
@@ -327,25 +330,17 @@ class DeepGenomeReportMixin:
     async def _dispatch_knowledge_retrieve(
         self: Any,
         user_query: str,
-        repo_id_dict: dict[str, int],
+        *,
+        role: CssRole = "protocol",
+        limit: int | None = None,
         locale: SupportedLocale | None = None,
     ) -> dict[str, Any] | None:
         """Dispatch one protocol retrieval via the knowledge subgraph.
 
-        Owns the knowledge-call seam ``_experiment_protocols`` uses to
-        fan out one retrieve+generate per recommended experiment.
-        Invokes the per-instance compiled knowledge subgraph
-        (``self._agents.knowledge_app``, built in
-        ``DeepGenomeAgents.__init__``) with the same
-        ``KnowledgeInput`` shape every other knowledge-subgraph
-        consumer uses, then unwraps the
-        ``KnowledgeOutput.final_response`` envelope so callers keep
-        their historical chat-completion dict interface.
-
         Args:
             user_query: Retrieval query (one recommended experiment).
-            repo_id_dict: Repo id → page size mapping consumed by the
-                retriever (protocol repo for deep_genome).
+            role: Logical CSS role (defaults to ``"protocol"``).
+            limit: Optional CSS ``limit`` override.
 
         Returns:
             Chat completion dict matching the historical
@@ -354,7 +349,8 @@ class DeepGenomeReportMixin:
         knowledge_output = await self._agents.knowledge_app.ainvoke(
             {
                 "user_query": user_query,
-                "repo_id_dict": repo_id_dict,
+                "retrieval_role": role,
+                "retrieval_limit": limit,
                 "is_generate": True,
                 "is_follow_up": False,
                 "locale": resolve_agent_locale(locale),
@@ -558,11 +554,8 @@ class DeepGenomeReportMixin:
         for index, experiment in enumerate(experiments):
             protocol_response = await self._dispatch_knowledge_retrieve(
                 user_query=experiment,
-                repo_id_dict={
-                    DEEP_GENOME_CONFIG.PROTOCOL_REPO_ID: (
-                        DEEP_GENOME_CONFIG.PROTOCOL_PAGE_SIZE
-                    )
-                },
+                role="protocol",
+                limit=DEEP_GENOME_CONFIG.PROTOCOL_PAGE_SIZE,
                 locale=locale,
             )
             sections.append(

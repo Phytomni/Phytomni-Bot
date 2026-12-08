@@ -104,7 +104,8 @@ async def test_knowledge_agent_arun_invokes_graph_with_initial_state():
     result = await agent.arun(
         user_query="photosynthesis review",
         obs_file_list=["obs://paper.pdf"],
-        repo_id_dict={"literature": 1},
+        role="general",
+        limit=1,
         is_follow_up=False,
         thread_id="knowledge-thread",
     )
@@ -116,7 +117,8 @@ async def test_knowledge_agent_arun_invokes_graph_with_initial_state():
     assert fake_graph.state is not None
     assert fake_graph.state["user_query"] == "photosynthesis review"
     assert fake_graph.state["obs_file_list"] == ["obs://paper.pdf"]
-    assert fake_graph.state["repo_id_dict"] == {"literature": 1}
+    assert fake_graph.state["retrieval_role"] == "general"
+    assert fake_graph.state["retrieval_limit"] == 1
     assert fake_graph.state["retrieval_query"] == "photosynthesis review"
     assert fake_graph.state["answer_context"] == ""
     assert fake_graph.state["is_generate"] is True

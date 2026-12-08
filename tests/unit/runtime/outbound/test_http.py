@@ -102,10 +102,11 @@ def _config(**overrides: Any) -> ServerConfig:
 
 @pytest.mark.asyncio
 async def test_profiles_preserve_tls_proxy_and_connection_limits() -> None:
-    """Construct exactly the trusted and direct-upstream client profiles."""
+    """Construct the trusted, direct-upstream, and css client profiles."""
     resources = RecordingResources()
     config = _config(
         TLS_VERIFY=False,
+        CSS_TLS_VERIFY=False,
         HTTP_MAX_CONNECTIONS=37,
         HTTP_MAX_KEEPALIVE=19,
     )
@@ -114,19 +115,24 @@ async def test_profiles_preserve_tls_proxy_and_connection_limits() -> None:
         config=config, resources=resources
     ) as runtime:
         assert runtime.http.trusted is not runtime.http.direct_upstream
+        assert runtime.http.css is not runtime.http.direct_upstream
 
     assert set(resources.constructed) == {
         "trusted",
         "direct_upstream",
+        "css",
         "obs",
     }
     trusted = resources.constructed["trusted"]
     direct = resources.constructed["direct_upstream"]
+    css = resources.constructed["css"]
     assert trusted["verify"] is False
     assert "trust_env" not in trusted
     assert direct["verify"] is False
     assert direct["trust_env"] is False
-    for kwargs in (trusted, direct):
+    assert css["verify"] is False
+    assert css["trust_env"] is False
+    for kwargs in (trusted, direct, css):
         assert kwargs["timeout"] is None
         assert kwargs["limits"].max_connections == 37
         assert kwargs["limits"].max_keepalive_connections == 19
@@ -138,24 +144,32 @@ async def test_typed_profiles_reuse_the_exact_owned_clients() -> None:
     transport = QueueTransport()
     transport.enqueue(content=b"{}")
     transport.enqueue(content=b"{}")
+    transport.enqueue(content=b"{}")
     resources = RecordingResources(transport=transport)
 
     async with recording_outbound_runtime(
         config=_config(), resources=resources
     ) as runtime:
-        trusted = runtime.http.for_pool(OutboundPoolName.RETRIEVAL)
+        trusted = runtime.http.for_pool(OutboundPoolName.LLM)
         direct = runtime.http.for_pool(
-            OutboundPoolName.SPA_FAQ,
+            OutboundPoolName.CSS_RERANK,
             profile=OutboundHttpProfile.DIRECT_UPSTREAM,
+        )
+        css = runtime.http.for_pool(
+            OutboundPoolName.CSS_SEARCH,
+            profile=OutboundHttpProfile.CSS,
         )
         assert trusted.profile_client is runtime.http.trusted
         assert direct.profile_client is runtime.http.direct_upstream
+        assert css.profile_client is runtime.http.css
         await trusted.request("GET", "https://trusted.invalid")
         await direct.request("GET", "https://direct.invalid")
+        await css.request("GET", "https://css.invalid")
 
     assert set(resources.constructed) == {
         "trusted",
         "direct_upstream",
+        "css",
         "obs",
     }
 
@@ -185,10 +199,10 @@ async def test_buffered_retry_releases_before_backoff_and_reuses_profile(
         SimpleNamespace(sleep=backoff),
     )
     async with recording_outbound_runtime(
-        config=_config(OUTBOUND_RETRIEVAL_CONCURRENCY=1),
+        config=_config(OUTBOUND_CSS_SEARCH_CONCURRENCY=1),
         resources=resources,
     ) as runtime:
-        client = runtime.http.for_pool(OutboundPoolName.RETRIEVAL)
+        client = runtime.http.for_pool(OutboundPoolName.CSS_SEARCH)
         task = asyncio.create_task(
             post_json_with_retries(
                 client,
@@ -203,10 +217,10 @@ async def test_buffered_retry_releases_before_backoff_and_reuses_profile(
         )
         await asyncio.wait_for(first_closed.wait(), 1.0)
         await asyncio.wait_for(slept.wait(), 1.0)
-        assert runtime.pools.snapshot(OutboundPoolName.RETRIEVAL).in_use == 0
+        assert runtime.pools.snapshot(OutboundPoolName.CSS_SEARCH).in_use == 0
         continue_retry.set()
         assert await task == {"ok": True}
-        assert runtime.pools.snapshot(OutboundPoolName.RETRIEVAL).started == 2
+        assert runtime.pools.snapshot(OutboundPoolName.CSS_SEARCH).started == 2
         assert client.profile_client is runtime.http.trusted
 
 
@@ -224,19 +238,19 @@ async def test_buffered_body_failure_holds_then_releases_lease() -> None:
     transport.enqueue(stream=stream)
     resources = RecordingResources(transport=transport)
     async with recording_outbound_runtime(
-        config=_config(OUTBOUND_RETRIEVAL_CONCURRENCY=1),
+        config=_config(OUTBOUND_CSS_SEARCH_CONCURRENCY=1),
         resources=resources,
     ) as runtime:
-        client = runtime.http.for_pool(OutboundPoolName.RETRIEVAL)
+        client = runtime.http.for_pool(OutboundPoolName.CSS_SEARCH)
         task = asyncio.create_task(
             client.request("GET", "https://upstream.invalid/body")
         )
         await entered.wait()
-        assert runtime.pools.snapshot(OutboundPoolName.RETRIEVAL).in_use == 1
+        assert runtime.pools.snapshot(OutboundPoolName.CSS_SEARCH).in_use == 1
         release.set()
         with pytest.raises(httpx.ReadError, match="broken body"):
             await task
-        assert runtime.pools.snapshot(OutboundPoolName.RETRIEVAL).in_use == 0
+        assert runtime.pools.snapshot(OutboundPoolName.CSS_SEARCH).in_use == 0
         assert stream.closed is True
 
 
@@ -258,7 +272,7 @@ async def test_response_close_failure_preserves_body_failure(
     async with recording_outbound_runtime(
         config=_config(), resources=resources
     ) as runtime:
-        client = runtime.http.for_pool(OutboundPoolName.RETRIEVAL)
+        client = runtime.http.for_pool(OutboundPoolName.CSS_SEARCH)
         with pytest.raises(httpx.ReadError, match="broken body"):
             await client.request("GET", "https://upstream.invalid/body")
 
@@ -283,7 +297,7 @@ async def test_response_close_has_a_finite_deadline(
     async with recording_outbound_runtime(
         config=_config(), resources=resources
     ) as runtime:
-        client = runtime.http.for_pool(OutboundPoolName.RETRIEVAL)
+        client = runtime.http.for_pool(OutboundPoolName.CSS_SEARCH)
         task = asyncio.create_task(
             client.request("GET", "https://upstream.invalid/body")
         )
