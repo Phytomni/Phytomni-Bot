@@ -258,34 +258,34 @@ def test_citation_config_is_lazy_and_supports_both_aliases(
     assert CitationConfig().CITATION_DB_PATH == "/tmp/plain.sqlite"
 
 
-def test_citation_config_omit_unmatched_defaults_true(
+def test_citation_config_omit_unmatched_defaults_false(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Unmatched citations are omitted unless an operator opts out."""
+    """Unmatched citations stay title-only unless an operator opts in."""
     monkeypatch.delenv("CITATION_OMIT_UNMATCHED", raising=False)
     monkeypatch.delenv("PHYTOMNI_CITATION_OMIT_UNMATCHED", raising=False)
+
+    assert CitationConfig().CITATION_OMIT_UNMATCHED is False
+
+
+def test_citation_config_omit_unmatched_plain_true_without_prefixed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The plain alias turns omit on without a prefixed value."""
+    monkeypatch.delenv("PHYTOMNI_CITATION_OMIT_UNMATCHED", raising=False)
+    monkeypatch.setenv("CITATION_OMIT_UNMATCHED", "true")
 
     assert CitationConfig().CITATION_OMIT_UNMATCHED is True
 
 
-def test_citation_config_omit_unmatched_plain_false_without_prefixed(
+def test_citation_config_omit_unmatched_prefixed_one_is_true(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The plain alias turns omit off without a prefixed value."""
-    monkeypatch.delenv("PHYTOMNI_CITATION_OMIT_UNMATCHED", raising=False)
-    monkeypatch.setenv("CITATION_OMIT_UNMATCHED", "false")
-
-    assert CitationConfig().CITATION_OMIT_UNMATCHED is False
-
-
-def test_citation_config_omit_unmatched_prefixed_zero_is_false(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The prefixed alias alone can restore title-only misses."""
+    """The prefixed alias alone can enable unmatched omission."""
     monkeypatch.delenv("CITATION_OMIT_UNMATCHED", raising=False)
-    monkeypatch.setenv("PHYTOMNI_CITATION_OMIT_UNMATCHED", "0")
+    monkeypatch.setenv("PHYTOMNI_CITATION_OMIT_UNMATCHED", "1")
 
-    assert CitationConfig().CITATION_OMIT_UNMATCHED is False
+    assert CitationConfig().CITATION_OMIT_UNMATCHED is True
 
 
 def test_citation_config_omit_unmatched_plain_alias_wins_when_set(
@@ -397,8 +397,10 @@ def test_config_inheritance_keeps_agent_defaults_available():
     data_config = DataConfig()
 
     assert chat_config.RESPONSE_FORMAT == {"type": "json_object"}
-    assert knowledge_config.PAGE_NUM == 1
-    assert knowledge_config.SCOPE == "both"
+    assert knowledge_config.PAGE_SIZE == 32
+    assert knowledge_config.TOP_N == 32
+    assert knowledge_config.CSS_QUERY_TYPE == "hybrid"
+    assert knowledge_config.CSS_RERANK_ENABLE is True
     assert data_config.DATA_PAGE_SIZE == 3
     assert data_config.SIMPLIFY_RESPONSE is True
 
@@ -500,8 +502,8 @@ def test_outbound_capacity_rejects_invalid_values(
     [
         ("OUTBOUND_LLM_CONCURRENCY", "OUTBOUND_LLM_CONCURRENCY", "2"),
         (
-            "OUTBOUND_RETRIEVAL_CONCURRENCY",
-            "PHYTOMNI_OUTBOUND_RETRIEVAL_CONCURRENCY",
+            "OUTBOUND_CSS_SEARCH_CONCURRENCY",
+            "PHYTOMNI_OUTBOUND_CSS_SEARCH_CONCURRENCY",
             "3",
         ),
         (
@@ -542,34 +544,36 @@ def test_legacy_rerank_concurrency_cannot_satisfy_outbound_capacity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The removed rerank setting cannot mask the required pool capacity."""
-    monkeypatch.delenv("OUTBOUND_RERANK_CONCURRENCY", raising=False)
-    monkeypatch.delenv("PHYTOMNI_OUTBOUND_RERANK_CONCURRENCY", raising=False)
+    monkeypatch.delenv("OUTBOUND_CSS_RERANK_CONCURRENCY", raising=False)
+    monkeypatch.delenv("PHYTOMNI_OUTBOUND_CSS_RERANK_CONCURRENCY", raising=False)
     monkeypatch.setenv("RERANK_CONCURRENCY", "16")
 
-    with pytest.raises(ValidationError, match="OUTBOUND_RERANK_CONCURRENCY"):
+    with pytest.raises(
+        ValidationError, match="OUTBOUND_CSS_RERANK_CONCURRENCY"
+    ):
         ServerConfig()
 
 
-def test_data_config_missing_data_repo_id_raises(monkeypatch):
-    """``DataConfig.DATA_REPO_ID`` is env-required on top of base fields."""
-    monkeypatch.delenv("DATA_REPO_ID", raising=False)
-    monkeypatch.delenv("PHYTOMNI_DATA_REPO_ID", raising=False)
+def test_data_config_missing_css_data_kb_id_raises(monkeypatch):
+    """``DataConfig.CSS_DATA_KB_ID`` is env-required on top of base fields."""
+    monkeypatch.delenv("CSS_DATA_KB_ID", raising=False)
+    monkeypatch.delenv("PHYTOMNI_CSS_DATA_KB_ID", raising=False)
 
     with pytest.raises(ValidationError) as excinfo:
         DataConfig()
 
-    assert "DATA_REPO_ID" in str(excinfo.value)
+    assert "CSS_DATA_KB_ID" in str(excinfo.value)
 
 
-def test_analyst_config_missing_tool_repo_id_raises(monkeypatch):
-    """``AnalystConfig.TOOL_REPO_ID`` is env-required on top of base fields."""
-    monkeypatch.delenv("TOOL_REPO_ID", raising=False)
-    monkeypatch.delenv("PHYTOMNI_TOOL_REPO_ID", raising=False)
+def test_analyst_config_missing_css_tool_kb_id_raises(monkeypatch):
+    """``AnalystConfig.CSS_TOOL_KB_ID`` is env-required on top of base."""
+    monkeypatch.delenv("CSS_TOOL_KB_ID", raising=False)
+    monkeypatch.delenv("PHYTOMNI_CSS_TOOL_KB_ID", raising=False)
 
     with pytest.raises(ValidationError) as excinfo:
         AnalystConfig()
 
-    assert "TOOL_REPO_ID" in str(excinfo.value)
+    assert "CSS_TOOL_KB_ID" in str(excinfo.value)
 
 
 def test_analyst_config_missing_app_id_raises(monkeypatch):
@@ -592,7 +596,7 @@ def test_analyst_config_parses_app_id_json_env(monkeypatch):
     """Pydantic-settings parses the APP_ID JSON-string env into Dict[str, str].
 
     Pins the JSON-string env contract that ``docs/reference/configuration.md``
-    documents (parallel to the existing ``REPO_ID_DICT`` pattern):
+    documents (parallel to the ``APP_ID`` JSON-string pattern):
     a single env var carries the full compute-tier map rather than
     needing three independent ``APP_ID_SMALL`` / ``..._MEDIUM`` / etc.
     """
@@ -655,13 +659,11 @@ def test_compute_resource_table_and_agent_defaults() -> None:
 @pytest.mark.parametrize(
     "field",
     [
-        "SPA_FAQ_URL",
-        "PROTOCOL_REPO_ID",
-        "SPA_REPO_ID",
+        "CSS_PROTOCOL_KB_ID",
     ],
 )
 def test_deep_genome_config_missing_required_env_raises(field, monkeypatch):
-    """DeepGenome-specific endpoints / repo UUIDs are env-required."""
+    """DeepGenome-specific KB id is env-required."""
     monkeypatch.delenv(field, raising=False)
     monkeypatch.delenv(f"PHYTOMNI_{field}", raising=False)
 
@@ -796,31 +798,19 @@ def test_relay_mode_requires_base_url(monkeypatch):
     assert "RELAY_BASE_URL" in str(excinfo.value)
 
 
-def test_brief_gene_and_deep_genome_share_repo_id_dict_source():
-    """Brief gene + deep genome configs share REPO_ID_DICT source.
+def test_brief_gene_and_deep_genome_share_css_general_kb_id_source():
+    """Brief gene + deep genome configs share CSS_GENERAL_KB_ID source.
 
-    Both configs inherit ``REPO_ID_DICT`` from the root ``ServerConfig``
-    declaration with the ``REPO_ID_DICT`` / ``PHYTOMNI_REPO_ID_DICT``
-    env alias chain; neither subclass overrides the field. This pins
-    the invariant so a future divergence (e.g. either subclass adding
-    its own ``REPO_ID_DICT`` field with a different default or alias)
-    breaks loud rather than silently splitting brief_gene's
-    KnowledgeAgent retrieval corpus from deep_genome's. The invariant
-    underpins composition: a consumer agent mounting brief_gene as a
-    subgraph inherits brief_gene's retrieval semantics only as long
-    as both configs resolve the same repository UUID map.
+    Both configs inherit ``CSS_GENERAL_KB_ID`` from the root ``ServerConfig``
+    declaration with the ``CSS_GENERAL_KB_ID`` /
+    ``PHYTOMNI_CSS_GENERAL_KB_ID`` env alias chain; neither subclass overrides
+    the field.
     """
-    # With the test env staging a fixed PHYTOMNI_REPO_ID_DICT, both
-    # subclasses inherit the same value via the shared
-    # validation_alias chain; without it, both default to the same
-    # ``{}``. The actual divergence this test catches is a
-    # subclass-level shadow override that would resolve to a
-    # different dict regardless of the env.
-    brief_repo = BriefGeneConfig().REPO_ID_DICT
-    deep_repo = DeepGenomeConfig().REPO_ID_DICT
-    server_repo = ServerConfig().REPO_ID_DICT
-    assert brief_repo == deep_repo
-    assert brief_repo == server_repo
+    brief_kb = BriefGeneConfig().CSS_GENERAL_KB_ID
+    deep_kb = DeepGenomeConfig().CSS_GENERAL_KB_ID
+    server_kb = ServerConfig().CSS_GENERAL_KB_ID
+    assert brief_kb == deep_kb
+    assert brief_kb == server_kb
 
 
 def test_brief_gene_config_has_no_bi_url() -> None:

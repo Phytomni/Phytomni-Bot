@@ -50,7 +50,7 @@ class RelayAuditRecord(BaseModel):
         request_id: Correlation id for the relayed request.
         user_id: Authenticated caller bound to the API key.
         key_prefix: Public prefix of the presented key, for audit.
-        service: Relay service name (e.g. ``llm``, ``retrieve``).
+        service: Relay service name (e.g. ``llm``, ``css``).
         operation: Optional sub-operation label.
         status_code: Upstream HTTP status, or None on transport error.
         duration_ms: Wall-clock forwarding latency in milliseconds.

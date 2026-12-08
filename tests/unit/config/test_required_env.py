@@ -30,9 +30,9 @@ _REPOSITORY_ROOT = Path(__file__).parents[3]
 EXPECTED_DEPLOYMENT_FIELDS = {
     *re.findall(
         r"[A-Z_]+",
-        "TOKEN_URL RETRIEVE_URL RERANK_URL SPA_FAQ_URL DATABASE_URL "
-        "ANALYSIS_URL OBS_SERVER REPO_ID REPO_ID_DICT WORKSPACE_ID SUBJECT_ID "
-        "DATA_REPO_ID TOOL_REPO_ID PROTOCOL_REPO_ID SPA_REPO_ID APP_ID",
+        "TOKEN_URL CSS_URL CSS_USERNAME CSS_GENERAL_KB_ID DATABASE_URL "
+        "ANALYSIS_URL OBS_SERVER WORKSPACE_ID SUBJECT_ID "
+        "CSS_DATA_KB_ID CSS_TOOL_KB_ID CSS_PROTOCOL_KB_ID APP_ID",
     ),
 }
 
@@ -40,7 +40,7 @@ EXPECTED_DEPLOYMENT_FIELDS = {
 def test_deployment_required_fields_cover_every_runtime_subclass() -> None:
     """Every deployment field from the config hierarchy is represented."""
     assert set(REQUIRED_DEPLOYMENT_FIELDS) == EXPECTED_DEPLOYMENT_FIELDS
-    assert len(REQUIRED_DEPLOYMENT_FIELDS) == 16
+    assert len(REQUIRED_DEPLOYMENT_FIELDS) == 13
     assert set(DATA_REQUIRED_ENDPOINT_FIELDS) <= set(
         REQUIRED_DEPLOYMENT_FIELDS
     )
@@ -49,21 +49,21 @@ def test_deployment_required_fields_cover_every_runtime_subclass() -> None:
 def test_outbound_required_fields_are_the_finite_logical_pool_contract() -> (
     None
 ):
-    """The startup contract contains twelve capacities and one wait
+    """The startup contract contains eleven capacities and one wait
     threshold."""
     expected_text = """
         OUTBOUND_INTEROP_CONCURRENCY OUTBOUND_POOL_WAIT_WARN_SECONDS
         OUTBOUND_RELAY_CONTROL_CONCURRENCY OUTBOUND_OBS_CONCURRENCY
-        OUTBOUND_BI_CONCURRENCY OUTBOUND_SPA_FAQ_CONCURRENCY
+        OUTBOUND_BI_CONCURRENCY
         OUTBOUND_IAM_CONCURRENCY OUTBOUND_ANALYSIS_STATUS_CONCURRENCY
         OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY OUTBOUND_NL2SQL_CONCURRENCY
-        OUTBOUND_RERANK_CONCURRENCY OUTBOUND_RETRIEVAL_CONCURRENCY
+        OUTBOUND_CSS_RERANK_CONCURRENCY OUTBOUND_CSS_SEARCH_CONCURRENCY
         OUTBOUND_LLM_CONCURRENCY
         """
     expected = set(expected_text.split())
 
     assert set(REQUIRED_OUTBOUND_FIELDS) == expected
-    assert len(REQUIRED_OUTBOUND_FIELDS) == 13
+    assert len(REQUIRED_OUTBOUND_FIELDS) == 12
 
 
 def test_outbound_required_fields_are_documented_and_seeded_for_tests() -> (
@@ -102,7 +102,8 @@ def test_operator_secret_fields_match_required_sensitive_model_fields() -> (
     None
 ):
     """The relay optional list mirrors SensitiveConfig's required secrets."""
-    assert len(REQUIRED_OPERATOR_SECRET_FIELDS) == 15
+    assert len(REQUIRED_OPERATOR_SECRET_FIELDS) == 16
+    assert "CSS_PASSWORD" in REQUIRED_OPERATOR_SECRET_FIELDS
     assert "GAUSS_DSN" in REQUIRED_OPERATOR_SECRET_FIELDS
     assert "BI_TOKEN" not in REQUIRED_OPERATOR_SECRET_FIELDS
     assert set(REQUIRED_OPERATOR_SECRET_FIELDS) == set(
@@ -111,17 +112,16 @@ def test_operator_secret_fields_match_required_sensitive_model_fields() -> (
 
 
 def test_server_required_endpoint_fields_are_side_effect_free() -> None:
-    """The base tuple remains the ten-field compatibility surface."""
+    """The base tuple matches the nine-field CSS deployment contract."""
     expected = tuple(
         f"{prefix}_{suffix}"
         for prefix, suffix in (
             ("TOKEN", "URL"),
-            ("RETRIEVE", "URL"),
-            ("RERANK", "URL"),
+            ("CSS", "URL"),
+            ("CSS", "USERNAME"),
+            ("CSS", "GENERAL_KB_ID"),
             ("DATABASE", "URL"),
             ("ANALYSIS", "URL"),
-            ("REPO", "ID"),
-            ("REPO", "ID_DICT"),
             ("WORKSPACE", "ID"),
             ("SUBJECT", "ID"),
             ("OBS", "SERVER"),

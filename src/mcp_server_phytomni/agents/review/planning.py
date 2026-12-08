@@ -450,7 +450,7 @@ class ReviewPlanningMixin:
         """Build N Send payloads, one per research dimension."""
         dimensions = state["research_dimensions"]
         search_queries = state.get("search_queries") or []
-        repo_id_dict = self.review_config.REPO_ID_DICT
+        limit = self.review_config.PAGE_SIZE
         original_query = str(state.get("original_user_query") or "")
         return [
             Send(
@@ -469,7 +469,7 @@ class ReviewPlanningMixin:
                                 else None
                             ),
                         ),
-                        repo_id_dict=repo_id_dict,
+                        limit=limit,
                         locale=state.get("locale"),
                     ),
                 },

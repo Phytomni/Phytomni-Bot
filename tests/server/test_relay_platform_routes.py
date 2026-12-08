@@ -2,19 +2,12 @@
 # Chinese Academy of Agricultural Sciences. 2024-2026. All rights reserved.
 # Author: xieshang (xieshang0608@gmail.com)
 #         guxiaofeng (guxiaofeng@caas.cn)
-"""Tests for the platform-family relay routes (envelope mode).
-
-retrieve/rerank/task inject no operator credential; database/analysis
-inject an IAM X-Auth-Token. The bi route runs gauss_query server-side
-rather than forwarding. All others forward the body verbatim to a
-config-resolved URL and map an upstream error to the unified envelope.
-"""
+"""Tests for the platform and CSS relay routes."""
 
 from __future__ import annotations
 
-import contextlib
 import json
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 
@@ -22,6 +15,7 @@ import httpx
 import pytest
 from mcp.shared.exceptions import McpError
 from mcp.types import INTERNAL_ERROR, ErrorData
+from pydantic import SecretStr
 from tests.support.relay_fakes import (
     build_relay_app,
     make_relay_client_fixture,
@@ -30,25 +24,27 @@ from tests.support.relay_fakes import (
     patch_mock_transport,
 )
 
+from mcp_server_phytomni.api.relay import css as css_module
 from mcp_server_phytomni.api.relay import forward as forward_module
 from mcp_server_phytomni.api.relay import routes as routes_module
+from mcp_server_phytomni.common.http import UpstreamTimeoutError
 from mcp_server_phytomni.config.defaults import DeepGenomeConfig
 
 pytestmark = pytest.mark.server
 
 
 def test_platform_config_aggregates_every_endpoint() -> None:
-    """The real config the platform routes read exposes every URL.
-
-    The route tests mock DeepGenomeConfig, so this pins that the actual
-    multiple-inheritance config exposes all five platform URLs plus the
-    analysis region the routes resolve by attribute name.
-    """
+    """The real config the platform/CSS routes read exposes every field."""
     config = DeepGenomeConfig()
 
     for attr in (
-        "RETRIEVE_URL",
-        "RERANK_URL",
+        "CSS_URL",
+        "CSS_USERNAME",
+        "CSS_GENERAL_KB_ID",
+        "CSS_DATA_KB_ID",
+        "CSS_TOOL_KB_ID",
+        "CSS_PROTOCOL_KB_ID",
+        "CSS_RERANK_MODEL",
         "DATABASE_URL",
         "ANALYSIS_URL",
         "ANALYSIS_REGION",
@@ -57,8 +53,17 @@ def test_platform_config_aggregates_every_endpoint() -> None:
 
 
 _PLATFORM_URLS = SimpleNamespace(
-    RETRIEVE_URL="https://retrieve.test/search",
-    RERANK_URL="https://rerank.test/rank",
+    CSS_URL="https://css.test",
+    CSS_USERNAME="css-operator-user",
+    CSS_GENERAL_KB_ID="op-general-kb",
+    CSS_DATA_KB_ID="op-data-kb",
+    CSS_TOOL_KB_ID="op-tool-kb",
+    CSS_PROTOCOL_KB_ID="op-protocol-kb",
+    CSS_RERANK_URL="",
+    CSS_RERANK_MODEL="Qwen3-Reranker-8B",
+    TIMEOUT=15000.0,
+    MAX_RETRIES=0,
+    RETRIABLE_CODES=(),
     DATABASE_URL="https://db.test/nl2sql",
     ANALYSIS_URL="https://analysis.test/tasks",
     ANALYSIS_REGION="cn-analysis",
@@ -67,7 +72,6 @@ _PLATFORM_URLS = SimpleNamespace(
         "medium": "operator-medium-app",
         "large": "operator-large-app",
     },
-    SPA_FAQ_URL="http://spa.test/{repo_id}/faq",
 )
 
 
@@ -105,32 +109,166 @@ def _ok(_req: httpx.Request) -> httpx.Response:
     )
 
 
-async def test_retrieve_route_injects_no_credential(
+async def test_css_search_route_resolves_role_injects_auth_and_audits(
     client: httpx.AsyncClient,
     relay_key: Callable[[str], str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """retrieve forwards verbatim to RETRIEVE_URL with no auth header."""
-    seen: list[httpx.Request] = []
+    """css/search terminates server-side, resolves role KB, and omits secrets."""
+    seen: list[dict[str, Any]] = []
+    recorded_audit: list[Any] = []
+    platform = _PLATFORM_URLS
 
-    def handler(req: httpx.Request) -> httpx.Response:
-        seen.append(req)
-        return _ok(req)
+    async def fake_direct_search(css_req: Any, **kwargs: Any) -> dict[str, Any]:
+        seen.append({"req": css_req.to_wire_payload(), **kwargs})
+        return {
+            "results": [
+                {
+                    "chunk_id": "chk-1",
+                    "chunk_source": "Paper",
+                    "chunk_text": "drought response",
+                    "doc_id": "doc-1",
+                    "score": 1.2,
+                }
+            ]
+        }
 
-    _patch_platform(monkeypatch, handler)
+    class _RecordingAudit:
+        def record(self, entry: Any) -> None:
+            recorded_audit.append(entry)
+
+    monkeypatch.setattr(css_module, "DeepGenomeConfig", lambda: platform)
+    monkeypatch.setattr(
+        css_module,
+        "get_sensitive_config",
+        lambda: SimpleNamespace(CSS_PASSWORD=SecretStr("secret-css-pass")),
+    )
+    monkeypatch.setattr(css_module, "direct_css_search", fake_direct_search)
+    monkeypatch.setattr(
+        css_module, "get_audit_store", lambda _path: _RecordingAudit()
+    )
 
     response = await client.post(
-        "/v1/relay/retrieve/search",
-        headers={"Authorization": f"Bearer {relay_key('retrieve')}"},
-        content=b'{"q":"x"}',
+        "/v1/relay/css/search",
+        headers={"Authorization": f"Bearer {relay_key('css-search')}"},
+        json={"role": "data", "query": "private drought query", "limit": 5},
     )
 
     assert response.status_code == 200
-    assert str(seen[0].url) == "https://retrieve.test/search"
-    forwarded = {k.lower() for k in seen[0].headers}
-    assert "authorization" not in forwarded
-    assert "x-auth-token" not in forwarded
-    assert "token" not in forwarded
+    body = response.json()
+    assert body["external_rerank_available"] is False
+    assert seen[0]["req"]["kb_id"] == ["op-data-kb"]
+    assert seen[0]["req"]["limit"] == 5
+    assert seen[0]["password"] == "secret-css-pass"
+    assert "private drought query" not in (recorded_audit[0].request_body or "")
+    assert "secret-css-pass" not in (recorded_audit[0].request_body or "")
+
+    platform_with_rerank = SimpleNamespace(
+        **{**vars(_PLATFORM_URLS), "CSS_RERANK_URL": "http://rerank.test"}
+    )
+    monkeypatch.setattr(
+        css_module, "DeepGenomeConfig", lambda: platform_with_rerank
+    )
+    response_2 = await client.post(
+        "/v1/relay/css/search",
+        headers={"Authorization": f"Bearer {relay_key('css-search')}"},
+        json={"role": "protocol", "query": "another query"},
+    )
+    assert response_2.status_code == 200
+    assert response_2.json()["external_rerank_available"] is True
+    assert seen[1]["req"]["kb_id"] == ["op-protocol-kb"]
+
+
+async def test_css_search_route_rejects_bad_payload_and_sanitizes_502(
+    client: httpx.AsyncClient,
+    relay_key: Callable[[str], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """css/search returns 400 on invalid JSON and safe 502 on upstream failure."""
+    monkeypatch.setattr(css_module, "DeepGenomeConfig", lambda: _PLATFORM_URLS)
+    monkeypatch.setattr(
+        css_module,
+        "get_sensitive_config",
+        lambda: SimpleNamespace(CSS_PASSWORD=SecretStr("secret-css-pass")),
+    )
+
+    bad = await client.post(
+        "/v1/relay/css/search",
+        headers={"Authorization": f"Bearer {relay_key('css-search')}"},
+        json={"query": "ok", "unexpected": 1},
+    )
+    assert bad.status_code == 400
+
+    async def fail_search(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise UpstreamTimeoutError(
+            ErrorData(code=INTERNAL_ERROR, message="secret upstream down")
+        )
+
+    monkeypatch.setattr(css_module, "direct_css_search", fail_search)
+    err = await client.post(
+        "/v1/relay/css/search",
+        headers={"Authorization": f"Bearer {relay_key('css-search')}"},
+        json={"query": "ok"},
+    )
+    assert err.status_code == 502
+    assert "secret upstream" not in err.text
+
+
+async def test_css_rerank_route_forwards_scores_and_overflow_400(
+    client: httpx.AsyncClient,
+    relay_key: Callable[[str], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """css/rerank checks config, scores batches, and propagates HTTP 400."""
+    monkeypatch.setattr(css_module, "ServerConfig", lambda: _PLATFORM_URLS)
+    unconfigured = await client.post(
+        "/v1/relay/css/rerank",
+        headers={"Authorization": f"Bearer {relay_key('css-rerank')}"},
+        json={"text_1": "q", "text_2": ["doc a"]},
+    )
+    assert unconfigured.status_code == 503
+
+    configured = SimpleNamespace(
+        CSS_RERANK_URL="http://rerank.test",
+        CSS_RERANK_MODEL="Qwen3-Reranker-8B",
+        TIMEOUT=15000.0,
+        MAX_RETRIES=0,
+        RETRIABLE_CODES=(),
+    )
+    monkeypatch.setattr(css_module, "ServerConfig", lambda: configured)
+
+    async def ok_rerank(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {"data": [{"index": 0, "score": 0.91}]}
+
+    monkeypatch.setattr(css_module, "direct_css_rerank_batch", ok_rerank)
+    ok = await client.post(
+        "/v1/relay/css/rerank",
+        headers={"Authorization": f"Bearer {relay_key('css-rerank')}"},
+        json={"text_1": "q", "text_2": ["doc a"]},
+    )
+    assert ok.status_code == 200
+    assert ok.json()["data"][0]["score"] == 0.91
+
+    req = httpx.Request("POST", "http://rerank.test/v1/score")
+    resp = httpx.Response(
+        400,
+        request=req,
+        text="maximum context length is 4096 tokens, requested 6000 tokens",
+    )
+    err_400 = McpError(ErrorData(code=INTERNAL_ERROR, message="400"))
+    err_400.__cause__ = httpx.HTTPStatusError("400", request=req, response=resp)
+
+    async def fail_400(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise err_400
+
+    monkeypatch.setattr(css_module, "direct_css_rerank_batch", fail_400)
+    overflow = await client.post(
+        "/v1/relay/css/rerank",
+        headers={"Authorization": f"Bearer {relay_key('css-rerank')}"},
+        json={"text_1": "q", "text_2": ["doc a"]},
+    )
+    assert overflow.status_code == 400
+    assert "maximum context length is 4096 tokens" in overflow.text
 
 
 async def test_database_route_injects_iam_token(
@@ -319,8 +457,8 @@ async def test_platform_upstream_error_maps_to_status(
     _patch_platform(monkeypatch, handler)
 
     response = await client.post(
-        "/v1/relay/retrieve/search",
-        headers={"Authorization": f"Bearer {relay_key('retrieve')}"},
+        "/v1/relay/database/nl2sql",
+        headers={"Authorization": f"Bearer {relay_key('database')}"},
         content=b"{}",
     )
 
@@ -419,128 +557,3 @@ async def test_analysis_lifecycle_rejects_path_injection(
     )
 
     assert response.status_code == 400
-
-
-async def test_spa_faq_route_builds_repo_url_with_iam_and_query(
-    client: httpx.AsyncClient,
-    relay_key: Callable[[str], str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """spa-faq fills the repo id into SPA_FAQ_URL and allowlists the query."""
-    seen: list[httpx.Request] = []
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        seen.append(req)
-        return _ok(req)
-
-    _patch_platform(monkeypatch, handler)
-
-    response = await client.get(
-        "/v1/relay/spa-faq/repo-7"
-        "?question=rice&page_size=10&page_num=1&evil=hack",
-        headers={"Authorization": f"Bearer {relay_key('spa-faq')}"},
-    )
-
-    assert response.status_code == 200
-    assert str(seen[0].url) == (
-        "http://spa.test/repo-7/faq?question=rice&page_size=10&page_num=1"
-    )
-    assert seen[0].headers["x-auth-token"] == "iam-token:None"
-
-
-async def test_spa_faq_route_rejects_bad_repo_id(
-    client: httpx.AsyncClient,
-    relay_key: Callable[[str], str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A repo id outside the safe charset is a 400 before any upstream call."""
-    _patch_platform(monkeypatch, _ok)
-
-    response = await client.get(
-        "/v1/relay/spa-faq/a@evil.test",
-        headers={"Authorization": f"Bearer {relay_key('spa-faq')}"},
-    )
-
-    assert response.status_code == 400
-
-
-async def test_spa_faq_route_uses_proxy_bypass_client(
-    client: httpx.AsyncClient,
-    relay_key: Callable[[str], str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """spa-faq opts out of the host proxy env (bare-IP upstream)."""
-    recorded: dict[str, object] = {}
-
-    class _Client:
-        """Open one mocked upstream stream."""
-
-        @contextlib.asynccontextmanager
-        async def stream(
-            self, method: str, url: str, **kwargs: Any
-        ) -> AsyncGenerator[httpx.Response, None]:
-            """Open one streamed mocked upstream request."""
-            async with (
-                httpx.AsyncClient(
-                    transport=httpx.MockTransport(_ok)
-                ) as upstream_client,
-                upstream_client.stream(method, url, **kwargs) as response,
-            ):
-                yield response
-
-        async def request(
-            self, method: str, url: str, **kwargs: Any
-        ) -> httpx.Response:
-            """Return one buffered mocked upstream response."""
-            async with httpx.AsyncClient(
-                transport=httpx.MockTransport(_ok)
-            ) as upstream_client:
-                response = await upstream_client.request(method, url, **kwargs)
-                response.raise_for_status()
-                return response
-
-    class _HttpRuntime:
-        """Record selection of the proxy-bypassing profile."""
-
-        def for_pool(self, pool: object, *, profile: object = None) -> _Client:
-            """Record fixed-profile selection for buffered calls."""
-            recorded["profile"] = getattr(profile, "value", profile)
-            recorded["pool"] = pool
-            return _Client()
-
-        @contextlib.asynccontextmanager
-        async def stream(
-            self,
-            pool: object,
-            method: str,
-            url: str,
-            *,
-            profile: object = None,
-            **kwargs: Any,
-        ) -> AsyncGenerator[httpx.Response, None]:
-            """Record fixed-profile selection for streamed calls."""
-            recorded["profile"] = getattr(profile, "value", profile)
-            recorded["pool"] = pool
-            async with _Client().stream(method, url, **kwargs) as response:
-                yield response
-
-    runtime = SimpleNamespace(http=_HttpRuntime())
-    monkeypatch.setattr(
-        forward_module, "current_outbound_runtime", lambda: runtime
-    )
-    monkeypatch.setattr(
-        routes_module, "DeepGenomeConfig", lambda: _PLATFORM_URLS
-    )
-
-    async def _fake_token(region: object = None) -> str:
-        return f"iam-token:{region}"
-
-    monkeypatch.setattr(routes_module, "get_token", _fake_token)
-
-    response = await client.get(
-        "/v1/relay/spa-faq/repo-7",
-        headers={"Authorization": f"Bearer {relay_key('spa-faq')}"},
-    )
-
-    assert response.status_code == 200
-    assert recorded["profile"] == "direct_upstream"

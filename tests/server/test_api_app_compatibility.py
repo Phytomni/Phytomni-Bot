@@ -45,7 +45,7 @@ _REAL_ASYNC_REQUEST = httpx.AsyncClient.request
 # ``_normalized_openapi`` helper removes only unstable version/server
 # fields.
 _OPENAPI_HASH = (
-    "dda354c483e062faeddc909b20cdda258f5829e742ec7903229ff3deddc6c5bc"
+    "9a414c387fcfb41c7d766eac89688952f134d6fcbbd84f59f1fefe43ff29c223"
 )
 
 
@@ -518,22 +518,6 @@ _DEFAULT_ROUTES = (
         "_handler",
     ),
     _route(
-        "/v1/relay/retrieve/search",
-        ("POST",),
-        200,
-        None,
-        ("relay:retrieve", "relay_enabled"),
-        "_handler",
-    ),
-    _route(
-        "/v1/relay/rerank/rank",
-        ("POST",),
-        200,
-        None,
-        ("relay:rerank", "relay_enabled"),
-        "_handler",
-    ),
-    _route(
         "/v1/relay/database/nl2sql",
         ("POST",),
         200,
@@ -582,11 +566,19 @@ _DEFAULT_ROUTES = (
         "_handler",
     ),
     _route(
-        "/v1/relay/spa-faq/{repo_id}",
-        ("GET",),
+        "/v1/relay/css/search",
+        ("POST",),
         200,
         None,
-        ("relay:spa-faq", "relay_enabled"),
+        ("relay:css-search", "relay_enabled"),
+        "_handler",
+    ),
+    _route(
+        "/v1/relay/css/rerank",
+        ("POST",),
+        200,
+        None,
+        ("relay:css-rerank", "relay_enabled"),
         "_handler",
     ),
     _route(

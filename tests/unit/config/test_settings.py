@@ -27,6 +27,7 @@ _REQUIRED_SECRET_ENV = (
     ("DOMAIN_NAME",),
     ("USER_NAME",),
     ("USER_PASSWORD",),
+    ("CSS_PASSWORD",),
     ("ACCESS_KEY_ID", "AccessKeyID"),
     ("SECRET_ACCESS_KEY", "SecretAccessKey"),
     ("BASE_URL",),
@@ -68,6 +69,7 @@ def test_sensitive_config_load_uses_environment_without_real_env_file(
     assert config.API_KEY.get_secret_value() == "override-api-key"
     assert config.USER_NAME == "pytest-user"
     assert config.USER_PASSWORD.get_secret_value() == "pytest-password"
+    assert config.CSS_PASSWORD.get_secret_value() == "pytest-css-password"
     assert config.ACCESS_KEY_ID.get_secret_value() == "pytest-access-key-id"
     assert (
         config.SECRET_ACCESS_KEY.get_secret_value()
@@ -78,7 +80,7 @@ def test_sensitive_config_load_uses_environment_without_real_env_file(
 def test_sensitive_config_ignores_server_config_dotenv_keys(tmp_path):
     """Verify SensitiveConfig ignores ServerConfig keys in the .env file.
 
-    The deployment endpoints (RETRIEVE_URL, APP_ID, ...) live in the same
+    The deployment endpoints (CSS_URL, APP_ID, ...) live in the same
     shared .env that SensitiveConfig parses directly via ``env_file``.
     pydantic forbids unknown dotenv keys by default, so without
     ``extra="ignore"`` these ServerConfig-owned keys raise
@@ -90,7 +92,7 @@ def test_sensitive_config_ignores_server_config_dotenv_keys(tmp_path):
     """
     shared_env = tmp_path / "shared.env"
     shared_env.write_text(
-        "RETRIEVE_URL=http://example.invalid/search\n"
+        "CSS_URL=http://example.invalid/css\n"
         'APP_ID={"small":"x"}\n',
         encoding="utf-8",
     )
@@ -102,7 +104,7 @@ def test_sensitive_config_ignores_server_config_dotenv_keys(tmp_path):
     config = settings_cls(_env_file=str(shared_env))
 
     assert config.USER_NAME == "pytest-user"
-    assert not hasattr(config, "RETRIEVE_URL")
+    assert not hasattr(config, "CSS_URL")
     assert not hasattr(config, "APP_ID")
 
 

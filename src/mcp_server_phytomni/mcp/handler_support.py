@@ -108,22 +108,29 @@ def chat_call_kwargs(
 
 
 def retrieve_kwargs(config: KnowledgeConfig) -> dict[str, Any]:
-    """Return retrieve and rerank kwargs sourced from a handler's config.
-
-    Typed to ``KnowledgeConfig`` because the retrieve-pipeline knobs
-    (PAGE_NUM / FILTER_STRING / SCOPE / EXTRA_REPO_IDS / TOP_N /
-    SCORE_THRESHOLD / RERANK_BATCH_SIZE) first appear there.
-    """
+    """Return CSS search and optional rerank kwargs from a handler's config."""
     return {
-        "retrieve_url": config.RETRIEVE_URL,
-        "repo_id_dict": config.REPO_ID_DICT,
-        "page_num": config.PAGE_NUM,
-        "filter_string": config.FILTER_STRING,
-        "scope": config.SCOPE,
-        "extra_repo_ids": config.EXTRA_REPO_IDS,
-        "rerank_url": config.RERANK_URL,
-        "rerank_batch_size": config.RERANK_BATCH_SIZE,
-        "score_threshold": config.SCORE_THRESHOLD,
+        "css_url": config.CSS_URL,
+        "css_username": config.CSS_USERNAME,
+        "css_general_kb_id": config.CSS_GENERAL_KB_ID,
+        "css_extra_kb_ids": config.CSS_EXTRA_KB_IDS,
+        "css_tls_verify": config.CSS_TLS_VERIFY,
+        "css_ca_bundle": config.CSS_CA_BUNDLE,
+        "css_image": config.CSS_IMAGE,
+        "page_size": config.PAGE_SIZE,
+        "css_window_size": config.CSS_WINDOW_SIZE,
+        "css_filter": config.CSS_FILTER,
+        "css_doc_id_list": config.CSS_DOC_ID_LIST,
+        "css_query_type": config.CSS_QUERY_TYPE,
+        "css_rerank_enable": config.CSS_RERANK_ENABLE,
+        "css_profile": config.CSS_PROFILE,
+        "css_llm_summary": config.CSS_LLM_SUMMARY,
+        "css_score_explain": config.CSS_SCORE_EXPLAIN,
+        "css_system_prompt": config.CSS_SYSTEM_PROMPT,
+        "css_rerank_url": config.CSS_RERANK_URL,
+        "css_rerank_model": config.CSS_RERANK_MODEL,
+        "css_rerank_batch_size": config.CSS_RERANK_BATCH_SIZE,
+        "css_score_threshold": config.CSS_SCORE_THRESHOLD,
         "top_n": config.TOP_N,
     }
 

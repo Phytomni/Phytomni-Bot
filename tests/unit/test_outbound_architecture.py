@@ -126,7 +126,9 @@ def test_legacy_transport_and_rerank_paths_are_absent() -> None:
         "for_direct_upstream",
     ):
         assert marker not in source
-    assert not re.search(r"(?<!OUTBOUND_)RERANK_CONCURRENCY", source)
+    assert not re.search(
+        r"(?<!OUTBOUND_)(?<!OUTBOUND_CSS_)RERANK_CONCURRENCY", source
+    )
 
 
 def test_pool_value_types_and_registry_need_no_inline_waivers() -> None:

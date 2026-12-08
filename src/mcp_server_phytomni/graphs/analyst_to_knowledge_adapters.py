@@ -22,41 +22,22 @@ from .knowledge_adapters import (
     make_knowledge_output_adapter,
 )
 
-_build_input = make_knowledge_input_adapter("user_query", "repo_id_dict")
+_build_input = make_knowledge_input_adapter("user_query", role="general")
 _extract_output = make_knowledge_output_adapter("retrieved_docs")
 
 
 def build_analyst_knowledge_input(
     user_query: str,
-    repo_id_dict: Mapping[str, int],
+    limit: int | None = None,
     locale: SupportedLocale | None = None,
 ) -> KnowledgeInput:
     """Wrap an analyst retrieve call's inputs into a ``KnowledgeInput`` dict.
 
-    ``method_retrieve_node`` always runs in retrieve-only mode (no
-    generate / no follow-up) because the analyst's planning step
-    consumes the raw retrieved docs directly. ``obs_file_list`` and
-    upload context are not forwarded here — the analyst chat sites
-    that DO consume uploaded documents are wired separately through
-    the chat subgraph, and the analyst post-knowledge node performs
-    its own ``download_upload_context`` call so the legacy
-    ``method_context`` shape (``upload_context`` plus
-    ``retrieve_context``) is reproduced bit-equivalently.
-
-    Args:
-        user_query: The analyst goal description used as the retrieve
-            query (matches the legacy node's ``state['goal_description']``
-            argument to ``multi_retrieve``).
-        repo_id_dict: The analyst-config multi-repo token budget map
-            (``REPO_ID_DICT``) driving parallel retrieval.
-
-    Returns:
-        ``KnowledgeInput`` containing the required ``user_query`` plus
-        the analyst-scoped ``repo_id_dict`` override and the two flag
-        overrides that pin the retrieve-only path
-        (``is_generate=False``, ``is_follow_up=False``).
+    ``method_retrieve_node`` runs in retrieve-only mode (no generate /
+    no follow-up) against CSS role ``"general"`` so planning consumes
+    raw retrieved documents directly.
     """
-    return _build_input(user_query, repo_id_dict, locale)
+    return _build_input(user_query, locale, limit_override=limit)
 
 
 def extract_analyst_knowledge_response(

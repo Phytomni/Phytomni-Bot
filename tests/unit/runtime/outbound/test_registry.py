@@ -233,10 +233,10 @@ async def test_unlimited_capacity_tracks_active_borrowers() -> None:
 async def test_independent_pools_do_not_block_one_another() -> None:
     """One saturated service family leaves another family available."""
     registry = OutboundPoolRegistry(
-        _capacities(llm=1, retrieval=1), wait_warn_seconds=0.01
+        _capacities(llm=1, css_search=1), wait_warn_seconds=0.01
     )
     llm_entered = asyncio.Event()
-    retrieval_entered = asyncio.Event()
+    search_entered = asyncio.Event()
     release = asyncio.Event()
 
     async def hold(name: OutboundPoolName, entered: asyncio.Event) -> None:
@@ -247,14 +247,14 @@ async def test_independent_pools_do_not_block_one_another() -> None:
 
     llm_task = asyncio.create_task(hold(OutboundPoolName.LLM, llm_entered))
     await llm_entered.wait()
-    retrieval_task = asyncio.create_task(
-        hold(OutboundPoolName.RETRIEVAL, retrieval_entered)
+    search_task = asyncio.create_task(
+        hold(OutboundPoolName.CSS_SEARCH, search_entered)
     )
-    await retrieval_entered.wait()
+    await search_entered.wait()
     assert registry.snapshot(OutboundPoolName.LLM).in_use == 1
-    assert registry.snapshot(OutboundPoolName.RETRIEVAL).in_use == 1
+    assert registry.snapshot(OutboundPoolName.CSS_SEARCH).in_use == 1
     release.set()
-    await asyncio.gather(llm_task, retrieval_task)
+    await asyncio.gather(llm_task, search_task)
 
 
 @pytest.mark.asyncio

@@ -27,12 +27,15 @@ from mcp_server_phytomni.agents.deep_genome.formatting import (
     network_to_string,
 )
 from mcp_server_phytomni.agents.knowledge import (
+    css_retrieval,
+)
+from mcp_server_phytomni.agents.knowledge import (
     retrieval as knowledge_retrieval,
 )
 from mcp_server_phytomni.agents.knowledge.agent import KnowledgeAgent
-from mcp_server_phytomni.agents.knowledge.retrieval import _RetrieveCacheKey
-from mcp_server_phytomni.agents.knowledge.retrieval_options import (
-    RetrieveOptions,
+from mcp_server_phytomni.agents.knowledge.css_retrieval import (
+    _CssRetrievalCacheKey,
+    resolve_css_retrieve_options,
 )
 from mcp_server_phytomni.agents.shared.analysis_storage import get_data_list
 from mcp_server_phytomni.config.defaults import KnowledgeConfig
@@ -77,23 +80,14 @@ def isolated_retrieval_caches_fixture(
     db_path = str(tmp_path / "retrieval-cache.sqlite")
     caches = {
         "retrieve": _isolated_cache_wrapper(
-            getattr(knowledge_retrieval, "_retrieve_cached"),
-            db_path,
-        ),
-        "scope": _isolated_cache_wrapper(
-            getattr(knowledge_retrieval, "_retrieve_scope_docs"),
+            getattr(css_retrieval, "_retrieve_css_cached"),
             db_path,
         ),
     }
     monkeypatch.setattr(
-        knowledge_retrieval,
-        "_retrieve_cached",
+        css_retrieval,
+        "_retrieve_css_cached",
         caches["retrieve"],
-    )
-    monkeypatch.setattr(
-        knowledge_retrieval,
-        "_retrieve_scope_docs",
-        caches["scope"],
     )
     yield caches
 
@@ -185,478 +179,336 @@ async def test_retrieve_caches_complete_non_empty_result(
     monkeypatch: pytest.MonkeyPatch,
     outbound_runtime: Any,
     isolated_retrieval_caches: dict[str, Any],
-):
-    """Verify a complete non-empty direct result is cacheable.
-
-    Args:
-        monkeypatch: Pytest monkeypatch fixture used to replace HTTP calls.
-        outbound_runtime: Recording process-owned outbound runtime.
-
-    Returns:
-        None after primitive-cache hit/miss assertions pass.
-    """
+) -> None:
+    """Verify a complete non-empty CSS result is cached across repeats."""
+    del monkeypatch
     knowledge_retrieval.clear_retrieval_caches()
     assert isolated_retrieval_caches["retrieve"].cache_info()["count"] == 0
-    calls = {"rerank": 0}
     outbound_runtime.transport.enqueue(
-        content=(
-            b'{"doc_list":[{"chunk_id":"doc-1","title":"Leaf",'
-            b'"content":"content"}]}'
-        )
-    )
-
-    async def fake_rerank(**kwargs):
-        """Return a deterministic rerank result.
-
-        Args:
-            **kwargs: Ignored rerank request options.
-
-        Returns:
-            One scored document entry.
-        """
-        del kwargs
-        calls["rerank"] += 1
-        return [
+        content=json.dumps(
             {
-                "chunk_id": "doc-1",
-                "title": "Leaf",
-                "content": "content",
-                "score": 0.9,
+                "results": [
+                    {
+                        "chunk_id": "chk-1",
+                        "chunk_source": "Leaf",
+                        "chunk_text": "content",
+                        "doc_id": "doc-1",
+                        "score": 0.9,
+                    }
+                ]
             }
-        ]
-
-    monkeypatch.setattr(knowledge_retrieval, "rerank", fake_rerank)
+        ).encode()
+    )
 
     first = await knowledge_retrieval.retrieve(
-        user_query="leaf growth",
-        retrieve_url="https://example.invalid/retrieve",
-        repo_id="repo",
-        page_num=1,
-        page_size=2,
-        filter_string=None,
-        scope="doc",
-        extra_repo_ids=None,
-        rerank_url="https://example.invalid/rerank",
-        rerank_batch_size=2,
-        score_threshold=0.2,
+        "cacheable query",
+        css_url="http://example.invalid/css",
+        css_username="pytest-css-user",
+        rerank_url="",
     )
     second = await knowledge_retrieval.retrieve(
-        user_query="leaf growth",
-        retrieve_url="https://example.invalid/retrieve",
-        repo_id="repo",
-        page_num=1,
-        page_size=2,
-        filter_string=None,
-        scope="doc",
-        extra_repo_ids=None,
-        rerank_url="https://example.invalid/rerank",
-        rerank_batch_size=2,
-        score_threshold=0.2,
+        "cacheable query",
+        css_url="http://example.invalid/css",
+        css_username="pytest-css-user",
+        rerank_url="",
     )
 
-    assert (
-        first
-        == second
-        == {
-            "doc_list": [
-                {
-                    "chunk_id": "doc-1",
-                    "title": "Leaf",
-                    "content": "content",
-                    "score": 0.9,
-                }
-            ],
-            "total": 1,
-            "outcome": "complete",
-            "failures": [],
-        }
-    )
-    # The complete non-empty direct result is admitted by _retrieve_cached,
-    # so the second retrieve(...) does not touch either upstream.
-    assert len(outbound_runtime.transport.requests) == 1
-    assert calls == {"rerank": 1}
+    assert first == second
+    assert len(first["doc_list"]) == 1
+    assert isolated_retrieval_caches["retrieve"].cache_info()["count"] == 1
 
 
 async def test_no_match_is_not_cached(
     monkeypatch: pytest.MonkeyPatch,
     outbound_runtime: Any,
     isolated_retrieval_caches: dict[str, Any],
-):
-    """A valid empty source is retried instead of becoming a durable miss."""
+) -> None:
+    """A valid empty result is retried instead of becoming a durable miss."""
+    del monkeypatch
     knowledge_retrieval.clear_retrieval_caches()
-    outbound_runtime.transport.enqueue(content=b'{"doc_list":[]}')
+    outbound_runtime.transport.enqueue(content=b'{"results": []}')
     outbound_runtime.transport.enqueue(
-        content=(
-            b'{"doc_list":[{"chunk_id":"doc-1","title":"Leaf",'
-            b'"content":"content"}]}'
-        )
-    )
-    calls = {"rerank": 0}
-
-    async def fake_rerank(**kwargs):
-        del kwargs
-        calls["rerank"] += 1
-        return [
+        content=json.dumps(
             {
-                "chunk_id": "doc-1",
-                "title": "Leaf",
-                "content": "content",
-                "score": 0.9,
+                "results": [
+                    {
+                        "chunk_id": "chk-1",
+                        "chunk_source": "Leaf",
+                        "chunk_text": "content",
+                        "doc_id": "doc-1",
+                        "score": 0.9,
+                    }
+                ]
             }
-        ]
-
-    monkeypatch.setattr(knowledge_retrieval, "rerank", fake_rerank)
-    kwargs = {
-        "retrieve_url": "https://example.invalid/retrieve",
-        "repo_id": "repo-no-match",
-        "page_num": 1,
-        "page_size": 2,
-        "filter_string": None,
-        "scope": "doc",
-        "extra_repo_ids": None,
-        "rerank_url": "https://example.invalid/rerank",
-        "rerank_batch_size": 2,
-        "score_threshold": 0.2,
-    }
-
-    first = await knowledge_retrieval.retrieve(
-        user_query="no-match-then-recover", **kwargs
+        ).encode()
     )
-    second = await knowledge_retrieval.retrieve(
-        user_query="no-match-then-recover", **kwargs
-    )
+
+    first = await knowledge_retrieval.retrieve("retry-empty", rerank_url="")
+    second = await knowledge_retrieval.retrieve("retry-empty", rerank_url="")
 
     assert first["outcome"] == "no_match"
-    assert first["doc_list"] == []
     assert second["outcome"] == "complete"
-    assert len(second["doc_list"]) == 1
-    assert isolated_retrieval_caches["retrieve"].cache_info()["count"] == 1
-    assert isolated_retrieval_caches["scope"].cache_info()["count"] == 1
     assert len(outbound_runtime.transport.requests) == 2
-    assert calls == {"rerank": 1}
+    assert isolated_retrieval_caches["retrieve"].cache_info()["count"] == 1
 
 
 async def test_repeated_no_match_stores_no_cache_rows(
     outbound_runtime: Any,
     isolated_retrieval_caches: dict[str, Any],
 ) -> None:
-    """Repeated valid empties stay misses at both retrieval cache layers."""
+    """Verify repeated empty results are not stored as cache entries."""
     knowledge_retrieval.clear_retrieval_caches()
-    outbound_runtime.transport.enqueue(content=b'{"doc_list":[]}')
-    outbound_runtime.transport.enqueue(content=b'{"doc_list":[]}')
-    kwargs = {
-        "retrieve_url": "https://example.invalid/retrieve",
-        "repo_id": "repo-empty",
-        "page_num": 1,
-        "page_size": 2,
-        "filter_string": None,
-        "scope": "doc",
-        "extra_repo_ids": None,
-        "rerank_url": "https://example.invalid/rerank",
-        "rerank_batch_size": 2,
-        "score_threshold": 0.2,
-    }
+    outbound_runtime.transport.enqueue(content=b'{"results": []}')
+    outbound_runtime.transport.enqueue(content=b'{"results": []}')
 
-    first = await knowledge_retrieval.retrieve("empty-twice", **kwargs)
-    second = await knowledge_retrieval.retrieve("empty-twice", **kwargs)
+    first = await knowledge_retrieval.retrieve("empty-twice", rerank_url="")
+    second = await knowledge_retrieval.retrieve("empty-twice", rerank_url="")
 
-    assert first["outcome"] == second["outcome"] == "no_match"
-    assert len(outbound_runtime.transport.requests) == 2
+    assert first["doc_list"] == []
+    assert second["doc_list"] == []
     assert isolated_retrieval_caches["retrieve"].cache_info()["count"] == 0
-    assert isolated_retrieval_caches["scope"].cache_info()["count"] == 0
 
 
 async def test_public_retrieve_does_not_read_legacy_contract_key(
     monkeypatch: pytest.MonkeyPatch,
     isolated_retrieval_caches: dict[str, Any],
 ) -> None:
-    """A public current-version request misses an identical v1 cache row."""
-    calls = 0
-    kwargs = {
-        "repo_id": "repo-versioned",
-        "scope": "doc",
-        "page_num": 1,
-        "page_size": 1,
-        "filter_string": None,
-        "extra_repo_ids": None,
-        "score_threshold": 0.0,
-    }
-    options = RetrieveOptions.from_kwargs(kwargs)
-    payload = options.payload_options
-    scope_key = getattr(knowledge_retrieval, "_retrieve_scope_key")(
-        "versioned-query",
-        options,
-        "doc",
+    """Reject stale cache entries whose keys predate contract v2."""
+    cfg = KnowledgeConfig(
+        CSS_URL="http://example.invalid/css",
+        CSS_USERNAME="u1",
+        CSS_GENERAL_KB_ID="kb-gen",
+        CSS_RERANK_URL="",
     )
-    assert scope_key.contract_version == 3
-    legacy_key = _RetrieveCacheKey(
-        1,
-        "versioned-query",
-        payload.repo_id,
-        options.scope,
-        payload.page_num,
-        payload.page_size,
-        payload.filter_string,
-        tuple(payload.extra_repo_ids or ()),
-        options.page_size,
-        options.score_threshold,
+    options = resolve_css_retrieve_options(cfg, limit=3, top_n=3)
+    legacy_key = _CssRetrievalCacheKey(
+        version=1,
+        relay_mode=False,
+        role="general",
+        kb_ids=("kb-gen",),
+        extra_kb_ids=None,
+        query="versioned-query",
+        image=None,
+        limit=3,
+        window_size=None,
+        filter_json=None,
+        doc_id_list=None,
+        query_type="hybrid",
+        rerank_enable=True,
+        profile=False,
+        llm_summary=False,
+        score_explain=False,
+        system_prompt=None,
+        top_n=3,
+        score_threshold=None,
+        css_url="http://example.invalid/css",
+        rerank_url="",
+        rerank_model="Qwen3-Reranker-8B",
+        rerank_batch_size=128,
+    )
+    cache = isolated_retrieval_caches["retrieve"]
+    runtime = _cache_runtime(cache)
+    legacy_hash = runtime.key_builder.build_key(
+        (legacy_key,),
+        {
+            "normalized_query": "versioned-query",
+            "options": options,
+            "is_relay": False,
+            "resolved_kb_ids": ("kb-gen",),
+        },
+    )
+    runtime.storage.set(
+        runtime.key_builder.func_id,
+        legacy_hash,
+        dumps(
+            {
+                "doc_list": [
+                    {"chunk_id": "old", "title": "Old", "content": "Old"}
+                ],
+                "total": 1,
+                "outcome": "complete",
+                "failures": [],
+            },
+            runtime.options.compress,
+        ),
+        runtime.options.ttl,
     )
 
-    async def fake_raw(
-        _user_query: str,
-        _options: RetrieveOptions,
-    ) -> dict[str, Any]:
-        nonlocal calls
-        calls += 1
-        docs = [
-            {
-                "chunk_id": f"doc-{calls}",
-                "title": f"Title {calls}",
-                "content": f"Content {calls}",
-            }
-        ]
+    async def fake_search(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         return {
-            "doc_list": docs,
-            "total": 1,
-            "outcome": "complete",
-            "failures": [],
+            "results": [
+                {
+                    "chunk_id": "fresh",
+                    "chunk_source": "Fresh",
+                    "chunk_text": "Fresh body",
+                    "doc_id": "doc-fresh",
+                    "score": 1.0,
+                }
+            ]
         }
 
-    async def fake_rerank(
-        *, doc_list: list[dict[str, Any]], **_kwargs: Any
-    ) -> list[dict[str, Any]]:
-        return [{**doc_list[0], "score": 0.9}]
+    monkeypatch.setattr(css_retrieval, "direct_css_search", fake_search)
+    current = await knowledge_retrieval.retrieve("versioned-query", config=cfg)
 
-    monkeypatch.setattr(knowledge_retrieval, "_retrieve_raw_docs", fake_raw)
-    monkeypatch.setattr(knowledge_retrieval, "rerank", fake_rerank)
-    cache = isolated_retrieval_caches["retrieve"]
-
-    legacy = await cache(legacy_key, options=options)
-    current = await knowledge_retrieval.retrieve("versioned-query", **kwargs)
-    repeated = await knowledge_retrieval.retrieve("versioned-query", **kwargs)
-
-    assert legacy["doc_list"][0]["chunk_id"] == "doc-1"
-    assert current == repeated
-    assert current["doc_list"][0]["chunk_id"] == "doc-2"
-    assert calls == 2
-    assert cache.cache_info()["count"] == 2
+    assert current["doc_list"][0]["chunk_id"] == "fresh"
 
 
 async def test_rejected_cached_partial_is_evicted_and_recomputed(
     monkeypatch: pytest.MonkeyPatch,
     isolated_retrieval_caches: dict[str, Any],
 ) -> None:
-    """A historical partial v2 row cannot survive positive-only admission."""
-    options = RetrieveOptions.from_kwargs({"page_size": 1})
-    key = _RetrieveCacheKey(
-        contract_version=2,
-        user_query="rejected-hit",
-        repo_id=options.payload_options.repo_id,
-        scope=options.scope,
-        page_num=options.payload_options.page_num,
-        page_size=options.payload_options.page_size,
-        filter_string=options.payload_options.filter_string,
-        extra_repo_ids=tuple(options.payload_options.extra_repo_ids or ()),
-        top_n=options.page_size,
-        score_threshold=options.score_threshold,
+    """Partial results seeded into cache cannot masquerade as cache hits."""
+    cfg = KnowledgeConfig(
+        CSS_URL="http://example.invalid/css",
+        CSS_USERNAME="u1",
+        CSS_GENERAL_KB_ID="kb-gen",
+        CSS_RERANK_URL="",
+    )
+    options = resolve_css_retrieve_options(cfg, limit=3, top_n=3)
+    key = _CssRetrievalCacheKey(
+        version=2,
+        relay_mode=False,
+        role="general",
+        kb_ids=("kb-gen",),
+        extra_kb_ids=None,
+        query="evict-partial",
+        image=None,
+        limit=3,
+        window_size=None,
+        filter_json=None,
+        doc_id_list=None,
+        query_type="hybrid",
+        rerank_enable=True,
+        profile=False,
+        llm_summary=False,
+        score_explain=False,
+        system_prompt=None,
+        top_n=3,
+        score_threshold=None,
+        css_url="http://example.invalid/css",
+        rerank_url="",
+        rerank_model="Qwen3-Reranker-8B",
+        rerank_batch_size=128,
     )
     rejected = {
         "doc_list": [
-            {
-                "chunk_id": "stale",
-                "title": "Stale",
-                "content": "Stale partial evidence",
-                "score": 0.4,
-            }
+            {"chunk_id": "stale", "title": "Stale", "content": "Stale"}
         ],
         "total": 1,
         "outcome": "partial",
         "failures": [
-            {"source": "scope:doc", "kind": "timeout", "retryable": True}
+            {"source": "css_rerank", "kind": "timeout", "retryable": True}
         ],
     }
     cache = isolated_retrieval_caches["retrieve"]
     runtime = _cache_runtime(cache)
-    cache_hash = runtime.key_builder.build_key((key,), {"options": options})
+    cache_hash = runtime.key_builder.build_key(
+        (key,),
+        {
+            "normalized_query": "evict-partial",
+            "options": options,
+            "is_relay": False,
+            "resolved_kb_ids": ("kb-gen",),
+        },
+    )
     runtime.storage.set(
         runtime.key_builder.func_id,
         cache_hash,
         dumps(rejected, runtime.options.compress),
         runtime.options.ttl,
     )
-    calls = 0
 
-    async def fake_raw(
-        _user_query: str,
-        _options: RetrieveOptions,
-    ) -> dict[str, Any]:
-        nonlocal calls
-        calls += 1
+    async def fake_search(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         return {
-            "doc_list": [
+            "results": [
                 {
                     "chunk_id": "fresh",
-                    "title": "Fresh",
-                    "content": "Fresh evidence",
+                    "chunk_source": "Fresh",
+                    "chunk_text": "Fresh evidence",
+                    "doc_id": "doc-fresh",
+                    "score": 1.0,
                 }
-            ],
-            "total": 1,
-            "outcome": "complete",
-            "failures": [],
+            ]
         }
 
-    async def fake_rerank(
-        *, doc_list: list[dict[str, Any]], **_kwargs: Any
-    ) -> list[dict[str, Any]]:
-        return [{**doc_list[0], "score": 0.9}]
-
-    monkeypatch.setattr(knowledge_retrieval, "_retrieve_raw_docs", fake_raw)
-    monkeypatch.setattr(knowledge_retrieval, "rerank", fake_rerank)
-
-    result = await cache(key, options=options)
+    monkeypatch.setattr(css_retrieval, "direct_css_search", fake_search)
+    result = await knowledge_retrieval.retrieve("evict-partial", config=cfg)
 
     assert result["outcome"] == "complete"
     assert result["doc_list"][0]["chunk_id"] == "fresh"
-    assert calls == 1
-    assert cache.cache_info()["count"] == 1
 
 
-async def test_multi_retrieve_dedupes_via_primitive_cache(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_role_retrieve_dedupes_via_css_cache(
     outbound_runtime: Any,
     isolated_retrieval_caches: dict[str, Any],
-):
-    """Verify multi_retrieve hits one retrieve HTTP per (repo, query) tuple.
-
-    Args:
-        monkeypatch: Pytest monkeypatch fixture used to replace HTTP calls.
-        outbound_runtime: Recording process-owned outbound runtime.
-
-    Returns:
-        None after primitive-cache hit/miss assertions pass.
-    """
+) -> None:
+    """Distinct roles cache separately while identical roles dedupe cleanly."""
     knowledge_retrieval.clear_retrieval_caches()
-    calls = {"rerank": 0}
-    response = (
-        b'{"doc_list":[{"chunk_id":"doc-1","title":"Leaf",'
-        b'"content":"content"}]}'
-    )
-    outbound_runtime.transport.enqueue(content=response)
-    outbound_runtime.transport.enqueue(content=response)
+    encoded = json.dumps(
+        {
+            "results": [
+                {
+                    "chunk_id": "chk-1",
+                    "chunk_source": "Leaf",
+                    "chunk_text": "content",
+                    "doc_id": "doc-1",
+                    "score": 0.9,
+                }
+            ]
+        }
+    ).encode()
+    outbound_runtime.transport.enqueue(content=encoded)
+    outbound_runtime.transport.enqueue(content=encoded)
 
-    async def fake_rerank(**kwargs):
-        """Return one ranked doc and count the call."""
-        del kwargs
-        calls["rerank"] += 1
-        return [
-            {
-                "chunk_id": "doc-1",
-                "title": "Leaf",
-                "content": "content",
-                "score": 0.9,
-            }
-        ]
+    await knowledge_retrieval.retrieve("multi-role", role="general", rerank_url="")
+    await knowledge_retrieval.retrieve("multi-role", role="general", rerank_url="")
+    await knowledge_retrieval.retrieve("multi-role", role="data", rerank_url="")
 
-    monkeypatch.setattr(knowledge_retrieval, "rerank", fake_rerank)
-
-    first = await knowledge_retrieval.multi_retrieve(
-        user_query="root growth",
-        retrieve_url="https://example.invalid/retrieve",
-        repo_id_dict={"repo-a": 1, "repo-b": 1},
-        page_num=1,
-        filter_string=None,
-        scope="doc",
-        extra_repo_ids=None,
-        rerank_url="https://example.invalid/rerank",
-        rerank_batch_size=2,
-        score_threshold=0.2,
-        top_n=2,
-    )
-    second = await knowledge_retrieval.multi_retrieve(
-        user_query="root growth",
-        retrieve_url="https://example.invalid/retrieve",
-        repo_id_dict={"repo-a": 1, "repo-b": 1},
-        page_num=1,
-        filter_string=None,
-        scope="doc",
-        extra_repo_ids=None,
-        rerank_url="https://example.invalid/rerank",
-        rerank_batch_size=2,
-        score_threshold=0.2,
-        top_n=2,
-    )
-
-    assert first == second
-    # The final repository merge is recomputed, while each complete
-    # non-empty repository leaf is reused by its direct cache.
     assert len(outbound_runtime.transport.requests) == 2
-    assert calls == {"rerank": 2}
     assert isolated_retrieval_caches["retrieve"].cache_info()["count"] == 2
 
 
-async def test_partial_repository_merge_retries_only_failed_leaf(
+async def test_partial_rerank_retries_on_subsequent_call(
     monkeypatch: pytest.MonkeyPatch,
     isolated_retrieval_caches: dict[str, Any],
 ) -> None:
-    """Recompute a partial merge while reusing its successful repository."""
-    raw_calls = {"repo-a": 0, "repo-b": 0}
-    rerank_calls = {"repo-a": 0, "repo-b": 0}
+    """Partial external rerank degrades uncachingly and recovers on retry."""
+    knowledge_retrieval.clear_retrieval_caches()
+    calls = {"rerank": 0}
 
-    async def fake_raw(
-        _user_query: str,
-        options: RetrieveOptions,
-    ) -> dict[str, Any]:
-        repo_id = options.payload_options.repo_id
-        raw_calls[repo_id] += 1
-        if repo_id == "repo-b" and raw_calls[repo_id] == 1:
-            raise TimeoutException("hidden repository failure")
-        docs = [
-            {
-                "chunk_id": repo_id,
-                "title": f"Title {repo_id}",
-                "content": f"Content {repo_id}",
-            }
-        ]
+    async def fake_search(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         return {
-            "doc_list": docs,
-            "total": 1,
-            "outcome": "complete",
-            "failures": [],
+            "results": [
+                {
+                    "chunk_id": "chk-a",
+                    "chunk_source": "Paper A",
+                    "chunk_text": "Content A",
+                    "doc_id": "doc-a",
+                    "score": 0.4,
+                }
+            ]
         }
 
-    async def fake_rerank(
-        *, doc_list: list[dict[str, Any]], **_kwargs: Any
-    ) -> list[dict[str, Any]]:
-        repo_id = doc_list[0]["chunk_id"]
-        rerank_calls[repo_id] += 1
-        return [{**doc_list[0], "score": 0.5}]
+    async def fake_rerank(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        calls["rerank"] += 1
+        if calls["rerank"] == 1:
+            raise TimeoutException("rerank timeout")
+        return {"data": [{"index": 0, "score": 0.95}]}
 
-    monkeypatch.setattr(knowledge_retrieval, "_retrieve_raw_docs", fake_raw)
-    monkeypatch.setattr(knowledge_retrieval, "rerank", fake_rerank)
-    knowledge_retrieval.clear_retrieval_caches()
-    kwargs: dict[str, Any] = {
-        "repo_id_dict": {"repo-b": 1, "repo-a": 1},
-        "scope": "doc",
-        "top_n": 2,
-        "score_threshold": 0.0,
-    }
+    monkeypatch.setattr(css_retrieval, "direct_css_search", fake_search)
+    monkeypatch.setattr(css_retrieval, "direct_css_rerank_batch", fake_rerank)
 
-    first = await knowledge_retrieval.multi_retrieve("recover", **kwargs)
-    second = await knowledge_retrieval.multi_retrieve("recover", **kwargs)
+    first = await knowledge_retrieval.retrieve(
+        "recover", rerank_url="http://rerank.invalid"
+    )
+    second = await knowledge_retrieval.retrieve(
+        "recover", rerank_url="http://rerank.invalid"
+    )
 
     assert first["outcome"] == "partial"
-    assert [doc["chunk_id"] for doc in first["doc_list"]] == ["repo-a"]
-    assert first["failures"] == [
-        {"source": "repo:1", "kind": "timeout", "retryable": True}
-    ]
     assert second["outcome"] == "complete"
-    assert [doc["chunk_id"] for doc in second["doc_list"]] == [
-        "repo-a",
-        "repo-b",
-    ]
-    assert raw_calls == {"repo-a": 1, "repo-b": 2}
-    assert rerank_calls == {"repo-a": 1, "repo-b": 1}
-    assert isolated_retrieval_caches["retrieve"].cache_info()["count"] == 2
+    assert calls["rerank"] == 2
+    assert isolated_retrieval_caches["retrieve"].cache_info()["count"] == 1
 
 
 async def test_gene_retrieve_is_idempotent_without_composite_cache():

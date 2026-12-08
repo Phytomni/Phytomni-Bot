@@ -132,7 +132,8 @@ async def test_multi_retrieve_generate_runs_wrapper(
 
     result = await knowledge_agent.multi_retrieve_generate(
         user_query="What is photosynthesis?",
-        repo_id_dict={"repo-1": 5},
+        role="general",
+        limit=5,
         is_generate=True,
         is_follow_up=False,
     )
@@ -140,7 +141,8 @@ async def test_multi_retrieve_generate_runs_wrapper(
     assert result == {"ok": True}
     arun = captured["arun"]["kwargs"]
     assert arun["user_query"] == "What is photosynthesis?"
-    assert arun["repo_id_dict"] == {"repo-1": 5}
+    assert arun["role"] == "general"
+    assert arun["limit"] == 5
     assert arun["is_generate"] is True
     assert arun["is_follow_up"] is False
 
@@ -162,14 +164,15 @@ async def test_retrieve_generate_delegates_to_multi_retrieve_generate(
 
     result = await knowledge_agent.retrieve_generate(
         user_query="What is C3 photosynthesis?",
-        repo_id="rice-repo",
-        page_size=3,
+        role="data",
+        limit=3,
     )
 
     assert result == {"ok": True}
     arun = captured["arun"]["kwargs"]
     assert arun["user_query"] == "What is C3 photosynthesis?"
-    assert arun["repo_id_dict"] == {"rice-repo": 3}
+    assert arun["role"] == "data"
+    assert arun["limit"] == 3
 
 
 async def test_review_agent_function_runs_review_workflow(

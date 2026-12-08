@@ -1,0 +1,547 @@
+# Copyright (c) Biotechnology Research Institute,
+# Chinese Academy of Agricultural Sciences. 2024-2026. All rights reserved.
+# Author: xieshang (xieshang0608@gmail.com)
+"""CSS knowledge-base retrieval and optional Route-2 external rerank."""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass
+from typing import Any
+
+from httpx import ConnectError, HTTPStatusError, RequestError, TimeoutException
+from mcp.shared.exceptions import McpError
+
+from ...common.css import (
+    DEFAULT_CSS_RERANK_MODEL,
+    CssProtocolError,
+    CssQueryType,
+    CssRole,
+    CssSearchRequest,
+    finalize_css_documents,
+    normalize_css_query,
+    parse_css_search_response,
+    resolve_css_kb_ids,
+)
+from ...common.css_transport import (
+    direct_css_rerank_batch,
+    direct_css_search,
+    rerank_documents_with_bisection,
+)
+from ...common.relay_client import RelayRequestOptions, current_relay_client
+from ...config.defaults import KnowledgeConfig
+from ...config.relay_mode import relay_mode_enabled
+from ...config.settings import get_sensitive_config
+from ...func_cache import LONG_TTL_SECONDS, func_cache
+from ...runtime.outbound import OutboundPoolName
+from .retrieval_result import (
+    RetrievalFailure,
+    RetrievalProtocolError,
+    RetrievalResult,
+    cacheable_retrieval_result,
+    classify_retrieval_failure,
+    require_retrieval_result,
+    retrieval_unavailable_error,
+)
+
+logger = logging.getLogger(__name__)
+
+KNOWLEDGE_CONFIG = KnowledgeConfig()
+
+_CACHE_KEY_VERSION = 2
+
+
+@dataclass(frozen=True, slots=True)
+class CssRetrieveOptions:
+    """Normalized CSS search + Route-2 optional external rerank options."""
+
+    role: CssRole = "general"
+    kb_id: tuple[str, ...] | None = None
+    extra_kb_ids: tuple[str, ...] | None = None
+    image: str | None = None
+    limit: int = 32
+    window_size: int | None = None
+    filter: dict[str, Any] | None = None
+    doc_id_list: tuple[str, ...] | None = None
+    query_type: CssQueryType = "hybrid"
+    rerank_enable: bool = True
+    profile: bool = False
+    llm_summary: bool = False
+    score_explain: bool = False
+    system_prompt: str | None = None
+    top_n: int = 32
+    score_threshold: float | None = None
+    css_url: str = ""
+    css_username: str = ""
+    rerank_url: str = ""
+    rerank_model: str = DEFAULT_CSS_RERANK_MODEL
+    rerank_batch_size: int = 128
+    timeout: float = 15000.0
+    max_retries: int = 5
+    retriable_codes: tuple[int, ...] = (429, 500, 502, 503, 504)
+
+
+@dataclass(frozen=True, slots=True)
+class _CssRetrievalCacheKey:
+    """Hashable cache key across all material non-secret retrieval knobs."""
+
+    version: int
+    relay_mode: bool
+    role: CssRole
+    kb_ids: tuple[str, ...] | None
+    extra_kb_ids: tuple[str, ...] | None
+    query: str
+    image: str | None
+    limit: int
+    window_size: int | None
+    filter_json: str | None
+    doc_id_list: tuple[str, ...] | None
+    query_type: CssQueryType
+    rerank_enable: bool
+    profile: bool
+    llm_summary: bool
+    score_explain: bool
+    system_prompt: str | None
+    top_n: int
+    score_threshold: float | None
+    css_url: str
+    rerank_url: str
+    rerank_model: str
+    rerank_batch_size: int
+
+
+def resolve_css_retrieve_options(
+    config: KnowledgeConfig | None = None,
+    **overrides: Any,
+) -> CssRetrieveOptions:
+    """Build concrete ``CssRetrieveOptions`` from config plus call overrides."""
+    cfg = config if config is not None else KNOWLEDGE_CONFIG
+
+    def _pick(name: str, default: Any) -> Any:
+        val = overrides.get(name)
+        return default if val is None else val
+
+    raw_kb_id = overrides.get("kb_id")
+    kb_id = tuple(raw_kb_id) if raw_kb_id is not None else None
+
+    raw_extra = overrides.get("extra_kb_ids", cfg.CSS_EXTRA_KB_IDS)
+    extra_kb_ids = tuple(raw_extra) if raw_extra is not None else None
+
+    raw_doc_ids = overrides.get("doc_id_list", cfg.CSS_DOC_ID_LIST)
+    doc_id_list = tuple(raw_doc_ids) if raw_doc_ids is not None else None
+
+    raw_codes = _pick("retriable_codes", tuple(cfg.RETRIABLE_CODES))
+    retriable_codes = tuple(raw_codes)
+
+    return CssRetrieveOptions(
+        role=_pick("role", "general"),
+        kb_id=kb_id,
+        extra_kb_ids=extra_kb_ids,
+        image=overrides.get("image", cfg.CSS_IMAGE),
+        limit=_pick("limit", cfg.PAGE_SIZE),
+        window_size=overrides.get("window_size", cfg.CSS_WINDOW_SIZE),
+        filter=overrides.get("filter", cfg.CSS_FILTER),
+        doc_id_list=doc_id_list,
+        query_type=_pick("query_type", cfg.CSS_QUERY_TYPE),
+        rerank_enable=_pick("rerank_enable", cfg.CSS_RERANK_ENABLE),
+        profile=_pick("profile", cfg.CSS_PROFILE),
+        llm_summary=_pick("llm_summary", cfg.CSS_LLM_SUMMARY),
+        score_explain=_pick("score_explain", cfg.CSS_SCORE_EXPLAIN),
+        system_prompt=overrides.get("system_prompt", cfg.CSS_SYSTEM_PROMPT),
+        top_n=_pick("top_n", cfg.TOP_N),
+        score_threshold=overrides.get(
+            "score_threshold", cfg.CSS_SCORE_THRESHOLD
+        ),
+        css_url=_pick("css_url", cfg.CSS_URL),
+        css_username=_pick("css_username", cfg.CSS_USERNAME),
+        rerank_url=_pick("rerank_url", cfg.CSS_RERANK_URL),
+        rerank_model=_pick("rerank_model", cfg.CSS_RERANK_MODEL),
+        rerank_batch_size=_pick(
+            "rerank_batch_size", cfg.CSS_RERANK_BATCH_SIZE
+        ),
+        timeout=_pick("timeout", cfg.TIMEOUT),
+        max_retries=_pick("max_retries", cfg.MAX_RETRIES),
+        retriable_codes=retriable_codes,
+    )
+
+
+def _classify_exception(exc: Exception, *, source: str) -> RetrievalFailure:
+    """Classify wrapped ``McpError`` or ``CssProtocolError`` reliably."""
+    if isinstance(exc, CssProtocolError):
+        return classify_retrieval_failure(
+            RetrievalProtocolError(str(exc)), source
+        )
+    if isinstance(exc, McpError) and isinstance(
+        exc.__cause__,
+        (TimeoutException, HTTPStatusError, ConnectError, RequestError),
+    ):
+        return classify_retrieval_failure(exc.__cause__, source)
+    return classify_retrieval_failure(exc, source)
+
+
+def _make_cache_key(
+    normalized_query: str,
+    options: CssRetrieveOptions,
+    *,
+    is_relay: bool,
+    resolved_kb_ids: tuple[str, ...] | None,
+) -> _CssRetrievalCacheKey:
+    """Construct a collision-free hashable cache key."""
+    filter_json = (
+        json.dumps(options.filter, sort_keys=True)
+        if options.filter is not None
+        else None
+    )
+    return _CssRetrievalCacheKey(
+        version=_CACHE_KEY_VERSION,
+        relay_mode=is_relay,
+        role=options.role,
+        kb_ids=resolved_kb_ids,
+        extra_kb_ids=options.extra_kb_ids,
+        query=normalized_query,
+        image=options.image,
+        limit=options.limit,
+        window_size=options.window_size,
+        filter_json=filter_json,
+        doc_id_list=options.doc_id_list,
+        query_type=options.query_type,
+        rerank_enable=options.rerank_enable,
+        profile=options.profile,
+        llm_summary=options.llm_summary,
+        score_explain=options.score_explain,
+        system_prompt=options.system_prompt,
+        top_n=options.top_n,
+        score_threshold=options.score_threshold,
+        css_url="" if is_relay else options.css_url,
+        rerank_url="" if is_relay else options.rerank_url,
+        rerank_model=options.rerank_model,
+        rerank_batch_size=options.rerank_batch_size,
+    )
+
+
+def _build_css_search_request(
+    normalized_query: str,
+    kb_ids: list[str] | None,
+    options: CssRetrieveOptions,
+) -> CssSearchRequest:
+    """Assemble a strict 13-parameter CSS SearchKnowledgeBases request."""
+    return CssSearchRequest(
+        kb_id=kb_ids,
+        query=normalized_query,
+        image=options.image,
+        limit=options.limit,
+        window_size=options.window_size,
+        filter=options.filter,
+        doc_id_list=(
+            list(options.doc_id_list)
+            if options.doc_id_list is not None
+            else None
+        ),
+        query_type=options.query_type,
+        rerank_enable=options.rerank_enable,
+        profile=options.profile,
+        llm_summary=options.llm_summary,
+        score_explain=options.score_explain,
+        system_prompt=options.system_prompt,
+    )
+
+
+def _build_relay_search_payload(
+    request: CssSearchRequest,
+    options: CssRetrieveOptions,
+) -> dict[str, Any]:
+    """Build the child-to-operator relay payload for ``css/search``."""
+    payload = request.to_wire_payload()
+    if options.kb_id is None:
+        payload["role"] = options.role
+        if options.extra_kb_ids:
+            payload["extra_kb_ids"] = list(options.extra_kb_ids)
+    return payload
+
+
+async def _relay_css_rerank_batch(
+    query: str,
+    batch: list[str],
+    *,
+    options: CssRetrieveOptions,
+) -> Any:
+    """Forward one CSS external rerank batch over the child relay seam."""
+    return await current_relay_client().post_json(
+        "css/rerank",
+        {
+            "model": options.rerank_model,
+            "text_1": query,
+            "text_2": batch,
+        },
+        pool=OutboundPoolName.CSS_RERANK,
+        options=RelayRequestOptions(
+            message="CSS external rerank relay request failed",
+            request_timeout=options.timeout,
+        ),
+    )
+
+
+async def _apply_optional_rerank(
+    normalized_query: str,
+    docs: list[dict[str, Any]],
+    options: CssRetrieveOptions,
+    *,
+    is_relay: bool,
+    relay_rerank_available: bool,
+) -> tuple[list[dict[str, Any]], list[RetrievalFailure]]:
+    """Run external Route-2 reranking when configured; degrade cleanly."""
+    rerank_active = (
+        relay_rerank_available if is_relay else bool(options.rerank_url.strip())
+    )
+    if not rerank_active or not docs:
+        finalized = finalize_css_documents(
+            docs,
+            top_n=options.top_n,
+            score_threshold=options.score_threshold,
+        )
+        return finalized, []
+
+    texts = [doc["content"] for doc in docs]
+
+    async def score_batch(q: str, batch: list[str]) -> Any:
+        if is_relay:
+            return await _relay_css_rerank_batch(q, batch, options=options)
+        return await direct_css_rerank_batch(
+            q,
+            batch,
+            rerank_url=options.rerank_url,
+            model=options.rerank_model,
+            request_timeout=options.timeout,
+            max_retries=options.max_retries,
+            retriable_codes=options.retriable_codes,
+        )
+
+    try:
+        scores = await rerank_documents_with_bisection(
+            normalized_query,
+            texts,
+            batch_size=options.rerank_batch_size,
+            score_batch=score_batch,
+        )
+        scored_docs = []
+        for doc, new_score in zip(docs, scores, strict=True):
+            updated = dict(doc)
+            updated["score"] = new_score
+            scored_docs.append(updated)
+        finalized = finalize_css_documents(
+            scored_docs,
+            top_n=options.top_n,
+            score_threshold=options.score_threshold,
+        )
+        return finalized, []
+    except (
+        McpError,
+        CssProtocolError,
+        TimeoutException,
+        RequestError,
+        ValueError,
+    ) as exc:
+        failure = _classify_exception(exc, source="css_rerank")
+        logger.warning(
+            "CSS external rerank degraded cleanly (%s); keeping CSS rank",
+            failure["kind"],
+        )
+        fallback = finalize_css_documents(
+            docs,
+            top_n=options.top_n,
+            score_threshold=options.score_threshold,
+        )
+        return fallback, [failure]
+
+
+async def _execute_css_retrieval(
+    normalized_query: str,
+    options: CssRetrieveOptions,
+    *,
+    is_relay: bool,
+    resolved_kb_ids: tuple[str, ...] | None,
+) -> RetrievalResult:
+    """Execute search plus optional external rerank for direct/relay mode."""
+    kb_list = list(resolved_kb_ids) if resolved_kb_ids is not None else None
+    search_request = _build_css_search_request(
+        normalized_query, kb_list, options
+    )
+
+    try:
+        if is_relay:
+            payload = await current_relay_client().post_json(
+                "css/search",
+                _build_relay_search_payload(search_request, options),
+                pool=OutboundPoolName.CSS_SEARCH,
+                options=RelayRequestOptions(
+                    message="CSS search relay request failed",
+                    request_timeout=options.timeout,
+                ),
+            )
+            relay_rerank_available = bool(
+                isinstance(payload, dict)
+                and payload.get("external_rerank_available") is True
+            )
+        else:
+            password = get_sensitive_config().CSS_PASSWORD.get_secret_value()
+            payload = await direct_css_search(
+                search_request,
+                css_url=options.css_url,
+                username=options.css_username,
+                password=password,
+                request_timeout=options.timeout,
+                max_retries=options.max_retries,
+                retriable_codes=options.retriable_codes,
+            )
+            relay_rerank_available = False
+        docs = parse_css_search_response(payload)
+    except (McpError, CssProtocolError, TimeoutException, RequestError) as exc:
+        raise retrieval_unavailable_error() from exc
+
+    if not docs:
+        return {
+            "doc_list": [],
+            "total": 0,
+            "outcome": "no_match",
+            "failures": [],
+        }
+
+    finalized, failures = await _apply_optional_rerank(
+        normalized_query,
+        docs,
+        options,
+        is_relay=is_relay,
+        relay_rerank_available=relay_rerank_available,
+    )
+    if not finalized:
+        if failures:
+            fallback_docs = finalize_css_documents(
+                docs,
+                top_n=options.top_n,
+                score_threshold=None,
+            )
+            return require_retrieval_result(
+                {
+                    "doc_list": fallback_docs,
+                    "total": len(fallback_docs),
+                    "outcome": "partial",
+                    "failures": failures,
+                }
+            )
+        return {
+            "doc_list": [],
+            "total": 0,
+            "outcome": "no_match",
+            "failures": [],
+        }
+
+    outcome = "partial" if failures else "complete"
+    return require_retrieval_result(
+        {
+            "doc_list": finalized,
+            "total": len(finalized),
+            "outcome": outcome,
+            "failures": failures,
+        }
+    )
+
+
+@func_cache(
+    key_params=["cache_key"],
+    ttl=LONG_TTL_SECONDS,
+    cache_if=cacheable_retrieval_result,
+)
+async def _retrieve_css_cached(
+    cache_key: _CssRetrievalCacheKey,
+    *,
+    normalized_query: str,
+    options: CssRetrieveOptions,
+    is_relay: bool,
+    resolved_kb_ids: tuple[str, ...] | None,
+) -> RetrievalResult:
+    """Memoized CSS retrieval core gated by ``cacheable_retrieval_result``."""
+    del cache_key
+    return await _execute_css_retrieval(
+        normalized_query,
+        options,
+        is_relay=is_relay,
+        resolved_kb_ids=resolved_kb_ids,
+    )
+
+
+async def retrieve_css(
+    user_query: str,
+    *,
+    config: KnowledgeConfig | None = None,
+    options: CssRetrieveOptions | None = None,
+    **overrides: Any,
+) -> RetrievalResult:
+    """Retrieve and optionally rerank CSS evidence for one query."""
+    if not isinstance(user_query, str) or not user_query.strip():
+        return {
+            "doc_list": [],
+            "total": 0,
+            "outcome": "no_match",
+            "failures": [],
+        }
+
+    normalized_query = normalize_css_query(user_query)
+    cfg = config if config is not None else KNOWLEDGE_CONFIG
+    resolved_options = (
+        options
+        if options is not None
+        else resolve_css_retrieve_options(cfg, **overrides)
+    )
+    is_relay = relay_mode_enabled()
+
+    if is_relay:
+        resolved_kb_ids = (
+            tuple(
+                resolve_css_kb_ids(
+                    cfg,
+                    role=resolved_options.role,
+                    kb_id_override=resolved_options.kb_id,
+                )
+            )
+            if resolved_options.kb_id is not None
+            else None
+        )
+    else:
+        resolved_kb_ids = tuple(
+            resolve_css_kb_ids(
+                cfg,
+                role=resolved_options.role,
+                extra_kb_ids=resolved_options.extra_kb_ids,
+                kb_id_override=resolved_options.kb_id,
+            )
+        )
+
+    cache_key = _make_cache_key(
+        normalized_query,
+        resolved_options,
+        is_relay=is_relay,
+        resolved_kb_ids=resolved_kb_ids,
+    )
+    result = await _retrieve_css_cached(
+        cache_key,
+        normalized_query=normalized_query,
+        options=resolved_options,
+        is_relay=is_relay,
+        resolved_kb_ids=resolved_kb_ids,
+    )
+    return require_retrieval_result(result)
+
+
+def clear_css_retrieval_cache() -> None:
+    """Clear the cached CSS retrieval responses."""
+    _retrieve_css_cached.cache_clear()
+
+
+__all__ = [
+    "CssRetrieveOptions",
+    "KNOWLEDGE_CONFIG",
+    "clear_css_retrieval_cache",
+    "resolve_css_retrieve_options",
+    "retrieve_css",
+]

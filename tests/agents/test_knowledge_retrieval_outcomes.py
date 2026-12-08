@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
 from typing import Any, cast
 
 import pytest
@@ -20,13 +19,16 @@ from httpx import (
 )
 from mcp.shared.exceptions import McpError
 
-from mcp_server_phytomni.agents.knowledge import retrieval as retrieval_mod
-from mcp_server_phytomni.agents.knowledge.retrieval import (
-    _retrieve_cached,
-    _RetrieveCacheKey,
+from mcp_server_phytomni.agents.knowledge import (
+    css_retrieval,
 )
-from mcp_server_phytomni.agents.knowledge.retrieval_options import (
-    RetrieveOptions,
+from mcp_server_phytomni.agents.knowledge import (
+    retrieval as retrieval_mod,
+)
+from mcp_server_phytomni.agents.knowledge.css_retrieval import (
+    _CssRetrievalCacheKey,
+    _retrieve_css_cached,
+    resolve_css_retrieve_options,
 )
 from mcp_server_phytomni.agents.knowledge.retrieval_result import (
     RETRIEVAL_UNAVAILABLE_MESSAGE,
@@ -37,6 +39,7 @@ from mcp_server_phytomni.agents.knowledge.retrieval_result import (
     require_retrieval_result,
     retrieval_unavailable_error,
 )
+from mcp_server_phytomni.common.css import CssProtocolError
 
 pytestmark = pytest.mark.unit
 
@@ -52,93 +55,125 @@ def _doc(chunk_id: str, *, score: float | None = None) -> dict[str, Any]:
     return doc
 
 
-def _complete_docs(chunk_id: str) -> list[dict[str, Any]]:
-    return [_doc(chunk_id)]
+def _css_raw_result(chunk_id: str, *, score: float = 0.8) -> dict[str, Any]:
+    return {
+        "results": [
+            {
+                "chunk_id": chunk_id,
+                "chunk_text": f"Content {chunk_id}",
+                "chunk_source": f"Title {chunk_id}",
+                "doc_id": f"doc-{chunk_id}",
+                "score": score,
+            }
+        ]
+    }
 
 
-def _no_match() -> list[dict[str, Any]]:
-    return []
-
-
-def _cache_key(query: str, *, page_size: int = 3) -> _RetrieveCacheKey:
-    """Build a current-version cache key for wrapper-level tests."""
-    return _RetrieveCacheKey(
-        contract_version=2,
-        user_query=query,
-        repo_id="repo",
-        scope="doc",
-        page_num=1,
-        page_size=page_size,
-        filter_string=None,
-        extra_repo_ids=(),
-        top_n=page_size,
-        score_threshold=0.0,
+def _cache_key(
+    query: str, *, limit: int = 3
+) -> _CssRetrievalCacheKey:
+    """Build a current-version cache key for CSS retrieval tests."""
+    return _CssRetrievalCacheKey(
+        version=2,
+        relay_mode=False,
+        role="general",
+        kb_ids=("pytest-css-general-kb-id",),
+        extra_kb_ids=None,
+        query=query,
+        image=None,
+        limit=limit,
+        window_size=None,
+        filter_json=None,
+        doc_id_list=None,
+        query_type="hybrid",
+        rerank_enable=True,
+        profile=False,
+        llm_summary=False,
+        score_explain=False,
+        system_prompt=None,
+        top_n=limit,
+        score_threshold=None,
+        css_url="http://example.invalid/css",
+        rerank_url="",
+        rerank_model="Qwen3-Reranker-8B",
+        rerank_batch_size=128,
     )
 
 
-async def _run_both_scopes(
+async def _run_css(
     monkeypatch: pytest.MonkeyPatch,
-    children: list[list[dict[str, Any]] | BaseException],
+    *,
+    search_outcome: Any,
+    rerank_outcome: Any = None,
+    rerank_url: str = "",
 ) -> dict[str, Any]:
-    async def fake_scope_docs(*_args: Any, **_kwargs: Any) -> Any:
-        child = children.pop(0)
-        if isinstance(child, BaseException):
-            raise child
-        return child
+    async def fake_search(*_args: Any, **_kwargs: Any) -> Any:
+        if isinstance(search_outcome, BaseException):
+            raise search_outcome
+        return search_outcome
 
-    monkeypatch.setattr(retrieval_mod, "_retrieve_scope_docs", fake_scope_docs)
-    options = RetrieveOptions.from_kwargs({"scope": "both"})
-    retrieve_both = cast(
-        Callable[..., Awaitable[dict[str, Any]]],
-        getattr(retrieval_mod, "_retrieve_both_scopes"),
+    async def fake_rerank(*_args: Any, **_kwargs: Any) -> Any:
+        if isinstance(rerank_outcome, BaseException):
+            raise rerank_outcome
+        return rerank_outcome
+
+    monkeypatch.setattr(css_retrieval, "direct_css_search", fake_search)
+    monkeypatch.setattr(
+        css_retrieval, "direct_css_rerank_batch", fake_rerank
     )
-    return await retrieve_both(cast(Any, None), "query", options)
+    monkeypatch.setenv("RELAY_MODE", "0")
+    retrieval_mod.clear_retrieval_caches()
+    return await retrieval_mod.retrieve(
+        "query",
+        css_url="http://example.invalid/css",
+        css_username="pytest-css-user",
+        rerank_url=rerank_url,
+    )
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("children", "expected_outcome", "expected_doc_count"),
+    ("search_outcome", "rerank_outcome", "rerank_url", "expected_outcome", "expected_doc_count"),
     [
+        (_css_raw_result("doc"), None, "", "complete", 1),
+        ({"results": []}, None, "", "no_match", 0),
         (
-            [_complete_docs("doc"), _complete_docs("keyword")],
-            "complete",
-            2,
-        ),
-        ([_no_match(), _no_match()], "no_match", 0),
-        (
-            [_complete_docs("doc"), TimeoutException("hidden")],
+            _css_raw_result("doc"),
+            TimeoutException("hidden"),
+            "http://rerank.invalid",
             "partial",
             1,
         ),
     ],
 )
-async def test_multi_source_outcomes(
+async def test_css_retrieval_outcomes(
     monkeypatch: pytest.MonkeyPatch,
-    children: list[list[dict[str, Any]] | BaseException],
+    search_outcome: Any,
+    rerank_outcome: Any,
+    rerank_url: str,
     expected_outcome: str,
     expected_doc_count: int,
 ) -> None:
-    """Classify complete, no-match, and partial source fan-out results."""
-    result = await _run_both_scopes(monkeypatch, list(children))
+    """Classify complete, no-match, and partial rerank-fallback outcomes."""
+    result = await _run_css(
+        monkeypatch,
+        search_outcome=search_outcome,
+        rerank_outcome=rerank_outcome,
+        rerank_url=rerank_url,
+    )
 
     assert result["outcome"] == expected_outcome
     assert len(result["doc_list"]) == expected_doc_count
     assert result["total"] == expected_doc_count
 
 
-@pytest.mark.parametrize(
-    "children",
-    [
-        [TimeoutException("one"), RuntimeError("two")],
-        [_no_match(), TimeoutException("failed")],
-    ],
-)
-async def test_zero_reliable_docs_with_failure_is_unavailable(
+@pytest.mark.asyncio
+async def test_css_search_failure_is_unavailable(
     monkeypatch: pytest.MonkeyPatch,
-    children: list[list[dict[str, Any]] | BaseException],
 ) -> None:
-    """Fail when source errors leave no reliable evidence."""
+    """Fail when primary CSS search errors leave no reliable evidence."""
     with pytest.raises(McpError) as excinfo:
-        await _run_both_scopes(monkeypatch, list(children))
+        await _run_css(monkeypatch, search_outcome=TimeoutException("failed"))
 
     assert excinfo.value.error.message == RETRIEVAL_UNAVAILABLE_MESSAGE
 
@@ -363,14 +398,21 @@ def test_cacheable_retrieval_result_requires_complete_evidence(
     assert cacheable_retrieval_result(payload) is expected
 
 
-async def test_cancelled_scope_is_re_raised_unchanged(
+async def test_cancelled_search_is_re_raised_unchanged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Preserve task cancellation instead of projecting a domain error."""
-    cancelled = asyncio.CancelledError("cancel")
+
+    async def cancelled_search(*_args: Any, **_kwargs: Any) -> Any:
+        raise asyncio.CancelledError("cancel")
+
+    monkeypatch.setattr(
+        css_retrieval, "direct_css_search", cancelled_search
+    )
+    retrieval_mod.clear_retrieval_caches()
 
     with pytest.raises(asyncio.CancelledError):
-        await _run_both_scopes(monkeypatch, [cancelled, _no_match()])
+        await retrieval_mod.retrieve("cancel-query")
 
 
 async def test_public_error_does_not_expose_failure_details(
@@ -383,238 +425,87 @@ async def test_public_error_does_not_expose_failure_details(
         "token-123",
         "private-body",
     )
-    failure = RuntimeError(" ".join(secrets))
 
     with pytest.raises(McpError) as excinfo:
-        await _run_both_scopes(monkeypatch, [failure, _no_match()])
+        await _run_css(
+            monkeypatch,
+            search_outcome=CssProtocolError(" ".join(secrets)),
+        )
 
     public_message = excinfo.value.error.message
     assert public_message == RETRIEVAL_UNAVAILABLE_MESSAGE
     assert not any(secret in public_message for secret in secrets)
 
 
-async def test_repository_failure_source_uses_sorted_ordinal(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Keep repository identifiers out of failure metadata."""
-    secret_repo = (
-        "https://private.invalid/repository?token=secret-deployment-id"
-    )
-
-    async def fake_retrieve(
-        *, user_query: str, **kwargs: Any
-    ) -> dict[str, Any]:
-        del user_query
-        if kwargs["repo_id"] == secret_repo:
-            raise TimeoutException("hidden upstream failure")
-        return {
-            "doc_list": [_doc("safe", score=0.9)],
-            "total": 1,
-            "outcome": "complete",
-            "failures": [],
-        }
-
-    monkeypatch.setattr(retrieval_mod, "retrieve", fake_retrieve)
-
-    result = await retrieval_mod.multi_retrieve(
-        "query",
-        repo_id_dict={"safe-repo": 1, secret_repo: 1},
-        top_n=2,
-    )
-
-    assert result["outcome"] == "partial"
-    assert result["failures"] == [
-        {"source": "repo:0", "kind": "timeout", "retryable": True}
-    ]
-    assert secret_repo not in str(result)
-
-
 async def test_rerank_failure_returns_stable_partial_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Use deterministic source-score evidence when reranking fails."""
-    raw_result = {
-        "doc_list": [
-            _doc("missing"),
-            _doc("high", score=0.9),
-            _doc("tie-one", score=0.5),
-            _doc("tie-two", score=0.5),
-        ],
-        "total": 4,
-        "outcome": "complete",
-        "failures": [],
+    """Use deterministic score-sorted fallback when external rerank fails."""
+    raw = {
+        "results": [
+            {
+                "chunk_id": "low",
+                "chunk_source": "Low",
+                "chunk_text": "Content low",
+                "doc_id": "doc-low",
+                "score": 0.2,
+            },
+            {
+                "chunk_id": "high",
+                "chunk_source": "High",
+                "chunk_text": "Content high",
+                "doc_id": "doc-high",
+                "score": 0.9,
+            },
+        ]
     }
-
-    async def fake_raw(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-        return raw_result
-
-    async def fake_rerank(*_args: Any, **_kwargs: Any) -> list[Any]:
-        raise TimeoutException("private rerank body")
-
-    monkeypatch.setattr(retrieval_mod, "_retrieve_raw_docs", fake_raw)
-    monkeypatch.setattr(retrieval_mod, "rerank", fake_rerank)
-    options = RetrieveOptions.from_kwargs({"page_size": 3})
-    cache_key = _RetrieveCacheKey(
-        contract_version=2,
-        user_query="query",
-        repo_id="repo",
-        scope="doc",
-        page_num=1,
-        page_size=3,
-        filter_string=None,
-        extra_repo_ids=(),
-        top_n=3,
-        score_threshold=0.0,
+    result = await _run_css(
+        monkeypatch,
+        search_outcome=raw,
+        rerank_outcome=TimeoutException("private rerank body"),
+        rerank_url="http://rerank.invalid",
     )
-
-    result = await _retrieve_cached.__wrapped__(cache_key, options=options)
 
     assert result["outcome"] == "partial"
     assert [doc["chunk_id"] for doc in result["doc_list"]] == [
         "high",
-        "tie-one",
-        "tie-two",
+        "low",
     ]
-    assert result["failures"][-1] == {
-        "source": "rerank",
-        "kind": "timeout",
-        "retryable": True,
-    }
-
-
-async def test_rerank_empty_after_partial_retrieval_is_unavailable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Reject empty rerank evidence when a source already failed."""
-
-    async def fake_raw(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-        return {
-            "doc_list": [_doc("raw")],
-            "total": 1,
-            "outcome": "partial",
-            "failures": [
-                {
-                    "source": "scope:keyword",
-                    "kind": "timeout",
-                    "retryable": True,
-                }
-            ],
-        }
-
-    async def fake_rerank(*_args: Any, **_kwargs: Any) -> list[Any]:
-        return []
-
-    monkeypatch.setattr(retrieval_mod, "_retrieve_raw_docs", fake_raw)
-    monkeypatch.setattr(retrieval_mod, "rerank", fake_rerank)
-    options = RetrieveOptions.from_kwargs({"page_size": 3})
-    cache_key = _RetrieveCacheKey(
-        contract_version=2,
-        user_query="query",
-        repo_id="repo",
-        scope="doc",
-        page_num=1,
-        page_size=3,
-        filter_string=None,
-        extra_repo_ids=(),
-        top_n=3,
-        score_threshold=0.0,
-    )
-
-    with pytest.raises(McpError) as excinfo:
-        await _retrieve_cached.__wrapped__(cache_key, options=options)
-
-    assert excinfo.value.error.message == RETRIEVAL_UNAVAILABLE_MESSAGE
-
-
-async def test_partial_result_is_not_cached_and_retries(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A partial result must not hide a later complete source response."""
-    calls = {"raw": 0, "rerank": 0}
-    raw_results = iter(
-        [
-            {
-                "doc_list": [_doc("partial")],
-                "total": 1,
-                "outcome": "partial",
-                "failures": [
-                    {
-                        "source": "scope:keyword",
-                        "kind": "timeout",
-                        "retryable": True,
-                    }
-                ],
-            },
-            {
-                "doc_list": [_doc("complete")],
-                "total": 1,
-                "outcome": "complete",
-                "failures": [],
-            },
-        ]
-    )
-
-    async def fake_raw(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-        calls["raw"] += 1
-        return next(raw_results)
-
-    async def fake_rerank(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
-        calls["rerank"] += 1
-        return [_doc(f"ranked-{calls['rerank']}", score=0.9)]
-
-    monkeypatch.setattr(retrieval_mod, "_retrieve_raw_docs", fake_raw)
-    monkeypatch.setattr(retrieval_mod, "rerank", fake_rerank)
-    retrieval_mod.clear_retrieval_caches()
-    options = RetrieveOptions.from_kwargs({"page_size": 3})
-
-    first = await _retrieve_cached(
-        _cache_key("partial-cache-recovery"), options=options
-    )
-    second = await _retrieve_cached(
-        _cache_key("partial-cache-recovery"), options=options
-    )
-
-    assert first["outcome"] == "partial"
-    assert second["outcome"] == "complete"
-    assert calls == {"raw": 2, "rerank": 2}
+    assert result["failures"] == [
+        {"source": "css_rerank", "kind": "timeout", "retryable": True}
+    ]
 
 
 async def test_rerank_partial_fallback_is_recomputed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A rerank fallback is a miss and must not mask a later success."""
-    calls = {"raw": 0, "rerank": 0}
+    """A rerank fallback is uncached and must not mask a later success."""
+    calls = {"search": 0, "rerank": 0}
 
-    async def fake_raw(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-        calls["raw"] += 1
-        return {
-            "doc_list": [_doc("raw", score=0.4)],
-            "total": 1,
-            "outcome": "complete",
-            "failures": [],
-        }
+    async def fake_search(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        calls["search"] += 1
+        return _css_raw_result(f"hit-{calls['search']}")
 
-    async def fake_rerank(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+    async def fake_rerank(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         calls["rerank"] += 1
         if calls["rerank"] == 1:
             raise TimeoutException("secret rerank failure")
-        return [_doc("ranked", score=0.9)]
+        return {"data": [{"index": 0, "score": 0.9}]}
 
-    monkeypatch.setattr(retrieval_mod, "_retrieve_raw_docs", fake_raw)
-    monkeypatch.setattr(retrieval_mod, "rerank", fake_rerank)
+    monkeypatch.setattr(css_retrieval, "direct_css_search", fake_search)
+    monkeypatch.setattr(css_retrieval, "direct_css_rerank_batch", fake_rerank)
     retrieval_mod.clear_retrieval_caches()
-    options = RetrieveOptions.from_kwargs({"page_size": 3})
 
-    first = await _retrieve_cached(
-        _cache_key("rerank-cache-recovery"), options=options
+    first = await retrieval_mod.retrieve(
+        "rerank-cache-recovery", rerank_url="http://rerank.invalid"
     )
-    second = await _retrieve_cached(
-        _cache_key("rerank-cache-recovery"), options=options
+    second = await retrieval_mod.retrieve(
+        "rerank-cache-recovery", rerank_url="http://rerank.invalid"
     )
 
     assert first["outcome"] == "partial"
     assert second["outcome"] == "complete"
-    assert calls == {"raw": 2, "rerank": 2}
+    assert calls == {"search": 2, "rerank": 2}
 
 
 async def test_cancellation_does_not_create_a_cache_entry(
@@ -623,30 +514,43 @@ async def test_cancellation_does_not_create_a_cache_entry(
     """Cancellation remains a cancellation and cannot be memoized."""
     calls = 0
 
-    async def fake_raw(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+    async def fake_search(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         nonlocal calls
         calls += 1
         if calls == 1:
             raise asyncio.CancelledError("cancelled")
-        return {
-            "doc_list": [_doc("recovered")],
-            "total": 1,
-            "outcome": "complete",
-            "failures": [],
-        }
+        return _css_raw_result("recovered")
 
-    async def fake_rerank(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
-        return [_doc("ranked", score=0.9)]
-
-    monkeypatch.setattr(retrieval_mod, "_retrieve_raw_docs", fake_raw)
-    monkeypatch.setattr(retrieval_mod, "rerank", fake_rerank)
+    monkeypatch.setattr(css_retrieval, "direct_css_search", fake_search)
     retrieval_mod.clear_retrieval_caches()
-    options = RetrieveOptions.from_kwargs({"page_size": 3})
+    cfg = retrieval_mod.KNOWLEDGE_CONFIG.model_copy(
+        update={
+            "CSS_URL": "http://example.invalid/css",
+            "CSS_USERNAME": "pytest-css-user",
+            "CSS_GENERAL_KB_ID": "pytest-css-general-kb-id",
+            "CSS_RERANK_URL": "",
+            "PAGE_SIZE": 3,
+            "TOP_N": 3,
+        }
+    )
+    options = resolve_css_retrieve_options(cfg)
     key = _cache_key("cancel-cache-recovery")
 
     with pytest.raises(asyncio.CancelledError):
-        await _retrieve_cached(key, options=options)
-    result = await _retrieve_cached(key, options=options)
+        await _retrieve_css_cached(
+            key,
+            normalized_query="cancel-cache-recovery",
+            options=options,
+            is_relay=False,
+            resolved_kb_ids=("pytest-css-general-kb-id",),
+        )
+    result = await _retrieve_css_cached(
+        key,
+        normalized_query="cancel-cache-recovery",
+        options=options,
+        is_relay=False,
+        resolved_kb_ids=("pytest-css-general-kb-id",),
+    )
 
     assert result["outcome"] == "complete"
     assert calls == 2

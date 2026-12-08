@@ -354,12 +354,12 @@ async def test_buffered_body_cancellation_closes_before_release(
     capacity: int,
 ) -> None:
     """Buffered HTTP cancellation closes its body and returns the lease."""
-    pools = _pools(OutboundPoolName.RETRIEVAL, capacity)
+    pools = _pools(OutboundPoolName.CSS_SEARCH, capacity)
     stream = _BlockingByteStream()
     profile = _streaming_client(stream)
     client = BoundAsyncRequestClient(
         pools,
-        OutboundPoolName.RETRIEVAL,
+        OutboundPoolName.CSS_SEARCH,
         profile,
     )
     try:
@@ -368,13 +368,13 @@ async def test_buffered_body_cancellation_closes_before_release(
             release_events=(stream.release,),
         ) as task:
             await bounded_wait_for_event(stream.entered, task=task)
-            assert pools.snapshot(OutboundPoolName.RETRIEVAL).in_use == 1
+            assert pools.snapshot(OutboundPoolName.CSS_SEARCH).in_use == 1
 
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await bounded_await(task)
 
-            snapshot = pools.snapshot(OutboundPoolName.RETRIEVAL)
+            snapshot = pools.snapshot(OutboundPoolName.CSS_SEARCH)
             assert snapshot.in_use == 0
             assert snapshot.waiting == 0
             assert snapshot.cancelled == 1
@@ -601,6 +601,7 @@ async def test_runtime_shutdown_drains_then_closes_each_resource_once(
         http=OutboundHttpFactories(
             trusted=profile_factory,
             direct_upstream=profile_factory,
+            css=profile_factory,
         ),
         openai=cast(Callable[..., AsyncOpenAI], openai_factory),
         obs=lambda **_kwargs: obs,
@@ -639,7 +640,7 @@ async def test_runtime_shutdown_drains_then_closes_each_resource_once(
     await bounded_await(aclose_outbound_runtime())
 
     assert runtime.pools.snapshot(OutboundPoolName.LLM).in_use == 0
-    assert len(profiles) == 2
+    assert len(profiles) == 3
     assert all(client.close_count == 1 for client in profiles)
     assert openai_resources[0].close_count == 1
     assert openai_resources[0].is_closed
@@ -954,7 +955,7 @@ async def test_relay_child_privacy_role_enters_the_relay_client_seam(
     monkeypatch.setattr(RelayClient, "post_json", observed)
 
     await test_every_pool_role_observation_redacts_private_markers(
-        OutboundPoolName.RETRIEVAL,
+        OutboundPoolName.CSS_SEARCH,
         "relay_child",
         1,
         caplog,

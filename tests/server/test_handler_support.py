@@ -87,15 +87,27 @@ def _fake_config() -> Any:
         TOP_P=1.0,
         USER="agent-user",
         MAX_TOKENS=2048,
-        RETRIEVE_URL="https://example.invalid/retrieve",
-        REPO_ID_DICT={"r1": "repo-one"},
-        PAGE_NUM=1,
-        FILTER_STRING="filter",
-        SCOPE="scope",
-        EXTRA_REPO_IDS=["extra-1"],
-        RERANK_URL="https://example.invalid/rerank",
-        RERANK_BATCH_SIZE=8,
-        SCORE_THRESHOLD=0.3,
+        CSS_URL="http://example.invalid/css",
+        CSS_USERNAME="css-user",
+        CSS_GENERAL_KB_ID="general-kb",
+        CSS_EXTRA_KB_IDS=["extra-kb"],
+        CSS_TLS_VERIFY=True,
+        CSS_CA_BUNDLE=None,
+        CSS_IMAGE=None,
+        PAGE_SIZE=32,
+        CSS_WINDOW_SIZE=64,
+        CSS_FILTER={"term": {"year": 2024}},
+        CSS_DOC_ID_LIST=["doc-1"],
+        CSS_QUERY_TYPE="hybrid",
+        CSS_RERANK_ENABLE=True,
+        CSS_PROFILE=False,
+        CSS_LLM_SUMMARY=False,
+        CSS_SCORE_EXPLAIN=False,
+        CSS_SYSTEM_PROMPT="concise",
+        CSS_RERANK_URL="http://example.invalid/rerank",
+        CSS_RERANK_MODEL="Qwen3-Reranker-8B",
+        CSS_RERANK_BATCH_SIZE=8,
+        CSS_SCORE_THRESHOLD=0.3,
         TOP_N=5,
         OBS_SERVER="obs.example.invalid",
         BUCKET_NAME="bucket",
@@ -145,23 +157,35 @@ def test_chat_kwargs_contains_chat_and_retry_blocks() -> None:
     assert result["max_retries"] == 3
 
 
-def test_retrieve_kwargs_has_ten_documented_keys() -> None:
-    """``retrieve_kwargs`` enumerates exactly the 10 retrieve fields."""
+def test_retrieve_kwargs_has_css_documented_keys() -> None:
+    """``retrieve_kwargs`` enumerates CSS search and optional rerank keys."""
     result = retrieve_kwargs(_fake_config())
 
     assert set(result) == {
-        "retrieve_url",
-        "repo_id_dict",
-        "page_num",
-        "filter_string",
-        "scope",
-        "extra_repo_ids",
-        "rerank_url",
-        "rerank_batch_size",
-        "score_threshold",
+        "css_url",
+        "css_username",
+        "css_general_kb_id",
+        "css_extra_kb_ids",
+        "css_tls_verify",
+        "css_ca_bundle",
+        "css_image",
+        "page_size",
+        "css_window_size",
+        "css_filter",
+        "css_doc_id_list",
+        "css_query_type",
+        "css_rerank_enable",
+        "css_profile",
+        "css_llm_summary",
+        "css_score_explain",
+        "css_system_prompt",
+        "css_rerank_url",
+        "css_rerank_model",
+        "css_rerank_batch_size",
+        "css_score_threshold",
         "top_n",
     }
-    assert result["retrieve_url"] == "https://example.invalid/retrieve"
+    assert result["css_url"] == "http://example.invalid/css"
     assert result["top_n"] == 5
 
 

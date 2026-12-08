@@ -18,6 +18,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 
+from ...common.css import CssRole
 from ...common.docs import (
     format_retrieved_doc_context,
     format_upload_context,
@@ -56,7 +57,7 @@ from ..shared.conversation_messages import normalize_conversation_messages
 from ..shared.intermediate_state import merge_intermediate_state
 from ..shared.memory_context import memory_context_for_graph
 from ..shared.options import resolve_agent_locale
-from .retrieval import multi_retrieve, rerank, retrieve
+from .retrieval import retrieve
 from .retrieval_result import (
     RetrievalProtocolError,
     require_retrieval_result,
@@ -76,8 +77,6 @@ _private_conversation_messages: ContextVar[tuple[dict[str, str], ...]] = (
 )
 
 KNOWLEDGE_CONFIG_FIELD_MAP = {
-    "repo_id": "REPO_ID",
-    "page_size": "PAGE_SIZE",
     **RETRIEVAL_CONFIG_FIELD_MAP,
     **CHAT_COMPLETION_CONFIG_FIELD_MAP,
     **OBS_TRANSFER_CONFIG_FIELD_MAP,
@@ -89,15 +88,14 @@ KNOWLEDGE_SENSITIVE_FIELD_MAP = {
 }
 KNOWLEDGE_SECRET_FIELD_MAP = {
     "api_key": "API_KEY",
+    "css_password": "CSS_PASSWORD",
     "access_key_id": "ACCESS_KEY_ID",
     "secret_access_key": "SECRET_ACCESS_KEY",
 }
 __all__ = [
     "KnowledgeAgent",
     "knowledge_stream_target",
-    "multi_retrieve",
     "multi_retrieve_generate",
-    "rerank",
     "retrieve",
     "retrieve_generate",
 ]
@@ -275,16 +273,11 @@ class KnowledgeAgent:
         return {"upload_context": upload_context}
 
     async def retrieve_node(self, state: KnowledgeAgentState):
-        """Retrieve and rerank documents from the knowledge base.
-
-        This node queries multiple knowledge repositories, merges the results,
-        and formats them into a context string suitable for the LLM. It uses
-        the multi_retrieve function to perform parallel retrieval across
-        multiple repositories with reranking based on relevance scores.
+        """Retrieve and optionally rerank documents from CSS.
 
         Args:
             state: The current workflow state containing user_query,
-                   repo_id_dict, and upload_context.
+                retrieval_role, retrieval_limit, and upload_context.
 
         Returns:
             A dictionary containing:
@@ -296,26 +289,15 @@ class KnowledgeAgent:
         """
         emit_progress("retrieving", 0, detail="querying knowledge base")
         retrieval_query = state.get("retrieval_query") or state["user_query"]
-        repo_id_dict = (
-            state.get("repo_id_dict") or self.knowledge_config.REPO_ID_DICT
-        )
+        role: CssRole = state.get("retrieval_role") or "general"
+        limit = state.get("retrieval_limit")
         upload_context = state.get("upload_context", "")
 
-        retrieve_response = await multi_retrieve(
+        retrieve_response = await retrieve(
             user_query=retrieval_query,
-            retrieve_url=self.knowledge_config.RETRIEVE_URL,
-            repo_id_dict=repo_id_dict,
-            page_num=self.knowledge_config.PAGE_NUM,
-            filter_string=self.knowledge_config.FILTER_STRING,
-            scope=self.knowledge_config.SCOPE,
-            extra_repo_ids=self.knowledge_config.EXTRA_REPO_IDS,
-            rerank_url=self.knowledge_config.RERANK_URL,
-            rerank_batch_size=self.knowledge_config.RERANK_BATCH_SIZE,
-            score_threshold=self.knowledge_config.SCORE_THRESHOLD,
-            top_n=self.knowledge_config.TOP_N,
-            timeout=self.knowledge_config.TIMEOUT,
-            retriable_codes=self.knowledge_config.RETRIABLE_CODES,
-            max_retries=self.knowledge_config.MAX_RETRIES,
+            role=role,
+            limit=limit,
+            config=self.knowledge_config,
         )
 
         try:
@@ -631,7 +613,8 @@ class KnowledgeAgent:
             user_query: The user's natural language query.
             obs_file_list: Optional OBS file paths to upload; ``None``
                 becomes an empty list.
-            repo_id_dict: Optional repo-id to page-size mapping.
+            role: Logical CSS corpus role (defaults to ``"general"``).
+            limit: Optional CSS ``limit`` override.
             is_generate: Whether to generate a response after retrieval.
             is_follow_up: Whether to generate follow-up questions.
 
@@ -639,7 +622,8 @@ class KnowledgeAgent:
             The initial LangGraph state dict.
         """
         obs_file_list = kwargs.get("obs_file_list")
-        repo_id_dict = kwargs.get("repo_id_dict")
+        role: CssRole = kwargs.get("role") or "general"
+        limit = kwargs.get("limit")
         is_generate = kwargs.get("is_generate", True)
         is_follow_up = kwargs.get("is_follow_up", True)
         return {
@@ -651,7 +635,8 @@ class KnowledgeAgent:
             ),
             "retrieval_query": kwargs.get("retrieval_query") or user_query,
             "answer_context": kwargs.get("answer_context", ""),
-            "repo_id_dict": repo_id_dict,
+            "retrieval_role": role,
+            "retrieval_limit": limit,
             "upload_context": "",
             "retrieved_docs": [],
             "retrieval_outcome": "no_match",
@@ -677,7 +662,8 @@ class KnowledgeAgent:
         Args:
             user_query: The user's natural language query.
             obs_file_list: Optional list of OBS file paths to upload.
-            repo_id_dict: Optional dictionary mapping repo names to IDs.
+            role: Logical CSS corpus role (defaults to ``"general"``).
+            limit: Optional CSS ``limit`` override.
             is_generate: Whether to generate a response. Defaults to True.
             is_follow_up: Whether to generate follow-up questions. Defaults
                 to True.
@@ -689,7 +675,8 @@ class KnowledgeAgent:
             and optionally the doc_list and follow_up_questions.
         """
         obs_file_list = kwargs.get("obs_file_list")
-        repo_id_dict = kwargs.get("repo_id_dict")
+        role: CssRole = kwargs.get("role") or "general"
+        limit = kwargs.get("limit")
         is_generate = kwargs.get("is_generate", True)
         is_follow_up = kwargs.get("is_follow_up", True)
         conversation_messages = normalize_conversation_messages(
@@ -698,7 +685,8 @@ class KnowledgeAgent:
         initial_state = self.initial_state(
             user_query,
             obs_file_list=obs_file_list,
-            repo_id_dict=repo_id_dict,
+            role=role,
+            limit=limit,
             is_generate=is_generate,
             is_follow_up=is_follow_up,
             locale=kwargs.get("locale"),
@@ -743,7 +731,8 @@ def _knowledge_sensitive_config_with_overrides(**kwargs: Any):
 async def multi_retrieve_generate(
     user_query: str,
     obs_file_list: list[str] | None = None,
-    repo_id_dict: dict[str, int] | None = None,
+    role: CssRole = "general",
+    limit: int | None = None,
     is_generate: bool = True,
     is_follow_up: bool = True,
     **kwargs: Any,
@@ -753,7 +742,8 @@ async def multi_retrieve_generate(
     Args:
         user_query: User question or instruction for retrieval generation.
         obs_file_list: Optional OBS paths for uploaded context files.
-        repo_id_dict: Optional mapping of repository IDs to page sizes.
+        role: Logical CSS corpus role (defaults to ``"general"``).
+        limit: Optional override for CSS ``limit``.
         is_generate: Whether to generate an answer after retrieval.
         is_follow_up: Whether to generate follow-up questions.
         **kwargs: Keyword-compatible config and sensitive overrides.
@@ -778,7 +768,8 @@ async def multi_retrieve_generate(
     arun_kwargs: dict[str, Any] = {
         "user_query": user_query,
         "obs_file_list": obs_file_list or [],
-        "repo_id_dict": repo_id_dict,
+        "role": role,
+        "limit": limit,
         "is_generate": is_generate,
         "is_follow_up": is_follow_up,
         "locale": effective_locale,
@@ -809,8 +800,9 @@ def knowledge_stream_target(
     Acquires the SAME cached agent ``multi_retrieve_generate`` uses with
     DEFAULT config (no overrides), so a streaming request shares one
     compiled graph instance with a no-override blocking call. Streaming
-    always wants the generated answer plus follow-ups, so ``repo_id_dict``
-    stays ``None`` and ``is_generate`` / ``is_follow_up`` default ``True``
+    streaming always wants the generated answer plus follow-ups, so
+    ``retrieval_role`` stays ``"general"``, ``retrieval_limit`` stays
+    ``None``, and ``is_generate`` / ``is_follow_up`` default ``True``
     — the exact shape a no-override ``multi_retrieve_generate`` seeds.
 
     Args:
@@ -844,27 +836,28 @@ def knowledge_stream_target(
 
 async def retrieve_generate(
     user_query: str,
-    repo_id: str = KNOWLEDGE_CONFIG.REPO_ID,
-    page_size: int = KNOWLEDGE_CONFIG.PAGE_SIZE,
+    role: CssRole = "general",
+    limit: int | None = None,
     obs_file_list: list[str] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Compatibility wrapper for single-repository retrieve and generate.
+    """Compatibility wrapper for CSS retrieve and generate.
 
     Args:
         user_query: User question or instruction for retrieval generation.
-        repo_id: Repository ID to search.
-        page_size: Number of documents requested from the repository.
+        role: Logical CSS corpus role (defaults to ``"general"``).
+        limit: Optional CSS ``limit`` override.
         obs_file_list: Optional OBS paths for uploaded context files.
         **kwargs: Keyword-compatible config and sensitive overrides.
 
     Returns:
-        KnowledgeAgent final response for the selected repository.
+        KnowledgeAgent final response for the selected role.
     """
     return await multi_retrieve_generate(
         user_query=user_query,
         obs_file_list=obs_file_list or [],
-        repo_id_dict={repo_id: page_size},
+        role=role,
+        limit=limit,
         **kwargs,
     )
 

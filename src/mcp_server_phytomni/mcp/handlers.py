@@ -243,15 +243,9 @@ async def handle_data_agent(args: DataAgent) -> HandlerResult:
     )
     result = await rewrite_nl2sql(
         user_query=args.user_query,
-        retrieve_url=data_config.RETRIEVE_URL,
-        data_repo_id=data_config.DATA_REPO_ID,
-        page_num=data_config.PAGE_NUM,
+        **retrieve_kwargs(data_config),
+        css_data_kb_id=data_config.CSS_DATA_KB_ID,
         page_size=data_config.DATA_PAGE_SIZE,
-        filter_string=data_config.FILTER_STRING,
-        scope=data_config.SCOPE,
-        rerank_url=data_config.RERANK_URL,
-        rerank_batch_size=data_config.RERANK_BATCH_SIZE,
-        score_threshold=data_config.SCORE_THRESHOLD,
         database_url=data_config.DATABASE_URL,
         workspace_id=data_config.WORKSPACE_ID,
         subject_id=data_config.SUBJECT_ID,

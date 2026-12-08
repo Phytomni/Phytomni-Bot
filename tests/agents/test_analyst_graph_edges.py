@@ -641,16 +641,7 @@ async def test_tool_retrieve_node_concatenates_docs(
 
     monkeypatch.setattr(analyst_graph, "retrieve", fake_retrieve)
     host = _host(
-        RETRIEVE_URL="https://retrieve.example",
-        TOOL_REPO_ID="repo",
-        TOOL_PAGE_NUM=1,
         TOOL_PAGE_SIZE=2,
-        FILTER_STRING=None,
-        SCOPE="both",
-        EXTRA_REPO_IDS=None,
-        RERANK_URL="https://rerank.example",
-        RERANK_BATCH_SIZE=8,
-        SCORE_THRESHOLD=0,
         TIMEOUT=1.0,
         RETRIABLE_CODES=[],
         MAX_RETRIES=0,

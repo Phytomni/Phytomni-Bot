@@ -291,9 +291,9 @@ _EXPECTED_CLOSE_OWNERS: dict[str, Counter[str]] = {
     "mcp_server_phytomni/runtime/outbound/http.py": Counter(
         {
             "BoundAsyncRequestClient.request": 1,
-            "OutboundHttpRuntime._close_resources": 2,
+            "OutboundHttpRuntime._close_resources": 3,
             "OutboundHttpRuntime.aclose": 1,
-            "close_resources": 3,
+            "close_resources": 4,
         }
     ),
     "mcp_server_phytomni/runtime/outbound/lifecycle.py": Counter(

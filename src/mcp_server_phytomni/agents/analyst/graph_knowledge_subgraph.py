@@ -60,8 +60,8 @@ class AnalystKnowledgeSubgraphMixin:
         return {
             "knowledge_payload": build_analyst_knowledge_input(
                 state["goal_description"],
-                self.analyst_config.REPO_ID_DICT,
-                state.get("locale"),
+                limit=self.analyst_config.PAGE_SIZE,
+                locale=state.get("locale"),
             ),
             "pending_post_knowledge": "method_retrieve_post_node",
         }

@@ -135,11 +135,13 @@ class _ReportProbe(DeepGenomeReportMixin):
     async def _dispatch_knowledge_retrieve(
         self,
         user_query: str,
-        repo_id_dict: dict[str, int],
+        *,
+        role: str = "protocol",
+        limit: int | None = None,
         locale: SupportedLocale | None = None,
     ) -> dict[str, Any]:
         """Return canned protocol text for experiment-protocol tests."""
-        del repo_id_dict, locale
+        del role, limit, locale
         return {
             "choices": [{"message": {"content": f"protocol-for-{user_query}"}}]
         }
@@ -652,7 +654,7 @@ async def test_write_async_and_public_dispatch(
         "unwrapped": {"raw": True}
     }
     assert await probe.dispatch_knowledge_retrieve(
-        "protocol", {"repo": 3}, "en-US"
+        "protocol", role="protocol", limit=3, locale="en-US"
     ) == {"ok": True}
 
 

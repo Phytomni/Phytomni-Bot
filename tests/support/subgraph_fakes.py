@@ -300,7 +300,8 @@ KNOWLEDGE_CHAT_MOUNT_TOPOLOGY = ChatMountTopology(
     input_fields={
         "user_query",
         "obs_file_list",
-        "repo_id_dict",
+        "retrieval_role",
+        "retrieval_limit",
         "is_generate",
         "is_follow_up",
         "locale",

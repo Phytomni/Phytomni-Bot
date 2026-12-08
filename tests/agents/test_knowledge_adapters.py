@@ -29,31 +29,32 @@ pytestmark = pytest.mark.agent
 
 def test_input_factory_preserves_the_shared_retrieve_shape() -> None:
     """Both domain adapters project the same retrieve-only payload."""
-    repo_id_dict = {"repo-a": 4, "repo-b": 2}
     analyst_adapter = make_knowledge_input_adapter(
         query_key="user_query",
-        output_key="repo_id_dict",
+        role="general",
+        limit=4,
     )
     review_adapter = make_knowledge_input_adapter(
         query_key="user_query",
-        output_key="repo_id_dict",
+        role="general",
+        limit=4,
     )
 
-    analyst_payload = analyst_adapter("PHYB", repo_id_dict)
-    review_payload = review_adapter("PHYB", repo_id_dict)
+    analyst_payload = analyst_adapter("PHYB")
+    review_payload = review_adapter("PHYB")
 
     assert (
         analyst_payload
         == review_payload
         == {
             "user_query": "PHYB",
-            "repo_id_dict": repo_id_dict,
+            "retrieval_role": "general",
+            "retrieval_limit": 4,
             "is_generate": False,
             "is_follow_up": False,
             "locale": "en-US",
         }
     )
-    assert analyst_payload.get("repo_id_dict") is not repo_id_dict
 
 
 def test_output_factory_accepts_only_consistent_knowledge_outputs() -> None:
@@ -154,14 +155,13 @@ def test_output_factory_rejects_malformed_outputs_without_details(
 
 def test_domain_adapters_keep_named_boundaries_and_local_queries() -> None:
     """Thin domain wrappers retain names while query wording stays local."""
-    repo_id_dict = {"repo": 8}
     analyst_payload = build_analyst_knowledge_input(
         "goal description",
-        repo_id_dict,
+        limit=8,
     )
     review_payload = build_review_knowledge_input(
         "research dimension",
-        repo_id_dict,
+        limit=8,
     )
 
     assert build_analyst_knowledge_input.__name__ == (
@@ -172,9 +172,10 @@ def test_domain_adapters_keep_named_boundaries_and_local_queries() -> None:
     )
     assert analyst_payload["user_query"] == "goal description"
     assert review_payload["user_query"] == "research dimension"
-    assert analyst_payload.get("repo_id_dict") == review_payload.get(
-        "repo_id_dict"
-    )
+    assert analyst_payload.get("retrieval_role") == "general"
+    assert review_payload.get("retrieval_role") == "general"
+    assert analyst_payload.get("retrieval_limit") == 8
+    assert review_payload.get("retrieval_limit") == 8
 
     response: dict[str, Any] = {
         "retrieved_docs": [

@@ -24,6 +24,7 @@ from ...config.defaults import DataConfig
 from ...config.overrides import (
     CHAT_COMPLETION_CONFIG_FIELD_MAP,
     NL2SQL_CONFIG_FIELD_MAP,
+    RETRIEVAL_CONFIG_FIELD_MAP,
     RETRY_CONFIG_FIELD_MAP,
     copy_config_with_overrides,
     copy_sensitive_config_with_overrides,
@@ -113,15 +114,9 @@ def _data_run_options(
 
 
 DATA_CONFIG_FIELD_MAP = {
-    "retrieve_url": "RETRIEVE_URL",
-    "data_repo_id": "DATA_REPO_ID",
-    "page_num": "PAGE_NUM",
+    **RETRIEVAL_CONFIG_FIELD_MAP,
+    "css_data_kb_id": "CSS_DATA_KB_ID",
     "page_size": "DATA_PAGE_SIZE",
-    "filter_string": "FILTER_STRING",
-    "scope": "SCOPE",
-    "rerank_url": "RERANK_URL",
-    "rerank_batch_size": "RERANK_BATCH_SIZE",
-    "score_threshold": "SCORE_THRESHOLD",
     **CHAT_COMPLETION_CONFIG_FIELD_MAP,
     **RETRY_CONFIG_FIELD_MAP,
     **NL2SQL_CONFIG_FIELD_MAP,
@@ -402,7 +397,6 @@ class DataAgent:
         return {
             "knowledge_payload": build_data_knowledge_input(
                 state["user_query"],
-                self.data_config.DATA_REPO_ID,
                 self.data_config.DATA_PAGE_SIZE,
                 state.get("locale"),
             ),

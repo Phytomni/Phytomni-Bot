@@ -51,15 +51,7 @@ def _build_agent(
 async def test_retrieve_prep_node_stages_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Prep node stages ``knowledge_payload`` and post sentinel.
-
-    The data retrieve site targets a single repo via
-    ``DATA_REPO_ID``; the legacy retrieve passes ``DATA_PAGE_SIZE``
-    as the per-repo page size. The prep node expresses the same
-    retrieval as a one-entry ``repo_id_dict`` so ``multi_retrieve``
-    inside the KA subgraph threads ``DATA_PAGE_SIZE`` through to
-    the underlying single-repo ``retrieve`` call.
-    """
+    """Prep node stages ``knowledge_payload`` and post sentinel."""
     agent = _build_agent(monkeypatch)
     state = cast(
         DataAgentState,
@@ -72,9 +64,8 @@ async def test_retrieve_prep_node_stages_payload(
     assert payload["user_query"] == "list every transcript per sample"
     assert payload["is_generate"] is False
     assert payload["is_follow_up"] is False
-    assert payload["repo_id_dict"] == {
-        agent.data_config.DATA_REPO_ID: agent.data_config.DATA_PAGE_SIZE
-    }
+    assert payload["retrieval_role"] == "data"
+    assert payload["retrieval_limit"] == agent.data_config.DATA_PAGE_SIZE
     assert "obs_file_list" not in payload
 
 

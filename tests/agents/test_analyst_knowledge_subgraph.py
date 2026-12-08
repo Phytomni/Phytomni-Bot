@@ -113,7 +113,8 @@ async def test_method_retrieve_prep_node_stages_payload(
     assert payload["user_query"] == "assemble transcriptome"
     assert payload["is_generate"] is False
     assert payload["is_follow_up"] is False
-    assert payload["repo_id_dict"] == dict(agent.analyst_config.REPO_ID_DICT)
+    assert payload["retrieval_role"] == "general"
+    assert payload["retrieval_limit"] == agent.analyst_config.PAGE_SIZE
     assert "obs_file_list" not in payload
 
 

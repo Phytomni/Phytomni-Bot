@@ -11,13 +11,12 @@ class OutboundPoolName(StrEnum):
     """Finite service families with independent outbound budgets."""
 
     LLM = "llm"
-    RETRIEVAL = "retrieval"
-    RERANK = "rerank"
+    CSS_SEARCH = "css_search"
+    CSS_RERANK = "css_rerank"
     NL2SQL = "nl2sql"
     ANALYSIS_CONTROL = "analysis_control"
     ANALYSIS_STATUS = "analysis_status"
     IAM = "iam"
-    SPA_FAQ = "spa_faq"
     BI = "bi"
     OBS = "obs"
     RELAY_CONTROL = "relay_control"
@@ -29,6 +28,7 @@ class OutboundHttpProfile(StrEnum):
 
     TRUSTED = "trusted"
     DIRECT_UPSTREAM = "direct_upstream"
+    CSS = "css"
 
 
 class OutboundPoolSnapshot(NamedTuple):

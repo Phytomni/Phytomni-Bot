@@ -77,7 +77,7 @@ async def test_repeated_init_rejected_and_close_is_exactly_once() -> None:
     await aclose_outbound_runtime()
     await aclose_outbound_runtime()
 
-    assert resources.closed == ["obs", "direct_upstream", "trusted"]
+    assert resources.closed == ["obs", "css", "direct_upstream", "trusted"]
     with pytest.raises(OutboundRuntimeStateError):
         current_outbound_runtime()
 
@@ -102,7 +102,7 @@ async def test_cleanup_failure_still_closes_outbound_resources(
     with pytest.raises(RuntimeError, match="cleanup did not drain"):
         await aclose_outbound_runtime()
 
-    assert resources.closed == ["obs", "direct_upstream", "trusted"]
+    assert resources.closed == ["obs", "css", "direct_upstream", "trusted"]
     with pytest.raises(OutboundRuntimeStateError):
         current_outbound_runtime()
     monkeypatch.undo()
@@ -161,7 +161,7 @@ async def test_close_rejects_waiter_and_waits_for_borrower() -> None:
     transport = QueueTransport()
     resources = RecordingResources(transport=transport)
     runtime = await init_outbound_runtime(
-        _config(OUTBOUND_RETRIEVAL_CONCURRENCY=1),
+        _config(OUTBOUND_CSS_SEARCH_CONCURRENCY=1),
         factories=resources.factories(),
     )
     borrower_entered = asyncio.Event()
@@ -169,13 +169,13 @@ async def test_close_rejects_waiter_and_waits_for_borrower() -> None:
     release_borrower = asyncio.Event()
 
     async def borrow() -> None:
-        async with runtime.pools.lease(OutboundPoolName.RETRIEVAL):
+        async with runtime.pools.lease(OutboundPoolName.CSS_SEARCH):
             borrower_entered.set()
             await release_borrower.wait()
 
     async def wait() -> None:
         waiter_started.set()
-        async with runtime.pools.lease(OutboundPoolName.RETRIEVAL):
+        async with runtime.pools.lease(OutboundPoolName.CSS_SEARCH):
             pytest.fail("waiter entered during shutdown")
 
     borrower = asyncio.create_task(borrow())
@@ -183,7 +183,7 @@ async def test_close_rejects_waiter_and_waits_for_borrower() -> None:
     waiter = asyncio.create_task(wait())
     await waiter_started.wait()
     for _ in range(100):
-        if runtime.pools.snapshot(OutboundPoolName.RETRIEVAL).waiting == 1:
+        if runtime.pools.snapshot(OutboundPoolName.CSS_SEARCH).waiting == 1:
             break
         await asyncio.sleep(0)
     else:
@@ -204,7 +204,7 @@ async def test_close_rejects_waiter_and_waits_for_borrower() -> None:
     release_borrower.set()
     await borrower
     await closing
-    assert resources.closed == ["obs", "direct_upstream", "trusted"]
+    assert resources.closed == ["obs", "css", "direct_upstream", "trusted"]
 
 
 class _RecordingStream:
@@ -298,7 +298,7 @@ async def test_startup_failure_closes_openai_owner_before_rollback() -> None:
     assert fake.close_calls == 1
     assert fake.http_client is not None
     assert fake.http_client.is_closed
-    assert resources.closed == ["direct_upstream", "trusted"]
+    assert resources.closed == ["css", "direct_upstream", "trusted"]
 
 
 @pytest.mark.asyncio

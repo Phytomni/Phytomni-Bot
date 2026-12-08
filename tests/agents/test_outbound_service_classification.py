@@ -62,9 +62,8 @@ _SOURCE_ROOT = Path(__file__).parents[2] / "src" / "mcp_server_phytomni"
         ("auth/iam.py", OutboundPoolName.IAM),
         ("agents/chat/service.py", OutboundPoolName.LLM),
         ("agents/expert/router.py", OutboundPoolName.LLM),
-        ("agents/knowledge/retrieval.py", OutboundPoolName.RETRIEVAL),
-        ("agents/knowledge/retrieval.py", OutboundPoolName.RERANK),
-        ("agents/evolution/agent.py", OutboundPoolName.SPA_FAQ),
+        ("common/css_transport.py", OutboundPoolName.CSS_SEARCH),
+        ("common/css_transport.py", OutboundPoolName.CSS_RERANK),
         ("agents/data/nl2sql.py", OutboundPoolName.NL2SQL),
         ("agents/analyst/graph.py", OutboundPoolName.ANALYSIS_CONTROL),
         ("agents/analyst/task_ops.py", OutboundPoolName.ANALYSIS_CONTROL),
@@ -133,13 +132,18 @@ def _operator_pool_capture(
         relay_routes,
         "DeepGenomeConfig",
         lambda: SimpleNamespace(
-            RETRIEVE_URL="https://retrieve.test/search",
-            RERANK_URL="https://rerank.test/rank",
+            CSS_URL="http://css.test",
+            CSS_USERNAME="css-user",
+            CSS_GENERAL_KB_ID="general-kb",
+            CSS_DATA_KB_ID="data-kb",
+            CSS_TOOL_KB_ID="tool-kb",
+            CSS_PROTOCOL_KB_ID="protocol-kb",
+            CSS_RERANK_URL="http://rerank.test",
+            CSS_RERANK_MODEL="Qwen3-Reranker-8B",
             DATABASE_URL="https://database.test/nl2sql",
             ANALYSIS_URL="https://analysis.test/tasks",
             ANALYSIS_REGION="test-region",
             APP_ID={"small": "operator-small-app"},
-            SPA_FAQ_URL="https://spa.test/{repo_id}",
         ),
     )
     monkeypatch.setattr(
@@ -490,7 +494,7 @@ async def test_registered_operator_handler_does_not_ignore_spec_pool(
     )
 
     router = relay_routes.create_relay_router()
-    await _drive_operator_route(router, "/v1/relay/retrieve/search", "POST")
+    await _drive_operator_route(router, "/v1/relay/database/nl2sql", "POST")
     assert len(operator_pool_capture) == 1
     assert operator_pool_capture[0].pool is OutboundPoolName.BI
 
@@ -510,7 +514,7 @@ async def test_relay_child_uses_explicit_pool_when_path_suggests_another(
 
     await client.get_json(
         "analysis/task-marker",
-        pool=OutboundPoolName.RERANK,
+        pool=OutboundPoolName.CSS_RERANK,
         options=RelayRequestOptions(
             message="adversarial relay request failed"
         ),
@@ -518,7 +522,7 @@ async def test_relay_child_uses_explicit_pool_when_path_suggests_another(
 
     assert (
         outbound_runtime.runtime.pools.snapshot(
-            OutboundPoolName.RERANK
+            OutboundPoolName.CSS_RERANK
         ).started
         == 1
     )

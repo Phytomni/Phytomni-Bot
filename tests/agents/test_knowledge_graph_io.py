@@ -56,9 +56,9 @@ def test_knowledge_input_required_keys_are_only_user_query() -> None:
 
     Pins the parent→subgraph contract: a parent graph mounting the
     knowledge subgraph only owes the ``user_query`` key; the
-    ``obs_file_list`` / ``repo_id_dict`` / ``is_generate`` /
-    ``is_follow_up`` keys default to None or the documented boolean
-    inside ``arun`` so omitting them does not break the parent.
+    ``obs_file_list`` / ``retrieval_role`` / ``retrieval_limit`` /
+    ``is_generate`` / ``is_follow_up`` keys default cleanly inside
+    ``arun`` so omitting them does not break the parent.
     """
     assert _required(KnowledgeInput) == frozenset({"user_query"})
     assert _optional(KnowledgeInput) == frozenset(
@@ -68,7 +68,8 @@ def test_knowledge_input_required_keys_are_only_user_query() -> None:
             "conversation_messages",
             "retrieval_query",
             "answer_context",
-            "repo_id_dict",
+            "retrieval_role",
+            "retrieval_limit",
             "is_generate",
             "is_follow_up",
         }
@@ -119,7 +120,7 @@ async def test_retrieve_only_graph_populates_every_required_output(
 
     monkeypatch.setattr(
         knowledge_agent,
-        "multi_retrieve",
+        "retrieve",
         partial_retrieval,
     )
     agent = KnowledgeAgent(checkpointer=MemorySaver())
@@ -167,7 +168,7 @@ async def test_retrieval_failure_stops_before_generation(
 
     monkeypatch.setattr(
         knowledge_agent,
-        "multi_retrieve",
+        "retrieve",
         failed_retrieval,
     )
     monkeypatch.setattr(

@@ -39,7 +39,7 @@ def test_knowledge_mapper_uses_dispatch_query_shape() -> None:
     result = map_deepgenome_to_knowledge_input(
         gene_symbol="LOC_Os01g01010",
         species_code=sample_code,
-        repo_id_dict={"viz-repo": 128},
+        limit=128,
     )
     assert result["user_query"] == f"LOC_Os01g01010\n{expected_name}?"
 
@@ -55,27 +55,20 @@ def test_knowledge_mapper_falls_back_to_code_when_species_unknown() -> None:
     result = map_deepgenome_to_knowledge_input(
         gene_symbol="GeneX",
         species_code="UNKNOWN_CODE",
-        repo_id_dict={"viz-repo": 128},
+        limit=128,
     )
     assert result["user_query"] == "GeneX\nUNKNOWN_CODE?"
 
 
-def test_knowledge_mapper_carries_repo_id_dict_copy() -> None:
-    """``repo_id_dict`` is copied so the caller's mapping stays immutable.
-
-    Pins that the mapper returns its own dict, not a reference to
-    the caller's map. Without the copy, a later node mutating
-    ``state["repo_id_dict"]`` would also rewrite the dispatch
-    config's ``REPO_ID_DICT`` across runs.
-    """
-    source: dict = {"viz-repo": 128}
+def test_knowledge_mapper_carries_general_role_and_limit() -> None:
+    """Mapper passes ``retrieval_role='general'`` and explicit limit."""
     result = map_deepgenome_to_knowledge_input(
         gene_symbol="GeneY",
         species_code=next(iter(SPECIES_CODE_MAP)),
-        repo_id_dict=source,
+        limit=32,
     )
-    assert result.get("repo_id_dict") == source
-    assert result.get("repo_id_dict") is not source
+    assert result.get("retrieval_role") == "general"
+    assert result.get("retrieval_limit") == 32
 
 
 def test_knowledge_mapper_pins_retrieve_only_toggles() -> None:
@@ -90,7 +83,7 @@ def test_knowledge_mapper_pins_retrieve_only_toggles() -> None:
     result = map_deepgenome_to_knowledge_input(
         gene_symbol="GeneZ",
         species_code=next(iter(SPECIES_CODE_MAP)),
-        repo_id_dict={"viz-repo": 128},
+        limit=32,
     )
     assert result.get("is_generate") is False
     assert result.get("is_follow_up") is False
@@ -108,7 +101,7 @@ def test_knowledge_mapper_result_satisfies_knowledge_input() -> None:
     result = map_deepgenome_to_knowledge_input(
         gene_symbol="GeneW",
         species_code=next(iter(SPECIES_CODE_MAP)),
-        repo_id_dict={"viz-repo": 128},
+        limit=32,
     )
     input_keys = getattr(KnowledgeInput, "__required_keys__") | getattr(
         KnowledgeInput, "__optional_keys__"

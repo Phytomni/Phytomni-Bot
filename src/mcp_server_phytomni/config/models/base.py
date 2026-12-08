@@ -6,6 +6,7 @@
 
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import urlsplit
 
 from pydantic import AliasChoices, Field, ValidationInfo, field_validator
 
@@ -61,22 +62,67 @@ class ServerConfig(OutboundConfig):
     ] = ""
     REGION: str = "cn-southwest-2"
 
-    RETRIEVE_URL: Annotated[
+    CSS_URL: Annotated[
+        str,
+        Field(
+            default="",
+            validation_alias=AliasChoices("CSS_URL", "PHYTOMNI_CSS_URL"),
+        ),
+    ] = ""
+    CSS_USERNAME: Annotated[
         str,
         Field(
             default="",
             validation_alias=AliasChoices(
-                "RETRIEVE_URL", "PHYTOMNI_RETRIEVE_URL"
+                "CSS_USERNAME", "PHYTOMNI_CSS_USERNAME"
             ),
         ),
     ] = ""
-    RERANK_URL: Annotated[
+    CSS_GENERAL_KB_ID: Annotated[
         str,
         Field(
             default="",
-            validation_alias=AliasChoices("RERANK_URL", "PHYTOMNI_RERANK_URL"),
+            validation_alias=AliasChoices(
+                "CSS_GENERAL_KB_ID", "PHYTOMNI_CSS_GENERAL_KB_ID"
+            ),
         ),
     ] = ""
+    CSS_TLS_VERIFY: Annotated[
+        bool,
+        Field(
+            default=True,
+            validation_alias=AliasChoices(
+                "CSS_TLS_VERIFY", "PHYTOMNI_CSS_TLS_VERIFY"
+            ),
+        ),
+    ] = True
+    CSS_CA_BUNDLE: Annotated[
+        str | None,
+        Field(
+            default=None,
+            validation_alias=AliasChoices(
+                "CSS_CA_BUNDLE", "PHYTOMNI_CSS_CA_BUNDLE"
+            ),
+        ),
+    ] = None
+    CSS_RERANK_URL: Annotated[
+        str,
+        Field(
+            default="",
+            validation_alias=AliasChoices(
+                "CSS_RERANK_URL", "PHYTOMNI_CSS_RERANK_URL"
+            ),
+        ),
+    ] = ""
+    CSS_RERANK_MODEL: Annotated[
+        str,
+        Field(
+            default="Qwen3-Reranker-8B",
+            validation_alias=AliasChoices(
+                "CSS_RERANK_MODEL", "PHYTOMNI_CSS_RERANK_MODEL"
+            ),
+        ),
+    ] = "Qwen3-Reranker-8B"
     DATABASE_URL: Annotated[
         str,
         Field(
@@ -96,25 +142,6 @@ class ServerConfig(OutboundConfig):
         ),
     ] = ""
     ANALYSIS_REGION: str = "cn-east-3"
-
-    REPO_ID: Annotated[
-        str,
-        Field(
-            default="",
-            validation_alias=AliasChoices("REPO_ID", "PHYTOMNI_REPO_ID"),
-        ),
-    ] = ""
-    # ``default={}`` keeps the pydantic-settings field default visible to
-    # type checkers; Pydantic v2 deep-copies dict literals per instance.
-    REPO_ID_DICT: Annotated[
-        dict[str, int],
-        Field(
-            default={},
-            validation_alias=AliasChoices(
-                "REPO_ID_DICT", "PHYTOMNI_REPO_ID_DICT"
-            ),
-        ),
-    ] = {}
 
     WORKSPACE_ID: Annotated[
         str,
@@ -183,6 +210,39 @@ class ServerConfig(OutboundConfig):
         *SERVER_REQUIRED_ENDPOINT_FIELDS,
         mode="after",
     )(_require_non_empty_endpoint)
+
+    @field_validator("CSS_URL", "CSS_RERANK_URL", mode="after")
+    @classmethod
+    def _normalize_css_http_url(cls, value: str, info: ValidationInfo) -> str:
+        """Validate optional or required CSS HTTP/HTTPS URLs and trim ``/``."""
+        normalized = value.strip().rstrip("/")
+        if not normalized:
+            return ""
+        parsed = urlsplit(normalized)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            raise ValueError(
+                f"{info.field_name} must be an http:// or https:// URL "
+                "with a host"
+            )
+        return normalized
+
+    @field_validator("CSS_RERANK_MODEL", mode="after")
+    @classmethod
+    def _normalize_css_rerank_model(cls, value: str) -> str:
+        """Require a non-empty model identifier for external reranking."""
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("CSS_RERANK_MODEL must not be empty")
+        return normalized
+
+    @field_validator("CSS_CA_BUNDLE", mode="after")
+    @classmethod
+    def _normalize_css_ca_bundle(cls, value: str | None) -> str | None:
+        """Strip whitespace from CSS_CA_BUNDLE or treat blank as None."""
+        if value is None:
+            return None
+        normalized = value.strip()
+        return normalized or None
 
     @field_validator("RELAY_BASE_URL", mode="after")
     @classmethod

@@ -289,7 +289,7 @@ async def test_in_silico_research_applies_config_and_secret_overrides(
         user_id="user-3",
         obs_file_list=["obs://paper.pdf"],
         output_dir="/tmp/research",
-        repo_id_dict={"paper": 1},
+        css_query_type="vector",
         model_url="https://coder.example",
         coder_api_key="coder-secret",
     )
@@ -297,7 +297,7 @@ async def test_in_silico_research_applies_config_and_secret_overrides(
     assert result == {"research": "ok"}
     assert captured["config"].USER_ID == "user-3"
     assert captured["config"].OUTPUT_DIR == "/tmp/research"
-    assert captured["config"].REPO_ID_DICT == {"paper": 1}
+    assert captured["config"].CSS_QUERY_TYPE == "vector"
     assert captured["sensitive"].CODER_URL == "https://coder.example"
     assert (
         captured["sensitive"].CODER_API_KEY.get_secret_value()
