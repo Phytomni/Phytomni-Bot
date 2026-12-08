@@ -4,6 +4,7 @@
 #         guxiaofeng (guxiaofeng@caas.cn)
 """Tests for repository pytest layer conventions."""
 
+import re
 import tomllib
 from pathlib import Path
 
@@ -39,6 +40,41 @@ def _pyproject() -> dict:
     return tomllib.loads(
         (_project_root() / "pyproject.toml").read_text(encoding="utf-8")
     )
+
+
+def _workflow_job(workflow: str, name: str) -> str:
+    """Extract one named job block from the committed workflow text."""
+    match = re.search(
+        rf"^  {re.escape(name)}:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:|\Z)",
+        workflow,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    assert match is not None, f"workflow job not found: {name}"
+    return match.group("body")
+
+
+def _uv_run_invocations(job: str) -> list[str]:
+    """Return every inline or multiline ``uv run`` invocation in a job."""
+    normalized = " ".join(job.split())
+    starts = [
+        match.start() for match in re.finditer(r"\buv run\b", normalized)
+    ]
+    invocations = []
+    for index, start in enumerate(starts):
+        end = starts[index + 1] if index + 1 < len(starts) else len(normalized)
+        invocations.append(normalized[start:end])
+    return invocations
+
+
+def _assert_latest_tool(job: str, command: str, *required_extras: str) -> None:
+    """Require a command to execute inside a latest-resolution ``uv run``."""
+    invocations = _uv_run_invocations(job)
+    assert any(
+        command in invocation
+        and "--locked" not in invocation
+        and all(extra in invocation for extra in required_extras)
+        for invocation in invocations
+    ), (command, invocations)
 
 
 def test_pytest_default_run_is_offline_and_strict():
@@ -122,10 +158,8 @@ def test_ci_exercises_minimum_and_latest_dependency_resolution() -> None:
     workflow = (_project_root() / ".github/workflows/lint.yml").read_text(
         encoding="utf-8"
     )
-    floor_job = workflow.split("\n  dependency-floor:", 1)[1].split(
-        "\n  black:", 1
-    )[0]
-    pylint_job = workflow.split("\n  pylint:", 1)[1].split("\n  pytest:", 1)[0]
+    floor_job = _workflow_job(workflow, "dependency-floor")
+    pylint_job = _workflow_job(workflow, "pylint")
 
     assert "dependency-floor:" in workflow
     assert "--resolution lowest-direct" in workflow
@@ -134,21 +168,74 @@ def test_ci_exercises_minimum_and_latest_dependency_resolution() -> None:
     assert "pytest" in floor_job
     assert "validate_local.sh" not in floor_job
     assert 'python-version: ["3.12", "3.13", "3.14"]' in workflow
-    assert 'uv pip install --system -e ".[dev]"' in workflow
     assert "check-pylint" in pylint_job
     assert '--python-version "${{ matrix.python-version }}"' in pylint_job
     assert "--files-from-git" in pylint_job
     assert "--disable=R0801,R0903" not in pylint_job
     assert "scripts/check_pylint_baseline.py" not in pylint_job
 
-    policy_job = workflow.split("\n  static-exemptions:", 1)[1].split(
-        "\n  pytest:", 1
-    )[0]
+    policy_job = _workflow_job(workflow, "static-exemptions")
     assert 'python-version: "3.12"' in policy_job
-    assert 'uv pip install --system -e ".[dev,demo]"' in policy_job
     assert "check --scope full" in policy_job
     assert "render-docs --check" in policy_job
     assert "scripts/check_pylint_baseline.py" not in policy_job
+
+
+def test_ci_ordinary_python_tool_jobs_use_latest_resolution() -> None:
+    """Ordinary Python tool jobs must resolve the latest compatible tools."""
+    workflow = (_project_root() / ".github/workflows/lint.yml").read_text(
+        encoding="utf-8"
+    )
+    ordinary_jobs = (
+        ("black", ("black",), "--extra dev"),
+        ("ruff", ("ruff",), "--extra dev"),
+        ("flake8", ("flake8",), "--extra dev"),
+        ("mypy", ("mypy",), "--extra dev"),
+        ("pyright", ("pyright",), "--extra dev"),
+        ("pylint", ("check-pylint",), "--extra dev", "--extra demo"),
+        (
+            "static-exemptions",
+            ("check --scope full", "render-docs --check"),
+            "--extra dev",
+            "--extra demo",
+        ),
+        ("pytest", ("pytest",), "--extra dev"),
+        ("yamllint", ("yamllint",), "--extra dev"),
+        ("actionlint", ("scripts/actionlint_runner.sh",), "--extra dev"),
+        ("markdown", ("mdformat", "pymarkdown"), "--extra dev"),
+        ("toml", ("toml-sort", "validate-pyproject"), "--extra dev"),
+        (
+            "shellcheck",
+            ("shellcheck", "scripts/shfmt_runner.sh"),
+            "--extra dev",
+        ),
+        ("json-normalize", ("normalize_json.py",), "--extra dev"),
+    )
+
+    for name, commands, *required_extras in ordinary_jobs:
+        job = _workflow_job(workflow, name)
+        assert "uv sync --extra dev" in job, name
+        assert "--locked" not in job, name
+        assert "uv pip install --system -e" not in job, name
+        invocations = _uv_run_invocations(job)
+        assert invocations, name
+        for invocation in invocations:
+            assert "--locked" not in invocation, invocation
+            for required_extra in required_extras:
+                assert required_extra in invocation, invocation
+        for command in commands:
+            _assert_latest_tool(job, command, *required_extras)
+
+    floor_job = _workflow_job(workflow, "dependency-floor")
+    assert "--resolution lowest-direct" in floor_job
+    assert (
+        'uv pip install --system --resolution lowest-direct -e ".[dev,demo]"'
+        in floor_job
+    )
+    assert "uv sync" not in floor_job
+    assert "uv run" not in floor_job
+    assert "Run offline tests at dependency floors" in floor_job
+    assert re.search(r"^\s*pytest\s*$|^\s*pytest\s", floor_job, re.MULTILINE)
 
 
 def test_scoped_gate_reconciles_static_analysis_exemptions() -> None:

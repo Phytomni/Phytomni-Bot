@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 
 import pytest
+from tests.unit.test_pytest_layers import _uv_run_invocations
 
 pytestmark = pytest.mark.unit
 
@@ -124,10 +125,19 @@ def test_ci_static_exemptions_job_matches_local_policy() -> None:
         "\n  pytest:", 1
     )[0]
     assert 'python-version: "3.12"' in job
-    assert 'uv pip install --system -e ".[dev,demo]"' in job
+    assert "uv sync --extra dev --extra demo" in job
+    assert "--locked" not in job
+    assert "uv pip install --system -e" not in job
+    invocations = _uv_run_invocations(job)
+    assert len(invocations) == 2
+    for invocation in invocations:
+        assert "--extra dev" in invocation, invocation
+        assert "--extra demo" in invocation, invocation
     assert "scripts/check_static_analysis_exemptions.py" in job
-    assert "check --scope full" in job
-    assert "render-docs --check" in job
+    for command in ("check --scope full", "render-docs --check"):
+        assert any(
+            command in invocation for invocation in invocations
+        ), command
     assert "--registry" not in job
     assert "scripts/check_pylint_baseline.py" not in job
     assert "--disable=R0801,R0903" not in job
