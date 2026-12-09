@@ -1,11 +1,13 @@
 # Copyright (c) Biotechnology Research Institute,
 # Chinese Academy of Agricultural Sciences. 2024-2026. All rights reserved.
 # Author: xieshang (xieshang0608@gmail.com)
-"""Synthetic schema-v1 citation database artifacts for unit tests."""
+"""Synthetic CSS citation database artifacts for unit tests."""
 
 from __future__ import annotations
 
+import json
 import sqlite3
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -17,21 +19,12 @@ from mcp_server_phytomni.agents.shared import (
     citation_enrichment,
 )
 from mcp_server_phytomni.agents.shared.citation_database import (
-    CITATION_BUILD_METADATA_FIELDS,
     CITATION_DATABASE_SCHEMA,
     CITATION_RECORD_FIELDS,
+    CITATION_SCHEMA_VERSION,
     CitationBuildMetadata,
     CitationLookupResult,
 )
-
-CITATION_SOURCE_ACCOUNTING_COUNTS: Mapping[str, int] = {
-    "source_record_count": 7,
-    "unique_id_count": 4,
-    "imported_record_count": 3,
-    "exact_duplicate_row_count": 1,
-    "conflict_id_count": 1,
-    "quarantined_row_count": 3,
-}
 
 
 def install_inline_citation_lookup(
@@ -84,57 +77,49 @@ def install_failed_integrity(
 
 def assert_citation_metadata_counts(
     metadata: CitationBuildMetadata,
-    expected: Mapping[str, int],
+    expected_counts: Mapping[str, int],
+    *,
+    record_count: int | None = None,
+    mapping_count: int | None = None,
 ) -> None:
-    """Assert selected counts plus both schema-v1 accounting equations."""
-    assert {field: getattr(metadata, field) for field in expected} == dict(
-        expected
-    )
-    assert metadata.unique_id_count == (
-        metadata.imported_record_count + metadata.conflict_id_count
-    )
-    assert metadata.source_record_count == (
-        metadata.imported_record_count
-        + metadata.exact_duplicate_row_count
-        + metadata.quarantined_row_count
-    )
+    """Assert build_info counts plus table-consistency equations."""
+    assert metadata.counts == dict(expected_counts)
+    assert sum(metadata.counts.values()) == metadata.mapping_count
+    assert metadata.record_count <= metadata.mapping_count
+    if record_count is not None:
+        assert metadata.record_count == record_count
+    if mapping_count is not None:
+        assert metadata.mapping_count == mapping_count
 
 
 def create_valid_citation_database(
     path: Path,
     *,
     records: Sequence[Mapping[str, str | None]] = (),
-    conflicts: Sequence[Mapping[str, object]] = (),
+    mappings: Sequence[Mapping[str, str | None]] = (),
+    kb_id: str = "test-kb",
 ) -> Path:
-    """Create one schema-v1 test artifact and return its path."""
+    """Create one CSS-layout test artifact and return its path."""
     connection = sqlite3.connect(path)
     try:
         connection.executescript(CITATION_DATABASE_SCHEMA)
         _insert_records(connection, records)
-        _insert_conflicts(connection, conflicts)
-        record_count = len(records)
-        conflict_count = len(conflicts)
-        metadata = (
-            1,
-            "a" * 64,
-            record_count,
-            record_count + conflict_count,
-            record_count,
-            0,
-            conflict_count,
-            0,
-            0,
-            0,
-            0,
-        )
-        placeholders = ",".join("?" for _ in CITATION_BUILD_METADATA_FIELDS)
+        status_counts = _insert_mappings(connection, records, mappings)
         connection.execute(
-            "INSERT INTO citation_build_metadata "
-            f"({','.join(CITATION_BUILD_METADATA_FIELDS)}) "
-            f"VALUES ({placeholders})",
-            metadata,
+            "INSERT INTO build_info (kb_id, created_utc, counts_json) "
+            "VALUES (?, ?, ?)",
+            (
+                kb_id,
+                "2026-12-08T00:00:00+00:00",
+                json.dumps(
+                    dict(status_counts),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                ),
+            ),
         )
-        connection.execute("PRAGMA user_version=1")
+        connection.execute(f"PRAGMA user_version={CITATION_SCHEMA_VERSION}")
         connection.commit()
     finally:
         connection.close()
@@ -156,17 +141,46 @@ def _insert_records(
         )
 
 
-def _insert_conflicts(
+def _insert_mappings(
     connection: sqlite3.Connection,
-    conflicts: Sequence[Mapping[str, object]],
-) -> None:
-    """Insert one serialized conflict payload for every conflicted id."""
-    for conflict in conflicts:
-        connection.execute(
-            "INSERT INTO citation_conflicts (file_id, conflict_json) "
-            "VALUES (?, ?)",
-            (
-                str(conflict["file_id"]),
-                str(conflict.get("conflict_json", "{}")),
-            ),
+    records: Sequence[Mapping[str, str | None]],
+    mappings: Sequence[Mapping[str, str | None]],
+) -> Counter[str]:
+    """Insert explicit document mappings plus defaults for test records."""
+    status_counts: Counter[str] = Counter()
+    seen_ids: set[str] = set()
+    rows_to_insert: list[
+        tuple[str, str | None, str | None, str | None, str | None]
+    ] = []
+    for mapping in mappings:
+        doc_id = str(mapping["doc_id"])
+        seen_ids.add(doc_id)
+        match_status = (
+            str(mapping["match_status"])
+            if mapping.get("match_status") is not None
+            else "unmatched"
         )
+        status_counts[match_status] += 1
+        rows_to_insert.append(
+            (
+                doc_id,
+                mapping.get("css_status", "COMPLETED"),
+                mapping.get("source_key"),
+                mapping.get("old_file_id"),
+                match_status,
+            )
+        )
+    for record in records:
+        file_id = str(record["file_id"])
+        if file_id in seen_ids:
+            continue
+        seen_ids.add(file_id)
+        status_counts["doi"] += 1
+        rows_to_insert.append((file_id, "COMPLETED", None, file_id, "doi"))
+    connection.executemany(
+        "INSERT INTO document_mapping "
+        "(doc_id, css_status, source_key, old_file_id, match_status) "
+        "VALUES (?, ?, ?, ?, ?)",
+        rows_to_insert,
+    )
+    return status_counts

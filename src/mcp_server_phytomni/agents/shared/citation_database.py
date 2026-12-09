@@ -6,49 +6,46 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
-import re
 import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NoReturn
 
 from ...config import CitationConfig
 from .citation_metadata import CITATION_RECORD_FIELDS
 
-CITATION_SCHEMA_VERSION = 1
+CITATION_SCHEMA_VERSION = 0
 CITATION_LOOKUP_BATCH_SIZE = 900
 CITATION_APPLICATION_TABLES = frozenset(
-    {"citation_records", "citation_conflicts", "citation_build_metadata"}
+    {"citation_records", "document_mapping", "build_info"}
 )
 
 _RECORD_COLUMNS = (
     ("file_id", "TEXT", 1, 1),
     *((field, "TEXT", 0, 0) for field in CITATION_RECORD_FIELDS),
 )
-_CONFLICT_COLUMNS = (
-    ("file_id", "TEXT", 1, 1),
-    ("conflict_json", "TEXT", 1, 0),
+_DOCUMENT_MAPPING_COLUMNS = (
+    ("doc_id", "TEXT", 1, 1),
+    ("css_status", "TEXT", 0, 0),
+    ("source_key", "TEXT", 0, 0),
+    ("old_file_id", "TEXT", 0, 0),
+    ("match_status", "TEXT", 0, 0),
 )
-_METADATA_COLUMNS = (
-    ("schema_version", "INTEGER", 1, 0),
-    ("source_sha256", "TEXT", 1, 0),
-    ("source_record_count", "INTEGER", 1, 0),
-    ("unique_id_count", "INTEGER", 1, 0),
-    ("imported_record_count", "INTEGER", 1, 0),
-    ("exact_duplicate_row_count", "INTEGER", 1, 0),
-    ("conflict_id_count", "INTEGER", 1, 0),
-    ("quarantined_row_count", "INTEGER", 1, 0),
-    ("missing_doi_count", "INTEGER", 1, 0),
-    ("invalid_doi_count", "INTEGER", 1, 0),
-    ("missing_title_count", "INTEGER", 1, 0),
+_BUILD_INFO_COLUMNS = (
+    ("kb_id", "TEXT", 0, 0),
+    ("created_utc", "TEXT", 0, 0),
+    ("counts_json", "TEXT", 0, 0),
 )
-_METADATA_FIELD_NAMES = tuple(column[0] for column in _METADATA_COLUMNS)
-_SOURCE_SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
-CITATION_BUILD_METADATA_FIELDS = _METADATA_FIELD_NAMES
+_KEYED_TABLE_PKS = (
+    ("citation_records", "file_id"),
+    ("document_mapping", "doc_id"),
+)
+CITATION_BUILD_INFO_FIELDS = tuple(column[0] for column in _BUILD_INFO_COLUMNS)
 
 CITATION_DATABASE_SCHEMA = """
 CREATE TABLE citation_records (
@@ -65,47 +62,31 @@ CREATE TABLE citation_records (
     dl TEXT,
     pm TEXT
 ) WITHOUT ROWID;
-CREATE TABLE citation_conflicts (
-    file_id TEXT NOT NULL PRIMARY KEY,
-    conflict_json TEXT NOT NULL
+CREATE TABLE document_mapping (
+    doc_id TEXT NOT NULL PRIMARY KEY,
+    css_status TEXT,
+    source_key TEXT,
+    old_file_id TEXT,
+    match_status TEXT
 ) WITHOUT ROWID;
-CREATE TABLE citation_build_metadata (
-    schema_version INTEGER NOT NULL,
-    source_sha256 TEXT NOT NULL,
-    source_record_count INTEGER NOT NULL,
-    unique_id_count INTEGER NOT NULL,
-    imported_record_count INTEGER NOT NULL,
-    exact_duplicate_row_count INTEGER NOT NULL,
-    conflict_id_count INTEGER NOT NULL,
-    quarantined_row_count INTEGER NOT NULL,
-    missing_doi_count INTEGER NOT NULL,
-    invalid_doi_count INTEGER NOT NULL,
-    missing_title_count INTEGER NOT NULL
+CREATE TABLE build_info (
+    kb_id TEXT,
+    created_utc TEXT,
+    counts_json TEXT
 );
 """
 
 
 @dataclass(frozen=True, slots=True)
-class _CitationBuildMetadataSource:
-    """Schema-v1 source accounting fields shared by citation metadata."""
+class CitationBuildMetadata:
+    """Validated singleton build metadata attached to a citation artifact."""
 
     schema_version: int
-    source_sha256: str
-    source_record_count: int
-    unique_id_count: int
-    imported_record_count: int
-    exact_duplicate_row_count: int
-
-
-@dataclass(frozen=True, slots=True)
-class CitationBuildMetadata(_CitationBuildMetadataSource):
-    """Validated singleton metadata attached to a citation artifact."""
-
-    conflict_id_count: int
-    quarantined_row_count: int
-    missing_doi_count: int
-    invalid_doi_count: int
-    missing_title_count: int
+    kb_id: str
+    created_utc: str
+    counts: dict[str, int]
+    record_count: int
+    mapping_count: int
 
 
 class CitationDatabaseError(RuntimeError):
@@ -137,7 +118,7 @@ class CitationDatabaseFormatError(CitationDatabaseError):
 
 
 class CitationDatabaseSchemaError(CitationDatabaseError):
-    """The SQLite version or table layout does not match schema v1."""
+    """The SQLite version or table layout does not match the CSS schema."""
 
     code = "citation_db_schema_mismatch"
 
@@ -191,7 +172,7 @@ def resolve_citation_database_path() -> Path:
 def validate_citation_database(
     path: Path | None = None,
 ) -> CitationBuildMetadata:
-    """Validate one schema-v1 citation artifact via a read-only connection."""
+    """Validate one citation artifact via a read-only SQLite connection."""
     database_path = (
         resolve_citation_database_path()
         if path is None
@@ -256,18 +237,14 @@ def _validate_connection(
     _validate_table_columns(connection, "citation_records", _RECORD_COLUMNS)
     _validate_table_columns(
         connection,
-        "citation_conflicts",
-        _CONFLICT_COLUMNS,
+        "document_mapping",
+        _DOCUMENT_MAPPING_COLUMNS,
     )
-    _validate_table_columns(
-        connection,
-        "citation_build_metadata",
-        _METADATA_COLUMNS,
-    )
+    _validate_table_columns(connection, "build_info", _BUILD_INFO_COLUMNS)
     _validate_keyed_tables_without_rowid(connection)
     _validate_nonblank_keys(connection)
     metadata = _load_metadata(connection)
-    _validate_metadata_equations(connection, metadata)
+    _validate_metadata_equations(metadata)
     integrity = connection.execute("PRAGMA integrity_check").fetchone()
     if integrity is None or integrity[0] != "ok":
         raise CitationDatabaseIntegrityError()
@@ -281,7 +258,7 @@ def _pragma_value(connection: sqlite3.Connection, name: str) -> object:
 
 
 def _validate_application_tables(connection: sqlite3.Connection) -> None:
-    """Require exactly the three application tables owned by schema v1."""
+    """Require exactly the three application tables of the CSS layout."""
     rows = connection.execute(
         "SELECT name FROM sqlite_master WHERE type='table'"
     ).fetchall()
@@ -297,7 +274,8 @@ def _validate_table_columns(
     """Require the exact columns, types, nullability, and primary keys."""
     rows = connection.execute(f"PRAGMA table_info({table_name})").fetchall()
     actual = tuple(
-        (str(row[1]), str(row[2]), int(row[3]), int(row[5])) for row in rows
+        (str(row[1]), str(row[2]).upper(), int(row[3]), int(row[5]))
+        for row in rows
     )
     if actual != expected:
         raise CitationDatabaseSchemaError()
@@ -306,11 +284,11 @@ def _validate_table_columns(
 def _validate_keyed_tables_without_rowid(
     connection: sqlite3.Connection,
 ) -> None:
-    """Require both file-id keyed tables to remain rowid-free."""
+    """Require both ID-keyed application tables to remain rowid-free."""
     rows = connection.execute(
         "SELECT name, sql FROM sqlite_master "
         "WHERE type='table' AND name IN ('citation_records', "
-        "'citation_conflicts')"
+        "'document_mapping')"
     ).fetchall()
     if len(rows) != 2 or any(
         "WITHOUT ROWID" not in str(row[1]).upper() for row in rows
@@ -319,59 +297,85 @@ def _validate_keyed_tables_without_rowid(
 
 
 def _validate_nonblank_keys(connection: sqlite3.Connection) -> None:
-    """Reject blank IDs in either keyed application table."""
-    for table_name in ("citation_records", "citation_conflicts"):
+    """Reject blank primary keys in either keyed application table."""
+    for table_name, pk_column in _KEYED_TABLE_PKS:
         count = connection.execute(
-            f"SELECT COUNT(*) FROM {table_name} WHERE trim(file_id) = ''"
+            f"SELECT COUNT(*) FROM {table_name} WHERE trim({pk_column}) = ''"
         ).fetchone()[0]
         if count:
             raise CitationDatabaseMetadataError()
 
 
+def _reject_json_constant(_value: str) -> NoReturn:
+    """Reject non-standard JSON constants without exposing details."""
+    raise CitationDatabaseMetadataError()
+
+
+def _parse_counts_json(raw_json: str) -> dict[str, int]:
+    """Decode and validate non-negative integer status counters."""
+    try:
+        parsed = json.loads(raw_json, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, TypeError):
+        raise CitationDatabaseMetadataError() from None
+    if not isinstance(parsed, dict):
+        raise CitationDatabaseMetadataError()
+    counts: dict[str, int] = {}
+    for key, value in parsed.items():
+        if (
+            not isinstance(key, str)
+            or not key.strip()
+            or not isinstance(value, int)
+            or isinstance(value, bool)
+            or value < 0
+        ):
+            raise CitationDatabaseMetadataError()
+        counts[key] = value
+    return counts
+
+
 def _load_metadata(connection: sqlite3.Connection) -> CitationBuildMetadata:
-    """Load and type-check the exactly-one artifact metadata row."""
+    """Load and type-check the singleton build_info row plus table counts."""
     rows = connection.execute(
-        f"SELECT {','.join(_METADATA_FIELD_NAMES)} "
-        "FROM citation_build_metadata"
+        f"SELECT {','.join(CITATION_BUILD_INFO_FIELDS)} FROM build_info"
     ).fetchall()
     if len(rows) != 1:
         raise CitationDatabaseMetadataError()
-    values = tuple(rows[0])
-    source_sha256 = values[1]
-    count_values = values[0], *values[2:]
+    kb_id, created_utc, counts_json = tuple(rows[0])
     if (
-        not isinstance(source_sha256, str)
-        or _SOURCE_SHA256_PATTERN.fullmatch(source_sha256) is None
-        or any(
-            not isinstance(value, int) or isinstance(value, bool) or value < 0
-            for value in count_values
-        )
+        not isinstance(kb_id, str)
+        or not kb_id.strip()
+        or not isinstance(created_utc, str)
+        or not created_utc.strip()
+        or not isinstance(counts_json, str)
     ):
         raise CitationDatabaseMetadataError()
-    return CitationBuildMetadata(*values)
+    counts = _parse_counts_json(counts_json)
+    record_count = int(
+        connection.execute("SELECT COUNT(*) FROM citation_records").fetchone()[
+            0
+        ]
+    )
+    mapping_count = int(
+        connection.execute("SELECT COUNT(*) FROM document_mapping").fetchone()[
+            0
+        ]
+    )
+    return CitationBuildMetadata(
+        schema_version=CITATION_SCHEMA_VERSION,
+        kb_id=kb_id.strip(),
+        created_utc=created_utc.strip(),
+        counts=counts,
+        record_count=record_count,
+        mapping_count=mapping_count,
+    )
 
 
-def _validate_metadata_equations(
-    connection: sqlite3.Connection,
-    metadata: CitationBuildMetadata,
-) -> None:
-    """Verify table counts and source accounting equations for schema v1."""
-    record_count = connection.execute(
-        "SELECT COUNT(*) FROM citation_records"
-    ).fetchone()[0]
-    conflict_count = connection.execute(
-        "SELECT COUNT(*) FROM citation_conflicts"
-    ).fetchone()[0]
+def _validate_metadata_equations(metadata: CitationBuildMetadata) -> None:
+    """Verify table row counts stay consistent with build_info counters."""
     if (
         metadata.schema_version != CITATION_SCHEMA_VERSION
-        or metadata.imported_record_count != record_count
-        or metadata.conflict_id_count != conflict_count
-        or metadata.unique_id_count
-        != metadata.imported_record_count + metadata.conflict_id_count
-        or metadata.source_record_count
-        != metadata.imported_record_count
-        + metadata.exact_duplicate_row_count
-        + metadata.quarantined_row_count
+        or sum(metadata.counts.values()) != metadata.mapping_count
+        or metadata.record_count > metadata.mapping_count
     ):
         raise CitationDatabaseMetadataError()
 
@@ -415,7 +419,7 @@ def _lookup_citation_records(
 
 __all__ = [
     "CITATION_APPLICATION_TABLES",
-    "CITATION_BUILD_METADATA_FIELDS",
+    "CITATION_BUILD_INFO_FIELDS",
     "CITATION_DATABASE_SCHEMA",
     "CITATION_LOOKUP_BATCH_SIZE",
     "CITATION_RECORD_FIELDS",

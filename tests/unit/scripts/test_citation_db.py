@@ -14,10 +14,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from tests.support.citation_database import (
-    CITATION_SOURCE_ACCOUNTING_COUNTS,
-    assert_citation_metadata_counts,
-)
+from tests.support.citation_database import assert_citation_metadata_counts
 from tests.support.sqlite import closed_sqlite_connection
 
 from mcp_server_phytomni.agents.shared.citation_database import (
@@ -141,10 +138,10 @@ def test_normalize_source_record_uses_established_doi_normalization() -> None:
     assert normalized["di"] == "10.1000/ABC/xy"
 
 
-def test_build_accounts_for_duplicates_conflicts_and_source_quality(
+def test_build_accounts_for_duplicates_conflicts_and_css_tables(
     tmp_path: Path,
 ) -> None:
-    """One small source exercises all schema-v1 accounting equations."""
+    """One small source populates citation_records, mapping, and info."""
     source = tmp_path / "source.jsonl"
     output = tmp_path / "citation.sqlite"
     _write_jsonl(
@@ -160,16 +157,14 @@ def test_build_accounts_for_duplicates_conflicts_and_source_quality(
         ],
     )
 
-    metadata = build_citation_database(source, output)
+    metadata = build_citation_database(source, output, kb_id="kb-test")
 
+    assert metadata.kb_id == "kb-test"
     assert_citation_metadata_counts(
         metadata,
-        {
-            **CITATION_SOURCE_ACCOUNTING_COUNTS,
-            "missing_doi_count": 1,
-            "invalid_doi_count": 1,
-            "missing_title_count": 1,
-        },
+        {"ambiguous": 1, "imported": 3},
+        record_count=3,
+        mapping_count=4,
     )
     assert validate_citation_database(output) == metadata
 
@@ -182,26 +177,22 @@ def test_build_accounts_for_duplicates_conflicts_and_source_quality(
             ("f3", None),
             ("f4", None),
         ]
-        assert connection.execute(
-            "SELECT file_id FROM citation_conflicts"
-        ).fetchall() == [("f2",)]
-        conflict = json.loads(
-            connection.execute(
-                "SELECT conflict_json FROM citation_conflicts "
-                "WHERE file_id = 'f2'"
-            ).fetchone()[0]
-        )
-        assert conflict == {
-            "variant_count": 2,
-            "source_lines": [3, 4, 5],
-            "differing_fields": ["au"],
-        }
+        mappings = connection.execute(
+            "SELECT doc_id, css_status, old_file_id, match_status "
+            "FROM document_mapping ORDER BY doc_id"
+        ).fetchall()
+        assert mappings == [
+            ("f1", "COMPLETED", "f1", "imported"),
+            ("f2", "COMPLETED", None, "ambiguous"),
+            ("f3", "COMPLETED", "f3", "imported"),
+            ("f4", "COMPLETED", "f4", "imported"),
+        ]
         assert connection.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
         ).fetchall() == [
-            ("citation_build_metadata",),
-            ("citation_conflicts",),
+            ("build_info",),
             ("citation_records",),
+            ("document_mapping",),
         ]
 
 
@@ -339,6 +330,8 @@ def test_cli_build_and_validate_emit_only_compact_metadata(
         str(source),
         "--output",
         str(output),
+        "--kb-id",
+        "kb-cli",
         "--expected-sha256",
         expected_sha256,
     )
@@ -346,7 +339,11 @@ def test_cli_build_and_validate_emit_only_compact_metadata(
     assert build.returncode == 0, build.stderr
     assert build.stdout.count("\n") == 1
     build_payload = json.loads(build.stdout)
-    assert build_payload["source_sha256"] == expected_sha256
+    assert build_payload["schema_version"] == 0
+    assert build_payload["kb_id"] == "kb-cli"
+    assert build_payload["counts"] == {"ambiguous": 0, "imported": 1}
+    assert build_payload["record_count"] == 1
+    assert build_payload["mapping_count"] == 1
     assert "sensitive-id" not in build.stdout + build.stderr
     assert "Source title" not in build.stdout + build.stderr
 

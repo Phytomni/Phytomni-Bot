@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 from pathlib import Path
 
@@ -41,16 +40,12 @@ def test_absent_aliases_generate_and_validate_empty_artifact(
         assert os.environ["CITATION_DB_PATH"] == str(database)
         assert "PHYTOMNI_CITATION_DB_PATH" not in os.environ
         metadata = validate_citation_database(database)
-        assert metadata.source_sha256 == hashlib.sha256(b"").hexdigest()
-        assert metadata.source_record_count == 0
-        assert metadata.unique_id_count == 0
-        assert metadata.imported_record_count == 0
-        assert metadata.exact_duplicate_row_count == 0
-        assert metadata.conflict_id_count == 0
-        assert metadata.quarantined_row_count == 0
-        assert metadata.missing_doi_count == 0
-        assert metadata.invalid_doi_count == 0
-        assert metadata.missing_title_count == 0
+        assert metadata.schema_version == 0
+        assert metadata.kb_id == "local"
+        assert metadata.created_utc
+        assert metadata.counts == {"ambiguous": 0, "imported": 0}
+        assert metadata.record_count == 0
+        assert metadata.mapping_count == 0
 
 
 def test_forced_disposable_artifact_overrides_operator_alias(
@@ -69,7 +64,7 @@ def test_forced_disposable_artifact_overrides_operator_alias(
         assert database.is_file()
         assert database != operator_database
         assert os.environ["CITATION_DB_PATH"] == str(database)
-        assert validate_citation_database(database).schema_version == 1
+        assert validate_citation_database(database).schema_version == 0
 
     assert operator_database.read_bytes() == b"operator-owned"
     assert os.environ["CITATION_DB_PATH"] == str(operator_database)
@@ -128,7 +123,7 @@ def test_blank_plain_alias_preserves_prefixed_operator_database(
             assert database is None
             resolved_path = CitationConfig().CITATION_DB_PATH
             assert resolved_path == str(operator_database)
-            assert validate_citation_database().schema_version == 1
+            assert validate_citation_database().schema_version == 0
     finally:
         resolve_citation_database_path.cache_clear()
 

@@ -172,10 +172,10 @@ def _prepare_invalid_artifact(
         statement = "PRAGMA user_version=2"
         expected_error = CitationDatabaseSchemaError
     elif kind == "wrong_schema":
-        statement = "DROP TABLE citation_conflicts"
+        statement = "DROP TABLE document_mapping"
         expected_error = CitationDatabaseSchemaError
     elif kind == "wrong_counts":
-        statement = "UPDATE citation_build_metadata SET source_record_count=1"
+        statement = "UPDATE build_info SET counts_json='{\"doi\":1}'"
         expected_error = CitationDatabaseMetadataError
     elif kind == "failed_integrity":
         install_failed_integrity(citation_database, monkeypatch)

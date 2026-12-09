@@ -42,6 +42,7 @@ Build an artifact atomically from an explicit source and destination:
 uv run python scripts/citation_db.py build \
   --source <metadata.jsonl> \
   --output <citation.sqlite> \
+  [--kb-id <css-kb-id>] \
   [--expected-sha256 <lowercase-sha256>]
 ```
 
@@ -57,70 +58,41 @@ exit `0`. The summary fields are:
 
 ```text
 schema_version
-source_sha256
-source_record_count
-unique_id_count
-imported_record_count
-exact_duplicate_row_count
-conflict_id_count
-quarantined_row_count
-missing_doi_count
-invalid_doi_count
-missing_title_count
+kb_id
+created_utc
+counts
+record_count
+mapping_count
 ```
 
-The default summary does not print conflict IDs, source values, SQL, or
+The default summary does not print document IDs, source values, SQL, or
 database paths. A build or validation failure exits `1`; the CLI reports a
 fixed `citation_db_build_failed` or `citation_db_validation_failed` message
 without exposing the underlying artifact content. A malformed command exits
 `2` through the normal argument parser.
 
-### Audited snapshot example
+## Document mapping inspection
 
-The following is the audited 2026-08-07 source snapshot example from the
-implementation design. It is evidence for that snapshot, not a generic
-required value for every future source:
+Conflicting or unmatched documents are recorded in `document_mapping` without a
+row in `citation_records`; runtime lookup then treats those document IDs as
+metadata misses. With `CITATION_OMIT_UNMATCHED` false (the default), misses
+stay title-only with `citation_metadata_degraded=true`; setting it true omits
+misses and reindexes remaining citations.
 
-```text
-source_sha256              = 80f21c06e553dd98716d12e8200d1be82cf0e82c0681222f792f47769dc807c1
-source_record_count        = 4696904
-unique_id_count            = 4688082
-imported_record_count      = 4681774
-exact_duplicate_row_count  = 0
-conflict_id_count          = 6308
-quarantined_row_count      = 15130
-missing_doi_count          = 0
-invalid_doi_count          = 46
-missing_title_count        = 0
-```
-
-Compare the emitted summary with the source audit before mounting an
-artifact. Do not copy these counts to a different source without a new audit.
-
-## Conflict inspection
-
-Conflicts are quality evidence, not an automatic build failure. The builder
-quarantines every row for an ID with more than one canonical variant; runtime
-lookup then treats that ID as a metadata miss. With
-`CITATION_OMIT_UNMATCHED` false (the default), that miss stays title-only
-with `citation_metadata_degraded=true`; setting it true omits the miss and
-reindexes remaining citations.
-
-Inspect at most 100 selected conflict summaries explicitly, using an
-operator-supplied ID list, without placing the list in default CLI output:
+Inspect at most 100 selected mapping rows explicitly, using an
+operator-supplied document ID list, without placing the list in default CLI
+output:
 
 ```bash
 sqlite3 -readonly -json <citation.sqlite> \
-  'SELECT file_id, conflict_json
-     FROM citation_conflicts
-    WHERE file_id IN (<quoted-id-list>)
-    ORDER BY file_id
+  'SELECT doc_id, css_status, source_key, old_file_id, match_status
+     FROM document_mapping
+    WHERE doc_id IN (<quoted-id-list>)
+    ORDER BY doc_id
     LIMIT 100;'
 ```
 
-The `conflict_json` value stores compact evidence for the variant count,
-source-line list, and differing-field list, not full source records. The
-explicit ID list and `LIMIT 100` keep inspection bounded; do not use an
+The explicit ID list and `LIMIT 100` keep inspection bounded; do not use an
 unfiltered bulk query. Protect any inspection output as operator evidence.
 
 ## Mount and environment
