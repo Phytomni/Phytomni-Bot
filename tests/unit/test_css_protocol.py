@@ -87,7 +87,7 @@ def test_normalize_css_query_truncates_safely_without_logging_text(
 def test_css_search_request_supports_all_13_pdf_fields() -> None:
     """All 13 CSS SearchKnowledgeBases fields validate and serialize."""
     full = CssSearchRequest(
-        kb_id=["kb-1", "kb-1", " kb-2 "],
+        kb_id="  kb-1  ",
         query="  CRISPR gene editing  ",
         image="  base64data  ",
         limit=32,
@@ -103,7 +103,7 @@ def test_css_search_request_supports_all_13_pdf_fields() -> None:
     )
     wire = full.to_wire_payload()
     assert wire == {
-        "kb_id": ["kb-1", "kb-2"],
+        "kb_id": "kb-1",
         "query": "CRISPR gene editing",
         "image": "base64data",
         "limit": 32,
@@ -134,7 +134,8 @@ def test_css_search_request_supports_all_13_pdf_fields() -> None:
     for bad_kwargs in (
         {"query": "q", "unknown": 1},
         {"query": 123},
-        {"query": "q", "kb_id": []},
+        {"query": "q", "kb_id": ["kb-1"]},
+        {"query": "q", "kb_id": "   "},
         {"query": "q", "doc_id_list": [""]},
         {"query": "q", "limit": True},
         {"query": "q", "window_size": 0},
@@ -188,6 +189,9 @@ def test_url_auth_and_kb_resolution_helpers() -> None:
     assert resolve_css_kb_ids(
         ServerConfig(), role="general", kb_id_override=["override-1"]
     ) == ["override-1"]
+    assert resolve_css_kb_ids(
+        ServerConfig(), role="general", kb_id_override=" override-2 "
+    ) == ["override-2"]
 
     assert resolve_css_kb_ids(ServerConfig(), role="data") == [
         "pytest-css-data-kb-id"
@@ -205,11 +209,12 @@ def test_parse_css_search_response_maps_fields_and_skips_empty_chunks() -> (
 ):
     """CSS SearchResult entries map cleanly to canonical doc_list dicts."""
     payload = {
-        "results": [
+        "total_num": 3,
+        "result_list": [
             {
                 "chunk_id": "chk-1",
                 "chunk_text": "OsSPL14 controls panicle branching.",
-                "chunk_source": "Nature_2024_SPL14.pdf",
+                "chunk_source": "document",
                 "doc_id": "doc-1",
                 "score": 12.5,
                 "kb_tag": "rice",
@@ -220,38 +225,45 @@ def test_parse_css_search_response_maps_fields_and_skips_empty_chunks() -> (
                 "chunk_id": "chk-faq",
                 "chunk_text": "",
                 "faq_id": "faq-9",
-                "faq_question": "How to run blast?",
-                "faq_answer": "Use blastn command.",
+                "question": "How to run blast?",
+                "answer": "Use blastn command.",
+                "chunk_type": "faq",
                 "score": 4.2,
             },
             {
                 "chunk_id": "chk-empty",
                 "chunk_text": "   ",
             },
-        ]
+        ],
     }
     docs = parse_css_search_response(payload)
     assert len(docs) == 2
     assert docs[0]["file_id"] == "doc-1"
     assert docs[0]["doc_id"] == "doc-1"
     assert docs[0]["chunk_id"] == "chk-1"
-    assert docs[0]["title"] == "Nature_2024_SPL14.pdf"
+    assert docs[0]["title"] == "doc-1"
+    assert docs[0]["chunk_source"] == "document"
     assert docs[0]["score"] == 12.5
     assert docs[1]["file_id"] == "faq-9"
     assert docs[1]["title"] == "How to run blast?"
     assert docs[1]["content"] == "Use blastn command."
 
-    assert not parse_css_search_response({"results": []})
+    assert not parse_css_search_response({"result_list": []})
 
     bad_search_inputs: tuple[Any, ...] = (
         [],
         {},
-        {"results": "not-list"},
-        {"results": ["bad"]},
-        {"results": [{"chunk_text": "hi"}]},
-        {"results": [{"chunk_id": "c", "chunk_text": "hi", "score": True}]},
+        {"results": []},
+        {"result_list": "not-list"},
+        {"result_list": ["bad"]},
+        {"result_list": [{"chunk_text": "hi"}]},
         {
-            "results": [
+            "result_list": [
+                {"chunk_id": "c", "chunk_text": "hi", "score": True}
+            ]
+        },
+        {
+            "result_list": [
                 {"chunk_id": "c", "chunk_text": "hi", "score": float("nan")}
             ]
         },
@@ -323,7 +335,7 @@ async def test_direct_css_search_and_rerank_transport() -> None:
     transport.enqueue(
         content=json.dumps(
             {
-                "results": [
+                "result_list": [
                     {"chunk_id": "1", "chunk_text": "doc", "doc_id": "d1"}
                 ]
             }
@@ -348,13 +360,13 @@ async def test_direct_css_search_and_rerank_transport() -> None:
             message="test request failed",
         )
         search_res = await direct_css_search(
-            CssSearchRequest(kb_id=["kb-1"], query="rice"),
+            CssSearchRequest(kb_id="kb-1", query="rice"),
             css_url="http://css.invalid",
             username="u1",
             password="pw1",
             retry=retry,
         )
-        assert len(search_res["results"]) == 1
+        assert len(search_res["result_list"]) == 1
 
         rerank_res = await direct_css_rerank_batch(
             "rice",

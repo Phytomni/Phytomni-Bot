@@ -36,7 +36,7 @@ def _reset_css_cache() -> Any:
 
 def _raw_css_hits(count: int = 2) -> dict[str, Any]:
     return {
-        "results": [
+        "result_list": [
             {
                 "chunk_id": f"chk-{idx}",
                 "chunk_text": f"evidence text {idx}",
@@ -76,7 +76,7 @@ async def test_route2_direct_without_rerank_url_skips_external_rerank(
 
     assert len(search_calls) == 1
     assert not rerank_calls
-    assert search_calls[0]["kb_id"] == ["pytest-css-general-kb-id"]
+    assert search_calls[0]["kb_id"] == "pytest-css-general-kb-id"
     assert search_calls[0]["rerank_enable"] is True
     assert first["outcome"] == "complete"
     assert [d["doc_id"] for d in first["doc_list"]] == ["doc-1", "doc-0"]
@@ -139,7 +139,7 @@ async def test_css_retrieval_empty_query_no_match_and_unavailable_error(
         calls += 1
         if return_error:
             raise _timeout_mcp_error("css down")
-        return {"results": []}
+        return {"result_list": []}
 
     monkeypatch.setattr(css_retrieval, "direct_css_search", fake_search)
     monkeypatch.setenv("RELAY_MODE", "0")
@@ -224,3 +224,60 @@ async def test_css_retrieval_relay_mode_uses_operator_external_rerank_flag(
     assert second["outcome"] == "complete"
     assert second["doc_list"][0]["score"] == 0.99
     assert [path for path, _ in relay_calls] == ["css/search", "css/rerank"]
+
+
+@pytest.mark.asyncio
+async def test_route2_direct_multi_kb_fans_out_scalar_requests_and_dedups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multiple KBs issue scalar-kb_id CSS searches and dedup chunks."""
+    seen_kb_ids: list[str] = []
+
+    async def fake_search(request: Any, **_kwargs: Any) -> Any:
+        wire = request.to_wire_payload()
+        kb_id = wire["kb_id"]
+        assert isinstance(kb_id, str)
+        seen_kb_ids.append(kb_id)
+        return {
+            "result_list": [
+                {
+                    "chunk_id": "chk-shared",
+                    "chunk_text": "shared evidence",
+                    "chunk_source": "document",
+                    "doc_id": "doc-shared",
+                    "score": 0.8,
+                },
+                {
+                    "chunk_id": f"chk-{kb_id}",
+                    "chunk_text": f"evidence from {kb_id}",
+                    "chunk_source": "document",
+                    "doc_id": f"doc-{kb_id}",
+                    "score": 0.9 if kb_id == "kb-b" else 0.5,
+                },
+            ]
+        }
+
+    monkeypatch.setattr(css_retrieval, "direct_css_search", fake_search)
+    monkeypatch.setenv("CSS_RERANK_URL", "")
+    monkeypatch.setenv("RELAY_MODE", "0")
+
+    res = await css_retrieval.retrieve_css(
+        "drought tolerance",
+        config=KnowledgeConfig(),
+        kb_id=["kb-a", "kb-b"],
+    )
+    assert seen_kb_ids == ["kb-a", "kb-b"]
+    assert [doc["chunk_id"] for doc in res["doc_list"]] == [
+        "chk-kb-b",
+        "chk-shared",
+        "chk-kb-a",
+    ]
+    assert res["doc_list"][0]["title"] == "doc-kb-b"
+
+    single = await css_retrieval.retrieve_css(
+        "single kb override",
+        config=KnowledgeConfig(),
+        kb_id="kb-only",
+    )
+    assert seen_kb_ids[-1] == "kb-only"
+    assert len(single["doc_list"]) == 2

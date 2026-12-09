@@ -188,7 +188,7 @@ async def test_retrieve_caches_complete_non_empty_result(
     outbound_runtime.transport.enqueue(
         content=json.dumps(
             {
-                "results": [
+                "result_list": [
                     {
                         "chunk_id": "chk-1",
                         "chunk_source": "Leaf",
@@ -227,11 +227,11 @@ async def test_no_match_is_not_cached(
     """A valid empty result is retried instead of becoming a durable miss."""
     del monkeypatch
     knowledge_retrieval.clear_retrieval_caches()
-    outbound_runtime.transport.enqueue(content=b'{"results": []}')
+    outbound_runtime.transport.enqueue(content=b'{"result_list": []}')
     outbound_runtime.transport.enqueue(
         content=json.dumps(
             {
-                "results": [
+                "result_list": [
                     {
                         "chunk_id": "chk-1",
                         "chunk_source": "Leaf",
@@ -259,8 +259,8 @@ async def test_repeated_no_match_stores_no_cache_rows(
 ) -> None:
     """Verify repeated empty results are not stored as cache entries."""
     knowledge_retrieval.clear_retrieval_caches()
-    outbound_runtime.transport.enqueue(content=b'{"results": []}')
-    outbound_runtime.transport.enqueue(content=b'{"results": []}')
+    outbound_runtime.transport.enqueue(content=b'{"result_list": []}')
+    outbound_runtime.transport.enqueue(content=b'{"result_list": []}')
 
     first = await knowledge_retrieval.retrieve("empty-twice", rerank_url="")
     second = await knowledge_retrieval.retrieve("empty-twice", rerank_url="")
@@ -321,7 +321,7 @@ async def test_public_retrieve_does_not_read_legacy_contract_key(
 
     async def fake_search(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         return {
-            "results": [
+            "result_list": [
                 {
                     "chunk_id": "fresh",
                     "chunk_source": "Fresh",
@@ -386,7 +386,7 @@ async def test_rejected_cached_partial_is_evicted_and_recomputed(
 
     async def fake_search(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         return {
-            "results": [
+            "result_list": [
                 {
                     "chunk_id": "fresh",
                     "chunk_source": "Fresh",
@@ -412,7 +412,7 @@ async def test_role_retrieve_dedupes_via_css_cache(
     knowledge_retrieval.clear_retrieval_caches()
     encoded = json.dumps(
         {
-            "results": [
+            "result_list": [
                 {
                     "chunk_id": "chk-1",
                     "chunk_source": "Leaf",
@@ -450,7 +450,7 @@ async def test_partial_rerank_retries_on_subsequent_call(
 
     async def fake_search(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         return {
-            "results": [
+            "result_list": [
                 {
                     "chunk_id": "chk-a",
                     "chunk_source": "Paper A",

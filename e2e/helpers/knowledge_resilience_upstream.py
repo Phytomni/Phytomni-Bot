@@ -160,7 +160,7 @@ class _ScenarioState:
             self.cancellation["started"] += 1
             self.cancellation["active"] += 1
         try:
-            yield b'{"results":['
+            yield b'{"result_list":['
             await asyncio.Future()
         finally:
             async with self.lock:
@@ -228,12 +228,12 @@ def _retrieve_response(
             )
         )
     elif query == _NO_MATCH_QUERY:
-        response = {"results": []}
+        response = {"result_list": []}
     elif state.mode == "all_failed":
         response = JSONResponse({"error": _SECRET_MARKER}, status_code=503)
     elif state.mode == "malformed" and "malformed-retrieve" in query:
         response = {
-            "results": [
+            "result_list": [
                 {
                     "chunk_id": f"{kb_key}-malformed",
                     "doc_id": "synthetic-doc-malformed",
@@ -244,7 +244,7 @@ def _retrieve_response(
             ]
         }
     else:
-        response = {"results": [_valid_document(kb_key)]}
+        response = {"result_list": [_valid_document(kb_key)]}
     return response
 
 
@@ -284,16 +284,15 @@ def create_app(mode: str | None = None) -> FastAPI:
     ) -> JSONResponse | StreamingResponse | dict[str, Any]:
         """Serve deterministic Huawei CSS SearchKnowledgeBases outcomes."""
         payload = await request.json()
-        kb_ids = payload.get("kb_id")
+        kb_id = payload.get("kb_id")
         query = payload.get("query")
         if (
-            not isinstance(kb_ids, list)
-            or not kb_ids
-            or not all(isinstance(item, str) and item for item in kb_ids)
+            not isinstance(kb_id, str)
+            or not kb_id.strip()
             or not isinstance(query, str)
         ):
             return JSONResponse({"error": _SECRET_MARKER}, status_code=400)
-        kb_key = ",".join(kb_ids)
+        kb_key = kb_id.strip()
         async with state.lock:
             state.retrieve.record(kb_key, query)
         return _retrieve_response(state, kb_key, query)

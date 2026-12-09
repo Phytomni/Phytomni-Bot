@@ -142,7 +142,12 @@ def resolve_css_retrieve_options(
         return default if val is None else val
 
     raw_kb_id = overrides.get("kb_id")
-    kb_id = tuple(raw_kb_id) if raw_kb_id is not None else None
+    if isinstance(raw_kb_id, str):
+        kb_id: tuple[str, ...] | None = (raw_kb_id,)
+    elif raw_kb_id is not None:
+        kb_id = tuple(raw_kb_id)
+    else:
+        kb_id = None
     raw_extra = overrides.get("extra_kb_ids", cfg.CSS_EXTRA_KB_IDS)
     raw_doc_ids = overrides.get("doc_id_list", cfg.CSS_DOC_ID_LIST)
 
@@ -253,14 +258,14 @@ def _make_cache_key(
 
 def _build_css_search_request(
     normalized_query: str,
-    kb_ids: list[str] | None,
+    kb_id: str | None,
     options: CssRetrieveOptions,
 ) -> CssSearchRequest:
     """Assemble a strict 13-parameter CSS SearchKnowledgeBases request."""
     q_cfg = options.query
     b_cfg = options.behavior
     return CssSearchRequest(
-        kb_id=kb_ids,
+        kb_id=kb_id,
         query=normalized_query,
         image=q_cfg.image,
         limit=q_cfg.limit,
@@ -279,15 +284,24 @@ def _build_css_search_request(
 
 
 def _build_relay_search_payload(
-    request: CssSearchRequest,
+    normalized_query: str,
+    resolved_kb_ids: tuple[str, ...] | None,
     options: CssRetrieveOptions,
 ) -> dict[str, Any]:
     """Build the child-to-operator relay payload for ``css/search``."""
-    payload = request.to_wire_payload()
+    payload = _build_css_search_request(
+        normalized_query, None, options
+    ).to_wire_payload()
     if options.corpus.kb_id is None:
         payload["role"] = options.corpus.role
         if options.corpus.extra_kb_ids:
             payload["extra_kb_ids"] = list(options.corpus.extra_kb_ids)
+    elif resolved_kb_ids:
+        payload["kb_id"] = (
+            resolved_kb_ids[0]
+            if len(resolved_kb_ids) == 1
+            else list(resolved_kb_ids)
+        )
     return payload
 
 
@@ -402,6 +416,37 @@ async def _apply_optional_rerank(
         )
 
 
+async def _search_direct_css_kbs(
+    normalized_query: str,
+    kb_ids: tuple[str, ...],
+    options: CssRetrieveOptions,
+) -> list[dict[str, Any]]:
+    """Query one or more CSS knowledge bases with scalar ``kb_id`` requests."""
+    password = get_sensitive_config().CSS_PASSWORD.get_secret_value()
+    retry = JsonPostRetry(
+        timeout=options.transport.timeout,
+        max_retries=options.transport.max_retries,
+        retriable_codes=options.transport.retriable_codes,
+        message="CSS knowledge-base search request failed",
+    )
+    docs: list[dict[str, Any]] = []
+    seen_chunks: set[tuple[str, str]] = set()
+    for single_kb_id in kb_ids:
+        payload = await direct_css_search(
+            _build_css_search_request(normalized_query, single_kb_id, options),
+            css_url=options.endpoints.css_url,
+            username=options.endpoints.css_username,
+            password=password,
+            retry=retry,
+        )
+        for doc in parse_css_search_response(payload):
+            dedup_key = (str(doc.get("doc_id", "")), str(doc["chunk_id"]))
+            if dedup_key not in seen_chunks:
+                seen_chunks.add(dedup_key)
+                docs.append(doc)
+    return docs
+
+
 async def _perform_css_search(
     normalized_query: str,
     options: CssRetrieveOptions,
@@ -410,15 +455,13 @@ async def _perform_css_search(
     resolved_kb_ids: tuple[str, ...] | None,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Execute primary CSS search call and validate returned chunks."""
-    kb_list = list(resolved_kb_ids) if resolved_kb_ids is not None else None
-    search_request = _build_css_search_request(
-        normalized_query, kb_list, options
-    )
     try:
         if is_relay:
             payload = await current_relay_client().post_json(
                 "css/search",
-                _build_relay_search_payload(search_request, options),
+                _build_relay_search_payload(
+                    normalized_query, resolved_kb_ids, options
+                ),
                 pool=OutboundPoolName.CSS_SEARCH,
                 options=RelayRequestOptions(
                     message="CSS search relay request failed",
@@ -429,23 +472,20 @@ async def _perform_css_search(
                 isinstance(payload, dict)
                 and payload.get("external_rerank_available") is True
             )
-        else:
-            password = get_sensitive_config().CSS_PASSWORD.get_secret_value()
-            payload = await direct_css_search(
-                search_request,
-                css_url=options.endpoints.css_url,
-                username=options.endpoints.css_username,
-                password=password,
-                retry=JsonPostRetry(
-                    timeout=options.transport.timeout,
-                    max_retries=options.transport.max_retries,
-                    retriable_codes=options.transport.retriable_codes,
-                    message="CSS knowledge-base search request failed",
-                ),
-            )
-            relay_rerank_available = False
-        return parse_css_search_response(payload), relay_rerank_available
-    except (McpError, CssProtocolError, TimeoutException, RequestError) as exc:
+            return parse_css_search_response(payload), relay_rerank_available
+        if not resolved_kb_ids:
+            raise ValueError("Missing CSS knowledge base identifier")
+        docs = await _search_direct_css_kbs(
+            normalized_query, resolved_kb_ids, options
+        )
+        return docs, False
+    except (
+        McpError,
+        CssProtocolError,
+        TimeoutException,
+        RequestError,
+        ValueError,
+    ) as exc:
         raise retrieval_unavailable_error() from exc
 
 

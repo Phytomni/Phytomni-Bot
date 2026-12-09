@@ -59,7 +59,7 @@ def _doc(chunk_id: str, *, score: float | None = None) -> dict[str, Any]:
 
 def _css_raw_result(chunk_id: str, *, score: float = 0.8) -> dict[str, Any]:
     return {
-        "results": [
+        "result_list": [
             {
                 "chunk_id": chunk_id,
                 "chunk_text": f"Content {chunk_id}",
@@ -121,7 +121,7 @@ async def _run_css(
     ("search_outcome", "rerank_case", "expected"),
     [
         (_css_raw_result("doc"), (None, ""), ("complete", 1)),
-        ({"results": []}, (None, ""), ("no_match", 0)),
+        ({"result_list": []}, (None, ""), ("no_match", 0)),
         (
             _css_raw_result("doc"),
             (TimeoutException("hidden"), "http://rerank.invalid"),
@@ -423,7 +423,7 @@ async def test_rerank_failure_returns_stable_partial_fallback(
 ) -> None:
     """Use deterministic score-sorted fallback when external rerank fails."""
     raw = {
-        "results": [
+        "result_list": [
             {
                 "chunk_id": "low",
                 "chunk_source": "Low",
