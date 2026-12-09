@@ -27,7 +27,7 @@ from httpx import (
 )
 from mcp.shared.exceptions import McpError
 from mcp.types import INTERNAL_ERROR, ErrorData
-from openai import APIConnectionError, APITimeoutError
+from openai import APIConnectionError, APIStatusError, APITimeoutError
 
 logger = logging.getLogger(__name__)
 
@@ -138,7 +138,7 @@ async def _send_retry_request(
 
 
 async def retry_http_status_or_raise(
-    exc: HTTPStatusError,
+    exc: HTTPStatusError | APIStatusError,
     *,
     attempt: int,
     max_retries: int,
@@ -148,7 +148,7 @@ async def retry_http_status_or_raise(
     """Sleep for a retriable HTTP status error or raise an MCP error.
 
     Args:
-        exc: The HTTPStatusError exception to evaluate.
+        exc: The HTTPStatusError or APIStatusError to evaluate.
         attempt: Current attempt number (0-indexed).
         max_retries: Maximum number of retry attempts
             before raising.

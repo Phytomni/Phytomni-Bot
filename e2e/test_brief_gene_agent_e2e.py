@@ -22,7 +22,7 @@ import pytest
 from mcp_client_phytomni import PhytomniMcpClient
 
 from .helpers.assertions import assert_brief_gene_answer
-from .helpers.client import call_tool
+from .helpers.client import DEFAULT_LONG_TIMEOUT_SECONDS, call_tool
 
 pytestmark = pytest.mark.live
 
@@ -39,6 +39,11 @@ async def test_brief_gene_agent_e2e_returns_rich_preamble(
     """
     payload = load_payload("brief_gene_agent.json")
 
-    response = await call_tool(mcp_client, "BriefGeneAgent", payload)
+    response = await call_tool(
+        mcp_client,
+        "BriefGeneAgent",
+        payload,
+        timeout_seconds=DEFAULT_LONG_TIMEOUT_SECONDS,
+    )
 
     assert_brief_gene_answer(response.formatted.answer)

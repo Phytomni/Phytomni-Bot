@@ -16,8 +16,9 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from httpx import Request
-from openai import APIConnectionError
+from httpx import Request, Response
+from mcp.shared.exceptions import McpError
+from openai import APIConnectionError, BadRequestError, RateLimitError
 
 from mcp_server_phytomni.agents.chat import service as chat_agents
 from mcp_server_phytomni.config.defaults import ServerConfig
@@ -114,6 +115,88 @@ async def test_run_phyto_chat_retries_openai_connection_error(
     assert calls == 2
     assert len(retries) == 1
     assert isinstance(retries[0], APIConnectionError)
+
+
+async def test_run_phyto_chat_retries_openai_rate_limit_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retry OpenAI SDK RateLimitError (429) through retry_http_status."""
+    calls = 0
+    expected = FakeChatCompletion("recovered-429").model_dump()
+
+    async def fake_run_phyto_chat_cached(**_kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            response = Response(
+                429,
+                request=Request("POST", "https://example.invalid/v1"),
+            )
+            raise RateLimitError(
+                "too many requests",
+                response=response,
+                body=None,
+            )
+        return expected
+
+    async def noop_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(
+        chat_agents, "run_phyto_chat_cached", fake_run_phyto_chat_cached
+    )
+    monkeypatch.setattr("asyncio.sleep", noop_sleep)
+    options: defaultdict[str, Any] = defaultdict(lambda: None)
+    options.update(max_retries=1, retriable_codes=[429, 500, 502, 503, 504])
+
+    run_phyto_chat = getattr(chat_agents, "_run_phyto_chat")
+    result = await run_phyto_chat(
+        [{"role": "user", "content": "leaf growth"}],
+        options,
+    )
+
+    assert result == expected
+    assert calls == 2
+
+
+async def test_run_phyto_chat_non_retriable_api_status_fails_fast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-retriable OpenAI APIStatusError raises McpError on attempt 0."""
+    calls = 0
+
+    async def fake_run_phyto_chat_cached(**_kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        response = Response(
+            400,
+            request=Request("POST", "https://example.invalid/v1"),
+        )
+        raise BadRequestError("bad request", response=response, body=None)
+
+    monkeypatch.setattr(
+        chat_agents, "run_phyto_chat_cached", fake_run_phyto_chat_cached
+    )
+    options: defaultdict[str, Any] = defaultdict(lambda: None)
+    options.update(max_retries=3, retriable_codes=[429, 500, 502, 503, 504])
+
+    run_phyto_chat = getattr(chat_agents, "_run_phyto_chat")
+    with pytest.raises(McpError):
+        await run_phyto_chat(
+            [{"role": "user", "content": "leaf growth"}],
+            options,
+        )
+
+    assert calls == 1
+
+
+async def test_chat_options_separates_tokens_and_context_chars() -> None:
+    """_chat_options isolates LLM max_tokens from upload MAX_CONTEXT_CHARS."""
+    build_options = getattr(chat_agents, "_chat_options")
+    options = build_options({})
+
+    assert options["max_tokens"] == 131072
+    assert options["max_context_chars"] == 262144
 
 
 async def test_public_chat_completion_records_only_one_llm_operation() -> None:

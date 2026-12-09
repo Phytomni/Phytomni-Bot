@@ -79,7 +79,7 @@ async def test_download_upload_context_empty_and_formatted(
         MAX_RETRIES=0,
         MAX_CONCURRENCY=1,
         MAX_WORKERS=1,
-        MAX_TOKENS=1000,
+        MAX_CONTEXT_CHARS=1000,
     )
     text, length = await download_upload_context(["obs://a.txt"], config)
     assert "alpha" in text

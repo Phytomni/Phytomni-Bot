@@ -14,7 +14,8 @@ from ..relay_mode import relay_mode_enabled
 from ..required_env import SERVER_REQUIRED_ENDPOINT_FIELDS
 from .outbound import OutboundConfig
 
-_MAX_TOKENS = 65536
+_MAX_TOKENS = 131072
+_MAX_CONTEXT_CHARS = 262144
 PARENT_PATH = Path(__file__).parent.parent.parent
 PROMPT_PATH = PARENT_PATH / "config/.prompts.yaml"
 PRE_PREPARED_DATA_PATH = PARENT_PATH / "config/species_data_list.json"
@@ -39,6 +40,7 @@ class ServerConfig(OutboundConfig):
     """Configuration settings for server-level parameters and endpoints."""
 
     MAX_TOKENS: int = _MAX_TOKENS
+    MAX_CONTEXT_CHARS: int = _MAX_CONTEXT_CHARS
 
     PROMPT_FILE: str = str(PROMPT_PATH)
     PROMPT_PATH: str = "system/ai4ps"
@@ -266,6 +268,7 @@ __all__ = [
     "PROMPT_PATH",
     "ServerConfig",
     "TEMP_PATH",
+    "_MAX_CONTEXT_CHARS",
     "_MAX_TOKENS",
     "_require_non_empty_endpoint",
 ]

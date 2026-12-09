@@ -18,9 +18,9 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from httpx import ConnectError, Request, TimeoutException
+from httpx import ConnectError, Request, Response, TimeoutException
 from mcp.shared.exceptions import McpError
-from openai import APIConnectionError
+from openai import APIConnectionError, BadRequestError, RateLimitError
 
 from mcp_server_phytomni.agents.chat import service as chat_service
 from tests.support.outbound_fakes import patch_openai_runtime
@@ -409,6 +409,67 @@ async def test_stream_phyto_chat_chunks_mid_stream_failure_propagates(
     # decision, not the primitive's silent retry.
     assert calls["count"] == 1
     assert len(received) == 1
+
+
+async def test_stream_phyto_chat_chunks_open_retries_rate_limit_then_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transient open-stream RateLimitError (429) retries and recovers."""
+    _install_default_prompt(monkeypatch)
+    monkeypatch.setattr(chat_service.asyncio, "sleep", _noop_sleep)
+
+    calls = {"count": 0}
+
+    async def fake_create(**_kwargs: Any) -> AsyncIterator[SimpleNamespace]:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            response = Response(
+                429,
+                request=Request("POST", "https://example.invalid/v1"),
+            )
+            raise RateLimitError("rate limited", response=response, body=None)
+        return _iter_chunks(
+            [{"id": "c1", "choices": [{"delta": {"content": "ok"}}]}]
+        )
+
+    _patch_openai_runtime(monkeypatch, fake_create, {})
+
+    received = [
+        chunk
+        async for chunk in chat_service.stream_phyto_chat_chunks(
+            user_query="hi", **_stream_kwargs()
+        )
+    ]
+
+    assert calls["count"] == 2
+    assert len(received) == 1
+
+
+async def test_stream_phyto_chat_chunks_open_non_retriable_400_fails_fast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-retriable 400 on stream open raises McpError without retrying."""
+    _install_default_prompt(monkeypatch)
+
+    calls = {"count": 0}
+
+    async def fake_create(**_kwargs: Any) -> AsyncIterator[SimpleNamespace]:
+        calls["count"] += 1
+        response = Response(
+            400,
+            request=Request("POST", "https://example.invalid/v1"),
+        )
+        raise BadRequestError("bad request", response=response, body=None)
+
+    _patch_openai_runtime(monkeypatch, fake_create, {})
+
+    with pytest.raises(McpError):
+        async for _chunk in chat_service.stream_phyto_chat_chunks(
+            user_query="hi", **_stream_kwargs()
+        ):
+            pass
+
+    assert calls["count"] == 1
 
 
 async def _noop_sleep(_seconds: float) -> None:

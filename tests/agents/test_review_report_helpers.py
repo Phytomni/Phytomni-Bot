@@ -105,7 +105,7 @@ class _ReportProbe(ReviewReportMixin):
     """
 
     def __init__(self, max_tokens: int = 4000) -> None:
-        self.review_config = SimpleNamespace(MAX_TOKENS=max_tokens)
+        self.review_config = SimpleNamespace(MAX_CONTEXT_CHARS=max_tokens)
 
     def format_supplementary_results(
         self, context: SupplementaryResultContext
@@ -291,7 +291,7 @@ class _MixinSurface(ReviewReportMixin):
 
     def __init__(self, max_tokens: int = 4000) -> None:
         self.review_config = SimpleNamespace(
-            MAX_TOKENS=max_tokens, PROMPT_FILE="unused.yaml"
+            MAX_CONTEXT_CHARS=max_tokens, PROMPT_FILE="unused.yaml"
         )
         self.chat_prompts: list[str] = []
 

@@ -241,7 +241,10 @@ class ReviewReportMixin:
         add_query_length = max(
             1,
             int(
-                (self.review_config.MAX_TOKENS - len(context.draft_content))
+                (
+                    self.review_config.MAX_CONTEXT_CHARS
+                    - len(context.draft_content)
+                )
                 / query_count
             ),
         )
@@ -361,7 +364,7 @@ class ReviewReportMixin:
             added_len = len(doc_json_str)
             if (
                 len(content_to_check) + current_batch_doc_len + added_len
-                > self.review_config.MAX_TOKENS
+                > self.review_config.MAX_CONTEXT_CHARS
             ):
                 await run_citation_check(current_batch_docs)
                 current_batch_docs = {}

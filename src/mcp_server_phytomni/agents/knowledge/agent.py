@@ -266,7 +266,7 @@ class KnowledgeAgent:
             )
             upload_context, _ = format_upload_context(
                 upload_texts,
-                max_tokens=self.knowledge_config.MAX_TOKENS,
+                max_tokens=self.knowledge_config.MAX_CONTEXT_CHARS,
                 initial_length=total_length,
             )
 
@@ -309,7 +309,7 @@ class KnowledgeAgent:
         retrieval_outcome = validated_response["outcome"]
         retrieve_context, _ = format_retrieved_doc_context(
             docs,
-            max_tokens=self.knowledge_config.MAX_TOKENS,
+            max_tokens=self.knowledge_config.MAX_CONTEXT_CHARS,
             initial_length=len(upload_context),
         )
 

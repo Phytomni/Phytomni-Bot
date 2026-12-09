@@ -330,7 +330,8 @@ def test_server_config_has_expected_core_defaults():
     """Verify server config has expected core defaults."""
     config = ServerConfig()
 
-    assert config.MAX_TOKENS == 65536
+    assert config.MAX_TOKENS == 131072
+    assert config.MAX_CONTEXT_CHARS == 262144
     assert config.PROMPT_PATH == "system/ai4ps"
     assert config.PART_SIZE == 16777216
     assert Path(config.PROMPT_FILE).name == ".prompts.yaml"
@@ -396,8 +397,8 @@ def test_config_inheritance_keeps_agent_defaults_available():
     data_config = DataConfig()
 
     assert chat_config.RESPONSE_FORMAT == {"type": "json_object"}
-    assert knowledge_config.PAGE_SIZE == 32
-    assert knowledge_config.TOP_N == 32
+    assert knowledge_config.PAGE_SIZE == 16
+    assert knowledge_config.TOP_N == 16
     assert knowledge_config.CSS_QUERY_TYPE == "hybrid"
     assert knowledge_config.CSS_RERANK_ENABLE is True
     assert data_config.DATA_PAGE_SIZE == 3

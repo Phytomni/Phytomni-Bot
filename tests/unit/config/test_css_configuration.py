@@ -183,8 +183,8 @@ async def test_css_http_profile_uses_css_verify_and_closes_on_rollback() -> (
 def test_agent_retrieval_defaults_bounds_and_override_map() -> None:
     """All 13 CSS PDF parameters and role budgets resolve cleanly."""
     knowledge = KnowledgeConfig()
-    assert knowledge.PAGE_SIZE == 32
-    assert knowledge.TOP_N == 32
+    assert knowledge.PAGE_SIZE == 16
+    assert knowledge.TOP_N == 16
     assert knowledge.CSS_IMAGE is None
     assert knowledge.CSS_WINDOW_SIZE is None
     assert knowledge.CSS_FILTER is None
@@ -201,8 +201,8 @@ def test_agent_retrieval_defaults_bounds_and_override_map() -> None:
 
     assert DataConfig().DATA_PAGE_SIZE == 3
     assert AnalystConfig().TOOL_PAGE_SIZE == 2
-    assert ReviewConfig().TOP_N == 32
-    assert BriefGeneConfig().TOP_N == 32
+    assert ReviewConfig().TOP_N == 16
+    assert BriefGeneConfig().TOP_N == 16
     assert DeepGenomeConfig().PROTOCOL_PAGE_SIZE == 32
     assert CitationConfig().CITATION_OMIT_UNMATCHED is False
 

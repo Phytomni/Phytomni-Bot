@@ -21,7 +21,7 @@ import pytest
 from mcp_client_phytomni import PhytomniMcpClient
 
 from .helpers.assertions import assert_review_answer
-from .helpers.client import call_tool
+from .helpers.client import DEFAULT_LONG_TIMEOUT_SECONDS, call_tool
 
 pytestmark = pytest.mark.live
 
@@ -38,6 +38,11 @@ async def test_review_agent_e2e_returns_multi_section_review(
     """
     payload = load_payload("review_agent.json")
 
-    response = await call_tool(mcp_client, "ReviewAgent", payload)
+    response = await call_tool(
+        mcp_client,
+        "ReviewAgent",
+        payload,
+        timeout_seconds=DEFAULT_LONG_TIMEOUT_SECONDS,
+    )
 
     assert_review_answer(response.formatted.answer)
