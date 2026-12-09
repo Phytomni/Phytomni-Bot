@@ -226,7 +226,7 @@ returns `{"vci_analysis_task": None}`. Manifest:
 Not an MCP tool. DeepGenome mounts it. Registered as `evolution`.
 TypedDicts in
 [`agents/evolution/state.py`](../../src/mcp_server_phytomni/agents/evolution/state.py).
-Resolve target taxids (SPA FAQ), then submit an Analyst job. Both
+Skip external taxid lookup (`"All"`), then submit an Analyst job. Both
 failure and success use `{"evolution_agents_task": ...}`. Manifest:
 `graphs/manifests/evolution.graph.json`.
 
