@@ -184,8 +184,8 @@ the operator's OBS relay confines each key to its own tenant namespace). See
   **Purpose:** Huawei CSS Knowledge Base base URL or full
   `/knowledgebases/search` endpoint used by KnowledgeAgent, DataAgent,
   AnalystAgent, ReviewAgent, BriefGeneAgent, and DeepGenomeAgent.
-  Optionally paired with `CSS_TLS_VERIFY` (boolean/CA path) and
-  `CSS_PASSWORD` (Basic Auth password secret).
+  Optionally paired with `ServerConfig` TLS overrides `CSS_TLS_VERIFY` /
+  `CSS_CA_BUNDLE` and `CSS_PASSWORD` (Basic Auth password secret).
 
 - **Variable:** `CSS_USERNAME`
   **Aliased as:** `PHYTOMNI_CSS_USERNAME`
@@ -239,20 +239,22 @@ the operator's OBS relay confines each key to its own tenant namespace). See
   `"large": "<uuid>" }`; Huawei analysis-app UUID map. It does not set
   CPU or memory; those come from `AnalystConfig.RESOURCE` below.
 
-Optional Huawei CSS retrieval tuning (Route 2 leaves `CSS_RERANK_URL` empty
-by default so Huawei CSS built-in `rerank_enable=true` performs reranking
-without an extra HTTP hop):
+Optional external rerank variables on `ServerConfig` (Route 2 leaves
+`CSS_RERANK_URL` empty by default so Huawei CSS built-in `rerank_enable=true`
+performs reranking without an extra HTTP hop; `CSS_TLS_VERIFY` and
+`CSS_CA_BUNDLE` live on `ServerConfig` alongside `TLS_VERIFY` and `CA_BUNDLE`):
 
 - `CSS_RERANK_URL` / `PHYTOMNI_CSS_RERANK_URL` — optional external
   OpenAI-compatible `/v1/score` reranker base URL or endpoint (default `""`).
 - `CSS_RERANK_MODEL` / `PHYTOMNI_CSS_RERANK_MODEL` — model sent to
   `CSS_RERANK_URL` (default `Qwen3-Reranker-8B`).
-- `CSS_RERANK_BATCH_SIZE` / `PHYTOMNI_CSS_RERANK_BATCH_SIZE` — maximum batch
-  size sent per `/v1/score` request (default `128`).
-- `CSS_EXTRA_KB_IDS`, `CSS_WINDOW_SIZE`, `CSS_QUERY_TYPE`, `CSS_FILTER_JSON`,
-  `CSS_RERANK_ENABLE`, `CSS_SCORE_THRESHOLD`, `CSS_PROFILE`, `CSS_LLM_SUMMARY`,
-  `CSS_SCORE_EXPLAIN`, `CSS_SYSTEM_PROMPT`, `CSS_IMAGE` — optional per-agent
-  CSS `SearchKnowledgeBases` defaults.
+
+Model-level `KnowledgeConfig` defaults (`PAGE_SIZE`, `TOP_N`,
+`CSS_RERANK_BATCH_SIZE`, `CSS_EXTRA_KB_IDS`, `CSS_WINDOW_SIZE`, `CSS_QUERY_TYPE`,
+`CSS_FILTER`, `CSS_DOC_ID_LIST`, `CSS_RERANK_ENABLE`, `CSS_SCORE_THRESHOLD`,
+`CSS_PROFILE`, `CSS_LLM_SUMMARY`, `CSS_SCORE_EXPLAIN`, `CSS_SYSTEM_PROMPT`,
+`CSS_IMAGE`) live in `config/models/agents.py` as Pydantic defaults rather than
+required `.env` variables.
 
 The aliasing matches the existing `PHYTOMNI_TLS_VERIFY` / `PHYTOMNI_CA_BUNDLE`
 convention so deployments may use the prefixed form when other `PHYTOMNI_*`
