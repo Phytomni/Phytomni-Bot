@@ -135,7 +135,7 @@ async def test_css_search_route_resolves_role_injects_auth_and_audits(
     ) -> dict[str, Any]:
         seen.append({"req": css_req.to_wire_payload(), **kwargs})
         return {
-            "results": [
+            "result_list": [
                 {
                     "chunk_id": "chk-1",
                     "chunk_source": "Paper",
@@ -168,7 +168,7 @@ async def test_css_search_route_resolves_role_injects_auth_and_audits(
     assert response.status_code == 200
     body = response.json()
     assert body["external_rerank_available"] is False
-    assert seen[0]["req"]["kb_id"] == ["op-data-kb"]
+    assert seen[0]["req"]["kb_id"] == "op-data-kb"
     assert seen[0]["req"]["limit"] == 5
     assert seen[0]["password"] == "secret-css-pass"
     assert "private drought query" not in (
@@ -189,7 +189,7 @@ async def test_css_search_route_resolves_role_injects_auth_and_audits(
     )
     assert response_2.status_code == 200
     assert response_2.json()["external_rerank_available"] is True
-    assert seen[1]["req"]["kb_id"] == ["op-protocol-kb"]
+    assert seen[1]["req"]["kb_id"] == "op-protocol-kb"
 
 
 async def test_css_search_route_rejects_bad_payload_and_sanitizes_502(
@@ -211,6 +211,43 @@ async def test_css_search_route_rejects_bad_payload_and_sanitizes_502(
         json={"query": "ok", "unexpected": 1},
     )
     assert bad.status_code == 400
+
+    bad_kb = await client.post(
+        "/v1/relay/css/search",
+        headers={"Authorization": f"Bearer {relay_key('css-search')}"},
+        json={"query": "ok", "kb_id": []},
+    )
+    assert bad_kb.status_code == 400
+
+    multi_seen: list[str] = []
+
+    async def fake_multi_search(
+        css_req: Any, **_kwargs: Any
+    ) -> dict[str, Any]:
+        wire = css_req.to_wire_payload()
+        assert isinstance(wire["kb_id"], str)
+        multi_seen.append(wire["kb_id"])
+        return {
+            "total_num": 2,
+            "result_list": [
+                {
+                    "chunk_id": f"chk-{wire['kb_id']}",
+                    "chunk_text": "hit",
+                    "doc_id": f"doc-{wire['kb_id']}",
+                }
+            ],
+        }
+
+    monkeypatch.setattr(css_module, "direct_css_search", fake_multi_search)
+    multi = await client.post(
+        "/v1/relay/css/search",
+        headers={"Authorization": f"Bearer {relay_key('css-search')}"},
+        json={"query": "ok", "kb_id": ["kb-1", "kb-2", "kb-1"]},
+    )
+    assert multi.status_code == 200
+    assert multi_seen == ["kb-1", "kb-2"]
+    assert multi.json()["total_num"] == 4
+    assert len(multi.json()["result_list"]) == 2
 
     async def fail_search(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         raise UpstreamTimeoutError(

@@ -98,12 +98,11 @@ def normalize_css_query(query: str) -> str:
     return stripped
 
 
-class CssSearchRequest(BaseModel):
-    """Strict request payload matching CSS ``POST /knowledgebases/search``."""
+class CssSearchRequestBase(BaseModel):
+    """Shared 12 non-``kb_id`` fields for CSS ``SearchKnowledgeBases``."""
 
     model_config = ConfigDict(extra="forbid")
 
-    kb_id: list[str] | None = None
     query: str
     image: str | None = None
     limit: int | None = None
@@ -123,15 +122,6 @@ class CssSearchRequest(BaseModel):
         if not isinstance(value, str):
             raise ValueError("query must be a string")
         return normalize_css_query(value)
-
-    @field_validator("kb_id", mode="after")
-    @classmethod
-    def _validate_kb_id(cls, value: list[str] | None) -> list[str] | None:
-        if value is None:
-            return None
-        return _clean_non_empty_strings(
-            value, field_name="kb_id", deduplicate=True
-        )
 
     @field_validator("doc_id_list", mode="after")
     @classmethod
@@ -164,6 +154,24 @@ class CssSearchRequest(BaseModel):
     def to_wire_payload(self) -> dict[str, Any]:
         """Serialize unset optional fields out so CSS uses server defaults."""
         return self.model_dump(mode="json", exclude_none=True)
+
+
+class CssSearchRequest(CssSearchRequestBase):
+    """Strict request payload matching CSS ``POST /knowledgebases/search``."""
+
+    kb_id: str | None = None
+
+    @field_validator("kb_id", mode="before")
+    @classmethod
+    def _validate_kb_id(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("kb_id must be a string")
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("kb_id must not be empty")
+        return stripped
 
 
 def css_search_url(base_url: str) -> str:
@@ -216,12 +224,17 @@ def resolve_css_kb_ids(
     *,
     role: CssRole = "general",
     extra_kb_ids: Sequence[str] | None = None,
-    kb_id_override: Sequence[str] | None = None,
+    kb_id_override: str | Sequence[str] | None = None,
 ) -> list[str]:
     """Resolve ordered, deduplicated KB IDs for one logical retrieval role."""
     if kb_id_override is not None:
+        raw_items = (
+            [kb_id_override]
+            if isinstance(kb_id_override, str)
+            else kb_id_override
+        )
         return _clean_non_empty_strings(
-            kb_id_override, field_name="kb_id", deduplicate=True
+            raw_items, field_name="kb_id", deduplicate=True
         )
     attr = _ROLE_KB_ATTR.get(role)
     if attr is None:
@@ -244,6 +257,7 @@ def _parse_css_doc_item(item: Any) -> dict[str, Any] | None:
         raise CssProtocolError("Invalid CSS search result entry")
     content = _first_non_empty_str(
         item.get("chunk_text"),
+        item.get("answer"),
         item.get("faq_answer"),
         item.get("chunk_summary"),
     )
@@ -254,10 +268,22 @@ def _parse_css_doc_item(item: Any) -> dict[str, Any] | None:
     chunk_id = _first_non_empty_str(item.get("chunk_id"), doc_id, faq_id)
     if not chunk_id:
         raise CssProtocolError("CSS search result missing chunk identifier")
+    raw_chunk_source = _first_non_empty_str(item.get("chunk_source"))
+    source_title = (
+        None
+        if raw_chunk_source.lower() in {"document", "user"}
+        else raw_chunk_source
+    )
+    faq_question = _first_non_empty_str(
+        item.get("question"),
+        item.get("faq_question"),
+    )
     title = (
         _first_non_empty_str(
-            item.get("chunk_source"),
-            item.get("faq_question"),
+            item.get("title"),
+            item.get("doc_name"),
+            faq_question,
+            source_title,
             doc_id,
             chunk_id,
         )
@@ -277,11 +303,16 @@ def _parse_css_doc_item(item: Any) -> dict[str, Any] | None:
         doc["file_id"] = file_id
     if doc_id:
         doc["doc_id"] = doc_id
-    for key in ("kb_tag", "chunk_type", "chunk_seq", "faq_id"):
+    for key in (
+        "kb_tag",
+        "chunk_type",
+        "chunk_seq",
+        "chunk_source",
+        "faq_id",
+    ):
         value = item.get(key)
         if value is not None:
             doc[key] = value
-    faq_question = _first_non_empty_str(item.get("faq_question"))
     if faq_question:
         doc["faq_question"] = faq_question
     return doc
@@ -289,11 +320,11 @@ def _parse_css_doc_item(item: Any) -> dict[str, Any] | None:
 
 def parse_css_search_response(payload: Any) -> list[dict[str, Any]]:
     """Parse CSS ``SearchKnowledgeBases`` JSON into canonical Bot doc dicts."""
-    if not isinstance(payload, Mapping) or "results" not in payload:
+    if not isinstance(payload, Mapping) or "result_list" not in payload:
         raise CssProtocolError("Invalid CSS search response payload")
-    raw_results = payload["results"]
+    raw_results = payload["result_list"]
     if not isinstance(raw_results, list):
-        raise CssProtocolError("Invalid CSS search results list")
+        raise CssProtocolError("Invalid CSS search result_list")
 
     docs: list[dict[str, Any]] = []
     for item in raw_results:
@@ -390,6 +421,7 @@ __all__ = [
     "CssQueryType",
     "CssRole",
     "CssSearchRequest",
+    "CssSearchRequestBase",
     "DEFAULT_CSS_RERANK_MODEL",
     "build_css_rerank_payload",
     "css_basic_auth_headers",

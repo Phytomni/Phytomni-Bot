@@ -21,6 +21,7 @@ from ...common.css import (
     CssProtocolError,
     CssRole,
     CssSearchRequest,
+    CssSearchRequestBase,
     normalize_css_query,
     parse_context_length_overflow,
     parse_css_rerank_response,
@@ -43,11 +44,33 @@ from .deps import read_relay_body, require_relay_access
 type RouteHandler = Callable[..., Awaitable[Response]]
 
 
-class _RelayCssSearchRequest(CssSearchRequest):
+class _RelayCssSearchRequest(CssSearchRequestBase):
     """Strict internal payload parsed inside ``_css_search_handler``."""
 
+    kb_id: str | list[str] | None = None
     role: CssRole = "general"
     extra_kb_ids: list[str] | None = None
+
+    @field_validator("kb_id", mode="before")
+    @classmethod
+    def _validate_relay_kb_id(cls, value: Any) -> str | list[str] | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                raise ValueError("kb_id must not be empty")
+            return stripped
+        if isinstance(value, list) and value:
+            cleaned = [
+                item.strip()
+                for item in value
+                if isinstance(item, str) and item.strip()
+            ]
+            if len(cleaned) != len(value):
+                raise ValueError("kb_id entries must be non-empty strings")
+            return list(dict.fromkeys(cleaned))
+        raise ValueError("kb_id must be a string or non-empty list of strings")
 
 
 class _RelayCssRerankRequest(BaseModel):
@@ -121,6 +144,47 @@ async def _parse_relay_json[ModelT: BaseModel](
     return config, started, payload
 
 
+async def _run_upstream_css_search(
+    platform: DeepGenomeConfig,
+    payload: _RelayCssSearchRequest,
+    kb_ids: list[str],
+) -> dict[str, Any]:
+    """Fan out one scalar-``kb_id`` CSS search per KB and merge responses."""
+    password = get_sensitive_config().CSS_PASSWORD.get_secret_value()
+    retry = JsonPostRetry(
+        timeout=platform.TIMEOUT,
+        max_retries=platform.MAX_RETRIES,
+        retriable_codes=tuple(platform.RETRIABLE_CODES),
+        message="CSS knowledge-base search request failed",
+    )
+    base_fields = payload.model_dump(exclude={"role", "extra_kb_ids", "kb_id"})
+    responses: list[dict[str, Any]] = []
+    for single_kb_id in kb_ids:
+        css_request = CssSearchRequest(kb_id=single_kb_id, **base_fields)
+        upstream_payload = await direct_css_search(
+            css_request,
+            css_url=platform.CSS_URL,
+            username=platform.CSS_USERNAME,
+            password=password,
+            retry=retry,
+        )
+        parse_css_search_response(upstream_payload)
+        responses.append(dict(upstream_payload))
+    if len(responses) == 1:
+        return responses[0]
+    merged_hits: list[Any] = []
+    total_num = 0
+    for resp in responses:
+        merged_hits.extend(resp["result_list"])
+        raw_total = resp.get("total_num")
+        if isinstance(raw_total, int) and not isinstance(raw_total, bool):
+            total_num += raw_total
+    return {
+        "total_num": total_num or len(merged_hits),
+        "result_list": merged_hits,
+    }
+
+
 def _css_search_handler() -> RouteHandler:
     """Build the server-terminated CSS knowledge-base search relay handler."""
 
@@ -140,9 +204,6 @@ def _css_search_handler() -> RouteHandler:
                 extra_kb_ids=payload.extra_kb_ids,
                 kb_id_override=payload.kb_id,
             )
-            fields = payload.model_dump(exclude={"role", "extra_kb_ids"})
-            fields["kb_id"] = kb_ids
-            css_request = CssSearchRequest(**fields)
         except ValueError as exc:
             raise HTTPException(
                 status_code=400, detail="invalid css search request"
@@ -154,21 +215,10 @@ def _css_search_handler() -> RouteHandler:
             "limit": payload.limit,
             "query_len": len(payload.query),
         }
-        password = get_sensitive_config().CSS_PASSWORD.get_secret_value()
         try:
-            upstream_payload = await direct_css_search(
-                css_request,
-                css_url=platform.CSS_URL,
-                username=platform.CSS_USERNAME,
-                password=password,
-                retry=JsonPostRetry(
-                    timeout=platform.TIMEOUT,
-                    max_retries=platform.MAX_RETRIES,
-                    retriable_codes=tuple(platform.RETRIABLE_CODES),
-                    message="CSS knowledge-base search request failed",
-                ),
+            response_payload = await _run_upstream_css_search(
+                platform, payload, kb_ids
             )
-            parse_css_search_response(upstream_payload)
         except (McpError, CssProtocolError, ValueError) as exc:
             _record_audit(
                 config,
@@ -180,7 +230,6 @@ def _css_search_handler() -> RouteHandler:
                 status_code=502, detail="upstream css search failed"
             ) from exc
 
-        response_payload = dict(upstream_payload)
         response_payload["external_rerank_available"] = bool(
             platform.CSS_RERANK_URL.strip()
         )

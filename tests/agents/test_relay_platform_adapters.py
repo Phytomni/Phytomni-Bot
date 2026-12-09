@@ -153,7 +153,7 @@ async def test_css_search_routes_through_relay_and_skips_rerank_by_default(
         monkeypatch,
         css_retrieval,
         {
-            "results": [
+            "result_list": [
                 {
                     "chunk_id": "d1",
                     "chunk_source": "Title",
@@ -209,7 +209,7 @@ async def test_css_rerank_routes_through_relay_when_available(monkeypatch):
         )
         if path == "css/search":
             return {
-                "results": [
+                "result_list": [
                     {
                         "chunk_id": "c1",
                         "chunk_source": "Paper",

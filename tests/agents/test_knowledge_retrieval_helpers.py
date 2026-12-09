@@ -96,7 +96,7 @@ class _ScriptedCssTransport(httpx.AsyncBaseTransport):
             }
             for idx in range(self.search_doc_count)
         ]
-        return httpx.Response(200, json={"results": results})
+        return httpx.Response(200, json={"result_list": results})
 
 
 @asynccontextmanager
