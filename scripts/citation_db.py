@@ -16,6 +16,7 @@ import sys
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import asdict
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import NoReturn
 
@@ -35,6 +36,7 @@ from mcp_server_phytomni.agents.shared.citation_metadata import (
 _SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 _TEMPORARY_TABLE = "_citation_variants"
 _TEMPORARY_SUFFIX = ".citation-tmp"
+_DEFAULT_KB_ID = "local"
 _CANONICAL_TO_SOURCE_FIELD = {
     canonical: source for source, canonical in CITATION_SOURCE_FIELDS.items()
 }
@@ -44,8 +46,6 @@ CREATE TABLE _citation_variants (
     file_id TEXT NOT NULL,
     fingerprint BLOB NOT NULL,
     canonical_json TEXT NOT NULL,
-    occurrence_count INTEGER NOT NULL,
-    source_lines TEXT NOT NULL,
     au TEXT, ti TEXT, so TEXT, vl TEXT, bp TEXT, ep TEXT,
     ar TEXT, py TEXT, di TEXT, dl TEXT, pm TEXT,
     PRIMARY KEY (file_id, fingerprint)
@@ -104,8 +104,12 @@ def build_citation_database(
     output: Path,
     *,
     expected_sha256: str | None = None,
+    kb_id: str = _DEFAULT_KB_ID,
 ) -> CitationBuildMetadata:
     """Stream source JSONL into one validated SQLite artifact atomically."""
+    if not isinstance(kb_id, str) or not kb_id.strip():
+        raise CitationBuildError()
+    normalized_kb_id = kb_id.strip()
     if expected_sha256 is not None and not _is_lowercase_sha256(
         expected_sha256
     ):
@@ -128,19 +132,11 @@ def build_citation_database(
         connection.executescript(CITATION_DATABASE_SCHEMA)
         connection.executescript(_VARIANT_TABLE_SCHEMA)
 
-        source_sha256, quality_counts, source_record_count = _ingest_source(
-            connection,
-            source_path,
-        )
+        source_sha256 = _ingest_source(connection, source_path)
         if expected_sha256 is not None and source_sha256 != expected_sha256:
             raise CitationBuildError()
 
-        metadata = _materialize_artifact(
-            connection,
-            source_sha256=source_sha256,
-            source_record_count=source_record_count,
-            quality_counts=quality_counts,
-        )
+        _materialize_artifact(connection, kb_id=normalized_kb_id)
         connection.execute(f"DROP TABLE {_TEMPORARY_TABLE}")
         connection.commit()
         connection.execute("VACUUM")
@@ -149,7 +145,7 @@ def build_citation_database(
         connection.close()
         connection = None
 
-        validate_citation_database(temporary_path)
+        metadata = validate_citation_database(temporary_path)
         _fsync_file(temporary_path)
         _fsync_directory(output_path.parent)
         os.replace(temporary_path, output_path)
@@ -175,6 +171,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     build.add_argument("--source", required=True, type=Path)
     build.add_argument("--output", required=True, type=Path)
     build.add_argument("--expected-sha256", type=_parse_lowercase_sha256)
+    build.add_argument("--kb-id", default=_DEFAULT_KB_ID)
 
     validate = subcommands.add_parser("validate")
     validate.add_argument("--database", required=True, type=Path)
@@ -190,6 +187,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.source,
                 args.output,
                 expected_sha256=args.expected_sha256,
+                kb_id=args.kb_id,
             )
         else:
             metadata = validate_citation_database(args.database)
@@ -213,15 +211,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 def _ingest_source(
     connection: sqlite3.Connection,
     source: Path,
-) -> tuple[str, dict[str, int], int]:
-    """Read binary JSONL while incrementally hashing and accounting quality."""
+) -> str:
+    """Read binary JSONL while incrementally hashing and deduplicating rows."""
     digest = hashlib.sha256()
-    quality_counts = {
-        "missing_doi_count": 0,
-        "invalid_doi_count": 0,
-        "missing_title_count": 0,
-    }
-    source_record_count = 0
     try:
         with source.open("rb") as source_file:
             for line_number, raw_line in enumerate(source_file, start=1):
@@ -236,33 +228,15 @@ def _ingest_source(
                 record = normalize_source_record(
                     payload, line_number=line_number
                 )
-                _count_source_quality(payload, record, quality_counts)
-                _upsert_variant(connection, record, line_number)
-                source_record_count += 1
+                _upsert_variant(connection, record)
     except OSError:
         raise CitationBuildError() from None
-    return digest.hexdigest(), quality_counts, source_record_count
-
-
-def _count_source_quality(
-    payload: object,
-    record: dict[str, str | None],
-    quality_counts: dict[str, int],
-) -> None:
-    """Count source-row DOI and title quality before variant resolution."""
-    if record["ti"] is None:
-        quality_counts["missing_title_count"] += 1
-    raw_doi = payload.get("DI") if isinstance(payload, dict) else None
-    if raw_doi is None or (isinstance(raw_doi, str) and not raw_doi.strip()):
-        quality_counts["missing_doi_count"] += 1
-    elif record["di"] is None:
-        quality_counts["invalid_doi_count"] += 1
+    return digest.hexdigest()
 
 
 def _upsert_variant(
     connection: sqlite3.Connection,
     record: dict[str, str | None],
-    line_number: int,
 ) -> None:
     """Persist one canonical variant without retaining source identifiers."""
     canonical_json = json.dumps(
@@ -279,27 +253,18 @@ def _upsert_variant(
     if existing is not None:
         if existing["canonical_json"] != canonical_json:
             raise CitationBuildError()
-        connection.execute(
-            "UPDATE _citation_variants SET occurrence_count = "
-            "occurrence_count + 1, source_lines = source_lines || ',' || ? "
-            "WHERE file_id = ? AND fingerprint = ?",
-            (str(line_number), record["file_id"], fingerprint),
-        )
         return
     connection.execute(
         "INSERT INTO _citation_variants ("
-        "file_id, fingerprint, canonical_json, occurrence_count, "
-        "source_lines, "
+        "file_id, fingerprint, canonical_json, "
         + ", ".join(CITATION_RECORD_FIELDS)
         + ") VALUES ("
-        + ", ".join("?" for _ in range(5 + len(CITATION_RECORD_FIELDS)))
+        + ", ".join("?" for _ in range(3 + len(CITATION_RECORD_FIELDS)))
         + ")",
         (
             record["file_id"],
             fingerprint,
             canonical_json,
-            1,
-            str(line_number),
             *(record[field] for field in CITATION_RECORD_FIELDS),
         ),
     )
@@ -308,12 +273,9 @@ def _upsert_variant(
 def _materialize_artifact(
     connection: sqlite3.Connection,
     *,
-    source_sha256: str,
-    source_record_count: int,
-    quality_counts: dict[str, int],
-) -> CitationBuildMetadata:
-    """Materialize records, conflicts, and the singleton metadata row."""
-    _insert_conflicts(connection)
+    kb_id: str,
+) -> None:
+    """Materialize citation_records, document_mapping, and build_info."""
     record_columns = ", ".join(("file_id", *CITATION_RECORD_FIELDS))
     connection.execute(
         "INSERT INTO citation_records ("
@@ -324,109 +286,36 @@ def _materialize_artifact(
         "SELECT file_id FROM _citation_variants GROUP BY file_id "
         "HAVING COUNT(*) = 1)"
     )
-    imported_record_count = _count_rows(connection, "citation_records")
-    conflict_id_count = _count_rows(connection, "citation_conflicts")
-    unique_id_count = int(
-        connection.execute(
-            "SELECT COUNT(DISTINCT file_id) FROM _citation_variants"
-        ).fetchone()[0]
-    )
-    exact_duplicate_row_count = _count_variant_occurrences(
-        connection,
-        "COUNT(*) = 1",
-        subtract_one=True,
-    )
-    quarantined_row_count = _count_variant_occurrences(
-        connection,
-        "COUNT(*) > 1",
-        subtract_one=False,
-    )
-    metadata = CitationBuildMetadata(
-        schema_version=CITATION_SCHEMA_VERSION,
-        source_sha256=source_sha256,
-        source_record_count=source_record_count,
-        unique_id_count=unique_id_count,
-        imported_record_count=imported_record_count,
-        exact_duplicate_row_count=exact_duplicate_row_count,
-        conflict_id_count=conflict_id_count,
-        quarantined_row_count=quarantined_row_count,
-        missing_doi_count=quality_counts["missing_doi_count"],
-        invalid_doi_count=quality_counts["invalid_doi_count"],
-        missing_title_count=quality_counts["missing_title_count"],
+    connection.execute(
+        "INSERT INTO document_mapping ("
+        "doc_id, css_status, source_key, old_file_id, match_status"
+        ") SELECT file_id, 'COMPLETED', NULL, file_id, 'imported' "
+        "FROM citation_records"
     )
     connection.execute(
-        "INSERT INTO citation_build_metadata ("
-        "schema_version, source_sha256, source_record_count, unique_id_count, "
-        "imported_record_count, exact_duplicate_row_count, conflict_id_count, "
-        "quarantined_row_count, missing_doi_count, invalid_doi_count, "
-        "missing_title_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        tuple(asdict(metadata).values()),
+        "INSERT INTO document_mapping ("
+        "doc_id, css_status, source_key, old_file_id, match_status"
+        ") SELECT file_id, 'COMPLETED', NULL, NULL, 'ambiguous' "
+        "FROM _citation_variants GROUP BY file_id HAVING COUNT(*) > 1"
     )
-    return metadata
-
-
-def _insert_conflicts(connection: sqlite3.Connection) -> None:
-    """Quarantine ambiguous identifiers with line and field evidence."""
-    query = (
-        "SELECT file_id, COUNT(*) AS variant_count FROM _citation_variants "
-        "GROUP BY file_id HAVING COUNT(*) > 1"
+    record_count = _count_rows(connection, "citation_records")
+    mapping_count = _count_rows(connection, "document_mapping")
+    counts = {
+        "ambiguous": mapping_count - record_count,
+        "imported": record_count,
+    }
+    counts_json = json.dumps(
+        counts,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
     )
-    for group in connection.execute(query):
-        file_id = group["file_id"]
-        variants = connection.execute(
-            "SELECT source_lines, "
-            + ", ".join(CITATION_RECORD_FIELDS)
-            + " FROM _citation_variants WHERE file_id = ? "
-            "ORDER BY fingerprint",
-            (file_id,),
-        )
-        source_lines: list[int] = []
-        values_by_field: dict[str, set[str | None]] = {
-            field: set() for field in CITATION_RECORD_FIELDS
-        }
-        for variant in variants:
-            source_lines.extend(
-                int(value) for value in variant["source_lines"].split(",")
-            )
-            for field in CITATION_RECORD_FIELDS:
-                values_by_field[field].add(variant[field])
-        conflict_json = json.dumps(
-            {
-                "variant_count": group["variant_count"],
-                "source_lines": sorted(source_lines),
-                "differing_fields": [
-                    field
-                    for field in CITATION_RECORD_FIELDS
-                    if len(values_by_field[field]) > 1
-                ],
-            },
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-        connection.execute(
-            "INSERT INTO citation_conflicts (file_id, conflict_json) "
-            "VALUES (?, ?)",
-            (file_id, conflict_json),
-        )
-
-
-def _count_variant_occurrences(
-    connection: sqlite3.Connection,
-    group_condition: str,
-    *,
-    subtract_one: bool,
-) -> int:
-    """Count grouped variant occurrences without retaining Python IDs."""
-    adjustment = "occurrence_count - 1" if subtract_one else "occurrence_count"
-    row = connection.execute(
-        "SELECT COALESCE(SUM("
-        + adjustment
-        + "), 0) FROM _citation_variants WHERE file_id IN ("
-        "SELECT file_id FROM _citation_variants GROUP BY file_id HAVING "
-        + group_condition
-        + ")"
-    ).fetchone()
-    return int(row[0])
+    created_utc = datetime.now(UTC).isoformat()
+    connection.execute(
+        "INSERT INTO build_info (kb_id, created_utc, counts_json) "
+        "VALUES (?, ?, ?)",
+        (kb_id, created_utc, counts_json),
+    )
 
 
 def _count_rows(connection: sqlite3.Connection, table_name: str) -> int:

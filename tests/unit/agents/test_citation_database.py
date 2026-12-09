@@ -16,7 +16,6 @@ from typing import Any
 
 import pytest
 from tests.support.citation_database import (
-    CITATION_SOURCE_ACCOUNTING_COUNTS,
     assert_citation_metadata_counts,
     create_valid_citation_database,
     install_failed_integrity,
@@ -25,7 +24,7 @@ from tests.support.citation_database import (
 from mcp_server_phytomni.agents.shared import citation_database
 from mcp_server_phytomni.agents.shared.citation_database import (
     CITATION_APPLICATION_TABLES,
-    CITATION_BUILD_METADATA_FIELDS,
+    CITATION_BUILD_INFO_FIELDS,
     CITATION_LOOKUP_BATCH_SIZE,
     CITATION_RECORD_FIELDS,
     CITATION_SCHEMA_VERSION,
@@ -92,35 +91,25 @@ def _assert_stable_error(
 def test_build_metadata_has_declared_dataclass_fields() -> None:
     """Metadata fields remain visible to dataclass reflection and export."""
     metadata = CitationBuildMetadata(
-        1,
-        "a" * 64,
-        4,
-        3,
-        2,
-        1,
-        1,
-        0,
-        1,
-        0,
-        1,
+        schema_version=0,
+        kb_id="kb-1",
+        created_utc="2026-12-08T00:00:00+00:00",
+        counts={"ambiguous": 1, "doi": 2},
+        record_count=2,
+        mapping_count=3,
     )
     expected_fields = (
         "schema_version",
-        "source_sha256",
-        "source_record_count",
-        "unique_id_count",
-        "imported_record_count",
-        "exact_duplicate_row_count",
-        "conflict_id_count",
-        "quarantined_row_count",
-        "missing_doi_count",
-        "invalid_doi_count",
-        "missing_title_count",
+        "kb_id",
+        "created_utc",
+        "counts",
+        "record_count",
+        "mapping_count",
     )
 
     assert tuple(field.name for field in fields(metadata)) == expected_fields
     assert tuple(asdict(metadata)) == expected_fields
-    assert asdict(metadata)["conflict_id_count"] == 1
+    assert asdict(metadata)["counts"] == {"ambiguous": 1, "doi": 2}
 
 
 def test_readonly_connection_closes_on_query_only_initialization_failure(
@@ -199,7 +188,7 @@ def test_resolver_returns_one_normalized_absolute_regular_file(
 
 
 def test_validate_accepts_exact_schema_and_metadata(tmp_path: Path) -> None:
-    """One schema-v1 artifact satisfies every serving invariant."""
+    """One CSS-layout artifact satisfies every serving invariant."""
     path = create_valid_citation_database(
         tmp_path / "citation.sqlite",
         records=(_record("first"), _record("second")),
@@ -207,20 +196,12 @@ def test_validate_accepts_exact_schema_and_metadata(tmp_path: Path) -> None:
     metadata = validate_citation_database(path)
 
     assert metadata.schema_version == CITATION_SCHEMA_VERSION
-    assert metadata.source_sha256 == "a" * 64
+    assert metadata.kb_id == "test-kb"
     assert_citation_metadata_counts(
         metadata,
-        {
-            "source_record_count": 2,
-            "unique_id_count": 2,
-            "imported_record_count": 2,
-            "exact_duplicate_row_count": 0,
-            "conflict_id_count": 0,
-            "quarantined_row_count": 0,
-            "missing_doi_count": 0,
-            "invalid_doi_count": 0,
-            "missing_title_count": 0,
-        },
+        {"doi": 2},
+        record_count=2,
+        mapping_count=2,
     )
 
     with _connection(path) as connection:
@@ -232,18 +213,21 @@ def test_validate_accepts_exact_schema_and_metadata(tmp_path: Path) -> None:
         }
         assert set(tables) == CITATION_APPLICATION_TABLES
         assert "WITHOUT ROWID" in tables["citation_records"].upper()
-        assert "WITHOUT ROWID" in tables["citation_conflicts"].upper()
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert "WITHOUT ROWID" in tables["document_mapping"].upper()
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 0
         assert _column_names(connection, "citation_records") == (
             "file_id",
             *CITATION_RECORD_FIELDS,
         )
-        assert _column_names(connection, "citation_conflicts") == (
-            "file_id",
-            "conflict_json",
+        assert _column_names(connection, "document_mapping") == (
+            "doc_id",
+            "css_status",
+            "source_key",
+            "old_file_id",
+            "match_status",
         )
-        assert _column_names(connection, "citation_build_metadata") == (
-            CITATION_BUILD_METADATA_FIELDS
+        assert _column_names(connection, "build_info") == (
+            CITATION_BUILD_INFO_FIELDS
         )
         assert (
             connection.execute(
@@ -253,18 +237,28 @@ def test_validate_accepts_exact_schema_and_metadata(tmp_path: Path) -> None:
         )
         assert (
             connection.execute(
-                "SELECT COUNT(*) FROM citation_conflicts"
+                "SELECT COUNT(*) FROM document_mapping"
             ).fetchone()[0]
-            == 0
+            == 2
         )
 
 
-def test_validate_accepts_factory_conflict_metadata(tmp_path: Path) -> None:
-    """A conflict-containing factory artifact needs no metadata repair."""
+def test_validate_accepts_css_mapping_breakdown_metadata(
+    tmp_path: Path,
+) -> None:
+    """Ambiguous, unmatched, and failed mappings validate cleanly."""
     path = create_valid_citation_database(
         tmp_path / "citation.sqlite",
-        records=(_record("record"),),
-        conflicts=({"file_id": "conflict"},),
+        records=(_record("matched-doc"),),
+        mappings=(
+            {"doc_id": "ambiguous-doc", "match_status": "ambiguous"},
+            {"doc_id": "unmatched-doc", "match_status": "unmatched"},
+            {
+                "doc_id": "failed-doc",
+                "css_status": "FAILED",
+                "match_status": "css_not_completed",
+            },
+        ),
     )
 
     metadata = validate_citation_database(path)
@@ -272,38 +266,13 @@ def test_validate_accepts_factory_conflict_metadata(tmp_path: Path) -> None:
     assert_citation_metadata_counts(
         metadata,
         {
-            "source_record_count": 1,
-            "unique_id_count": 2,
-            "imported_record_count": 1,
-            "exact_duplicate_row_count": 0,
-            "conflict_id_count": 1,
-            "quarantined_row_count": 0,
+            "doi": 1,
+            "ambiguous": 1,
+            "unmatched": 1,
+            "css_not_completed": 1,
         },
-    )
-
-
-def test_validate_accepts_imported_duplicate_and_quarantined_conflict(
-    tmp_path: Path,
-) -> None:
-    """Source accounting uses imported rows, not unique IDs."""
-    path = create_valid_citation_database(
-        tmp_path / "citation.sqlite",
-        records=(_record("first"), _record("second"), _record("third")),
-        conflicts=({"file_id": "conflict"},),
-    )
-    with _connection(path) as connection:
-        connection.execute(
-            "UPDATE citation_build_metadata SET "
-            "source_record_count=7, unique_id_count=4, "
-            "imported_record_count=3, exact_duplicate_row_count=1, "
-            "conflict_id_count=1, quarantined_row_count=3"
-        )
-        connection.commit()
-
-    metadata = validate_citation_database(path)
-
-    assert_citation_metadata_counts(
-        metadata, CITATION_SOURCE_ACCOUNTING_COUNTS
+        record_count=1,
+        mapping_count=4,
     )
 
 
@@ -334,10 +303,13 @@ def test_validate_rejects_non_sqlite(tmp_path: Path) -> None:
     )
 
 
-def test_validate_rejects_wrong_user_version(citation_db_path: Path) -> None:
-    """Only schema version one is compatible with this runtime."""
+@pytest.mark.parametrize("user_version", (1, 2))
+def test_validate_rejects_wrong_user_version(
+    citation_db_path: Path, user_version: int
+) -> None:
+    """Only schema version zero is compatible with the CSS runtime."""
     with _connection(citation_db_path) as connection:
-        connection.execute("PRAGMA user_version=2")
+        connection.execute(f"PRAGMA user_version={user_version}")
         connection.commit()
 
     with pytest.raises(CitationDatabaseSchemaError) as exc:
@@ -352,7 +324,7 @@ def test_validate_rejects_wrong_user_version(citation_db_path: Path) -> None:
     "statement",
     (
         "ALTER TABLE citation_records ADD COLUMN unexpected TEXT",
-        "DROP TABLE citation_conflicts",
+        "DROP TABLE document_mapping",
     ),
 )
 def test_validate_rejects_extra_or_wrong_columns(
@@ -373,19 +345,17 @@ def test_validate_rejects_missing_or_multiple_metadata_rows(
     citation_db_path: Path,
     metadata_rows: int,
 ) -> None:
-    """Metadata is a singleton contract, never an optional history table."""
+    """build_info is a singleton contract, never an optional history table."""
     with _connection(citation_db_path) as connection:
-        connection.execute("DELETE FROM citation_build_metadata")
+        connection.execute("DELETE FROM build_info")
         if metadata_rows == 2:
             connection.execute(
-                "INSERT INTO citation_build_metadata VALUES "
-                "(1, ?, 0, 0, 0, 0, 0, 0, 0, 0, 0)",
-                ("a" * 64,),
+                "INSERT INTO build_info VALUES "
+                "('kb-1', '2026-12-08T00:00:00+00:00', '{}')"
             )
             connection.execute(
-                "INSERT INTO citation_build_metadata VALUES "
-                "(1, ?, 0, 0, 0, 0, 0, 0, 0, 0, 0)",
-                ("b" * 64,),
+                "INSERT INTO build_info VALUES "
+                "('kb-2', '2026-12-08T00:00:00+00:00', '{}')"
             )
         connection.commit()
 
@@ -393,13 +363,61 @@ def test_validate_rejects_missing_or_multiple_metadata_rows(
         validate_citation_database(citation_db_path)
 
 
-def test_validate_rejects_count_equation_mismatch(
+@pytest.mark.parametrize(
+    ("kb_id", "created_utc", "counts_json"),
+    (
+        ("   ", "2026-12-08T00:00:00+00:00", "{}"),
+        ("kb-1", "", "{}"),
+        ("kb-1", "2026-12-08T00:00:00+00:00", "{not-json"),
+        ("kb-1", "2026-12-08T00:00:00+00:00", "[]"),
+        ("kb-1", "2026-12-08T00:00:00+00:00", '{"doi": NaN}'),
+        ("kb-1", "2026-12-08T00:00:00+00:00", '{"doi": true}'),
+        ("kb-1", "2026-12-08T00:00:00+00:00", '{"doi": -1}'),
+        ("kb-1", "2026-12-08T00:00:00+00:00", '{"doi": 1}'),
+    ),
+)
+def test_validate_rejects_invalid_build_info_or_count_mismatch(
     citation_db_path: Path,
+    kb_id: str,
+    created_utc: str,
+    counts_json: str,
 ) -> None:
-    """Derived metadata counts must agree with each other and table rows."""
+    """Invalid build_info fields, bad JSON, and count mismatches fail."""
     with _connection(citation_db_path) as connection:
         connection.execute(
-            "UPDATE citation_build_metadata SET unique_id_count=1"
+            "UPDATE build_info SET kb_id=?, created_utc=?, counts_json=?",
+            (kb_id, created_utc, counts_json),
+        )
+        connection.commit()
+
+    with pytest.raises(CitationDatabaseMetadataError):
+        validate_citation_database(citation_db_path)
+
+
+def test_validate_rejects_blank_primary_key_in_keyed_tables(
+    citation_db_path: Path,
+) -> None:
+    """Blank primary keys in citation_records or document_mapping fail."""
+    with _connection(citation_db_path) as connection:
+        connection.execute(
+            "INSERT INTO document_mapping (doc_id) VALUES ('   ')"
+        )
+        connection.execute(
+            "UPDATE build_info SET counts_json='{\"unmatched\": 1}'"
+        )
+        connection.commit()
+
+    with pytest.raises(CitationDatabaseMetadataError):
+        validate_citation_database(citation_db_path)
+
+
+def test_validate_rejects_orphan_citation_records(
+    citation_db_path: Path,
+) -> None:
+    """citation_records rows cannot exceed mapped documents."""
+    with _connection(citation_db_path) as connection:
+        connection.execute(
+            "INSERT INTO citation_records (file_id) VALUES ('orphan')"
         )
         connection.commit()
 
@@ -471,12 +489,13 @@ async def test_lookup_deduplicates_in_first_request_order(
 ) -> None:
     """Repeated IDs do not change the first-seen result ordering."""
     with _connection(citation_db_path) as connection:
-        connection.execute("DELETE FROM citation_build_metadata")
         connection.execute(
-            "INSERT INTO citation_build_metadata VALUES "
-            "(1, ?, 2, 2, 2, 0, 0, 0, 0, 0, 0)",
-            ("a" * 64,),
+            "INSERT INTO document_mapping "
+            "(doc_id, css_status, old_file_id, match_status) "
+            "VALUES ('second', 'COMPLETED', 'second', 'doi'), "
+            "('first', 'COMPLETED', 'first', 'doi')"
         )
+        connection.execute("UPDATE build_info SET counts_json='{\"doi\": 2}'")
         connection.execute(
             "INSERT INTO citation_records (file_id, au) VALUES (?, ?)",
             ("second", "AU2"),

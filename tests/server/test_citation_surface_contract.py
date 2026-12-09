@@ -430,15 +430,11 @@ async def test_cited_metadata_failures_degrade_blocking_and_stream(
         with closed_sqlite_connection(citation_db_path) as connection:
             connection.execute(
                 """
-                INSERT INTO citation_conflicts (
-                    file_id, conflict_json
-                ) VALUES (?, ?)
+                INSERT INTO document_mapping (
+                    doc_id, css_status, source_key, old_file_id, match_status
+                ) VALUES (?, ?, ?, ?, ?)
                 """,
-                (
-                    "f1",
-                    '{"variant_count":2,"source_lines":[1,2],'
-                    '"differing_fields":["ti"]}',
-                ),
+                ("f1", "COMPLETED", None, None, "ambiguous"),
             )
     elif failure_mode == "failed":
 

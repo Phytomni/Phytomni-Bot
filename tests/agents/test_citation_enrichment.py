@@ -70,9 +70,10 @@ async def test_enrich_marks_normal_and_quarantined_misses(
     """Absent and quarantined IDs retain retrieval data and become missing."""
     with closed_sqlite_connection(citation_db_path) as connection:
         connection.execute(
-            "INSERT INTO citation_conflicts (file_id, conflict_json) "
-            "VALUES (?, ?)",
-            ("quarantined", "{}"),
+            "INSERT INTO document_mapping "
+            "(doc_id, css_status, source_key, old_file_id, match_status) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ("quarantined", "COMPLETED", None, None, "ambiguous"),
         )
     docs = [
         {"file_id": "absent", "title": "A"},
