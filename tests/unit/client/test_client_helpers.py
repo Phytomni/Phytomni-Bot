@@ -107,6 +107,28 @@ def test_build_server_env_forwards_citation_database_paths(
     assert {name: env[name] for name in values} == values
 
 
+def test_build_server_env_forwards_css_tls_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify optional CSS TLS overrides reach the spawned server child.
+
+    Args:
+        monkeypatch: Pytest fixture used to set the process env.
+    """
+    values = {
+        "CSS_TLS_VERIFY": "false",
+        "PHYTOMNI_CSS_TLS_VERIFY": "false",
+        "CSS_CA_BUNDLE": "/etc/ssl/certs/css-ca.pem",
+        "PHYTOMNI_CSS_CA_BUNDLE": "/etc/ssl/certs/prefixed-css-ca.pem",
+    }
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+
+    env = _build_server_env(None)
+
+    assert {name: env[name] for name in values} == values
+
+
 def test_build_server_env_is_a_narrow_allowlist(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -134,11 +156,15 @@ def test_build_server_env_omits_unset_allowlisted_vars(
     """
     monkeypatch.delenv("PHYTOMNI_LICENSE_KEY", raising=False)
     monkeypatch.delenv("PHYTOMNI_TESTING", raising=False)
+    monkeypatch.delenv("CSS_TLS_VERIFY", raising=False)
+    monkeypatch.delenv("CSS_CA_BUNDLE", raising=False)
 
     env = _build_server_env(None)
 
     assert "PHYTOMNI_LICENSE_KEY" not in env
     assert "PHYTOMNI_TESTING" not in env
+    assert "CSS_TLS_VERIFY" not in env
+    assert "CSS_CA_BUNDLE" not in env
 
 
 def test_build_server_env_explicit_mapping_wins(

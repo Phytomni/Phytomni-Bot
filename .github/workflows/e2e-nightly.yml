@@ -135,6 +135,8 @@ jobs:
           OUTBOUND_RELAY_CONTROL_CONCURRENCY: ${{ secrets.OUTBOUND_RELAY_CONTROL_CONCURRENCY }}
           OUTBOUND_INTEROP_CONCURRENCY: ${{ secrets.OUTBOUND_INTEROP_CONCURRENCY }}
           OUTBOUND_POOL_WAIT_WARN_SECONDS: ${{ secrets.OUTBOUND_POOL_WAIT_WARN_SECONDS }}
+          # Optional CSS TLS override (defaults to strict verification).
+          CSS_TLS_VERIFY: ${{ vars.CSS_TLS_VERIFY || secrets.CSS_TLS_VERIFY || 'true' }}
           # yamllint enable rule:line-length
           # All required fields are protected Environment secrets;
           # the preflight above checks that none are missing or blank.

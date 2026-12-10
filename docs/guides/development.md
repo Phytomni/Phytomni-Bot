@@ -117,6 +117,8 @@ deployment and outbound fields above:
 `APP_ID` remains a JSON string; use placeholders only when documenting or
 checking its shape, for example
 `{"small": "<uuid>", "medium": "<uuid>", "large": "<uuid>"}`.
+Optional `CSS_TLS_VERIFY` may also be supplied via `vars.CSS_TLS_VERIFY` or
+`secrets.CSS_TLS_VERIFY` (defaulting to `'true'` when unset).
 Never paste values into Git, issues, logs, or documentation.
 
 The first checkpoint is the exact value-safe message
@@ -145,9 +147,10 @@ Recovery and acceptance handoff:
 
 1. Provision or verify `e2e-live` on selected branch `main`, with dedicated
    non-production resources and confirmed cleanup/isolation controls.
-1. Enter all 44 required fields as Environment Secrets.
+1. Enter all 41 required fields as Environment Secrets (and optional
+   `CSS_TLS_VERIFY` when targeting a self-signed CSS endpoint).
 1. Dispatch from `main` and verify the exact checkpoint
-   `Required CI configuration present: 44 names`.
+   `Required CI configuration present: 41 names`.
 1. Verify that the live E2E step actually ran rather than was skipped.
 1. Confirm artifact-boundary success separately from the E2E result, and retain
    only sanitized summary evidence.

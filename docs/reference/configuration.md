@@ -1015,6 +1015,8 @@ categories are the provisioning contract, not values:
 
 Structured values are JSON strings using placeholders only:
 `APP_ID={"small": "<uuid>", "medium": "<uuid>", "large": "<uuid>"}`.
+Optional `CSS_TLS_VERIFY` may also be supplied in `e2e-live` (`vars` or
+`secrets`; defaults to `'true'` in the workflow when unset).
 The preflight checkpoint `Required CI configuration present: 41 names` means
 configuration readiness only; it does not establish live business acceptance.
 Interpret provider, authorization, timeout, startup, and business-result
