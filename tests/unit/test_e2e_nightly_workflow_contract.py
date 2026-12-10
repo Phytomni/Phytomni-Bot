@@ -73,6 +73,18 @@ def test_validation_and_live_steps_share_the_required_context_mappings() -> (
     }
 
 
+def test_live_step_forwards_optional_css_tls_verify_with_safe_default() -> (
+    None
+):
+    """Live E2E passes optional CSS_TLS_VERIFY while defaulting to 'true'."""
+    live_env = _steps()["Run live e2e suite"]["env"]
+
+    assert (
+        live_env["CSS_TLS_VERIFY"]
+        == "${{ vars.CSS_TLS_VERIFY || secrets.CSS_TLS_VERIFY || 'true' }}"
+    )
+
+
 def test_preflight_names_match_runtime_tuple_order_exactly() -> None:
     """The checker receives the ordered concatenation of all runtime tuples."""
     command = _steps()["Validate required CI configuration"]["run"]
