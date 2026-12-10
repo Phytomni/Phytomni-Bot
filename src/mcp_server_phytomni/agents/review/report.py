@@ -472,7 +472,10 @@ class ReviewReportMixin:
         add_query_length = max(
             1,
             int(
-                (self.review_config.MAX_TOKENS - len(context.draft_content))
+                (
+                    self.review_config.MAX_CONTEXT_CHARS
+                    - len(context.draft_content)
+                )
                 / query_count
             ),
         )
@@ -566,7 +569,7 @@ class ReviewReportMixin:
         batches = _citation_batches(
             content_to_check,
             _citation_document_lookup(raw_doc_list, add_doc_list),
-            self.review_config.MAX_TOKENS,
+            self.review_config.MAX_CONTEXT_CHARS,
         )
         for index, batch_docs in enumerate(batches):
             content_to_check = await self._check_citation_batch(

@@ -438,7 +438,7 @@ class DataAgent:
         total_length = 0
         for i, doc in enumerate(docs):
             fragment = format_retrieved_doc_fragment(doc, i, label="scenario")
-            if total_length + len(fragment) <= DATA_CONFIG.MAX_TOKENS:
+            if total_length + len(fragment) <= DATA_CONFIG.MAX_CONTEXT_CHARS:
                 retrieve_results.append(fragment)
                 total_length += len(fragment)
             else:

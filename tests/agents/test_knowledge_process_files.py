@@ -45,7 +45,7 @@ async def test_process_files_node_formats_obs_uploads(
             MAX_RETRIES=1,
             MAX_CONCURRENCY=1,
             MAX_WORKERS=1,
-            MAX_TOKENS=100,
+            MAX_CONTEXT_CHARS=100,
         ),
     )
     filled = await agent.process_files_node(

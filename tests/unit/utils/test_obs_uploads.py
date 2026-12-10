@@ -413,7 +413,7 @@ async def test_download_upload_context_formats_converted_files(
             MAX_RETRIES=0,
             MAX_CONCURRENCY=1,
             MAX_WORKERS=1,
-            MAX_TOKENS=200,
+            MAX_CONTEXT_CHARS=200,
         ),
     )
     assert "converted notes" in formatted

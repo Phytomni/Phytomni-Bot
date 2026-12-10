@@ -23,7 +23,7 @@ from mcp_server_phytomni.agents.review.report import ReviewReportMixin
 class _CitationProbe(ReviewReportMixin):
     def __init__(self) -> None:
         self.review_config = SimpleNamespace(
-            MAX_TOKENS=120,
+            MAX_CONTEXT_CHARS=120,
             PROMPT_FILE="unused.yaml",
         )
 

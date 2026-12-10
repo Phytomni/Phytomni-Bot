@@ -73,8 +73,8 @@ class KnowledgeConfig(ChatConfig):
 
     RELAY_TIMEOUT_PROFILE: ClassVar[str | None] = "phyto-knowledge"
     TIMEOUT: float = 15000.0
-    PAGE_SIZE: int = Field(default=32, ge=1)
-    TOP_N: int = Field(default=32, ge=1)
+    PAGE_SIZE: int = Field(default=16, ge=1)
+    TOP_N: int = Field(default=16, ge=1)
     CSS_IMAGE: str | None = None
     CSS_WINDOW_SIZE: int | None = Field(default=None, ge=1)
     CSS_FILTER: dict[str, Any] | None = None
@@ -186,7 +186,7 @@ class ReviewConfig(KnowledgeConfig):
 
     RELAY_TIMEOUT_PROFILE: ClassVar[str | None] = "phyto-review"
     TIMEOUT: float = 30000.0
-    TOP_N: int = Field(default=32, ge=1)
+    TOP_N: int = Field(default=16, ge=1)
 
 
 class BriefGeneConfig(KnowledgeConfig):
@@ -194,7 +194,7 @@ class BriefGeneConfig(KnowledgeConfig):
 
     RELAY_TIMEOUT_PROFILE: ClassVar[str | None] = "phyto-brief-gene"
     TIMEOUT: float = 30000.0
-    TOP_N: int = Field(default=32, ge=1)
+    TOP_N: int = Field(default=16, ge=1)
 
 
 class GeneNetworkConfig(AnalystConfig):

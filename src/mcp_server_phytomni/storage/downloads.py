@@ -129,7 +129,10 @@ async def download_upload_context(
         max_concurrency=config.MAX_CONCURRENCY,
         max_workers=config.MAX_WORKERS,
     )
-    return format_upload_context(upload_texts, max_tokens=config.MAX_TOKENS)
+    return format_upload_context(
+        upload_texts,
+        max_tokens=config.MAX_CONTEXT_CHARS,
+    )
 
 
 async def download_obs_source(

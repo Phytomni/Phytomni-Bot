@@ -465,6 +465,6 @@ class BriefGeneKnowledgeSubgraphMixin:
         return {
             "retrieved_docs": sorted_docs,
             "retrieve_context": _format_docs(
-                sorted_docs, self.brief_config.MAX_TOKENS
+                sorted_docs, self.brief_config.MAX_CONTEXT_CHARS
             ),
         }

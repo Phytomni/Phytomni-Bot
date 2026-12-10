@@ -23,7 +23,7 @@ import httpx
 import pytest
 from mcp.shared.exceptions import McpError
 from mcp.types import INTERNAL_ERROR
-from openai import APIConnectionError
+from openai import APIConnectionError, RateLimitError
 from tests.support.logging_helpers import capture_non_propagating_logger
 from tests.support.openai_errors import (
     openai_connection_error,
@@ -257,3 +257,54 @@ async def test_request_loop_exit_raises_instead_of_returning_none(
         await request_response_with_retries(client, request, retry)
 
     assert str(excinfo.value) == _NETWORK_PREFIX
+
+
+async def test_openai_rate_limit_error_retries_and_sanitizes_exhaustion(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """OpenAI RateLimitError (429) retries and sanitizes final exhaustion."""
+    sleeps: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(common_http.asyncio, "sleep", record_sleep)
+    response = httpx.Response(
+        429,
+        content=_BODY_SECRET,
+        request=httpx.Request("POST", _URL_SECRET),
+    )
+    exc = RateLimitError(
+        f"rate limited at {_URL_SECRET}",
+        response=response,
+        body={"api_key": "INTERNAL_TOKEN_XYZ"},
+    )
+
+    assert await retry_http_status_or_raise(
+        exc,
+        attempt=0,
+        max_retries=1,
+        retriable_codes=(429,),
+        message=_SAFE_PREFIX,
+    )
+    assert len(sleeps) == 1
+
+    with (
+        caplog.at_level("ERROR", logger=common_http.logger.name),
+        pytest.raises(McpError) as raised,
+    ):
+        await retry_http_status_or_raise(
+            exc,
+            attempt=1,
+            max_retries=1,
+            retriable_codes=(429,),
+            message=_SAFE_PREFIX,
+        )
+
+    assert str(raised.value) == _SAFE_PREFIX
+    assert raised.value.__cause__ is exc
+    assert "exception=RateLimitError" in caplog.text
+    assert "status_code=429" in caplog.text
+    assert _URL_SECRET not in str(raised.value)
+    assert "INTERNAL_TOKEN_XYZ" not in caplog.text

@@ -212,7 +212,7 @@ async def test_css_retrieval_relay_mode_uses_operator_external_rerank_flag(
         (
             "css/search",
             {
-                **CssSearchRequest(query="q1", limit=32).to_wire_payload(),
+                **CssSearchRequest(query="q1", limit=16).to_wire_payload(),
                 "role": "tool",
             },
         )

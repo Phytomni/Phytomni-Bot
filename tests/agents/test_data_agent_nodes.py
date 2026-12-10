@@ -148,7 +148,7 @@ async def test_retrieve_post_node_stops_at_token_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Oversized scenario fragments are excluded from the rewrite prompt."""
-    oversized_fragment = "x" * (data_agent.DATA_CONFIG.MAX_TOKENS + 1)
+    oversized_fragment = "x" * (data_agent.DATA_CONFIG.MAX_CONTEXT_CHARS + 1)
     captured: dict[str, Any] = {}
 
     def fake_format_fragment(*_args: Any, **_kwargs: Any) -> str:

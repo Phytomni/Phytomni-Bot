@@ -156,7 +156,7 @@ class _PlanningProbe(ReviewPlanningMixin):
     """
 
     def __init__(self, max_tokens: int = 1000) -> None:
-        self.review_config = SimpleNamespace(MAX_TOKENS=max_tokens)
+        self.review_config = SimpleNamespace(MAX_CONTEXT_CHARS=max_tokens)
 
     def dimension_fragments(
         self,

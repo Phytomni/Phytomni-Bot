@@ -410,7 +410,7 @@ class ReviewPlanningMixin:
         """Build one knowledge block per planned research dimension."""
         dimensions = state["research_dimensions"]
         dimension_length = (
-            self.review_config.MAX_TOKENS - state["total_length"]
+            self.review_config.MAX_CONTEXT_CHARS - state["total_length"]
         ) / max(1, len(dimensions))
         original_query = str(state.get("original_user_query") or "")
         seen_evidence: set[str] = set()

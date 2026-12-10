@@ -101,7 +101,7 @@ class AnalystKnowledgeSubgraphMixin:
         )
         retrieve_context, _ = format_retrieved_doc_context(
             docs,
-            max_tokens=self.analyst_config.MAX_TOKENS,
+            max_tokens=self.analyst_config.MAX_CONTEXT_CHARS,
             initial_length=total_length,
         )
         logger.debug("Retrieve Information: %s", retrieve_context)

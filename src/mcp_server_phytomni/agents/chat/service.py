@@ -12,14 +12,14 @@ import asyncio
 import importlib
 import inspect
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from functools import lru_cache
 from typing import Any, NamedTuple, NotRequired, TypedDict, Unpack
 
 from httpx import ConnectError, HTTPStatusError, TimeoutException
 from mcp.shared.exceptions import McpError
 from mcp.types import INTERNAL_ERROR, ErrorData
-from openai import APIConnectionError
+from openai import APIConnectionError, APIStatusError
 
 from ...common.docs import format_upload_context
 from ...common.http import (
@@ -444,6 +444,9 @@ def _chat_options(values: dict[str, Any]) -> dict[str, Any]:
         ),
         "max_workers": values.get("max_workers", CHAT_CONFIG.MAX_WORKERS),
         "max_tokens": values.get("max_tokens", CHAT_CONFIG.MAX_TOKENS),
+        "max_context_chars": values.get(
+            "max_context_chars", CHAT_CONFIG.MAX_CONTEXT_CHARS
+        ),
         "locale": effective_locale,
         "locale_instruction": locale_instruction(effective_locale),
     }
@@ -477,7 +480,7 @@ async def _query_with_upload_context(
     )
     upload_context, _ = format_upload_context(
         upload_str_list,
-        options["max_tokens"],
+        options["max_context_chars"],
     )
     return (
         "Based on the following files uploaded by the user:\n"
@@ -635,7 +638,7 @@ async def _run_phyto_chat_attempts(
                 locale=options["locale"],
                 relay_timeout_profile=options.get("relay_timeout_profile"),
             )
-        except HTTPStatusError as exc:
+        except (HTTPStatusError, APIStatusError) as exc:
             if await retry_http_status_or_raise(
                 exc,
                 attempt=attempt,
@@ -746,7 +749,13 @@ async def stream_phyto_chat_chunks(
                 stream_completions = (
                     await runtime.openai.chat.completions.create(**params)
                 )
-            except (ConnectError, TimeoutException, APIConnectionError) as exc:
+            except (
+                ConnectError,
+                TimeoutException,
+                APIConnectionError,
+                HTTPStatusError,
+                APIStatusError,
+            ) as exc:
                 open_error = exc
             else:
                 try:
@@ -757,12 +766,16 @@ async def stream_phyto_chat_chunks(
                 return
         if open_error is None:
             raise RuntimeError("stream open did not produce a result")
-        if attempt < MAX_OPEN_STREAM_RETRIES:
+        if (
+            _is_retriable_open_stream_error(
+                open_error, options["retriable_codes"]
+            )
+            and attempt < MAX_OPEN_STREAM_RETRIES
+        ):
             await asyncio.sleep(1.5**attempt)
             continue
         logger.warning(
-            "stream_phyto_chat_chunks: open-stream transport failure "
-            "after %s retries",
+            "stream_phyto_chat_chunks: open-stream failure after %s retries",
             attempt,
         )
         raise McpError(
@@ -771,6 +784,21 @@ async def stream_phyto_chat_chunks(
                 message="Failed to open chat completion stream",
             )
         ) from open_error
+
+
+def _is_retriable_open_stream_error(
+    exc: BaseException,
+    retriable_codes: Iterable[int],
+) -> bool:
+    """Return True when opening a stream failed with a retriable fault."""
+    if isinstance(exc, (ConnectError, TimeoutException, APIConnectionError)):
+        return True
+    if isinstance(exc, (HTTPStatusError, APIStatusError)):
+        return (
+            exc.response is not None
+            and exc.response.status_code in retriable_codes
+        )
+    return False
 
 
 def _build_stream_params(
