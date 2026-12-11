@@ -167,7 +167,7 @@ network / research / deep_genome) that compose analyst via
 `InSilicoResearchAgent` decomposes a paper or research goal into
 computational tasks. It has no standalone `graphs/manifests/*.graph.json`.
 Child analysis submissions go through `submit_analyst_via_subgraph` and
-the Analyst adapters above. Default compute tier is `medium`; see
+the Analyst adapters above. Default compute tier is `small`; see
 [Compute resource tiers](../reference/configuration.md#compute-resource-tiers).
 
 ## Design parent
@@ -194,10 +194,10 @@ verbatim (H1 title swapped).
 Stages: judge gene id → annotation + homology (static fan-out, not
 `Send`) → per-symbol retrieve (`Send` workers; a recovered fault stays
 SUCCESS via `literature_degraded`, never `failures`) → four profile
-sections → introduction → `render_node`. A non-empty
-`literature_degraded` list prepends a banner; the happy path stays
-byte-identical for the DeepGenome mount. Follow-up uses mounted `chat`
-only when `is_follow_up` (parents set it false). Manifest:
+sections → introduction → `render_node`. The `literature_degraded` list
+stays internal: it adds no banner to the answer and nothing to
+`formatted.metadata`. Follow-up uses mounted `chat` only when
+`is_follow_up` (parents set it false). Manifest:
 `graphs/manifests/brief_gene.graph.json`.
 
 ## Review Subgraph
