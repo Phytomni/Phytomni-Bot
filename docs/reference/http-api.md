@@ -2216,10 +2216,7 @@ value contains only non-empty string task identifiers.
 
 - **Agent:** KnowledgeAgent / ReviewAgent / BriefGeneAgent
   **Default-mode `formatted.metadata` keys:** (cited; no extra metadata beyond
-  stability note; BriefGeneAgent
-  adds `degraded` on a recovered
-  literature fault —
-  see below)
+  stability note)
 
 - **Agent:** AnalystAgent
   **Default-mode `formatted.metadata` keys:** `plan` (≤4 KB), `extracted_tools`,
@@ -2296,13 +2293,11 @@ string / `"{}"` placeholder AND the `FailureRecord`) lets the original-
 draft fallback in `revised_reduce_node` render a complete review
 answer even on partial failure.
 
-### BriefGeneAgent literature-degraded metadata
+### BriefGeneAgent literature degradation
 
-- **BriefGeneAgent** (cited): `degraded` (only on a recovered literature
-  retrieve fault) — `{reason: "literature_retrieval", count, labels}`. This is
-  status-independent: it never sets `status` / `failures`, so a literature-thin
-  answer stays a success. A user-visible `⚠️ Literature retrieval degraded`
-  banner also rides `message.content`.
+After a recovered literature retrieve fault the run stays a success:
+`formatted.metadata` carries no `degraded` key and no warning banner is added
+to the answer. Release 0.1.3 emitted both; 0.1.4 removed them.
 
 ### Artifact and report admission
 

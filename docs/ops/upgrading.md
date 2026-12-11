@@ -15,7 +15,8 @@ The installed package version is `0.1.4`. This section covers the
 - A2UI has no flag. A leftover `PHYTOMNI_A2UI_ENABLED=0` does nothing.
 - Compute CPU/memory sizes and per-agent defaults are in
   [Configuration — Compute resource tiers](../reference/configuration.md#compute-resource-tiers).
-  Research submissions now default to `medium` (4C/16G).
+  Research submissions now start at `small` (1C/4G) instead of `medium`;
+  a memory-class remote failure relaunches the same child one tier up.
 
 Keep the 0.1.2 → 0.1.3 sequence below for a jump from 0.1.2, including
 `/openapi.json`, `/v1/agents`, `checkpoints.db`, and capability
