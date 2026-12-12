@@ -26,9 +26,46 @@ name: E2E nightly
 
 jobs:
   e2e:
+    name: e2e (${{ matrix.shard }})
     environment: e2e-live
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - shard: http-api
+            targets: >-
+              e2e/test_api_http_e2e.py
+              e2e/test_knowledge_retrieval_connection_acquisition_e2e.py
+              e2e/test_knowledge_retrieval_resilience_e2e.py
+              e2e/test_loopback_process.py
+              e2e/test_outbound_pooling_e2e.py
+          - shard: sync-agents
+            targets: >-
+              e2e/test_chat_agent_e2e.py
+              e2e/test_data_agent_e2e.py
+              e2e/test_knowledge_agent_e2e.py
+              e2e/test_brief_gene_agent_e2e.py
+              e2e/test_review_agent_e2e.py
+              e2e/test_rerank_probe_e2e.py
+          - shard: concurrent
+            targets: >-
+              e2e/test_concurrent_client_e2e.py
+              e2e/test_concurrent_http_e2e.py
+          - shard: remote-agents
+            targets: >-
+              e2e/test_analyst_agent_e2e.py
+              e2e/test_deep_genome_agent_e2e.py
+              e2e/test_digital_design_agent_e2e.py
+              e2e/test_gene_network_agent_e2e.py
+              e2e/test_in_silico_research_e2e.py
+              e2e/test_research_input_resolution_e2e.py
+          - shard: remote-delivery
+            targets: >-
+              e2e/test_remote_run_terminal_payload_e2e.py
+              e2e/test_result_delivery_retry_e2e.py
     steps:
       - uses: actions/checkout@v4
       - name: Set up Python
@@ -156,8 +193,10 @@ jobs:
           EMBED_URL: ${{ secrets.EMBED_URL }}
           EMBED_MODEL: ${{ secrets.EMBED_MODEL }}
           EMBED_API_KEY: ${{ secrets.EMBED_API_KEY }}
+          E2E_TARGETS: ${{ matrix.targets }}
         run: |
-          uv run pytest e2e/ -v --tb=short
+          read -r -a targets <<< "$E2E_TARGETS"
+          uv run pytest "${targets[@]}" -v --tb=short
       - name: Check e2e output artifact boundary
         id: artifact_boundary
         if: always()
@@ -166,7 +205,7 @@ jobs:
         if: always() && steps.artifact_boundary.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: e2e-output
+          name: e2e-output-${{ matrix.shard }}
           path: e2e/output/
           if-no-files-found: ignore
           retention-days: 14

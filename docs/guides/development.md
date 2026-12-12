@@ -320,9 +320,12 @@ Three workflows live under `.github/workflows/`:
   over each pushed commit range.
 - `e2e-nightly.yml` runs the live `e2e/` suite on a nightly cron and on
   manual `workflow_dispatch` from the protected `e2e-live` Environment on
-  selected branch `main`. It is NOT triggered by push or pull request, does
-  not read local `.env`, and uploads only artifacts that pass the output
-  boundary check on completion.
+  selected branch `main`. It shards `e2e/test_*.py` sequentially
+  (`max-parallel: 1`, `fail-fast: false`, 180-minute timeout per shard) to stay
+  within GitHub Actions job limits without multiplying upstream LLM/CSS load,
+  is NOT triggered by push or pull request, does not read local `.env`, and
+  uploads only per-shard artifacts that pass the output boundary check on
+  completion.
 
 The pylint job installs `[dev,demo]` so `demo_data/scripts` imports of
 `reportlab` and `openpyxl` resolve. GitHub workflow files are checked with

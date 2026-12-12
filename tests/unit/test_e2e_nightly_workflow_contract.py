@@ -130,3 +130,38 @@ def test_nightly_has_only_scheduled_and_manual_triggers() -> None:
     assert set(triggers) == {"schedule", "workflow_dispatch"}
     assert "push" not in triggers
     assert "pull_request" not in triggers
+
+
+def test_nightly_shards_cover_every_e2e_test_file_sequentially() -> None:
+    """Shards partition e2e/test_*.py completely under a 1x rate ceiling."""
+    job = _workflow()["jobs"]["e2e"]
+    strategy = job["strategy"]
+    entries = strategy["matrix"]["include"]
+    steps = _steps()
+
+    assert job["timeout-minutes"] == "180"
+    assert strategy["fail-fast"] == "false"
+    assert strategy["max-parallel"] == "1"
+
+    shards = [entry["shard"] for entry in entries]
+    assert len(shards) == len(set(shards))
+
+    assigned: list[str] = []
+    for entry in entries:
+        targets = entry["targets"].split()
+        assert targets, entry["shard"]
+        assigned.extend(targets)
+
+    expected = sorted(
+        path.as_posix() for path in Path("e2e").glob("test_*.py")
+    )
+    assert len(assigned) == len(set(assigned))
+    assert sorted(assigned) == expected
+    assert (
+        steps["Run live e2e suite"]["env"]["E2E_TARGETS"]
+        == "${{ matrix.targets }}"
+    )
+    assert (
+        steps["Upload e2e output artifacts"]["with"]["name"]
+        == "e2e-output-${{ matrix.shard }}"
+    )
