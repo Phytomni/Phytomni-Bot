@@ -216,10 +216,18 @@ def _git_common_config(root: Path) -> Path | None:
     return config if config.is_file() else None
 
 
+# ``uv run`` (used by the static-analysis collectors) resolves this
+# gitignored lock in checkouts that never ran ``uv sync``, such as the CI
+# dependency-floor job; like the hidden tool caches it is not test output.
+_TOOL_RESOLVED_ENTRIES = frozenset({"uv.lock"})
+
+
 def _visible_entries(root: Path) -> frozenset[str]:
     """List the non-hidden top-level entries of the checkout."""
     return frozenset(
-        name for name in os.listdir(root) if not name.startswith(".")
+        name
+        for name in os.listdir(root)
+        if not name.startswith(".") and name not in _TOOL_RESOLVED_ENTRIES
     )
 
 
@@ -232,7 +240,8 @@ def _repository_left_untouched(
     Fixture repositories and scratch files belong under pytest temp
     directories. Earlier runs leaked a fixture identity and ``core.bare``
     into ``.git/config`` and dropped database files in the repository
-    root; hidden tool caches such as ``.coverage`` stay allowed.
+    root; hidden tool caches such as ``.coverage`` and the ``uv.lock``
+    that ``uv run`` resolves stay allowed.
     """
     config = _git_common_config(REPO_ROOT)
     config_before = config.read_bytes() if config is not None else None
