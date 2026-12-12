@@ -84,13 +84,18 @@ def test_acquire_uses_memory_lock_when_fcntl_missing(
         assert getattr(lock, "_local_lock") is not None
 
 
-def test_acquire_times_out_on_memory_path() -> None:
+def test_acquire_times_out_on_memory_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """An already-held ``:memory:`` lock times out immediately."""
-    unique = ":memory:review-lock-edges"
-    held = acquire_review_mutation_lock(unique, timeout=None)
+    # Only the exact ``:memory:`` path is in-process; any other string is a
+    # lock file. Isolate the shared lock map instead of renaming the path.
+    monkeypatch.setattr(review_lock, "_REVIEW_MUTATION_LOCKS", {})
+    held = acquire_review_mutation_lock(":memory:", timeout=None)
     try:
+        assert getattr(held, "_local_lock") is not None
         with pytest.raises(ReviewMutationLockTimeoutError):
-            acquire_review_mutation_lock(unique, timeout=0.0)
+            acquire_review_mutation_lock(":memory:", timeout=0.0)
     finally:
         held.release()
 
