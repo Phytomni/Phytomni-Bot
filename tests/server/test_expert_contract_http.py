@@ -152,7 +152,7 @@ async def _wait_for_run(
     expected = f"tasks={sorted(task_ids) if task_ids is not None else '*'}"
     if status is not None:
         expected += f", status={status}"
-    pytest.fail(f"run {run_id} did not reach {expected}")
+    raise AssertionError(f"run {run_id} did not reach {expected}")
 
 
 @dataclass(frozen=True, slots=True)

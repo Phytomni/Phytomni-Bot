@@ -903,10 +903,9 @@ async def test_recovery_processes_pending_outbox_without_resolver_provider(
             del work_input, policy
             raise AssertionError("dispatch row entered resolver provider")
 
-        async def query(self, request_identity: str) -> object | None:
+        async def query(self, request_identity: str) -> None:
             """Reject accidental resolver status lookup."""
             del request_identity
-            return None
 
     recovery = ResearchRecoveryService(
         store,

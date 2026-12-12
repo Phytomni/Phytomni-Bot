@@ -336,7 +336,6 @@ def test_run_cli_forwards_injected_selector(
         forced_tool: Any = None,
     ) -> None:
         del user_query, history, allowed_tools, forced_tool
-        return None
 
     async def evaluator(
         cases: tuple[AgentRoutingCase, ...], **kwargs: Any

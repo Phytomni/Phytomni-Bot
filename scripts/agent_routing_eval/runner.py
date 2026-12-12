@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import math
 import time
@@ -139,12 +140,10 @@ async def _call_partial_sink_best_effort(
     outcomes: Sequence[RunOutcome],
 ) -> None:
     """Attempt partial persistence without replacing the primary failure."""
-    try:
+    # Cancellation and orchestration errors must retain their original
+    # identity even when a best-effort persistence callback fails.
+    with contextlib.suppress(RuntimeError, ValueError, TypeError, OSError):
         await _call_partial_sink(partial_sink, outcomes)
-    except (RuntimeError, ValueError, TypeError, OSError):
-        # Cancellation and orchestration errors must retain their original
-        # identity even when a best-effort persistence callback fails.
-        return
 
 
 def _sort_outcomes(outcomes: Sequence[RunOutcome]) -> list[RunOutcome]:

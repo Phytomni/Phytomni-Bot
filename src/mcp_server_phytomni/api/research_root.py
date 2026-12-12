@@ -192,7 +192,6 @@ def build_default_research_root_request_factory(
         ) -> None:
             """Keep empty descriptions so the remote model inspects files."""
             del request
-            return None
 
         def join_prepared(
             inventory: ResearchInputInventory,

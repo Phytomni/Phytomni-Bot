@@ -852,7 +852,6 @@ async def test_legacy_a2a_no_selection_cannot_relax_strict_route(
 
     async def legacy_no_selection(text: str) -> None:
         legacy_calls.append(text)
-        return None
 
     monkeypatch.setattr(a2a_messages, "select_agent_tool", legacy_no_selection)
     assert await a2a_messages.select_agent_tool("legacy question") is None

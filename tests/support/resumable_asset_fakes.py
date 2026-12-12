@@ -280,7 +280,7 @@ async def wait_for_attachment_submission(
         ):
             return arguments
         await asyncio.sleep(0)
-    pytest.fail("background attachment submission did not settle")
+    raise AssertionError("background attachment submission did not settle")
 
 
 async def execute_opaque_asset_run(

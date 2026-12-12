@@ -40,6 +40,7 @@ from mcp_server_phytomni.runtime.conversation_context.store import (
     ConversationContextStore,
     StagedTurn,
 )
+from tests.support.review_reports import REVIEW_SUMMARY_REPORT
 
 pytestmark = pytest.mark.agent
 
@@ -527,16 +528,9 @@ def test_reassemble_markdown_preserves_unrelated_bytes() -> None:
 @pytest.mark.asyncio
 async def test_local_revision_reassembles_the_original_report_bytes() -> None:
     """A focused edit keeps framing, citations, and unrelated bytes intact."""
-    report = (
-        "# Review summary\n\n"
-        "Intro framing with [document:7].\n\n"
-        "## Background\nBackground claim [document:1].\n\n"
-        "## Evidence\nEvidence claim [document:2].\n\n"
-        "## Limitations\nLimitations remain open [document:3].\n"
-    )
     checkpoint = {
         "original_user_query": "Review drought tolerance in rice",
-        "summary_content": report,
+        "summary_content": REVIEW_SUMMARY_REPORT,
         "research_dimensions": ["Background", "Evidence", "Limitations"],
         "report_artifact_id": "report-1",
         "report_revision": 4,

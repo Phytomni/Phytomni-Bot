@@ -27,6 +27,7 @@ from tests.support.handler_fakes import (
     patch_handler_runtime,
     patch_knowledge_agent,
 )
+from tests.support.review_reports import REVIEW_SUMMARY_REPORT
 
 import mcp_server_phytomni.api.app as api_app
 from mcp_server_phytomni import server
@@ -186,25 +187,16 @@ async def _wait_for_run_children(
             await asyncio.sleep(0)
             return record
         await asyncio.sleep(0)
-    pytest.fail(
+    raise AssertionError(
         f"run {run_id} did not expose children {sorted(expected_task_ids)}"
     )
-
-
-_REVIEW_REPORT = (
-    "# Review summary\n\n"
-    "Intro framing with [document:7].\n\n"
-    "## Background\nBackground claim [document:1].\n\n"
-    "## Evidence\nEvidence claim [document:2].\n\n"
-    "## Limitations\nLimitations remain open [document:3].\n"
-)
 
 
 def _review_checkpoint_state() -> dict[str, Any]:
     """Return a private Review checkpoint with a byte-sensitive report."""
     return {
         "original_user_query": "Review drought tolerance in rice",
-        "summary_content": _REVIEW_REPORT,
+        "summary_content": REVIEW_SUMMARY_REPORT,
         "research_dimensions": ["Background", "Evidence", "Limitations"],
         "evidence_gaps": ["replication study"],
         "all_raw_doc_list": [{"doc_id": "source-1"}],

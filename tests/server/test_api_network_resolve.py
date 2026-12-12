@@ -106,7 +106,7 @@ async def _wait_for_background_run(
             if not failed and record.task_ids:
                 return record
         await asyncio.sleep(0)
-    pytest.fail("background Network run did not settle")
+    raise AssertionError("background Network run did not settle")
 
 
 async def test_native_runs_resolves_when_flag_true(

@@ -456,7 +456,6 @@ async def test_author_llm_then_thin_fallback() -> None:
 
     async def _none(ctx: object, widget: object) -> None:
         del ctx, widget
-        return None
 
     value = await author_a2ui_surface(
         {"text": "请填写 something obscure xyz", "agent": "chat"},

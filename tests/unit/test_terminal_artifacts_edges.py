@@ -135,7 +135,6 @@ async def test_collect_set_degrades_when_listing_fails() -> None:
 
     async def _no_manifest(_dir: str) -> None:
         del _dir
-        return None
 
     result = await collect_terminal_artifact_set(
         task_id="task-1",
@@ -157,7 +156,6 @@ async def test_collect_set_truncates_over_cap_listing() -> None:
 
     async def _no_manifest(_dir: str) -> None:
         del _dir
-        return None
 
     result = await collect_terminal_artifact_set(
         task_id="task-1",
@@ -191,7 +189,6 @@ async def test_collect_set_caps_default_listing_while_walking(
 
     async def _no_manifest(_dir: str) -> None:
         del _dir
-        return None
 
     def _runtime() -> str:
         return "runtime"
