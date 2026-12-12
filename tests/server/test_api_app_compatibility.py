@@ -716,15 +716,32 @@ def _openapi_hash(app: FastAPI) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+_FRAMEWORK_LIFESPANS = frozenset(
+    {"_DefaultLifespan", "_lifespan_dependencies"}
+)
+
+
+def _lifespan_leaf_names(context: Any) -> list[str]:
+    """Flatten FastAPI's nested merged-lifespan wrappers into leaf names."""
+    target = getattr(context, "__func__", context)
+    if not inspect.isfunction(target):
+        return [type(context).__name__]
+    nonlocals = inspect.getclosurevars(target).nonlocals
+    children = [
+        nonlocals[key]
+        for key in ("func", "original_context", "nested_context")
+        if callable(nonlocals.get(key))
+    ]
+    if not children:
+        return [target.__name__]
+    return [name for child in children for name in _lifespan_leaf_names(child)]
+
+
 def _original_lifespan_name(app: FastAPI) -> str | None:
-    """Find the application lifespan inside FastAPI's merged wrapper."""
-    current: Any = app.router.lifespan_context
-    for _ in range(3):
-        if not callable(current):
-            return None
-        nonlocals = inspect.getclosurevars(current).nonlocals
-        original = nonlocals.get("original_context")
-        if callable(original):
-            return getattr(original, "__name__", None)
-        current = nonlocals.get("func")
-    return None
+    """Find the application lifespan inside FastAPI's merged wrappers."""
+    names = [
+        name
+        for name in _lifespan_leaf_names(app.router.lifespan_context)
+        if name not in _FRAMEWORK_LIFESPANS
+    ]
+    return names[0] if len(names) == 1 else None
