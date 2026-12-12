@@ -526,10 +526,9 @@ class _NoopRecoveryProvider:
         del work_input, policy
         raise AssertionError("grant recovery must not invoke provider work")
 
-    async def query(self, request_identity: str) -> object | None:
+    async def query(self, request_identity: str) -> None:
         """Return no provider status for this grant-only fixture."""
         del request_identity
-        return None
 
 
 @pytest.mark.asyncio

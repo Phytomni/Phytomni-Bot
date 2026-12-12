@@ -72,7 +72,7 @@ async def wait_for_status(
         if record is not None and record.status == expected:
             return record
         await asyncio.sleep(0)
-    pytest.fail(f"run {run_id} did not reach {expected}")
+    raise AssertionError(f"run {run_id} did not reach {expected}")
 
 
 async def wait_for_running_projection(
@@ -99,7 +99,7 @@ async def wait_for_running_projection(
             ):
                 return record
         await asyncio.sleep(0)
-    pytest.fail(f"run {run_id} did not expose child projection")
+    raise AssertionError(f"run {run_id} did not expose child projection")
 
 
 def test_canonical_owner_read_preserves_sanitized_deep_genome_snapshot() -> (

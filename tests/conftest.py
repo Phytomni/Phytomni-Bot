@@ -424,7 +424,6 @@ def instant_retry_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
 
     async def _no_sleep(*args: Any, **kwargs: Any) -> None:
         del args, kwargs
-        return None
 
     monkeypatch.setattr(asyncio, "sleep", _no_sleep)
 

@@ -9,7 +9,6 @@ from __future__ import annotations
 import sqlite3
 
 from tests.server.test_query_route import (
-    _REVIEW_REPORT,
     UUID,
     Any,
     ConversationContextStore,
@@ -29,6 +28,7 @@ from tests.server.test_query_route import (
     pytest,
     review_agent,
 )
+from tests.support.review_reports import REVIEW_SUMMARY_REPORT
 
 from mcp_server_phytomni.runtime.conversation_context.projection import (
     agent_thread_id as context_agent_thread_id,
@@ -80,7 +80,7 @@ async def test_context_expert_store_failure_returns_retryable_503(
         ),
         (
             "Rewrite the Evidence section to state the limitation.",
-            _REVIEW_REPORT.replace(
+            REVIEW_SUMMARY_REPORT.replace(
                 "Evidence claim [document:2].",
                 "Evidence claim is qualified.",
             ),
@@ -144,7 +144,7 @@ async def test_context_expert_review_follow_up_and_revision_use_adapter(
     assert response.json()["result"]["formatted"]["answer"] == case[1]
     assert fake_agent.graph_calls == 0
     assert fake_agent.chat_prompts
-    assert _REVIEW_REPORT not in fake_agent.chat_prompts[0]
+    assert REVIEW_SUMMARY_REPORT not in fake_agent.chat_prompts[0]
     expected_thread = context_agent_thread_id(
         UUID(envelope["conversation_key"]), "ReviewAgent"
     )
@@ -158,7 +158,7 @@ async def test_context_expert_review_follow_up_and_revision_use_adapter(
     )
     assert staged is not None
     assert staged.delta is not None
-    assert _REVIEW_REPORT not in json.dumps(staged.delta)
+    assert REVIEW_SUMMARY_REPORT not in json.dumps(staged.delta)
 
 
 @pytest.mark.parametrize("scope_change", [False, True])

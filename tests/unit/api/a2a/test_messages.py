@@ -113,7 +113,6 @@ async def test_a2a_no_allowlist_selector_keeps_chat_fallback() -> None:
 
     async def no_selection(text: str, **kwargs: Any) -> None:
         captured.update({"text": text, **kwargs})
-        return None
 
     mapped = await map_a2a_message(
         _message(Part(text="general question")), select_agent=no_selection

@@ -227,6 +227,14 @@ init-hook = "import sys; sys.path.insert(0, '.')"
 
 [tool.pylint.design]
 
+[tool.pylint.refactoring]
+# Pylint 4.2 checks async returns too; the CLI ends on ``parser.error``.
+never-returning-functions = [
+    "sys.exit",
+    "argparse.parse_error",
+    "argparse.ArgumentParser.error",
+]
+
 [tool.pylint.similarities]
 
 [tool.pymarkdown.plugins.md024]

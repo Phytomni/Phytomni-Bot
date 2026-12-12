@@ -193,10 +193,9 @@ class _RuntimeProvider:
         del work_input, policy
         raise AssertionError("dispatch row entered resolver provider")
 
-    async def query(self, request_identity: str) -> object | None:
+    async def query(self, request_identity: str) -> None:
         """Return no resolver task because dispatch owns this provider."""
         del request_identity
-        return None
 
 
 def _runtime_analyst(submitted: list[Any]) -> Any:

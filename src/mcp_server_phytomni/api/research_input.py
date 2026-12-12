@@ -108,10 +108,9 @@ class _UnavailableResearchWorkProvider:
         del work_input, policy
         raise ResearchPreAcceptanceRejected()
 
-    async def query(self, request_identity: str) -> object | None:
+    async def query(self, request_identity: str) -> None:
         """Decline unsupported resolver lookup without making a new call."""
         del request_identity
-        return None
 
 
 def build_research_input_coordinator(
