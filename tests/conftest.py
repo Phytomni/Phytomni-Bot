@@ -14,6 +14,7 @@ import asyncio
 import importlib.util
 import os
 import socket
+import subprocess
 import sys
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import AsyncExitStack
@@ -54,6 +55,7 @@ from tests.support.outbound_fakes import QueueTransport, RecordingResources
 TRUTHY_ENV_VALUES = {"1", "true", "yes", "on"}
 
 TEST_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = TEST_ROOT.parent
 DEMO_DATA_DIR = (TEST_ROOT.parent / "demo_data").resolve()
 _REAL_SYNC_SEND = httpx.Client.send
 _REAL_ASYNC_SEND = httpx.AsyncClient.send
@@ -153,6 +155,96 @@ def _reset_request_contextvars() -> Iterator[None]:
     """
     with request_context(None, None, None):
         yield
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _default_tasks_db_outside_repo(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[None]:
+    """Keep the default task registry out of the developer's checkout.
+
+    ``ApiConfig.API_TASKS_DB_PATH`` defaults to ``server_tasks.db`` in the
+    working directory, which is also the local server's real registry.
+    The lower-precedence ``PHYTOMNI_TASKS_DB`` alias moves that default to
+    a session temp file while per-test ``API_TASKS_DB_PATH`` and
+    ``tasks_db_path`` overrides still win.
+    """
+    db_path = tmp_path_factory.mktemp("tasks-db") / "server_tasks.db"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PHYTOMNI_TASKS_DB", str(db_path))
+        yield
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _git_repository_environment_cleared() -> Iterator[None]:
+    """Drop the invoking hook's repository variables from the test process.
+
+    Git exports ``GIT_DIR`` and friends to hooks; a pre-push from a linked
+    worktree points ``GIT_DIR`` at ``.git/worktrees/<name>``. A fixture that
+    then runs ``git init`` in ``tmp_path`` reinitializes that repository and
+    writes ``core.bare = true`` into the shared ``.git/config``. Clearing
+    ``git rev-parse --local-env-vars`` makes every git call discover its
+    repository from its working directory.
+    """
+    names = subprocess.run(
+        ["git", "rev-parse", "--local-env-vars"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.split()
+    with pytest.MonkeyPatch.context() as patch:
+        for name in names:
+            patch.delenv(name, raising=False)
+        yield
+
+
+def _git_common_config(root: Path) -> Path | None:
+    """Return the shared ``.git/config`` of the checkout running the tests."""
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    config = Path(result.stdout.strip()) / "config"
+    return config if config.is_file() else None
+
+
+def _visible_entries(root: Path) -> frozenset[str]:
+    """List the non-hidden top-level entries of the checkout."""
+    return frozenset(
+        name for name in os.listdir(root) if not name.startswith(".")
+    )
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _repository_left_untouched(
+    _git_repository_environment_cleared: None,
+) -> Iterator[None]:
+    """Fail the run when tests write into the invoking checkout.
+
+    Fixture repositories and scratch files belong under pytest temp
+    directories. Earlier runs leaked a fixture identity and ``core.bare``
+    into ``.git/config`` and dropped database files in the repository
+    root; hidden tool caches such as ``.coverage`` stay allowed.
+    """
+    config = _git_common_config(REPO_ROOT)
+    config_before = config.read_bytes() if config is not None else None
+    entries_before = _visible_entries(REPO_ROOT)
+    yield
+    problems = []
+    if config is not None and config.read_bytes() != config_before:
+        problems.append(f"tests modified {config}")
+    added = sorted(_visible_entries(REPO_ROOT) - entries_before)
+    if added:
+        problems.append(f"tests created {added} in {REPO_ROOT}")
+    assert not problems, "; ".join(problems)
 
 
 @pytest.fixture(autouse=True)

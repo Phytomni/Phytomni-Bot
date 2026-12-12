@@ -79,11 +79,13 @@ class _FinalizeProbe(DeepGenomeAgents):
 
 
 def test_finalize_workflow_logs_and_swallows_terminal_write_error(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """A terminal-status registry write failure is logged, not raised."""
     monkeypatch.setattr(
-        agent_module, "resolve_tasks_db_path", lambda: "ignored.db"
+        agent_module,
+        "resolve_tasks_db_path",
+        lambda: str(tmp_path / "ignored.db"),
     )
     monkeypatch.setattr(agent_module, "TaskManager", _boom_manager)
     warned: list[Any] = []
@@ -103,11 +105,13 @@ def test_finalize_workflow_logs_and_swallows_terminal_write_error(
 
 
 def test_finalize_workflow_deregisters_umbrella(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """The done-callback removes the umbrella from the live registry."""
     monkeypatch.setattr(
-        agent_module, "resolve_tasks_db_path", lambda: "ignored.db"
+        agent_module,
+        "resolve_tasks_db_path",
+        lambda: str(tmp_path / "ignored.db"),
     )
     monkeypatch.setattr(
         agent_module,

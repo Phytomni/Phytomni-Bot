@@ -88,8 +88,11 @@ def test_research_combined_limit_cannot_be_lower_than_a_lane(
         ApiLimitsConfig()
 
 
-def test_api_config_defaults() -> None:
+def test_api_config_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify ApiConfig ships sane local-only defaults."""
+    # The test session moves the default task registry out of the checkout.
+    monkeypatch.delenv("API_TASKS_DB_PATH", raising=False)
+    monkeypatch.delenv("PHYTOMNI_TASKS_DB", raising=False)
     config = ApiConfig()
 
     assert config.API_HOST == "127.0.0.1"
