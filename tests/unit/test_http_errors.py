@@ -27,6 +27,7 @@ from openai import APIConnectionError, RateLimitError
 from tests.support.logging_helpers import capture_non_propagating_logger
 from tests.support.openai_errors import (
     openai_connection_error,
+    openai_status_response,
     openai_timeout_error,
 )
 
@@ -270,14 +271,9 @@ async def test_openai_rate_limit_error_retries_and_sanitizes_exhaustion(
         sleeps.append(delay)
 
     monkeypatch.setattr(common_http.asyncio, "sleep", record_sleep)
-    response = httpx.Response(
-        429,
-        content=_BODY_SECRET,
-        request=httpx.Request("POST", _URL_SECRET),
-    )
     exc = RateLimitError(
         f"rate limited at {_URL_SECRET}",
-        response=response,
+        response=openai_status_response(429, _URL_SECRET, _BODY_SECRET),
         body={"api_key": "INTERNAL_TOKEN_XYZ"},
     )
 
