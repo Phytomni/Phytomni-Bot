@@ -28,6 +28,7 @@ from mcp_server_phytomni.runtime.execution_reservation_v2 import (
 
 @pytest.mark.asyncio
 async def test_openai_stream_response_is_built_inside_runtime(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify openai stream response is built inside runtime."""
@@ -57,7 +58,11 @@ async def test_openai_stream_response_is_built_inside_runtime(
     monkeypatch.setattr(
         api_app, "invoke_public_agent_stream_response", fake_runtime
     )
-    monkeypatch.setattr(api_app, "resolve_tasks_db_path", lambda: "ignored.db")
+    monkeypatch.setattr(
+        api_app,
+        "resolve_tasks_db_path",
+        lambda: str(tmp_path / "ignored.db"),
+    )
     monkeypatch.setattr(
         getattr(api_app, "_request_context"),
         "current_request_user",
@@ -84,6 +89,7 @@ async def test_openai_stream_response_is_built_inside_runtime(
         "transport": "openai_stream",
         "runtime_run_id": "run-v2",
     }
+    assert (tmp_path / "ignored.db").is_file()
 
 
 @pytest.mark.asyncio
