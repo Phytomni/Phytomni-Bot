@@ -18,11 +18,12 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from httpx import ConnectError, Request, Response, TimeoutException
+from httpx import ConnectError, Request, TimeoutException
 from mcp.shared.exceptions import McpError
 from openai import APIConnectionError, BadRequestError, RateLimitError
 
 from mcp_server_phytomni.agents.chat import service as chat_service
+from tests.support.openai_errors import openai_status_error
 from tests.support.outbound_fakes import patch_openai_runtime
 
 pytestmark = pytest.mark.agent
@@ -423,11 +424,7 @@ async def test_stream_phyto_chat_chunks_open_retries_rate_limit_then_succeeds(
     async def fake_create(**_kwargs: Any) -> AsyncIterator[SimpleNamespace]:
         calls["count"] += 1
         if calls["count"] == 1:
-            response = Response(
-                429,
-                request=Request("POST", "https://example.invalid/v1"),
-            )
-            raise RateLimitError("rate limited", response=response, body=None)
+            raise openai_status_error(RateLimitError, 429, "rate limited")
         return _iter_chunks(
             [{"id": "c1", "choices": [{"delta": {"content": "ok"}}]}]
         )
@@ -455,11 +452,7 @@ async def test_stream_phyto_chat_chunks_open_non_retriable_400_fails_fast(
 
     async def fake_create(**_kwargs: Any) -> AsyncIterator[SimpleNamespace]:
         calls["count"] += 1
-        response = Response(
-            400,
-            request=Request("POST", "https://example.invalid/v1"),
-        )
-        raise BadRequestError("bad request", response=response, body=None)
+        raise openai_status_error(BadRequestError, 400, "bad request")
 
     _patch_openai_runtime(monkeypatch, fake_create, {})
 

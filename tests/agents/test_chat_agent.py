@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from httpx import Request, Response
+from httpx import Request
 from mcp.shared.exceptions import McpError
 from openai import APIConnectionError, BadRequestError, RateLimitError
 
@@ -24,6 +24,7 @@ from mcp_server_phytomni.agents.chat import service as chat_agents
 from mcp_server_phytomni.config.defaults import ServerConfig
 from mcp_server_phytomni.runtime.outbound import OutboundPoolName
 from tests.support.chat_fakes import misplaced_reasoning_message
+from tests.support.openai_errors import openai_status_error
 from tests.support.outbound_fakes import (
     assert_started_pool_attempts,
     patch_openai_runtime,
@@ -128,15 +129,7 @@ async def test_run_phyto_chat_retries_openai_rate_limit_error(
         nonlocal calls
         calls += 1
         if calls == 1:
-            response = Response(
-                429,
-                request=Request("POST", "https://example.invalid/v1"),
-            )
-            raise RateLimitError(
-                "too many requests",
-                response=response,
-                body=None,
-            )
+            raise openai_status_error(RateLimitError, 429, "too many requests")
         return expected
 
     async def noop_sleep(_delay: float) -> None:
@@ -168,11 +161,7 @@ async def test_run_phyto_chat_non_retriable_api_status_fails_fast(
     async def fake_run_phyto_chat_cached(**_kwargs: Any) -> dict[str, Any]:
         nonlocal calls
         calls += 1
-        response = Response(
-            400,
-            request=Request("POST", "https://example.invalid/v1"),
-        )
-        raise BadRequestError("bad request", response=response, body=None)
+        raise openai_status_error(BadRequestError, 400, "bad request")
 
     monkeypatch.setattr(
         chat_agents, "run_phyto_chat_cached", fake_run_phyto_chat_cached
