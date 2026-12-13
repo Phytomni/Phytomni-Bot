@@ -194,30 +194,37 @@ async def _list_sdk_object_metadata_with_runtime(
     limit: int | None,
 ) -> list[ObsListedObject]:
     """Fetch bounded LIST metadata without N sequential object HEADs."""
+
+    async def fetch_page(
+        key_prefix: str, after: str | None, count: int
+    ) -> tuple[list[ObsListedObject], str | None]:
+        page, next_marker = await obs_runtime.run(
+            ObsProfileName.PRIMARY,
+            lambda client: list_object_metadata_page(
+                bucket_name,
+                key_prefix,
+                after,
+                access=ObsAccessOptions(client=client, mount_root=mount_root),
+                max_keys=count,
+            ),
+        )
+        return page, next_marker
+
     objects: list[ObsListedObject] = []
     marker: str | None = None
     while True:
         remaining = None if limit is None else limit - len(objects)
-        if remaining is not None and remaining <= 0:
-            return objects
         max_keys = 1000 if remaining is None else min(remaining, 1000)
-        page, marker = await obs_runtime.run(
-            ObsProfileName.PRIMARY,
-            lambda client, marker=marker, max_keys=max_keys: (
-                list_object_metadata_page(
-                    bucket_name,
-                    prefix,
-                    marker,
-                    access=ObsAccessOptions(
-                        client=client,
-                        mount_root=mount_root,
-                    ),
-                    max_keys=max_keys,
-                )
-            ),
-        )
+        page, marker = await fetch_page(prefix, marker, max_keys)
         objects.extend(page)
         if limit is not None and len(objects) >= limit:
+            # OBS lists keys in lexical order. Only probe when a later
+            # page could still contain the root manifest.
+            manifest = prefix + _ARTIFACT_MANIFEST_NAME
+            if marker is not None and objects[limit - 1].key < manifest:
+                exact, _ = await fetch_page(manifest, None, 1)
+                if exact and exact[0].key == manifest:
+                    return [exact[0], *objects[: limit - 1]]
             return objects[:limit]
         if marker is None:
             return objects
