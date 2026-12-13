@@ -89,15 +89,19 @@ async def test_default_listers_forward_bucket_and_runtime(
     seen: dict[str, Any] = {}
 
     async def _paths(
-        output_dir: str, *, bucket_name: str, obs_runtime: Any, **_kwargs: Any
+        output_dir: str, *, bucket_name: str, obs_runtime: Any
     ) -> list[str]:
         seen["paths"] = (output_dir, bucket_name, obs_runtime)
         return [f"{output_dir}/a.txt"]
 
     async def _objects(
-        output_dir: str, *, bucket_name: str, obs_runtime: Any, **_kwargs: Any
+        output_dir: str,
+        *,
+        bucket_name: str,
+        obs_runtime: Any,
+        limit: int,
     ) -> list[ListedArtifactObject]:
-        seen["objects"] = (output_dir, bucket_name, obs_runtime)
+        seen["objects"] = (output_dir, bucket_name, obs_runtime, limit)
         return [_listed("a.txt")]
 
     monkeypatch.setattr(
@@ -124,7 +128,7 @@ async def test_default_listers_forward_bucket_and_runtime(
     )("out")
     assert listed[0].relative_path == "a.txt"
     assert seen["paths"] == ("out", "phytomni", "runtime")
-    assert seen["objects"] == ("out", "phytomni", "runtime")
+    assert seen["objects"] == ("out", "phytomni", "runtime", 201)
 
 
 async def test_collect_set_degrades_when_listing_fails() -> None:
@@ -214,10 +218,12 @@ async def test_collect_set_caps_default_listing_while_walking(
     assert result.warnings[0].code == "artifact_listing_truncated"
 
 
+@pytest.mark.parametrize("extra", [False, True])
 async def test_collect_set_loads_default_manifest(
-    tmp_path: Path, _direct_thread_io: None
+    tmp_path: Path, _direct_thread_io: None, extra: bool
 ) -> None:
     """Omitting a loader reads the listed manifest through the default path."""
+    report = "!summary.txt" if extra else "summary.txt"
     manifest = tmp_path / ARTIFACT_MANIFEST_FILENAME
     manifest.write_text(
         json.dumps(
@@ -225,7 +231,7 @@ async def test_collect_set_loads_default_manifest(
                 "version": "1.0",
                 "artifacts": [
                     {
-                        "path": "summary.txt",
+                        "path": report,
                         "role": "scientific_text",
                         "media_type": "text/plain",
                     }
@@ -244,17 +250,22 @@ async def test_collect_set_loads_default_manifest(
                 source_path=str(manifest),
                 size_bytes=manifest.stat().st_size,
             ),
-            _listed("summary.txt", source_path=str(tmp_path / "summary.txt")),
+            _listed(report, source_path=str(tmp_path / report)),
+            *([_listed(".log")] if extra else []),
         ]
 
     result = await collect_terminal_artifact_set(
         task_id="task-1",
         output_dir=str(tmp_path),
         lister=_listed_objects,
+        cap=2,
     )
 
     roles = {item.relative_path: item.role for item in result.artifacts}
-    assert roles["summary.txt"] is ArtifactRole.SCIENTIFIC_TEXT
+    assert roles[report] is ArtifactRole.SCIENTIFIC_TEXT
+    if extra:
+        assert len(roles) == 2
+        assert result.warnings[0].code == "artifact_listing_truncated"
 
 
 async def test_collect_set_accepts_sync_manifest_loader() -> None:
