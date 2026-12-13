@@ -574,7 +574,7 @@ def _call_site(
 ) -> _CallSite:
     """Project one call to a stable source/owner/callee identity."""
     return (
-        str(path.relative_to(_SRC_ROOT)),
+        path.relative_to(_SRC_ROOT).as_posix(),
         _qualified_owner(node, parents),
         ast.unparse(node.func),
     )
