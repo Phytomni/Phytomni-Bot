@@ -25,8 +25,6 @@ import os
 from importlib import import_module
 from typing import Any
 
-from mcp_server_phytomni.config.required_env import REQUIRED_OUTBOUND_FIELDS
-
 FAKE_ENV: dict[str, str] = {
     "PHYTOMNI_TESTING": "1",
     "DOMAIN_NAME": "viz-domain",
@@ -63,11 +61,6 @@ FAKE_ENV: dict[str, str] = {
     "BI_URL": "https://example.invalid/bi",
     "TOKEN_URL": "https://example.invalid/token",
     "OBS_SERVER": "obs.example.invalid",
-    **{
-        field: "0"
-        for field in REQUIRED_OUTBOUND_FIELDS
-        if field.endswith("_CONCURRENCY")
-    },
     "OUTBOUND_POOL_WAIT_WARN_SECONDS": "1",
     "APP_ID": (
         '{"small": "viz-small-app",'
@@ -86,6 +79,16 @@ def _install_fake_env() -> None:
     uses unconditional assignment instead because tests must always
     see the pytest fake env regardless of operator environment.
     """
+    # Importing even config.required_env bootstraps the server package.
+    os.environ.setdefault("PHYTOMNI_TESTING", FAKE_ENV["PHYTOMNI_TESTING"])
+    required = import_module("mcp_server_phytomni.config.required_env")
+    FAKE_ENV.update(
+        {
+            field: "0"
+            for field in required.REQUIRED_OUTBOUND_FIELDS
+            if field.endswith("_CONCURRENCY")
+        }
+    )
     for name, value in FAKE_ENV.items():
         os.environ.setdefault(name, value)
 

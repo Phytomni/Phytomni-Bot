@@ -17,12 +17,14 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from mcp_server_phytomni.config.defaults import (
     SERVER_REQUIRED_ENDPOINT_FIELDS,
 )
+from mcp_server_phytomni.config.required_env import REQUIRED_OUTBOUND_FIELDS
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BOOTSTRAP_PATH = REPO_ROOT / "scripts" / "_visualize_bootstrap.py"
@@ -42,14 +44,11 @@ def _load_bootstrap_fake_env() -> dict[str, str]:
         "_visualize_bootstrap_under_test", BOOTSTRAP_PATH
     )
     assert spec is not None and spec.loader is not None
-    saved_env = dict(os.environ)
     module = importlib.util.module_from_spec(spec)
-    try:
+    with patch.dict(os.environ):
+        os.environ.pop("PHYTOMNI_TESTING", None)
         spec.loader.exec_module(module)
-    finally:
-        for added_key in set(os.environ) - set(saved_env):
-            del os.environ[added_key]
-        os.environ.update(saved_env)
+        assert os.environ["PHYTOMNI_TESTING"] == "1"
     return dict(module.FAKE_ENV)
 
 
@@ -68,6 +67,13 @@ def test_fake_env_supersets_server_required_endpoints() -> None:
         "FAKE_ENV missing required ServerConfig endpoints: "
         f"{sorted(missing)}"
     )
+
+
+def test_fake_env_covers_outbound_and_database_settings() -> None:
+    """The offline graph registry must not need deployment settings."""
+    fake_env = _load_bootstrap_fake_env()
+    assert all(fake_env.get(field) for field in REQUIRED_OUTBOUND_FIELDS)
+    assert fake_env.get("GAUSS_DSN")
 
 
 def test_fake_env_covers_analyst_app_id() -> None:

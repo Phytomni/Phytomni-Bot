@@ -7,9 +7,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from importlib import import_module
 from types import MappingProxyType
-
-from mcp_server_phytomni.config.required_env import REQUIRED_OUTBOUND_FIELDS
 
 LIVE_GATE_NAMES: tuple[str, ...] = (
     "PHYTOMNI_RUN_INTEGRATION",
@@ -86,9 +85,10 @@ def live_server_environment() -> dict[str, str]:
     The four-gate live suite must exercise the configured provider paths, so
     this mapping intentionally never enables ``PHYTOMNI_TESTING``.
     """
+    required = import_module("mcp_server_phytomni.config.required_env")
     environment = {
         f"PHYTOMNI_{field}": "1"
-        for field in REQUIRED_OUTBOUND_FIELDS
+        for field in required.REQUIRED_OUTBOUND_FIELDS
         if field.endswith("_CONCURRENCY")
     }
     environment["PHYTOMNI_OUTBOUND_POOL_WAIT_WARN_SECONDS"] = "0.5"
