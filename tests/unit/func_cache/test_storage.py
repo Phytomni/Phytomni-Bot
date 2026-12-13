@@ -47,6 +47,19 @@ def test_storage_get_set_count_and_ttl_expiration(cache_storage):
     assert cache_storage.count("func") == 0
 
 
+@pytest.mark.parametrize("ttl", [0, -1, 1, None])
+def test_storage_expiry_on_the_write_tick(cache_storage, monkeypatch, ttl):
+    """Reading and purging agree even if the clock has not advanced."""
+    monkeypatch.setattr(time, "time", lambda: 1000.0)
+    cache_storage.set("read", "key", b"value", ttl=ttl)
+    cache_storage.set("purge", "key", b"value", ttl=ttl)
+    live = ttl is None or ttl > 0
+    assert cache_storage.get("read", "key") == (b"value" if live else None)
+    assert cache_storage.count("purge") == int(live)
+    cache_storage.purge_expired()
+    assert ("purge" in cache_storage.list_funcs()) is live
+
+
 def test_storage_metadata_round_trip(cache_storage):
     """Verify storage metadata round trip.
 
