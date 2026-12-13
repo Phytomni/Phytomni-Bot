@@ -9,18 +9,16 @@ name: E2E nightly
 # - schedule: 03:00 UTC daily (11:00 Asia/Shanghai), low-traffic window
 # - workflow_dispatch: manual on-demand from the Actions tab
 #
-# Required operator secrets (set under the protected e2e-live Environment):
+# Required Environment Secrets (set under the protected e2e-live Environment):
 #   DOMAIN_NAME, USER_NAME, USER_PASSWORD, CSS_PASSWORD, ACCESS_KEY_ID,
-#   SECRET_ACCESS_KEY, BASE_URL, MODEL_ID, API_KEY, CODER_URL,
-#   CODER_MODEL, CODER_API_KEY, GAUSS_DSN, EMBED_URL, EMBED_MODEL,
-#   EMBED_API_KEY
-# Required Environment variables contain the thirteen deployment endpoint and
+#   SECRET_ACCESS_KEY, BASE_URL, MODEL_ID, API_KEY, GAUSS_DSN, CODER_URL,
+#   CODER_MODEL, CODER_API_KEY, EMBED_URL, EMBED_MODEL, EMBED_API_KEY
+# The Environment Secrets also contain the thirteen deployment endpoint and
 # twelve outbound-pool fields listed in
 # src/mcp_server_phytomni/config/required_env.py. These mirror the operator
 # configuration contract so operators can copy names one-to-one. The workflow
 # does NOT attempt to read .env files; every value flows through env: so
-# Environment Secrets receive GitHub's secret masking in logs. The vars.*
-# values are protected by Environment access control, not by secret masking.
+# Environment Secrets receive GitHub's secret masking in logs.
 "on":
   schedule:
     - cron: "0 3 * * *"
@@ -28,9 +26,46 @@ name: E2E nightly
 
 jobs:
   e2e:
+    name: e2e (${{ matrix.shard }})
     environment: e2e-live
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - shard: http-api
+            targets: >-
+              e2e/test_api_http_e2e.py
+              e2e/test_knowledge_retrieval_connection_acquisition_e2e.py
+              e2e/test_knowledge_retrieval_resilience_e2e.py
+              e2e/test_loopback_process.py
+              e2e/test_outbound_pooling_e2e.py
+          - shard: sync-agents
+            targets: >-
+              e2e/test_chat_agent_e2e.py
+              e2e/test_data_agent_e2e.py
+              e2e/test_knowledge_agent_e2e.py
+              e2e/test_brief_gene_agent_e2e.py
+              e2e/test_review_agent_e2e.py
+              e2e/test_rerank_probe_e2e.py
+          - shard: concurrent
+            targets: >-
+              e2e/test_concurrent_client_e2e.py
+              e2e/test_concurrent_http_e2e.py
+          - shard: remote-agents
+            targets: >-
+              e2e/test_analyst_agent_e2e.py
+              e2e/test_deep_genome_agent_e2e.py
+              e2e/test_digital_design_agent_e2e.py
+              e2e/test_gene_network_agent_e2e.py
+              e2e/test_in_silico_research_e2e.py
+              e2e/test_research_input_resolution_e2e.py
+          - shard: remote-delivery
+            targets: >-
+              e2e/test_remote_run_terminal_payload_e2e.py
+              e2e/test_result_delivery_retry_e2e.py
     steps:
       - uses: actions/checkout@v4
       - name: Set up Python
@@ -44,32 +79,32 @@ jobs:
           uv pip install --system -e ".[dev,demo]"
       - name: Validate required CI configuration
         env:
-          TOKEN_URL: ${{ vars.TOKEN_URL }}
-          CSS_URL: ${{ vars.CSS_URL }}
-          CSS_USERNAME: ${{ vars.CSS_USERNAME }}
-          CSS_GENERAL_KB_ID: ${{ vars.CSS_GENERAL_KB_ID }}
-          DATABASE_URL: ${{ vars.DATABASE_URL }}
-          ANALYSIS_URL: ${{ vars.ANALYSIS_URL }}
-          WORKSPACE_ID: ${{ vars.WORKSPACE_ID }}
-          SUBJECT_ID: ${{ vars.SUBJECT_ID }}
-          OBS_SERVER: ${{ vars.OBS_SERVER }}
-          CSS_DATA_KB_ID: ${{ vars.CSS_DATA_KB_ID }}
-          CSS_TOOL_KB_ID: ${{ vars.CSS_TOOL_KB_ID }}
-          APP_ID: ${{ vars.APP_ID }}
-          CSS_PROTOCOL_KB_ID: ${{ vars.CSS_PROTOCOL_KB_ID }}
+          TOKEN_URL: ${{ secrets.TOKEN_URL }}
+          CSS_URL: ${{ secrets.CSS_URL }}
+          CSS_USERNAME: ${{ secrets.CSS_USERNAME }}
+          CSS_GENERAL_KB_ID: ${{ secrets.CSS_GENERAL_KB_ID }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          ANALYSIS_URL: ${{ secrets.ANALYSIS_URL }}
+          WORKSPACE_ID: ${{ secrets.WORKSPACE_ID }}
+          SUBJECT_ID: ${{ secrets.SUBJECT_ID }}
+          OBS_SERVER: ${{ secrets.OBS_SERVER }}
+          CSS_DATA_KB_ID: ${{ secrets.CSS_DATA_KB_ID }}
+          CSS_TOOL_KB_ID: ${{ secrets.CSS_TOOL_KB_ID }}
+          APP_ID: ${{ secrets.APP_ID }}
+          CSS_PROTOCOL_KB_ID: ${{ secrets.CSS_PROTOCOL_KB_ID }}
           # yamllint disable rule:line-length
-          OUTBOUND_LLM_CONCURRENCY: ${{ vars.OUTBOUND_LLM_CONCURRENCY }}
-          OUTBOUND_CSS_SEARCH_CONCURRENCY: ${{ vars.OUTBOUND_CSS_SEARCH_CONCURRENCY }}
-          OUTBOUND_CSS_RERANK_CONCURRENCY: ${{ vars.OUTBOUND_CSS_RERANK_CONCURRENCY }}
-          OUTBOUND_NL2SQL_CONCURRENCY: ${{ vars.OUTBOUND_NL2SQL_CONCURRENCY }}
-          OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY: ${{ vars.OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY }}
-          OUTBOUND_ANALYSIS_STATUS_CONCURRENCY: ${{ vars.OUTBOUND_ANALYSIS_STATUS_CONCURRENCY }}
-          OUTBOUND_IAM_CONCURRENCY: ${{ vars.OUTBOUND_IAM_CONCURRENCY }}
-          OUTBOUND_BI_CONCURRENCY: ${{ vars.OUTBOUND_BI_CONCURRENCY }}
-          OUTBOUND_OBS_CONCURRENCY: ${{ vars.OUTBOUND_OBS_CONCURRENCY }}
-          OUTBOUND_RELAY_CONTROL_CONCURRENCY: ${{ vars.OUTBOUND_RELAY_CONTROL_CONCURRENCY }}
-          OUTBOUND_INTEROP_CONCURRENCY: ${{ vars.OUTBOUND_INTEROP_CONCURRENCY }}
-          OUTBOUND_POOL_WAIT_WARN_SECONDS: ${{ vars.OUTBOUND_POOL_WAIT_WARN_SECONDS }}
+          OUTBOUND_LLM_CONCURRENCY: ${{ secrets.OUTBOUND_LLM_CONCURRENCY }}
+          OUTBOUND_CSS_SEARCH_CONCURRENCY: ${{ secrets.OUTBOUND_CSS_SEARCH_CONCURRENCY }}
+          OUTBOUND_CSS_RERANK_CONCURRENCY: ${{ secrets.OUTBOUND_CSS_RERANK_CONCURRENCY }}
+          OUTBOUND_NL2SQL_CONCURRENCY: ${{ secrets.OUTBOUND_NL2SQL_CONCURRENCY }}
+          OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY: ${{ secrets.OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY }}
+          OUTBOUND_ANALYSIS_STATUS_CONCURRENCY: ${{ secrets.OUTBOUND_ANALYSIS_STATUS_CONCURRENCY }}
+          OUTBOUND_IAM_CONCURRENCY: ${{ secrets.OUTBOUND_IAM_CONCURRENCY }}
+          OUTBOUND_BI_CONCURRENCY: ${{ secrets.OUTBOUND_BI_CONCURRENCY }}
+          OUTBOUND_OBS_CONCURRENCY: ${{ secrets.OUTBOUND_OBS_CONCURRENCY }}
+          OUTBOUND_RELAY_CONTROL_CONCURRENCY: ${{ secrets.OUTBOUND_RELAY_CONTROL_CONCURRENCY }}
+          OUTBOUND_INTEROP_CONCURRENCY: ${{ secrets.OUTBOUND_INTEROP_CONCURRENCY }}
+          OUTBOUND_POOL_WAIT_WARN_SECONDS: ${{ secrets.OUTBOUND_POOL_WAIT_WARN_SECONDS }}
           # yamllint enable rule:line-length
           DOMAIN_NAME: ${{ secrets.DOMAIN_NAME }}
           USER_NAME: ${{ secrets.USER_NAME }}
@@ -109,38 +144,38 @@ jobs:
           # "block_external_http" / "integration deselect" guards.
           PHYTOMNI_RUN_INTEGRATION: "1"
           PHYTOMNI_ALLOW_NETWORK: "1"
-          # Deployment fields. Each value is a protected Environment variable;
+          # Deployment fields. Each value is a protected Environment secret;
           # the preflight above checks that none are missing or blank.
-          TOKEN_URL: ${{ vars.TOKEN_URL }}
-          CSS_URL: ${{ vars.CSS_URL }}
-          CSS_USERNAME: ${{ vars.CSS_USERNAME }}
-          CSS_GENERAL_KB_ID: ${{ vars.CSS_GENERAL_KB_ID }}
-          DATABASE_URL: ${{ vars.DATABASE_URL }}
-          ANALYSIS_URL: ${{ vars.ANALYSIS_URL }}
-          WORKSPACE_ID: ${{ vars.WORKSPACE_ID }}
-          SUBJECT_ID: ${{ vars.SUBJECT_ID }}
-          OBS_SERVER: ${{ vars.OBS_SERVER }}
-          CSS_DATA_KB_ID: ${{ vars.CSS_DATA_KB_ID }}
-          CSS_TOOL_KB_ID: ${{ vars.CSS_TOOL_KB_ID }}
-          APP_ID: ${{ vars.APP_ID }}
-          CSS_PROTOCOL_KB_ID: ${{ vars.CSS_PROTOCOL_KB_ID }}
+          TOKEN_URL: ${{ secrets.TOKEN_URL }}
+          CSS_URL: ${{ secrets.CSS_URL }}
+          CSS_USERNAME: ${{ secrets.CSS_USERNAME }}
+          CSS_GENERAL_KB_ID: ${{ secrets.CSS_GENERAL_KB_ID }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          ANALYSIS_URL: ${{ secrets.ANALYSIS_URL }}
+          WORKSPACE_ID: ${{ secrets.WORKSPACE_ID }}
+          SUBJECT_ID: ${{ secrets.SUBJECT_ID }}
+          OBS_SERVER: ${{ secrets.OBS_SERVER }}
+          CSS_DATA_KB_ID: ${{ secrets.CSS_DATA_KB_ID }}
+          CSS_TOOL_KB_ID: ${{ secrets.CSS_TOOL_KB_ID }}
+          APP_ID: ${{ secrets.APP_ID }}
+          CSS_PROTOCOL_KB_ID: ${{ secrets.CSS_PROTOCOL_KB_ID }}
           # yamllint disable rule:line-length
-          OUTBOUND_LLM_CONCURRENCY: ${{ vars.OUTBOUND_LLM_CONCURRENCY }}
-          OUTBOUND_CSS_SEARCH_CONCURRENCY: ${{ vars.OUTBOUND_CSS_SEARCH_CONCURRENCY }}
-          OUTBOUND_CSS_RERANK_CONCURRENCY: ${{ vars.OUTBOUND_CSS_RERANK_CONCURRENCY }}
-          OUTBOUND_NL2SQL_CONCURRENCY: ${{ vars.OUTBOUND_NL2SQL_CONCURRENCY }}
-          OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY: ${{ vars.OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY }}
-          OUTBOUND_ANALYSIS_STATUS_CONCURRENCY: ${{ vars.OUTBOUND_ANALYSIS_STATUS_CONCURRENCY }}
-          OUTBOUND_IAM_CONCURRENCY: ${{ vars.OUTBOUND_IAM_CONCURRENCY }}
-          OUTBOUND_BI_CONCURRENCY: ${{ vars.OUTBOUND_BI_CONCURRENCY }}
-          OUTBOUND_OBS_CONCURRENCY: ${{ vars.OUTBOUND_OBS_CONCURRENCY }}
-          OUTBOUND_RELAY_CONTROL_CONCURRENCY: ${{ vars.OUTBOUND_RELAY_CONTROL_CONCURRENCY }}
-          OUTBOUND_INTEROP_CONCURRENCY: ${{ vars.OUTBOUND_INTEROP_CONCURRENCY }}
-          OUTBOUND_POOL_WAIT_WARN_SECONDS: ${{ vars.OUTBOUND_POOL_WAIT_WARN_SECONDS }}
+          OUTBOUND_LLM_CONCURRENCY: ${{ secrets.OUTBOUND_LLM_CONCURRENCY }}
+          OUTBOUND_CSS_SEARCH_CONCURRENCY: ${{ secrets.OUTBOUND_CSS_SEARCH_CONCURRENCY }}
+          OUTBOUND_CSS_RERANK_CONCURRENCY: ${{ secrets.OUTBOUND_CSS_RERANK_CONCURRENCY }}
+          OUTBOUND_NL2SQL_CONCURRENCY: ${{ secrets.OUTBOUND_NL2SQL_CONCURRENCY }}
+          OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY: ${{ secrets.OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY }}
+          OUTBOUND_ANALYSIS_STATUS_CONCURRENCY: ${{ secrets.OUTBOUND_ANALYSIS_STATUS_CONCURRENCY }}
+          OUTBOUND_IAM_CONCURRENCY: ${{ secrets.OUTBOUND_IAM_CONCURRENCY }}
+          OUTBOUND_BI_CONCURRENCY: ${{ secrets.OUTBOUND_BI_CONCURRENCY }}
+          OUTBOUND_OBS_CONCURRENCY: ${{ secrets.OUTBOUND_OBS_CONCURRENCY }}
+          OUTBOUND_RELAY_CONTROL_CONCURRENCY: ${{ secrets.OUTBOUND_RELAY_CONTROL_CONCURRENCY }}
+          OUTBOUND_INTEROP_CONCURRENCY: ${{ secrets.OUTBOUND_INTEROP_CONCURRENCY }}
+          OUTBOUND_POOL_WAIT_WARN_SECONDS: ${{ secrets.OUTBOUND_POOL_WAIT_WARN_SECONDS }}
           # Optional CSS TLS override (defaults to strict verification).
-          CSS_TLS_VERIFY: ${{ vars.CSS_TLS_VERIFY || secrets.CSS_TLS_VERIFY || 'true' }}
+          CSS_TLS_VERIFY: ${{ secrets.CSS_TLS_VERIFY || 'true' }}
           # yamllint enable rule:line-length
-          # Backend secrets. Each value is a protected Environment secret;
+          # All required fields are protected Environment secrets;
           # the preflight above checks that none are missing or blank.
           DOMAIN_NAME: ${{ secrets.DOMAIN_NAME }}
           USER_NAME: ${{ secrets.USER_NAME }}
@@ -158,8 +193,10 @@ jobs:
           EMBED_URL: ${{ secrets.EMBED_URL }}
           EMBED_MODEL: ${{ secrets.EMBED_MODEL }}
           EMBED_API_KEY: ${{ secrets.EMBED_API_KEY }}
+          E2E_TARGETS: ${{ matrix.targets }}
         run: |
-          uv run pytest e2e/ -v --tb=short
+          read -r -a targets <<< "$E2E_TARGETS"
+          uv run pytest "${targets[@]}" -v --tb=short
       - name: Check e2e output artifact boundary
         id: artifact_boundary
         if: always()
@@ -168,7 +205,7 @@ jobs:
         if: always() && steps.artifact_boundary.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: e2e-output
+          name: e2e-output-${{ matrix.shard }}
           path: e2e/output/
           if-no-files-found: ignore
           retention-days: 14

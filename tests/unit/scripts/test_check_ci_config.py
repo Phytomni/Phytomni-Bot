@@ -39,9 +39,9 @@ def test_nightly_declares_current_runtime_inputs() -> None:
     assert "BI_TOKEN" not in text
     assert "GAUSS_DSN: ${{ secrets.GAUSS_DSN }}" in text
     for name in REQUIRED_DEPLOYMENT_FIELDS:
-        assert f"{name}: ${{{{ vars.{name} }}}}" in text
+        assert f"{name}: ${{{{ secrets.{name} }}}}" in text
     for name in REQUIRED_OUTBOUND_FIELDS:
-        assert f"{name}: ${{{{ vars.{name} }}}}" in text
+        assert f"{name}: ${{{{ secrets.{name} }}}}" in text
     for name in REQUIRED_OPERATOR_SECRET_FIELDS:
         assert f"{name}: ${{{{ secrets.{name} }}}}" in text
     assert "python scripts/check_ci_config.py" in text

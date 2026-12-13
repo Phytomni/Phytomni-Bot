@@ -93,8 +93,7 @@ schedule/manual only: it runs on the nightly schedule or `workflow_dispatch`,
 does not run on push or pull request, and does not read a local `.env` file.
 Operations owns Environment provisioning and the first `workflow_dispatch`.
 
-In `e2e-live`, configure Environment Variables with these 13 deployment
-variables and 12 outbound variables:
+In `e2e-live`, configure all 41 required fields as Environment Secrets:
 
 - Deployment: `TOKEN_URL`, `CSS_URL`, `CSS_USERNAME`,
   `CSS_GENERAL_KB_ID`, `DATABASE_URL`, `ANALYSIS_URL`, `WORKSPACE_ID`,
@@ -108,7 +107,8 @@ variables and 12 outbound variables:
   `OUTBOUND_RELAY_CONTROL_CONCURRENCY`, `OUTBOUND_INTEROP_CONCURRENCY`,
   `OUTBOUND_POOL_WAIT_WARN_SECONDS`.
 
-Configure these 16 operator fields as Environment Secrets:
+Configure the 16 operator fields below as Environment Secrets alongside the
+deployment and outbound fields above:
 `DOMAIN_NAME`, `USER_NAME`, `USER_PASSWORD`, `CSS_PASSWORD`,
 `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `BASE_URL`, `MODEL_ID`, `API_KEY`,
 `GAUSS_DSN`, `CODER_URL`, `CODER_MODEL`, `CODER_API_KEY`, `EMBED_URL`,
@@ -117,8 +117,8 @@ Configure these 16 operator fields as Environment Secrets:
 `APP_ID` remains a JSON string; use placeholders only when documenting or
 checking its shape, for example
 `{"small": "<uuid>", "medium": "<uuid>", "large": "<uuid>"}`.
-Optional `CSS_TLS_VERIFY` may also be supplied via `vars.CSS_TLS_VERIFY` or
-`secrets.CSS_TLS_VERIFY` (defaulting to `'true'` when unset).
+Set optional `CSS_TLS_VERIFY` as an Environment Secret only. The workflow
+defaults to `'true'` when unset.
 Never paste values into Git, issues, logs, or documentation.
 
 The first checkpoint is the exact value-safe message
@@ -126,7 +126,7 @@ The first checkpoint is the exact value-safe message
 required configuration is present and shaped correctly; it is not live
 business acceptance. Classify failures separately:
 
-- Configuration failure: missing or invalid Environment Variables or Secrets,
+- Configuration failure: missing or invalid Environment Secrets,
   including invalid JSON or outbound values; the live suite was not accepted
   as ready.
 - E2E process startup failure: dependency installation, test collection,
@@ -147,8 +147,7 @@ Recovery and acceptance handoff:
 
 1. Provision or verify `e2e-live` on selected branch `main`, with dedicated
    non-production resources and confirmed cleanup/isolation controls.
-1. Enter the 13 deployment variables and 12 outbound variables as Environment
-   Variables and the 16 operator fields as Environment Secrets (plus optional
+1. Enter all 41 required fields as Environment Secrets (and optional
    `CSS_TLS_VERIFY` when targeting a self-signed CSS endpoint).
 1. Dispatch from `main` and verify the exact checkpoint
    `Required CI configuration present: 41 names`.
@@ -347,9 +346,12 @@ Three workflows live under `.github/workflows/`:
   over each pushed commit range.
 - `e2e-nightly.yml` runs the live `e2e/` suite on a nightly cron and on
   manual `workflow_dispatch` from the protected `e2e-live` Environment on
-  selected branch `main`. It is NOT triggered by push or pull request, does
-  not read local `.env`, and uploads only artifacts that pass the output
-  boundary check on completion.
+  selected branch `main`. It shards `e2e/test_*.py` sequentially
+  (`max-parallel: 1`, `fail-fast: false`, 180-minute timeout per shard) to stay
+  within GitHub Actions job limits without multiplying upstream LLM/CSS load,
+  is NOT triggered by push or pull request, does not read local `.env`, and
+  uploads only per-shard artifacts that pass the output boundary check on
+  completion.
 
 The pylint job installs `[dev,demo]` so `demo_data/scripts` imports of
 `reportlab` and `openpyxl` resolve. GitHub workflow files are checked with

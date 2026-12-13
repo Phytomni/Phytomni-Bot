@@ -994,8 +994,7 @@ The nightly/manual workflow uses the protected `e2e-live` Environment on
 selected branch `main`; it does not read local `.env`. Operations owns
 provisioning dedicated non-production resources with cleanup and isolation
 confirmed.
-Environment Variables contain the 13 deployment names and 12 outbound names
-listed below; Environment Secrets contain the 16 operator names. Names and
+Environment Secrets contain all 41 required names listed below. Names and
 categories are the provisioning contract, not values:
 
 - Deployment: `TOKEN_URL`, `CSS_URL`, `CSS_USERNAME`,
@@ -1016,8 +1015,8 @@ categories are the provisioning contract, not values:
 
 Structured values are JSON strings using placeholders only:
 `APP_ID={"small": "<uuid>", "medium": "<uuid>", "large": "<uuid>"}`.
-Optional `CSS_TLS_VERIFY` may also be supplied in `e2e-live` (`vars` or
-`secrets`; defaults to `'true'` in the workflow when unset).
+Optional `CSS_TLS_VERIFY` is also an Environment Secret in `e2e-live`.
+The workflow defaults to `'true'` when it is unset.
 The preflight checkpoint `Required CI configuration present: 41 names` means
 configuration readiness only; it does not establish live business acceptance.
 Interpret provider, authorization, timeout, startup, and business-result
