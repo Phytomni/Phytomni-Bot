@@ -4,7 +4,8 @@
 #         guxiaofeng (guxiaofeng@caas.cn)
 """Tests for outbound interoperability target models."""
 
-from pathlib import Path
+import os
+import sys
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
@@ -51,7 +52,7 @@ def _common_target(target_id: str) -> dict[str, object]:
                 **_common_target("mcp-stdio"),
                 "kind": "mcp",
                 "transport": "stdio",
-                "command": "/opt/phytomni/bin/peer-mcp",
+                "command": sys.executable,
                 "args": ["--transport", "stdio"],
                 "env_keys": ["LANG", "PATH"],
                 "allowed_tools": ["annotate_gene"],
@@ -122,13 +123,20 @@ def test_target_rejects_invalid_capability_names(capability: str) -> None:
         TypeAdapter(InteropTarget).validate_python(payload)
 
 
-def test_stdio_target_requires_absolute_command() -> None:
+@pytest.mark.parametrize(
+    "command",
+    [
+        "peer-mcp",
+        "/opt/peer-mcp" if os.name == "nt" else r"C:\tools\peer.exe",
+    ],
+)
+def test_stdio_target_requires_absolute_command(command: str) -> None:
     """A stdio target cannot select a binary through cwd or PATH lookup."""
     payload = {
         **_common_target("mcp-stdio"),
         "kind": "mcp",
         "transport": "stdio",
-        "command": "peer-mcp",
+        "command": command,
         "allowed_tools": ["annotate_gene"],
     }
 
@@ -142,7 +150,7 @@ def test_stdio_target_accepts_only_minimal_environment_keys() -> None:
         **_common_target("mcp-stdio"),
         "kind": "mcp",
         "transport": "stdio",
-        "command": str(Path("/opt/phytomni/bin/peer-mcp")),
+        "command": sys.executable,
         "env_keys": ["PATH", "API_KEY"],
         "allowed_tools": ["annotate_gene"],
     }
@@ -175,7 +183,7 @@ def test_stdio_target_rejects_secret_command_arguments(argument: str) -> None:
         **_common_target("mcp-stdio"),
         "kind": "mcp",
         "transport": "stdio",
-        "command": "/opt/phytomni/bin/peer-mcp",
+        "command": sys.executable,
         "args": [argument],
         "allowed_tools": ["annotate_gene"],
     }
@@ -190,7 +198,7 @@ def test_stdio_target_rejects_authorization_header_pair() -> None:
         **_common_target("mcp-stdio"),
         "kind": "mcp",
         "transport": "stdio",
-        "command": "/opt/phytomni/bin/peer-mcp",
+        "command": sys.executable,
         "args": ["-H", "Authorization: Bearer must-not-be-stored"],
         "allowed_tools": ["annotate_gene"],
     }
@@ -216,7 +224,7 @@ def test_stdio_target_preserves_normal_command_arguments(
         **_common_target("mcp-stdio"),
         "kind": "mcp",
         "transport": "stdio",
-        "command": "/opt/phytomni/bin/peer-mcp",
+        "command": sys.executable,
         "args": [argument],
         "allowed_tools": ["annotate_gene"],
     }

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 
 import pytest
 
@@ -62,7 +63,7 @@ def test_cache_factory_reuses_one_cache_per_target() -> None:
             "id": "peer-cache",
             "kind": "mcp",
             "transport": "stdio",
-            "command": "/opt/phytomni/bin/mcp-peer",
+            "command": sys.executable,
             "allowed_tools": ["lookup"],
             "discovery_ttl_seconds": 30,
         }
