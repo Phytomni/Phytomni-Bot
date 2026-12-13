@@ -541,7 +541,7 @@ class ConversationContextStore:
                 (_now(), key, turn_id),
             )
 
-    def discard_unstarted_turn(self, key: str, turn_id: str) -> bool:
+    def discard_unstarted_turn(self, claim: StoredTurn) -> bool:
         """Release a routing claim before any Agent outcome can exist."""
         with self._write() as connection:
             result = connection.execute(
@@ -549,8 +549,15 @@ class ConversationContextStore:
                 "AND turn_id=? AND state='in_progress' "
                 "AND selected_agent_id IS NULL AND route_source IS NULL "
                 "AND result_json IS NULL AND delta_json IS NULL "
-                "AND ledger_version IS NULL",
-                (key, turn_id),
+                "AND ledger_version IS NULL AND operation=? "
+                "AND base_context_version=? AND updated_at=?",
+                (
+                    claim.conversation_key,
+                    claim.turn_id,
+                    claim.operation,
+                    claim.base_context_version,
+                    claim.updated_at,
+                ),
             )
         return result.rowcount == 1
 

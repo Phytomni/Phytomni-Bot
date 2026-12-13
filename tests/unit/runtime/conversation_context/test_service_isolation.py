@@ -22,6 +22,7 @@ from mcp_server_phytomni.runtime.conversation_context.models import (
 )
 from mcp_server_phytomni.runtime.conversation_context.service import (
     AgentOutcome,
+    AgentSelection,
     SettlementMismatchError,
 )
 from mcp_server_phytomni.runtime.conversation_context.store import (
@@ -39,6 +40,44 @@ def conversation_store(
     path = tmp_path / "server_tasks.db"
     monkeypatch.setenv("API_TASKS_DB_PATH", str(path))
     return ConversationContextStore()
+
+
+@pytest.mark.asyncio
+async def test_rebuild_cannot_supersede_an_active_route(
+    store: ConversationContextStore,
+) -> None:
+    """An overlapping rebuild must not take over uncompleted work."""
+    service = _service(store)
+    original = _envelope()
+    key = str(original.conversation_key)
+    claim = await service.prepare_turn(original)
+    with pytest.raises(ValueError, match="duplicate turn"):
+        await service.prepare_turn(_envelope(operation="rebuild"))
+    with pytest.raises(ValueError, match="duplicate turn"):
+        store.reopen_turn(key, original.turn_id, "rebuild", 0)
+    assert store.load_turn(key, original.turn_id) == claim.stored_turn
+
+
+@pytest.mark.asyncio
+async def test_late_router_failure_preserves_new_claim(
+    store: ConversationContextStore,
+) -> None:
+    """A delayed failure cannot discard a different worker's new claim."""
+    envelope = _envelope()
+    key = str(envelope.conversation_key)
+
+    async def router(*_args: object) -> AgentSelection:
+        store.mark_turn_failed(key, envelope.turn_id)
+        store.reopen_turn(key, envelope.turn_id, "rebuild", 0)
+        raise RuntimeError("late router failure")
+
+    with pytest.raises(RuntimeError, match="late router failure"):
+        await _service(store, router=router).execute_turn(envelope)
+
+    current = store.load_turn(key, envelope.turn_id)
+    assert current is not None
+    assert current.operation == "rebuild"
+    assert current.state == "in_progress"
 
 
 @pytest.mark.asyncio

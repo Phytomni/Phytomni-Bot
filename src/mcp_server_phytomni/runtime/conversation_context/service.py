@@ -483,14 +483,7 @@ class ConversationContextService:
         """Allow replace/rebuild to supersede a finished same-id turn."""
         if envelope.operation not in {"replace", "rebuild"}:
             return False
-        if turn.state == "staged":
-            return False
-        if (
-            turn.operation == envelope.operation
-            and turn.base_context_version
-            == envelope.base_business_context_version
-            and turn.state == "in_progress"
-        ):
+        if turn.state in {"staged", "in_progress"}:
             return False
         return not (
             turn.state == "committed"
@@ -652,7 +645,7 @@ class ConversationContextService:
                 )
             except BaseException:
                 try:
-                    self.store.discard_unstarted_turn(key, envelope.turn_id)
+                    self.store.discard_unstarted_turn(prepared.stored_turn)
                 except (sqlite3.Error, OSError) as exc:
                     _LOGGER.warning(
                         "conversation routing claim release degraded: "
