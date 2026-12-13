@@ -218,10 +218,12 @@ async def test_collect_set_caps_default_listing_while_walking(
     assert result.warnings[0].code == "artifact_listing_truncated"
 
 
+@pytest.mark.parametrize("extra", [False, True])
 async def test_collect_set_loads_default_manifest(
-    tmp_path: Path, _direct_thread_io: None
+    tmp_path: Path, _direct_thread_io: None, extra: bool
 ) -> None:
     """Omitting a loader reads the listed manifest through the default path."""
+    report = "!summary.txt" if extra else "summary.txt"
     manifest = tmp_path / ARTIFACT_MANIFEST_FILENAME
     manifest.write_text(
         json.dumps(
@@ -229,7 +231,7 @@ async def test_collect_set_loads_default_manifest(
                 "version": "1.0",
                 "artifacts": [
                     {
-                        "path": "summary.txt",
+                        "path": report,
                         "role": "scientific_text",
                         "media_type": "text/plain",
                     }
@@ -248,17 +250,22 @@ async def test_collect_set_loads_default_manifest(
                 source_path=str(manifest),
                 size_bytes=manifest.stat().st_size,
             ),
-            _listed("summary.txt", source_path=str(tmp_path / "summary.txt")),
+            _listed(report, source_path=str(tmp_path / report)),
+            *([_listed(".log")] if extra else []),
         ]
 
     result = await collect_terminal_artifact_set(
         task_id="task-1",
         output_dir=str(tmp_path),
         lister=_listed_objects,
+        cap=2,
     )
 
     roles = {item.relative_path: item.role for item in result.artifacts}
-    assert roles["summary.txt"] is ArtifactRole.SCIENTIFIC_TEXT
+    assert roles[report] is ArtifactRole.SCIENTIFIC_TEXT
+    if extra:
+        assert len(roles) == 2
+        assert result.warnings[0].code == "artifact_listing_truncated"
 
 
 async def test_collect_set_accepts_sync_manifest_loader() -> None:

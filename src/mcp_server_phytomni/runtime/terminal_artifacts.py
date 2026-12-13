@@ -194,7 +194,10 @@ async def collect_terminal_artifact_set(
         listed = tuple(
             sorted(
                 raw_listed,
-                key=lambda item: item.relative_path,
+                key=lambda item: (
+                    item.relative_path != ARTIFACT_MANIFEST_FILENAME,
+                    item.relative_path,
+                ),
             )
         )
         listed = tuple(_sanitize_listed_object(item) for item in listed)
