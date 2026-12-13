@@ -263,6 +263,14 @@ _EXPECTED_CLOSE_OWNERS: dict[str, Counter[str]] = {
             "DeepGenomeTransitionMixin.publish_final_report": 1,
         }
     ),
+    "mcp_server_phytomni/runtime/fingerprint_jobs.py": Counter(
+        {
+            "_select_latest": 1,
+            "_fetch_active_run_claims": 3,
+            "_active_claim_count": 1,
+            "_mark_zero_claim_jobs_cancelling": 2,
+        }
+    ),
     "mcp_server_phytomni/runtime/memory/sqlite.py": Counter(
         {
             "MemoryStore.__init__": 1,
@@ -379,6 +387,7 @@ _EXPECTED_CLOSE_PATH_DISPOSITIONS: dict[str, _CloseDisposition] = {
     "mcp_server_phytomni/runtime/deep_genome_transitions.py": (
         "local_not_outbound"
     ),
+    "mcp_server_phytomni/runtime/fingerprint_jobs.py": "local_not_outbound",
     "mcp_server_phytomni/runtime/memory/sqlite.py": "local_not_outbound",
     "mcp_server_phytomni/runtime/outbound/http.py": "server_outbound_owner",
     "mcp_server_phytomni/runtime/outbound/lifecycle.py": (
@@ -449,7 +458,7 @@ def _outbound_close_owners() -> dict[str, Counter[str]]:
                 continue
             owners[_qualified_owner(node, parents)] += 1
         if owners:
-            found[str(path.relative_to(_SRC_ROOT))] = owners
+            found[path.relative_to(_SRC_ROOT).as_posix()] = owners
     return found
 
 
