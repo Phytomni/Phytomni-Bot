@@ -140,8 +140,13 @@ def test_network_analysis_prompt_requires_artifact_manifest(
     assert "scientific_report" in instructions
 
 
+@pytest.mark.parametrize(
+    "dump_root",
+    [None, f"/obs/phytomni/agent_data/shared/{'a' * 64}/output"],
+)
 async def test_prepare_tasks_reallocates_shared_default_output_root(
     monkeypatch: pytest.MonkeyPatch,
+    dump_root: str | None,
 ) -> None:
     """A configured dump prefix is not an allocated per-run result root."""
     agent = _build_agent()
@@ -149,7 +154,8 @@ async def test_prepare_tasks_reallocates_shared_default_output_root(
     create_output = AsyncMock(return_value=allocated)
     monkeypatch.setattr(f"{_NETWORK_MODULE}.create_output_dir", create_output)
 
-    child_output = f"{agent.gene_network_config.OUTPUT_DIR}/children/part-001"
+    root = dump_root or agent.gene_network_config.OUTPUT_DIR
+    child_output = f"{root}/children/part-001"
     result = await agent.prepare_tasks(
         cast(
             GeneNetworkState,
@@ -169,14 +175,21 @@ async def test_prepare_tasks_reallocates_shared_default_output_root(
     create_output.assert_awaited_once()
 
 
+@pytest.mark.parametrize(
+    "caller_root",
+    [
+        "/obs/phytomni/users/user-1/gene_network_task/caller-run",
+        f"/obs/phytomni/agent_data/shared/{'b' * 64}/jobs/run-1/output",
+    ],
+)
 async def test_prepare_tasks_preserves_caller_owned_output_root(
     monkeypatch: pytest.MonkeyPatch,
+    caller_root: str,
 ) -> None:
     """An explicit root outside the configured dump remains reusable."""
     agent = _build_agent()
     create_output = AsyncMock(return_value="/obs/phytomni/unexpected")
     monkeypatch.setattr(f"{_NETWORK_MODULE}.create_output_dir", create_output)
-    caller_root = "/obs/phytomni/users/user-1/gene_network_task/caller-run"
 
     result = await agent.prepare_tasks(
         cast(

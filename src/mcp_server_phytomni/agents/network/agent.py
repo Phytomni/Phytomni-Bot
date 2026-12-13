@@ -28,8 +28,8 @@ from ...runtime.artifact_roles import append_artifact_manifest_contract
 from ...runtime.langgraph_runner import ensure_checkpointer
 from ...runtime.locale import SupportedLocale
 from ...runtime.result_run_layout import (
-    is_unallocated_default_output_dir,
     result_child_output_dir,
+    reusable_caller_output_dir,
 )
 from ...runtime.submission_outcome import (
     AcceptedSubmission,
@@ -354,19 +354,15 @@ class GeneNetworkAgents:
             user_id=state.get("user_id"),
             scope="gene_network_task",
         )
-        output_dir = str(state.get("output_dir") or "")
-        if is_unallocated_default_output_dir(
-            output_dir,
-            self.gene_network_config.OUTPUT_DIR,
-        ):
-            output_dir = ""
-        if not output_dir:
-            output_dir = await create_output_dir(
-                user_id=run_identity.user_id,
-                task="gene_network_task",
-                bucket_name=self.gene_network_config.BUCKET_NAME,
-                run_identity=run_identity,
-            )
+        output_dir = reusable_caller_output_dir(
+            str(state.get("output_dir") or ""),
+            str(self.gene_network_config.OUTPUT_DIR or ""),
+        ) or await create_output_dir(
+            user_id=run_identity.user_id,
+            task="gene_network_task",
+            bucket_name=self.gene_network_config.BUCKET_NAME,
+            run_identity=run_identity,
+        )
         tasks = [
             {
                 "analysis_type": "gene_network_analysis",
