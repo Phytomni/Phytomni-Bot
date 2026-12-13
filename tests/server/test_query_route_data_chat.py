@@ -318,6 +318,7 @@ async def test_context_expert_router_keeps_full_allowlist_and_async_202(
         _query: str, _history: Any, *, allowed_tools: Any, forced_tool: Any
     ) -> ToolSelection:
         nonlocal received_history
+        assert _query == "U3"
         received.extend(allowed_tools)
         received_history = _history
         assert forced_tool is None
@@ -340,6 +341,7 @@ async def test_context_expert_router_keeps_full_allowlist_and_async_202(
         records_submission("analyst")(submit),
     )
     envelope = _conversation_envelope(allowed_agent_ids=allowed)
+    envelope["current_message"]["content"] = "U3"
     envelope["turn_id"] = "5"
     envelope["request_id"] = "request-5"
     envelope["ledger_cursor"] = 5
@@ -386,7 +388,6 @@ async def test_context_expert_router_keeps_full_allowlist_and_async_202(
         {"role": "assistant", "content": "A1"},
         {"role": "user", "content": "U2"},
         {"role": "assistant", "content": "A2"},
-        {"role": "user", "content": "U3"},
     )
 
 
