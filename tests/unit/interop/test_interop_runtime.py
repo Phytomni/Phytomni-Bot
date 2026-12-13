@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -72,7 +73,7 @@ def _stdio_target(target_id: str = "peer-stdio") -> MCPStdioTarget:
         id=target_id,
         kind="mcp",
         transport="stdio",
-        command="/opt/phytomni-peer",
+        command=sys.executable,
         args=("--mode", "stdio"),
         env_keys=("LANG", "PATH"),
         allowed_tools=("annotate_gene",),
@@ -775,7 +776,7 @@ async def test_mcp_stdio_resource_uses_allowlisted_environment() -> None:
         ),
     )
     await runtime.run_mcp("peer-stdio", lambda _: _async_none())
-    assert params_seen[0].command == "/opt/phytomni-peer"
+    assert params_seen[0].command == sys.executable
     assert params_seen[0].args == ["--mode", "stdio"]
     assert set(params_seen[0].env or {}) <= {"LANG", "PATH"}
     await runtime.aclose()

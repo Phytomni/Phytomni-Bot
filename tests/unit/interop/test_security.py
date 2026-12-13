@@ -4,6 +4,7 @@
 #         guxiaofeng (guxiaofeng@caas.cn)
 """Tests for outbound interop endpoint and address validation."""
 
+import sys
 from collections.abc import Sequence
 from ipaddress import ip_address
 
@@ -364,7 +365,7 @@ def test_http_opt_in_is_not_available_to_stdio_targets() -> None:
         "id": "stdio-peer",
         "kind": "mcp",
         "transport": "stdio",
-        "command": "/opt/phytomni/bin/peer",
+        "command": sys.executable,
         "allowed_tools": ["search_genes"],
         "allow_insecure_http": True,
     }

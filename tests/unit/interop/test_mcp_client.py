@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Awaitable, Callable, Mapping
 from types import SimpleNamespace
 from typing import Any, cast
@@ -55,7 +56,7 @@ def _stdio_target(**overrides: object) -> MCPStdioTarget:
         "id": "peer-stdio",
         "kind": "mcp",
         "transport": "stdio",
-        "command": "/opt/phytomni-peer",
+        "command": sys.executable,
         "args": ["--mode", "stdio"],
         "env_keys": ["LANG", "PATH"],
         "allowed_tools": ["annotate_gene"],
