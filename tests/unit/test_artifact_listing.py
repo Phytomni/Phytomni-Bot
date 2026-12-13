@@ -145,6 +145,46 @@ async def test_async_sdk_listing_requests_only_the_remaining_limit(
     assert requested == [201]
 
 
+@pytest.mark.parametrize("suffix", ["", ".backup"])
+async def test_sdk_listing_reserves_exact_manifest_after_capped_page(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, suffix: str
+) -> None:
+    """Early punctuation in sorted keys cannot hide the root manifest."""
+    base = "agent_data/u1/run0/"
+    name = ".phytomni-artifacts.json"
+    requested: list[tuple[str, int]] = []
+
+    def page(_bucket, prefix, marker, *, access, max_keys):
+        del access
+        assert marker is None
+        requested.append((prefix, max_keys))
+        if prefix == base:
+            return [
+                artifact_listing.ObsListedObject(base + key, 8)
+                for key in ("!summary.txt", ".a", ".log")
+            ], base + ".log"
+        return [
+            artifact_listing.ObsListedObject(base + name + suffix, 12)
+        ], None
+
+    monkeypatch.setattr(artifact_listing, "list_object_metadata_page", page)
+    runtime = CountingObsRuntime(object())
+    listed = await artifact_listing.list_artifact_objects_with_runtime(
+        "/obs/phytomni/agent_data/u1/run0",
+        bucket_name="phytomni",
+        obs_runtime=runtime,
+        mount_root=str(tmp_path),
+        limit=3,
+    )
+
+    assert requested == [(base, 3), (base + name, 1)]
+    assert runtime.calls == 2
+    expected = ["!summary.txt", ".a", ".log"]
+    if not suffix:
+        expected = [name, "!summary.txt", ".a"]
+    assert [entry.relative_path for entry in listed] == expected
+
+
 async def test_async_obsfs_listing_stops_after_limit(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
