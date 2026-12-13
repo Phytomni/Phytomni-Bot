@@ -117,8 +117,8 @@ deployment and outbound fields above:
 `APP_ID` remains a JSON string; use placeholders only when documenting or
 checking its shape, for example
 `{"small": "<uuid>", "medium": "<uuid>", "large": "<uuid>"}`.
-Optional `CSS_TLS_VERIFY` may also be supplied via `vars.CSS_TLS_VERIFY` or
-`secrets.CSS_TLS_VERIFY` (defaulting to `'true'` when unset).
+Set optional `CSS_TLS_VERIFY` as an Environment Secret only. The workflow
+defaults to `'true'` when unset.
 Never paste values into Git, issues, logs, or documentation.
 
 The first checkpoint is the exact value-safe message

@@ -55,22 +55,10 @@ def test_validation_and_live_steps_share_the_required_context_mappings() -> (
     validation_env = steps["Validate required CI configuration"]["env"]
     live_env = steps["Run live e2e suite"]["env"]
 
-    assert {name: validation_env[name] for name in REQUIRED_FIELDS} == {
-        **{
-            name: f"${{{{ secrets.{name} }}}}"
-            for name in (
-                *REQUIRED_DEPLOYMENT_FIELDS,
-                *REQUIRED_OUTBOUND_FIELDS,
-            )
-        },
-        **{
-            name: f"${{{{ secrets.{name} }}}}"
-            for name in REQUIRED_OPERATOR_SECRET_FIELDS
-        },
-    }
-    assert {name: live_env[name] for name in REQUIRED_FIELDS} == {
-        name: validation_env[name] for name in REQUIRED_FIELDS
-    }
+    expected = {name: f"${{{{ secrets.{name} }}}}" for name in REQUIRED_FIELDS}
+    for env in (validation_env, live_env):
+        assert {name: env[name] for name in REQUIRED_FIELDS} == expected
+        assert all("vars." not in str(value) for value in env.values())
 
 
 def test_live_step_forwards_optional_css_tls_verify_with_safe_default() -> (
@@ -80,8 +68,7 @@ def test_live_step_forwards_optional_css_tls_verify_with_safe_default() -> (
     live_env = _steps()["Run live e2e suite"]["env"]
 
     assert (
-        live_env["CSS_TLS_VERIFY"]
-        == "${{ vars.CSS_TLS_VERIFY || secrets.CSS_TLS_VERIFY || 'true' }}"
+        live_env["CSS_TLS_VERIFY"] == "${{ secrets.CSS_TLS_VERIFY || 'true' }}"
     )
 
 
