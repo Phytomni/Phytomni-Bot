@@ -383,12 +383,14 @@ def reopen_turn(
     now = _now()
     with getattr(self, "_write")() as connection:
         existing = connection.execute(
-            "SELECT conversation_key FROM conversation_turns "
+            "SELECT state FROM conversation_turns "
             "WHERE conversation_key = ? AND turn_id = ?",
             (key, turn_id),
         ).fetchone()
         if existing is None:
             raise KeyError((key, turn_id))
+        if existing[0] in {"in_progress", "staged"}:
+            raise ValueError("duplicate turn proposal does not match")
         connection.execute(
             "UPDATE conversation_turns SET operation=?, "
             "base_context_version=?, state='in_progress', "
