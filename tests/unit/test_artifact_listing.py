@@ -531,3 +531,151 @@ async def test_runtime_path_listing_uses_mounted_limit(tmp_path: Path) -> None:
         limit=1,
     )
     assert len(paths) == 1
+
+
+async def test_async_sdk_listing_stops_list_and_heads_at_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """A listing cap stops pagination and object HEADs while walking."""
+    runtime = CountingObsRuntime(object())
+    pages = [
+        (
+            [f"agent_data/u1/run0/f{index:03d}.csv" for index in range(3)],
+            "next-page",
+        ),
+        (
+            [f"agent_data/u1/run0/f{index:03d}.csv" for index in range(3, 6)],
+            None,
+        ),
+    ]
+    seen = {"pages": 0, "heads": 0}
+
+    def fake_list_page(*_args: object, **_kwargs: object):
+        seen["pages"] += 1
+        keys, marker = pages.pop(0)
+        return [
+            artifact_listing.ObsListedObject(key, None) for key in keys
+        ], marker
+
+    def fake_object_size(_bucket: str, _key: str, **_kwargs: object) -> int:
+        seen["heads"] += 1
+        return 37
+
+    monkeypatch.setattr(
+        artifact_listing,
+        "list_object_metadata_page",
+        fake_list_page,
+    )
+    monkeypatch.setattr(artifact_listing, "object_size", fake_object_size)
+
+    objects = await artifact_listing.list_artifact_objects_with_runtime(
+        "/obs/phytomni/agent_data/u1/run0",
+        bucket_name="phytomni",
+        obs_runtime=runtime,
+        mount_root=str(tmp_path),
+        limit=3,
+    )
+
+    assert len(objects) == 3
+    assert seen["pages"] == 1
+    assert seen["heads"] == 3
+    assert runtime.calls == 4
+
+
+def test_obsfs_object_listing_stops_after_limit(tmp_path) -> None:
+    """Mounted listing stops after the requested file cap."""
+    bucket = "phytomni"
+    mount_root = tmp_path
+    run_dir = mount_root / bucket / "agent_data" / "u1" / "run0"
+    run_dir.mkdir(parents=True)
+    for index in range(5):
+        (run_dir / f"f{index}.txt").write_bytes(b"x")
+
+    objects = artifact_listing.list_artifact_objects(
+        f"/obs/{bucket}/agent_data/u1/run0",
+        bucket_name=bucket,
+        mount_root=str(mount_root),
+        limit=2,
+    )
+
+    assert len(objects) == 2
+
+
+def test_obsfs_path_listing_stops_after_limit(tmp_path) -> None:
+    """Mounted path listing stops after the requested file cap."""
+    bucket = "phytomni"
+    run_dir = tmp_path / bucket / "agent_data" / "u1" / "run0"
+    run_dir.mkdir(parents=True)
+    for index in range(4):
+        (run_dir / f"f{index}.txt").write_bytes(b"x")
+
+    paths = artifact_listing.list_artifact_paths(
+        f"/obs/{bucket}/agent_data/u1/run0",
+        bucket_name=bucket,
+        mount_root=str(tmp_path),
+        limit=2,
+    )
+
+    assert len(paths) == 2
+
+
+async def test_async_obsfs_listing_skips_sdk_when_mount_has_files(
+    tmp_path,
+) -> None:
+    """A mounted output dir is listed without taking an OBS SDK lease."""
+    bucket = "phytomni"
+    run_dir = tmp_path / bucket / "agent_data" / "u1" / "run0"
+    run_dir.mkdir(parents=True)
+    (run_dir / "summary.csv").write_bytes(b"x")
+    runtime = CountingObsRuntime(object())
+
+    objects = await artifact_listing.list_artifact_objects_with_runtime(
+        f"/obs/{bucket}/agent_data/u1/run0",
+        bucket_name=bucket,
+        obs_runtime=runtime,
+        mount_root=str(tmp_path),
+        limit=1,
+    )
+    paths = await artifact_listing.list_artifact_paths_with_runtime(
+        f"/obs/{bucket}/agent_data/u1/run0",
+        bucket_name=bucket,
+        obs_runtime=runtime,
+        mount_root=str(tmp_path),
+        limit=1,
+    )
+
+    assert [item.relative_path for item in objects] == ["summary.csv"]
+    assert paths == ["/obs/phytomni/agent_data/u1/run0/summary.csv"]
+    assert runtime.calls == 0
+
+
+def test_sdk_path_listing_stops_pagination_at_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """SDK path listing does not fetch the next page after the cap."""
+    pages = [
+        (
+            ["agent_data/u1/run0/a.txt", "agent_data/u1/run0/b.txt"],
+            "next-page",
+        ),
+        (["agent_data/u1/run0/c.txt"], None),
+    ]
+
+    def fake_page(*_args: object, **_kwargs: object):
+        return pages.pop(0)
+
+    monkeypatch.setattr(artifact_listing, "list_object_keys_page", fake_page)
+    paths = artifact_listing.list_artifact_paths(
+        "/obs/phytomni/agent_data/u1/run0",
+        bucket_name="phytomni",
+        client=object(),
+        mount_root=str(tmp_path),
+        limit=2,
+    )
+
+    assert paths == [
+        "/obs/phytomni/agent_data/u1/run0/a.txt",
+        "/obs/phytomni/agent_data/u1/run0/b.txt",
+    ]
+    assert pages == [(["agent_data/u1/run0/c.txt"], None)]

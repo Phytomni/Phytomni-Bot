@@ -114,13 +114,12 @@ async def _default_artifact_object_lister(
     limit: int | None = None,
 ) -> list[ListedArtifactObject]:
     """List output objects and actual sizes off the event loop."""
-    del limit
     config = ServerConfig()
     return await list_artifact_objects_with_runtime(
         output_dir,
         bucket_name=config.BUCKET_NAME,
         obs_runtime=current_obs_runtime(),
-        limit=_DEFAULT_PATH_CAP + 1,
+        limit=_DEFAULT_PATH_CAP + 1 if limit is None else limit,
     )
 
 
