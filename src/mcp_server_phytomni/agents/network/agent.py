@@ -497,6 +497,8 @@ async def network_analysis(
         Gene network task submission result.
     """
     effective_locale = resolve_agent_locale(locale)
+    # A run root must not become the shared default used by dispatch.
+    output_dir = kwargs.pop("output_dir", None)
     agent = get_configured_analysis_agent(
         AnalysisAgentCacheSpec(
             "GeneNetworkAgents",
@@ -517,6 +519,6 @@ async def network_analysis(
         to_id=to_id,
         user_id=user_id,
         batch=batch,
-        output_dir=kwargs.get("output_dir"),
+        output_dir=output_dir,
         locale=effective_locale,
     )

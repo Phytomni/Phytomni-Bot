@@ -27,6 +27,7 @@ from mcp_server_phytomni.agents.network.agent import (
     GeneNetworkAgents,
     GeneNetworkConfig,
     GeneNetworkState,
+    network_analysis,
 )
 from mcp_server_phytomni.config.settings import SensitiveConfig
 from mcp_server_phytomni.runtime import run_registry_reports
@@ -274,3 +275,31 @@ async def test_reallocated_network_root_is_the_only_harvest_prefix(
     assert [
         artifact.relative_path for artifact in groups[0].artifact_set.artifacts
     ] == ["network.json"]
+
+
+async def test_wrapper_passes_caller_root_through_preparation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A request override is not the shared default during dispatch."""
+    caller = "/obs/phytomni/users/user-1/gene_network_task/request-root"
+    child = f"{caller}/children/part-001"
+    allocate = AsyncMock(return_value="/obs/phytomni/unexpected")
+    dispatch = AsyncMock(
+        return_value={"task_id": "task-1", "output_dir": child}
+    )
+    monkeypatch.setattr(f"{_NETWORK_MODULE}.create_output_dir", allocate)
+    monkeypatch.setattr(
+        GeneNetworkAgents, "_dispatch_and_wait_analysis", dispatch
+    )
+
+    await network_analysis(
+        species_code="osa",
+        to_id="TO:0000621",
+        user_id="user-1",
+        output_dir=caller,
+    )
+
+    allocate.assert_not_awaited()
+    dispatch.assert_awaited_once()
+    assert dispatch.await_args is not None
+    assert dispatch.await_args.args[-1] == child

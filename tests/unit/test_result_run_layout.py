@@ -121,5 +121,8 @@ def test_reusable_caller_output_dir_rejects_shared_dumps() -> None:
         reusable_caller_output_dir(f"{owned}/children/part-001", default)
         == f"{owned}/children/part-001"
     )
+    key = f"agent_data/shared/{fingerprint}/output/"
+    assert reusable_caller_output_dir(key, default) == ""
+    assert reusable_caller_output_dir(f"{key}children/part-001", default) == ""
     assert reusable_caller_output_dir(dump, default) == ""
     assert reusable_caller_output_dir(isolated, default) == isolated

@@ -53,7 +53,7 @@ def is_unallocated_default_output_dir(output_dir: str, default: str) -> bool:
 
 
 _LEGACY_SHARED_OUTPUT = re.compile(
-    r"/agent_data/shared/[0-9a-f]{64}/output(?:/|$)"
+    r"(?:^|/)agent_data/shared/[0-9a-f]{64}/output(?:/|$)"
 )
 
 
