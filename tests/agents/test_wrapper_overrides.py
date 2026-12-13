@@ -191,6 +191,7 @@ async def test_network_analysis_applies_config_and_secret_overrides(
     )
     monkeypatch.setattr(analysis_helpers, "get_cached_agent", _no_cache)
 
+    default_root = gene_network_agents.GENE_NETWORK_CONFIG.OUTPUT_DIR
     result = await gene_network_agents.network_analysis(
         species_code="osa",
         to_id="to-1",
@@ -204,7 +205,8 @@ async def test_network_analysis_applies_config_and_secret_overrides(
 
     assert result == {"network": "ok"}
     assert captured["config"].USER_ID == "user-2"
-    assert captured["config"].OUTPUT_DIR == "/tmp/network"
+    assert default_root == captured["config"].OUTPUT_DIR
+    assert captured["config"].OUTPUT_DIR != "/tmp/network"
     assert captured["config"].DEEPGENOME_DATA == "/data/network.json"
     assert captured["sensitive"].CODER_URL == "https://coder.example"
     assert (

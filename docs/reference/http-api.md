@@ -2712,9 +2712,8 @@ one-tool allowlist, or a partial extraction). A complete extraction is
 not rewritten. Resolver failure follows the native runs contract
 (DeepGenome HTTP `400`; Design / Network accept then settle
 `failed`). Obs attachments reach `chat` / `knowledge` / `review` plus
-document-capable `analyst` / `research` / `design` / `network`
-targets. `data`, `brief_gene`, and `deep_genome` do not expose an
-attachment channel.
+document-capable `analyst` and `research` targets. `data`, `brief_gene`,
+`deep_genome`, `design`, and `network` do not expose an attachment channel.
 
 ```bash
 curl -s -X POST http://127.0.0.1:8080/v1/query/route \

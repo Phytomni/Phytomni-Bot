@@ -24,6 +24,7 @@ from ...common.prompts import get_prompt
 from ...config.defaults import GeneNetworkConfig, resolve_compute_resource
 from ...config.settings import SensitiveConfig, get_sensitive_config
 from ...graphs.analyst_dispatch_adapters import submit_analyst_via_subgraph
+from ...runtime.artifact_roles import append_artifact_manifest_contract
 from ...runtime.langgraph_runner import ensure_checkpointer
 from ...runtime.locale import SupportedLocale
 from ...runtime.result_run_layout import (
@@ -317,7 +318,9 @@ class GeneNetworkAgents:
             goal_path,
             {"to_id": to_id},
         )
-        meta = get_prompt(self.gene_network_config.PROMPT_FILE, meta_path)
+        meta = append_artifact_manifest_contract(
+            get_prompt(self.gene_network_config.PROMPT_FILE, meta_path)
+        )
         data_list = get_data_list(
             self.gene_network_config.DEEPGENOME_DATA,
             analysis_type,
@@ -485,6 +488,8 @@ async def network_analysis(
         Gene network task submission result.
     """
     effective_locale = resolve_agent_locale(locale)
+    # A run root must not become the shared default used by dispatch.
+    output_dir = kwargs.pop("output_dir", None)
     agent = get_configured_analysis_agent(
         AnalysisAgentCacheSpec(
             "GeneNetworkAgents",
@@ -505,6 +510,6 @@ async def network_analysis(
         to_id=to_id,
         user_id=user_id,
         batch=batch,
-        output_dir=kwargs.get("output_dir"),
+        output_dir=output_dir,
         locale=effective_locale,
     )
