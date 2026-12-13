@@ -166,6 +166,7 @@ def guarded_import(name, *args, **kwargs):
 
 builtins.__import__ = guarded_import
 import e2e.conftest
+import e2e.helpers.outbound_pooling
 """
     result = subprocess.run(
         [sys.executable, "-c", script],

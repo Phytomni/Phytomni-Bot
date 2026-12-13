@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from importlib import import_module
 from types import MappingProxyType
 
 LIVE_GATE_NAMES: tuple[str, ...] = (
@@ -50,19 +51,6 @@ MISSING_LIVE_GATE_REASON = (
     "outbound pooling live acceptance requires all four non-production "
     "gates: " + ", ".join(LIVE_GATE_NAMES)
 )
-_LIVE_POOL_SUFFIXES = (
-    "LLM",
-    "CSS_SEARCH",
-    "CSS_RERANK",
-    "NL2SQL",
-    "ANALYSIS_CONTROL",
-    "ANALYSIS_STATUS",
-    "IAM",
-    "BI",
-    "OBS",
-    "RELAY_CONTROL",
-    "INTEROP",
-)
 
 
 class MissingOutboundLiveGateError(Exception):
@@ -97,9 +85,11 @@ def live_server_environment() -> dict[str, str]:
     The four-gate live suite must exercise the configured provider paths, so
     this mapping intentionally never enables ``PHYTOMNI_TESTING``.
     """
+    required = import_module("mcp_server_phytomni.config.required_env")
     environment = {
-        f"PHYTOMNI_OUTBOUND_{suffix}_CONCURRENCY": "1"
-        for suffix in _LIVE_POOL_SUFFIXES
+        f"PHYTOMNI_{field}": "1"
+        for field in required.REQUIRED_OUTBOUND_FIELDS
+        if field.endswith("_CONCURRENCY")
     }
     environment["PHYTOMNI_OUTBOUND_POOL_WAIT_WARN_SECONDS"] = "0.5"
     return environment

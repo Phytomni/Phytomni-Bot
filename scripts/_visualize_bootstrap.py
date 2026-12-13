@@ -56,10 +56,12 @@ FAKE_ENV: dict[str, str] = {
     "WORKSPACE_ID": "viz-workspace-id",
     "SUBJECT_ID": "viz-subject-id",
     "DATABASE_URL": "https://example.invalid/database",
+    "GAUSS_DSN": "postgresql://viz:viz@example.invalid/viz",
     "ANALYSIS_URL": "https://example.invalid/analysis",
     "BI_URL": "https://example.invalid/bi",
     "TOKEN_URL": "https://example.invalid/token",
     "OBS_SERVER": "obs.example.invalid",
+    "OUTBOUND_POOL_WAIT_WARN_SECONDS": "1",
     "APP_ID": (
         '{"small": "viz-small-app",'
         ' "medium": "viz-medium-app",'
@@ -77,6 +79,16 @@ def _install_fake_env() -> None:
     uses unconditional assignment instead because tests must always
     see the pytest fake env regardless of operator environment.
     """
+    # Importing even config.required_env bootstraps the server package.
+    os.environ.setdefault("PHYTOMNI_TESTING", FAKE_ENV["PHYTOMNI_TESTING"])
+    required = import_module("mcp_server_phytomni.config.required_env")
+    FAKE_ENV.update(
+        {
+            field: "0"
+            for field in required.REQUIRED_OUTBOUND_FIELDS
+            if field.endswith("_CONCURRENCY")
+        }
+    )
     for name, value in FAKE_ENV.items():
         os.environ.setdefault(name, value)
 
