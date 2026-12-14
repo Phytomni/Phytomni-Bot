@@ -9,7 +9,7 @@ paths, and startup troubleshooting. The canonical variable matrix lives in
 Copy the example environment file and fill in real credentials:
 
 ```bash
-cp src/mcp_server_phytomni/config/.env.example \
+cp -n src/mcp_server_phytomni/config/.env.example \
   src/mcp_server_phytomni/config/.env
 ```
 

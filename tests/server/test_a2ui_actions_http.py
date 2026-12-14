@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -31,6 +33,14 @@ from mcp_server_phytomni.runtime.run_registry import (
 )
 
 pytestmark = pytest.mark.server
+
+_CONFIRM_ROOT = (
+    Path(__file__).resolve().parents[2]
+    / "docs"
+    / "contracts"
+    / "a2ui"
+    / "chat_confirm"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -134,10 +144,16 @@ async def test_a2ui_action_accept_succeeds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Accepted confirm resumes through the kernel and settles success."""
+    uplink = json.loads(
+        (_CONFIRM_ROOT / "uplink_accept.json").read_text(encoding="utf-8")
+    )
+    golden = json.loads(
+        (_CONFIRM_ROOT / "success_accept.json").read_text(encoding="utf-8")
+    )
     run_id = _seed_a2ui_run(
         tasks_db_path,
-        run_id="run-a2ui-accept",
-        surface_id="sfc-open-accept",
+        run_id=uplink["run_id"],
+        surface_id=uplink["surface_id"],
     )
     calls: list[tuple[Any, ...]] = []
 
@@ -154,17 +170,20 @@ async def test_a2ui_action_accept_succeeds(
     response = await api_client.post(
         f"/v1/runs/{run_id}/a2ui-actions",
         headers={"Authorization": f"Bearer {issued_api_key}"},
-        json=_action_body(
-            run_id=run_id,
-            surface_id="sfc-open-accept",
-            accepted=True,
-        ),
+        json=uplink,
     )
 
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "succeeded"
     assert body["result"]["formatted"]["answer"] == "Analysis complete."
+    assert body["status"] == golden["status"]
+    surface = body["result"]["a2ui"]
+    expected = golden["result"]["a2ui"]
+    for key in ("catalog_version", "widget", "surface_id"):
+        assert surface[key] == expected[key]
+    for key in ("status", "accepted"):
+        assert surface["props"][key] == expected["props"][key]
     assert body["result"]["a2ui"]["props"]["status"] == "submitted"
     assert body["result"]["a2ui"]["props"]["accepted"] is True
     assert len(calls) == 1
@@ -357,6 +376,10 @@ async def test_a2ui_action_not_input_required_returns_409(
     )
 
     assert response.status_code == 409
+    error = response.json()["error"]
+    assert error["code"] == "run_state_conflict"
+    assert error["message"] == "request conflicts with current state"
+    assert error["request_id"]
 
 
 async def test_a2ui_action_other_owner_returns_404(
@@ -383,6 +406,11 @@ async def test_a2ui_action_other_owner_returns_404(
     )
 
     assert response.status_code == 404
+    error = response.json()["error"]
+    assert error["code"] == "not_found"
+    assert error["message"] == "resource not found"
+    assert error["request_id"]
+    assert run_id not in response.text
 
 
 async def test_a2ui_action_kernel_spy_calls_aresume_graph(

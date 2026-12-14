@@ -15,15 +15,17 @@ import httpx
 
 from mcp_server_phytomni.contracts.deep_genome import (
     DEEP_GENOME_PROGRESS_FIELDS,
-    DEEP_GENOME_REPORT_FIELDS,
     DeepGenomeReportSnapshot,
     sanitize_nonnegative_int,
 )
 from mcp_server_phytomni.runtime.locale import SupportedLocale
 
-_RUN_STATUSES = frozenset({"running", "input_required", "succeeded", "failed"})
+_RUN_STATUSES = frozenset(
+    {"running", "input_required", "succeeded", "failed", "cancelled"}
+)
 _REPORT_STAGES = frozenset({"waiting_for_brief_gene", "intermediate", "final"})
 _REPORT_COMPLETENESS = frozenset({"none", "partial", "complete"})
+_REPORT_STATES = frozenset({"none", "intermediate", "final", "degraded"})
 
 __all__ = [
     "HttpClientError",
@@ -86,6 +88,9 @@ class _RunHealth:
 @dataclass(frozen=True)
 class RunSnapshot(_RunHealth, _RunReport, _RunIdentity):
     """Public run state without remote child identities or raw payloads."""
+
+    report_state: str | None = None
+    failure_count: int | None = None
 
 
 class PhytomniHttpClient:
@@ -181,60 +186,15 @@ class PhytomniHttpClient:
             expected_status=200,
         )
         body = _require_mapping(payload, "run")
-        resolved_run_id = _required_text(
-            body.get("run_id", body.get("id")), "run id"
-        )
+        resolved_run_id = _required_text(body.get("run_id"), "run id")
+        if resolved_run_id != run_id:
+            raise RunProtocolError("run response identity mismatch")
         status = body.get("status")
-        if status not in _RUN_STATUSES:
+        if not isinstance(status, str) or status not in _RUN_STATUSES:
             raise RunProtocolError("run response has an unsupported status")
 
-        result_value = body.get("result")
-        if result_value is None:
-            result: Mapping[str, Any] = {}
-        else:
-            result = _require_mapping(result_value, "run result")
-        answer = _optional_text(body.get("answer"))
-        if answer is None:
-            formatted = result.get("formatted")
-            if isinstance(formatted, Mapping):
-                answer = _optional_text(formatted.get("answer"))
-        degraded = result.get("degraded")
-        if not isinstance(degraded, bool):
-            degraded = False
         return _new_run_snapshot(
-            {
-                "run_id": resolved_run_id,
-                "status": status,
-                "answer": answer,
-                "intermediate_report": _optional_text(
-                    result.get("intermediate_report")
-                ),
-                "final_report": _optional_text(result.get("final_report")),
-                "report_stage": _optional_choice(
-                    result.get("report_stage"),
-                    _REPORT_STAGES,
-                    "report stage",
-                    "waiting_for_brief_gene",
-                ),
-                "report_completeness": _optional_choice(
-                    result.get("report_completeness"),
-                    _REPORT_COMPLETENESS,
-                    "report completeness",
-                    "none",
-                ),
-                "report_revision": sanitize_nonnegative_int(
-                    result.get("report_revision")
-                ),
-                "report_updated_at": _optional_text(
-                    result.get("report_updated_at")
-                ),
-                "progress": _public_progress(result.get("progress")),
-                "degraded": degraded,
-                "degraded_reason": _optional_text(
-                    result.get("degraded_reason")
-                ),
-                "failures": _public_failures(result.get("failures")),
-            }
+            resolved_run_id, status, _optional_mapping(body, "result")
         )
 
     async def _request(
@@ -283,20 +243,57 @@ class PhytomniHttpClient:
         return path
 
 
-_RUN_SNAPSHOT_FIELDS = (
-    "run_id",
-    "status",
-    "answer",
-    *DEEP_GENOME_REPORT_FIELDS,
-)
-
-
-def _new_run_snapshot(values: Mapping[str, Any]) -> RunSnapshot:
-    """Build the inherited dataclass without exposing child-id fields."""
-    snapshot = object.__new__(RunSnapshot)
-    for field_name in _RUN_SNAPSHOT_FIELDS:
-        object.__setattr__(snapshot, field_name, values[field_name])
-    return snapshot
+def _new_run_snapshot(
+    run_id: str, status: str, result: Mapping[str, Any]
+) -> RunSnapshot:
+    """Project only display text, report state and bounded progress."""
+    formatted = _optional_mapping(result, "formatted")
+    answer = _optional_text(formatted.get("answer"))
+    metadata = _optional_mapping(formatted, "metadata")
+    genome = _optional_mapping(metadata, "deep_genome")
+    execution = _optional_mapping(result, "execution")
+    report = _optional_mapping(execution, "report")
+    state = _optional_choice(
+        report.get("state"), _REPORT_STATES, "report state", "none"
+    )
+    stage = _optional_choice(
+        genome.get("stage"),
+        _REPORT_STAGES,
+        "report stage",
+        "waiting_for_brief_gene",
+    )
+    intermediate = (
+        stage == "intermediate" if genome else state == "intermediate"
+    )
+    final = state == "final" and (not genome or stage == "final")
+    return RunSnapshot(
+        run_id=run_id,
+        status=status,
+        answer=answer,
+        intermediate_report=answer if intermediate else None,
+        final_report=answer if final else None,
+        report_stage=stage,
+        report_completeness=_optional_choice(
+            genome.get("completeness"),
+            _REPORT_COMPLETENESS,
+            "report completeness",
+            "none",
+        ),
+        report_revision=sanitize_nonnegative_int(genome.get("revision")),
+        report_updated_at=_optional_text(genome.get("updated_at")),
+        progress=_public_progress(genome.get("progress")),
+        degraded=(
+            report.get("degraded") is True
+            or genome.get("degraded") is True
+            or state == "degraded"
+        ),
+        report_state=state if report else None,
+        failure_count=(
+            sanitize_nonnegative_int(genome["failure_count"])
+            if "failure_count" in genome
+            else None
+        ),
+    )
 
 
 def _normalize_base_url(value: str) -> str:
@@ -317,6 +314,14 @@ def _require_mapping(value: Any, label: str) -> Mapping[str, Any]:
     if not isinstance(value, Mapping):
         raise RunProtocolError(f"{label} response must be a JSON object")
     return value
+
+
+def _optional_mapping(
+    parent: Mapping[str, Any], key: str
+) -> Mapping[str, Any]:
+    """Allow absent or null blocks, but reject malformed objects."""
+    value = parent.get(key)
+    return {} if value is None else _require_mapping(value, key)
 
 
 def _required_text(value: Any, label: str) -> str:
@@ -363,7 +368,7 @@ def _optional_choice(
     """Return a validated public enum or its safe default."""
     if value is None:
         return default
-    if value not in choices:
+    if not isinstance(value, str) or value not in choices:
         raise RunProtocolError(f"{label} is invalid")
     return value
 
@@ -373,34 +378,14 @@ def _public_progress(value: Any) -> Mapping[str, int | bool | str]:
     if not isinstance(value, Mapping):
         return {}
     projected: dict[str, int | bool | str] = {}
-    for key in DEEP_GENOME_PROGRESS_FIELDS:
+    planning = value.get("planning_complete")
+    if isinstance(planning, bool):
+        projected["planning_complete"] = planning
+    brief_status = _optional_text(value.get("brief_gene_status"))
+    if brief_status:
+        projected["brief_gene_status"] = brief_status
+    for key in DEEP_GENOME_PROGRESS_FIELDS[2:]:
         item = value.get(key)
-        if (
-            isinstance(item, bool)
-            or (isinstance(item, int) and item >= 0)
-            or (isinstance(item, str) and item.strip())
-        ):
+        if isinstance(item, int) and not isinstance(item, bool) and item >= 0:
             projected[key] = item
     return projected
-
-
-def _public_failures(value: Any) -> tuple[Mapping[str, str], ...]:
-    """Keep the fixed public failure fields and drop arbitrary nested data."""
-    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
-        return ()
-    failures: list[Mapping[str, str]] = []
-    for item in value:
-        if not isinstance(item, Mapping):
-            continue
-        work_item_key = _optional_text(item.get("work_item_key"))
-        status = _optional_text(item.get("status"))
-        message = _optional_text(item.get("message"))
-        if work_item_key and status and message:
-            failures.append(
-                {
-                    "work_item_key": work_item_key,
-                    "status": status,
-                    "message": message,
-                }
-            )
-    return tuple(failures)

@@ -4,11 +4,18 @@ This directory is the Bot-owned, tracked contract packet for
 `research_input_resolution_v1` version `1`. The JSON files are sanitized
 copyable goldens for Web/Go consumers. They are not `Accepted` evidence;
 see [Bot Ready versus Accepted](../../ops/bot-ready-versus-accepted.md).
-Generate them with:
+For an offline rebuild, run from the repository root with the development
+environment active and no API limit overrides. The root `conftest` supplies
+synthetic settings required by the imported Bot modules:
 
 ```bash
-uv run --no-sync python scripts/generate_research_input_contracts.py \
-  --output docs/contracts/research-input-resolution
+packet=$(mktemp -d)
+PHYTOMNI_TESTING=1 python -c '
+import conftest
+from scripts.generate_research_input_contracts import main
+raise SystemExit(main())
+' --output "$packet"
+diff -ru --exclude=README.md docs/contracts/research-input-resolution "$packet"
 ```
 
 The generator imports the effective `ApiLimitsConfig`, Research capability
@@ -20,23 +27,27 @@ the same trailing-newline rule without recursively hashing the manifest.
 ## Public request and response
 
 The native Research request is submitted through the existing agent-run
-surface (`POST /v1/agents/research/runs`) with an `arguments` object and, when
+surface (`POST /v1/agents/research/runs`) with `arguments.user_query` and, when
 managed uploads are used, an `attachments` array containing opaque
 `asset_id` values. The same Research preparation is reached from the
 Expert route (`POST /v1/query/route`) and the five supported native/Expert
 HTTP forms. A request may also carry the private conversation envelope when
 that separately enabled context contract is in use.
 
-The request must have an `Idempotency-Key` for a non-conversation turn. A
-conversation envelope supplies the authoritative identity when the header is
-absent. The accepted request fixture contains only a synthetic query,
-synthetic opaque asset ids, and a synthetic idempotency value; it is not a
-credential or an authorization grant.
+`accepted_request.json` illustrates the inputs, not a verbatim HTTP body.
+Its `query` maps to `arguments.user_query` and its `idempotency_key` to the
+`Idempotency-Key` header. The synthetic asset ids confer no access.
 
-Accepted native submission returns the existing `agent.run` envelope. A
-fresh remote Research run is accepted with HTTP `202`, a sanitized `run_id`,
-and `status: "running"`; terminal or replay responses use the existing
-`200` projection. `GET /v1/runs/{run_id}`, list, and refresh project the same
+Native submission returns the existing `agent.run` envelope. The status of
+the reservation determines the HTTP response, not the fact of replay:
+
+- HTTP `202`, `status: "running"`: a fresh acceptance, an exact replay of
+  running work, or a successfully relaunched retry. Poll the same `run_id`.
+- HTTP `200`: a terminal replay (`succeeded`, `failed` or `cancelled`).
+  Inspect `status`; a failed replay can carry a `failure.http_status_hint`
+  of `422` even though the replay itself returned `200`.
+
+`GET /v1/runs/{run_id}`, list, and refresh project the same
 public lifecycle fields. Public rows contain status, stage, counts, safe
 ordinals/basenames, stable errors, and bounded timing only. They do not
 contain the original query, effective query, provider request, grant, exact
@@ -44,19 +55,31 @@ object key, bucket, owner, or child request body.
 
 ## Idempotency and query grammars
 
-The identity is the owner plus either the validated header key or the
-conversation tuple. A first request reserves one parent run before worker
-launch. Repeating the same identity and fingerprint replays the durable
-reservation without resolving input or submitting a child again. Reusing an
-identity with a different query, attachment identity, locale, or execution
-fingerprint returns `research_idempotency_conflict` (`409`) and leaves the
-existing run unchanged. A missing or malformed non-conversation identity is
-`research_idempotency_key_required` (`400`) and creates no run.
+Identity is owner-scoped. Outside a conversation, supply an `Idempotency-Key`
+of 1–255 visible ASCII characters. A missing or empty key fails with
+`research_idempotency_key_required` (`400`); malformed nonempty keys fail
+validation with the same code (`422`). Neither creates a run. For conversation
+turns, `(conversation_key, turn_id, request_id)` is authoritative. A supplied
+header is a validated alias, not a replacement identity. Once bound, the
+alias cannot be changed or reused for another turn by the same owner.
+
+For a retry, reuse the original identity and client fingerprint: keep the
+original query, ordered managed asset ids, locale, interop mode and targets
+unchanged. A conflicting fingerprint or an alias bound to another turn
+returns `409` `research_idempotency_conflict`. Use a new identity for a
+different request.
+
+Bot reserves the parent before launching work. An exact replay skips input
+resolution and child submission. A retryable admission failure is different:
+Bot revalidates the inputs and can atomically reclaim the failed root under
+the **same** `run_id`. Only the successful claimant launches work. A
+nonretryable failure remains terminal.
 
 The pure parser recognizes exactly three data forms:
 
-1. an ASCII-case-insensitive trailing `data:` label followed by one strict
-   JSON object mapping strings to strings;
+1. a trailing strict JSON object mapping strings to strings after an
+   ASCII-case-insensitive `data:` label. If no labeled candidates were found,
+   the parser also recognizes an unlabeled suffix keyed by dataset references;
 1. a fenced strict JSON object immediately associated with `data:`; and
 1. one complete configured-bucket object reference per logical line, with an
    optional ASCII Tab and description hint.
@@ -80,7 +103,7 @@ schemes, traversal, controls, placeholders, missing keys, unsupported suffixes,
 duplicates, and bucket/path escapes. The model receives opaque dataset ids,
 not storage coordinates.
 
-The effective defaults and hard ceilings are generated in `catalog.json`:
+The checked-in `catalog.json` records Bot defaults and hard ceilings only:
 
 - current user query: `131072` Unicode code points by default, `1048576`
   hard maximum;
@@ -88,8 +111,12 @@ The effective defaults and hard ceilings are generated in `catalog.json`:
 - pasted dataset references: `64` by default, `256` hard; and
 - all managed plus pasted references: `128` by default, `256` hard.
 
-Document conversion uses the same per-file and aggregate byte ceiling as the
-resumable upload plane (`API_UPLOAD_V2_MAX_BYTES`). These limits do not become
+For a ready Bot, `GET /v1/agents` advertises the configured values under
+`research_input_resolution`. Both the individual and combined counts apply.
+These values do not establish Web, gateway, storage or end-to-end limits.
+
+Bot checks document conversion against `MAX_UPLOAD_BYTES` (10 GiB per file)
+and `MAX_UPLOAD_TOTAL_BYTES` (100 GiB total). These limits do not become
 dataset *count* limits, and raising reference counts does not raise upload
 concurrency, storage quota, child fan-out, or archive expansion. The
 scientific registry is the single source for longest compound suffix matching
@@ -105,19 +132,45 @@ only after complete validation, enters `execution` only after a child is
 accepted, and enters `report_assembly` only after every required child result
 is durable. Terminal `succeeded`, `failed`, and `cancelled` clear the stage.
 
-Failed runs retain the compatibility scalar `error: "run failed"` and add a
-bounded `failure` object containing code, safe message, stage, retryability,
-and HTTP status hint. The fourteen stable error fixtures cover missing or
-conflicting idempotency, syntax/path/format/duplicate/not-found failures,
-limits, extraction, resolution, protocol readiness, child tracking, and
-cancellation conflict. Debug mode does not relax redaction.
+Failed run records retain `error: "run failed"` and add a bounded `failure`
+object containing code, safe message, stage, retryability and HTTP status
+hint. A terminal run clears `stage` but keeps the failure stage in
+`failure.stage`. Debug mode does not relax redaction.
 
-`POST /v1/runs/{run_id}/cancel` is owner-scoped. Cancellation wins through a
-durable compare-and-set before in-process task cancellation and grant revoke;
-late callbacks cannot reopen a terminal row. Cancelling after a child is
-accepted or sent detaches that child and terminates last-claim EI jobs.
-Revoke failures create private bounded recovery work and never reopen the
-parent run.
+[`errors/`](errors/) contains one representative projection for each of the
+15 stable Research codes. The following groups list the allowed lifecycle
+tuples, not every synchronous HTTP validation response.
+
+- `input_resolution`, nonretryable:
+  - `400`: `research_idempotency_key_required`
+  - `409`: `research_idempotency_conflict`
+  - `413`: `research_input_limit_exceeded`
+  - `422`: `research_data_block_invalid`, `research_dataset_path_invalid`,
+    `research_dataset_not_found`, `research_dataset_duplicate`,
+    `research_dataset_format_unsupported`, `research_document_extraction_failed`,
+    `research_input_resolution_failed`
+  - `503`: `research_input_resolution_unavailable`
+- `input_resolution`, retryable: `503` for `research_document_extraction_failed`,
+  `research_input_resolution_unavailable` or `research_input_protocol_unavailable`.
+- `planning`: [`research_goal_extraction_failed`](errors/research_goal_extraction_failed.json)
+  (`422`, nonretryable) when goal JSON remains invalid or empty after one
+  internal retry.
+- `execution`: `research_run_tracking_failed` (`502`, retryable) or
+  `research_cancel_conflict` (`409`, nonretryable).
+
+## Cancellation
+
+`POST /v1/runs/{run_id}/cancel` is owner-scoped and idempotent for an
+already cancelled run. A succeeded or failed parent returns `409`
+`run_state_conflict`; a lost Research revision check returns `409`
+`research_cancel_conflict`.
+
+Cancellation signals local workers and settles the parent by a durable
+compare-and-set. Late callbacks cannot reopen the cancelled parent. Bot
+releases its claims and attempts to terminate EI jobs only when the last
+claim is gone. Remote termination is **best effort**: a cancelled parent
+does not prove that a sent or accepted child stopped. Grant revocation
+failures leave private recovery work without reopening the parent.
 
 ## Direct and relay operation
 

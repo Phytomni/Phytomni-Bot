@@ -237,6 +237,19 @@ journalctl -u phytomni-api -f
 Expose the service externally through a TLS-terminating reverse proxy or a
 VPN/firewall allow-list. Do not use uvicorn as the public edge.
 
+## Responsibility by boundary
+
+- **Web:** Authenticate the user and check conversation access before
+  forwarding. A UI role does not grant Bot access.
+- **Bot:** Validate the API key and route scope. Use the authenticated
+  principal for run ownership and polling.
+- **Managed assets:** Only a service with explicit `files:delegate` may
+  assert `owner_subject` for an asset. Bot checks the recorded owner.
+  Delegating asset access does not transfer run ownership. The data plane
+  uses an asset capability.
+- **Operators:** Verify service configuration, storage, restart behavior
+  and rollback in the target environment. Fixtures do not certify deployment.
+
 ## API Key Administration
 
 Create a key:
@@ -1610,8 +1623,11 @@ the owner run, umbrella task, required BriefGene section, and child tracking
 rows; `deep_genome_sections` stores logical sections and
 `deep_genome_remote_tasks` stores normalized submitted/polling identities. The
 coordinator owns bounded remote polling and persists monotonic
-`report_revision` snapshots. HTTP, MCP, and the HTTP-backed CLI are readers of
-those snapshots, so a status request never polls the analysis platform.
+report revisions. HTTP, MCP and the HTTP-backed CLI read the local umbrella
+snapshot without probing the analysis platform. This does not describe
+a remote child task lookup. For HTTP, match `result.formatted.answer` to
+`result.execution.report.state` and `result.formatted.metadata.deep_genome.revision`.
+See the [four snapshot cases](../contracts/deep-genome/README.md).
 
 Owner-scoped list and single-run reads use the canonical `formatted` plus
 `execution` result. `execution.report` carries `state`, `degraded`, and

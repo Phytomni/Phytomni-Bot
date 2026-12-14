@@ -1254,9 +1254,10 @@ allowlist with agents that advertise the required attachment channels. An
 explicit unsupported forced-tool or selected agent returns
 `attachment_not_supported` without rerouting or dropping assets.
 
-The invocation limits are inclusive and the same ceiling as the resumable
-upload plane (`API_UPLOAD_V2_MAX_BYTES`): at most 10 attachments, at most
-10 GiB per attachment, and at most 100 GiB across one request. Managed size
+For ordinary attachments the inclusive defaults are 10 attachments,
+10 GiB per attachment and 100 GiB per request. Consult the advertised
+limits for the deployed service, including `API_UPLOAD_V2_MAX_BYTES`.
+The dedicated Research input-resolution limits below are separate. Managed size
 metadata and registered legacy upload metadata both count; preconfigured
 legacy dataset paths retain their existing budget exclusion. Exact repeated
 asset ids are rejected before budget evaluation. Legacy preconfigured OBS
@@ -1344,7 +1345,13 @@ contracts remain unchanged.
 
 The effective descriptor is advertised in `GET /v1/agents` only when the
 runtime is ready. Defaults are 64 managed, 64 pasted, and 128 combined
-references; each hard limit is 256. The current query defaults to 131072
+references; each hard limit is 256. These are Bot limits, not a promise
+that the Web client accepts 64 managed files. The current Web gateway
+also applies the dataset limit, so the smaller limit wins (10 managed
+files with the default catalog). Verify the deployed descriptors and
+acceptance at both boundaries before advertising a higher client limit.
+
+The current query defaults to 131072
 Unicode code points with a 1048576 hard ceiling. Direct mode requires a
 constructible configured-OBS metadata port. Relay mode additionally requires
 a fresh authenticated `research_object_grant_v1` version-1 snapshot with
@@ -1490,22 +1497,23 @@ procedures.
 
 ### Curated gene-examples catalog
 
-The authenticated `relay:obs` catalog has a deliberately narrow owner-less
-read exception:
+With `RELAY_ENABLED=1`, `relay:obs` or `relay:*` authorizes a narrow
+owner-less read exception. It does not grant anonymous access.
 
-- `GET /v1/relay/obs/object` permits only
-  `gene-examples/md/<GENE>_result.md` and
-  `gene-examples/img/<GENE>/<GENE>_<name>.png`, in addition to the existing
-  tenant and content-addressed shared namespaces.
-- `GET /v1/relay/obs/list` permits the exact `gene-examples/md/` prefix only.
-- `PUT /v1/relay/obs/object` and `PUT /v1/relay/obs/dir` reject every
-  `gene-examples` key before an OBS operation.
+- `GET /v1/relay/obs/object` reads a report at
+  `gene-examples/md/<GENE>_result.md`, an image at
+  `gene-examples/img/<GENE>/<GENE>_<name>.png`, a manifest at
+  `gene-examples/manifests/<GENE>_result.json` or a validated material at
+  `gene-examples/materials/<GENE>/<REPORT_SHA256>/<RESOURCE_ID>.md`
+  (or `.cif`). Materials are bound to the current report and manifest.
+- `GET /v1/relay/obs/list` allows only the exact `gene-examples/md/` prefix
+  within this catalog. No signing of manifests or materials is allowed.
+- Catalog writes and deletes are forbidden. Tenant and shared namespaces
+  retain their own access rules.
 
-`GENE` is case-sensitive and must begin with `AT`, `GLYMA`, `Os`, `Traes`, or
-`Zm`. `RELAY_ENABLED=1`, the `relay:obs` scope, the configured response cap,
-streaming cleanup, and metadata-only audit are required exactly as for other
-relay operations. See the [copyable contract](../contracts/gene-examples/README.md)
-for the producer and Web image-reference boundary.
+See the [catalog contract](../contracts/gene-examples/README.md) for key
+validation, reference numbering and producer checks. Size limits, streaming
+cleanup and metadata-only audit still apply.
 
 ## OpenAI-compatible Chat
 
@@ -1517,17 +1525,16 @@ agent:
 - `phyto-review`
 - `phyto-brief-gene`
 
-Every chat completion body is an OpenAI ChatCompletion envelope plus two
-extra top-level blocks: `formatted` (the normalized display view with
-`answer` / `follow_up_questions` / `metadata` / `references` / `tabular`
-/ `output_dirs`) and `raw` (the sanitized handler payload carrying
-`choices[].message.reasoning_content`, `usage`, `system_fingerprint`,
-provider-side `tool_calls` / `refusal`, and any forward-compatible
-extension keys). Before the envelope is built, the shared chat boundary
+A completed, non-streaming JSON response adds `formatted` and `execution`
+to the OpenAI ChatCompletion fields. The default view puts the answer in
+`choices[0].message.content` and omits the duplicate `formatted.answer`.
+The sanitized `raw` block is debug-only. A pause and an SSE stream have
+different response shapes.
+
+Before the envelope is built, the shared chat boundary
 repairs the narrow provider fault where a closed `<think>...</think>`
 block contains the final answer tail in `reasoning_content` or at the
-front of `content`; clients should treat both `choices[].message.content`
-and `raw.choices[].message.content` as the normalized answer field.
+front of `content`. Use the public answer even when debugging.
 Cited-agent answers (`KnowledgeAgent`, `ReviewAgent`,
 `BriefGeneAgent`) ship deduplicated citation documents through
 `formatted.references`. The public answer uses HTML superscripts: a single
@@ -1914,37 +1921,28 @@ curl -s http://127.0.0.1:8080/v1/agents/network/runs \
 
 ## Native Agent Runs
 
-Synchronous agents (`chat`, `knowledge`, `data`, `review`, `brief_gene`)
-respond `200` with a completed `agent.run`:
+For ordinary submissions without `conversation`, distinguish three paths:
 
-```json
-{
-  "id": "run_id",
-  "object": "agent.run",
-  "agent": "chat",
-  "status": "succeeded",
-  "task_ids": [],
-  "result": {
-    "formatted": {
-      "answer": "...",
-      "follow_up_questions": [],
-      "metadata": {},
-      "references": [],
-      "tabular": null,
-      "output_dirs": []
-    },
-    "raw": {}
-  }
-}
-```
+- **Submission:** Background
+  **Agents:** `analyst`, `research`, `network`, `design`, `data`, `review`
+  **HTTP:** `202`
+- **Submission:** DeepGenome coordinator
+  **Agents:** `deep_genome`
+  **HTTP:** `202`
+- **Submission:** In-request
+  **Agents:** `chat`, `knowledge`, `brief_gene`
+  **HTTP:** `200`
 
-`result` carries the same `{formatted, raw}` envelope as
-`/v1/chat/completions`. `formatted.tabular` is non-null only for
-DataAgent (`{"headers": [...], "rows": [...]}`); `formatted.output_dirs`
-is non-empty only for DigitalDesign fan-out (the primary path remains
-mirrored in `formatted.metadata.output_dir` for single-task consumers).
-`raw.phytomni_state` carries the LangGraph intermediate state for
-agents that populate it.
+An accepted run is not an answer. Poll `GET /v1/runs/{run_id}` as the
+same owner; for Review, `input_required` calls for a separate decision.
+An idempotent Research replay can already be terminal. See the
+[Research contract](../contracts/research-input-resolution/README.md).
+
+Read completed results from `result.formatted` and `result.execution`.
+For example, DataAgent can supply a table under `result.formatted.tabular`;
+find operational paths under `result.execution.output_dirs`.
+`result.raw` is debug-only. The [projection examples](#scientific-and-execution-result-projection)
+below show these blocks; the chat-completions route uses a different wrapper.
 
 ### Native conversation context V1 (HTTP-private)
 
@@ -2155,51 +2153,22 @@ actually-executed query, plan, or goal list without toggling
 `debug=true`. Full intermediate state remains in
 `raw.phytomni_state` under debug mode; metadata is a curated subset.
 
-The phrase “task fields” below means the bounded fields emitted by the
-shared task formatter: `task_id`, `output_dir`, `compute_resource`, `status`,
-and `log_status`, together with the universal outcome fields
-`succeeded_count`, `failed_count`, and `failures`. Remote fan-out agents also
-expose the sanitized `task_ids` tuple when their formatter supports it; the
-value contains only non-empty string task identifiers.
+Common examples, when the agent produced the corresponding values:
 
-- **Agent:** DataAgent
-  **Default-mode `formatted.metadata` keys:** `user_query`, `rewrite_query`,
-  `is_rewrite`
+- DataAgent: `user_query`, `rewrite_query` and `is_rewrite`.
+- AnalystAgent: `plan` (up to 4 KiB), `extracted_tools`,
+  `method_context_keys` and `plan_retries`.
+- DeepGenomeAgent: `species_code` and `gene_id` on submission. For report
+  revisions read the run snapshot described below.
+- InSilicoResearchAgent: `goals`.
+- DigitalDesignAgent and GeneNetworkAgent: `goal_description` (up to 256 bytes).
+- Cited answers use `formatted.references`, not task metadata.
 
-- **Agent:** KnowledgeAgent / ReviewAgent / BriefGeneAgent
-  **Default-mode `formatted.metadata` keys:** (cited; no extra metadata beyond
-  stability note)
-
-- **Agent:** AnalystAgent
-  **Default-mode `formatted.metadata` keys:** `plan` (≤4 KB), `extracted_tools`,
-  `method_context_keys`,
-  `plan_retries`, plus task fields
-
-- **Agent:** DeepGenomeAgent
-  **Default-mode `formatted.metadata` keys:** `task_id`, `output_dir`,
-  `species_code`, `gene_id`,
-  `compute_resource`, plus task
-  fields
-
-- **Agent:** InSilicoResearchAgent
-  **Default-mode `formatted.metadata` keys:** `task_ids`, `goals`, `output_dir`,
-  `error`, plus task fields and
-  optional `interop` /
-  `degraded_interop`
-
-- **Agent:** DigitalDesignAgent
-  **Default-mode `formatted.metadata` keys:** `task_ids`, `goal_description`
-  (≤256 B), plus task fields,
-  `output_dirs`, and optional
-  `interop` /
-  `degraded_interop`
-
-- **Agent:** GeneNetworkAgent
-  **Default-mode `formatted.metadata` keys:** `task_ids`, `goal_description`
-  (≤256 B), plus task fields
-
-Text fields exceeding their byte cap are truncated with a marker
-pointing to the full document in `raw.phytomni_state.<key>`.
+The public envelope removes operational fields from the formatter's
+intermediate metadata. Use `execution.tasks[].id`, `execution.output_dirs`,
+`execution.artifacts` and `execution.report` when available. Under a native
+run these paths start at `result`. Do not read task IDs or platform status
+from `formatted.metadata`.
 
 For Research/Design opt-in runs, each `metadata.interop[]` entry contains
 only `target_id`, `kind` (`mcp` or `a2a`), `capability`, `status`
@@ -2207,43 +2176,13 @@ only `target_id`, `kind` (`mcp` or `a2a`), `capability`, `status`
 The `degraded_interop` boolean is present only when `auto` continued locally
 without external evidence.
 
-### ReviewAgent degraded-mode metadata
+### ReviewAgent partial results
 
-ReviewAgent's per-dimension fan-out workers may fail independently
-(transient backend errors, rate limits, etc.). On all-success runs,
-`formatted.metadata` is empty (`{}`) as it has been. On runs where
-one or more dimensions fail, `formatted.metadata` is populated with
-the universal failure keys:
-
-- `status`: `"SUCCESS"` / `"PARTIAL"` / `"FAILED"` / `"PENDING"`.
-  ReviewAgent does not write `phytomni_state.task_ids` (its fan-out
-  workers do not mint remote task ids), so the projection resolves
-  `succeeded_count` to `0` on every degraded review run and `status`
-  lands at `"FAILED"` even when only one fan-out call failed.
-- `succeeded_count` / `failed_count`: integers.
-- `failures`: list of `{"task_label", "kind", "message"}` dicts;
-  `task_label` is `"<fan_out>:<task_index>"` form (e.g. `"draft:2"`,
-  `"retrieve:0"`, `"revised:3"`) for outer-worker failures and
-  `"add_query:<dim_idx>:<query_idx>"` form for inner per-query
-  failures inside `_feedback_rag`. `message` is redacted before it
-  reaches `formatted.metadata` — backend URLs and secret-like
-  fragments (`token=`, `Bearer ...`) are replaced with placeholders so
-  client metadata never discloses internal endpoints or credentials.
-  All emitted log output is scrubbed by the same redactor (a redacting
-  log formatter on the package handler, including `logger.exception`
-  tracebacks), so the unredacted text survives only in
-  `raw.phytomni_state.failures` under debug. `traceback_digest` lives
-  only in `raw.phytomni_state.failures`, never in `formatted.metadata`.
-
-Clients should branch on `metadata.get("failed_count", 0) > 0` (rather
-than `status == "PARTIAL"`) to detect degraded responses today;
-`status` will shift to `"PARTIAL"` if a follow-up wires per-dim
-`task_ids` writes from review's fan-out workers. `formatted.answer`
-continues to contain the rendered review text in both cases — the
-sentinel-coexistence pattern (worker writes BOTH the legacy empty-
-string / `"{}"` placeholder AND the `FailureRecord`) lets the original-
-draft fallback in `revised_reduce_node` render a complete review
-answer even on partial failure.
+A failed revision can leave the original draft text in the review.
+Internal fan-out counts and failure records are not a public
+`formatted.metadata.failed_count` or `formatted.metadata.failures` contract.
+Check the run status and available execution diagnostics independently
+of the displayed answer.
 
 ### BriefGeneAgent literature degradation
 
@@ -2389,13 +2328,18 @@ with `result.execution.report.state="final"`. Failed umbrellas retain their
 last usable answer and expose a degraded execution report; default responses
 do not emit snapshot fields such as `final_report` or `intermediate_report`.
 
-The DeepGenome snapshot fields are shared across MCP, HTTP, and the HTTP-backed
-CLI: `report_stage`, `report_completeness`, monotonic `report_revision`, UTC
-`report_updated_at`, ordered `progress` counts, `degraded`, sanitized
-`degraded_reason`, and fixed-message `failures`. Optional analysis rows may
-fail independently. BriefGene failure fails the umbrella; after BriefGene
-succeeds, partial analysis failure is represented in the snapshot and does not
-hide the best report. A final report is published only after synthesis succeeds.
+HTTP polling and the HTTP-backed CLI use
+`result.formatted.metadata.deep_genome`: `stage`, `completeness`,
+`revision`, `updated_at`, `progress`, `degraded` and `failure_count`.
+Report text is in `result.formatted.answer`; read its state at
+`result.execution.report.state`. Do not expect per-failure details or a
+`degraded_reason` here. MCP [GetTaskStatus](mcp-tools.md#gettaskstatus)
+has its own metadata keys, including `report_revision`.
+
+BriefGene failure leaves no report. Once the profile succeeds, failed
+optional analyses can leave an intermediate report even on a failed run.
+A final report requires successful synthesis, not complete coverage.
+See the [four HTTP snapshots](../contracts/deep-genome/README.md).
 
 Artifact-oriented consumers should read `result.execution.report` and retain
 the last accepted DeepGenome revision from
@@ -2406,6 +2350,10 @@ Ignore stale or equal revisions, render `formatted.answer` while
 `failure_count` are warning metadata, not permission to label a partial report
 complete. `formatted.metadata.report` is retained only as a derived
 compatibility adapter.
+
+These are Bot consumption rules. Web currently hides non-terminal
+intermediate reports; its display and revision handling require separate
+cross-repository acceptance.
 
 ### DeepGenome persistence and restart boundary
 
@@ -2731,16 +2679,11 @@ curl -s -X POST http://127.0.0.1:8080/v1/query/route \
 
 ## Response Projection
 
-By default, HTTP API responses strip debug-only fields to reduce
-payload volume. A BriefGene response drops from ~705 KB to ~5 KB.
-
-**`debug` flag**: pass `"debug": true` in the request body (POST
-endpoints) or `?debug=true` as a query parameter (GET endpoints) to
-receive the full payload including `raw`, provider extensions, and
-retrieved documents.
-
-**`PHYTOMNI_DEBUG=1`** environment variable forces full payloads
-regardless of the per-request flag.
+The default projection excludes `raw`. On routes supporting debug, request
+`"debug": true` in the POST body or `?debug=true` on GET.
+`PHYTOMNI_DEBUG=1` enables server-side debug projection. This only
+exposes retained, sanitized data; it cannot restore omitted provider
+fields or turn an acknowledgement into a completed response.
 
 ### `/v1/chat/completions` default mode
 
@@ -2757,23 +2700,24 @@ consistent with `formatted.references`).
 Kept: `id`, `object`, `created`, `model`, `choices` (with `role`,
 `content`, `reasoning_content`, `tool_calls`, `finish_reason`,
 `index`), `usage` (3 token fields), `formatted` (without `answer`),
-`run_id`, and `degraded_tracking` (when present).
+`execution`, `run_id`, and `degraded_tracking` (when present).
 
 ### `/v1/agents/{agent}/runs` and `/v1/runs` default mode
 
-Removed: `raw` from `result`.
-
-Kept: `formatted` (all fields including `answer`), `id`, `object`,
-`agent`, `status`, `task_ids`, and `degraded_tracking` when the
-submit chokepoint hit a local registry write failure (see "Remote
-agent edge cases" above).
+Read `result.formatted` (including `answer`) and `result.execution` when
+a result is present. `result.raw` is excluded by default. Keep the run
+identity and status separate from child task IDs. A `202` is a submission
+acknowledgement; use the returned `run_id` to poll. Check
+`degraded_tracking` when a registry write fails. Pauses and list summaries
+need not carry a completed result.
 
 ## Polling
 
 A remote run typically takes minutes to finish. Poll `/v1/runs/{run_id}`
 with exponential backoff bounded between `2s` and `30s`, for example
-`2s, 4s, 8s, 16s, 30s, 30s`, until `status` flips to `succeeded` or
-`failed`.
+`2s, 4s, 8s, 16s, 30s, 30s`, until `status` becomes `succeeded`,
+`failed` or `cancelled`. Stop polling on `input_required` and handle
+the requested action. Use a finite deadline.
 
 The endpoint is cheap after terminal state because the cached `result_json`
 is returned without re-polling the analysis platform.

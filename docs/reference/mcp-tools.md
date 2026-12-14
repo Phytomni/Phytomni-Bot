@@ -16,7 +16,7 @@ Tools that accept `obs_file_list` expect public OBS paths such as
 
 **HTTP upload (recommended):**
 
-1. Start `phytomni-api` with a valid API key and negotiate the `file_upload`
+1. Use a trusted gateway with `files:delegate` to negotiate the `file_upload`
    descriptor from `GET /v1/agents`.
 1. `POST /v1/files` with JSON metadata to create an asset.
 1. Upload each exact-length part to the returned upload URL with the opaque
@@ -40,37 +40,22 @@ document context is needed.
 
 ## Response Envelope
 
-Every MCP tool response ships as a JSON envelope with two top-level
-blocks:
+A successful stdio call returns two blocks by default:
 
-- `formatted`: normalized display view (`answer` / `follow_up_questions`
-  / `metadata` / `references` / `tabular` / `output_dirs`). DataAgent
-  uses `tabular = {"headers": [...], "rows": [...]}` plus a human-readable
-  summary in `answer`; DigitalDesign uses `output_dirs` for fan-out
-  paths and mirrors the primary path in `metadata.output_dir`.
-- `raw`: sanitized handler payload preserving provider-returned
-  reasoning_content / usage / tool_calls / system_fingerprint /
-  finish_reason and any forward-compatible extension keys.
-  `raw.phytomni_state` carries the agent's LangGraph intermediate
-  state (retrieved_docs, gene_id, rewrite_query, research_dimensions,
-  plan, tool_usages, ...) when the agent populated them. Credential-
-  pattern keys are stripped recursively at this seam before clients
-  see them. The chat boundary also normalizes the narrow provider fault
-  where a closed `<think>...</think>` block carries the final answer tail
-  in `reasoning_content` or at the front of `content`; after this repair,
-  `formatted.answer` and `raw.choices[].message.content` both carry the
-  display answer.
+- `formatted` contains the display answer, follow-up questions, metadata
+  and references. DataAgent includes `tabular` with `headers` and `rows`.
+- `execution` carries task identities, tracking, artifact descriptors,
+  output directories and report state. Use `execution.tasks[].id` to poll.
 
-The HTTP API and MCP stdio surfaces emit the identical envelope. The
-client-side `mcp_client_phytomni.tool_result_formatters.parse_formatted_result`
-deserializes the `formatted` block back into `FormattedToolResult`;
-clients that want the raw block read `payload["raw"]` directly.
+`PhytomniMcpClient.call_tool` returns a `McpToolResponse`.
+Read the typed view at `response.formatted` and the execution block at
+`response.raw_payload["execution"]`. The latter is part of the public
+envelope; it does not require debug mode.
 
-**Default mode**: MCP stdio responses contain only `formatted`; the
-`raw` block is omitted to reduce response volume. Set
-`PHYTOMNI_DEBUG=1` to include `raw` in every response. The HTTP API
-supports a per-request `debug` flag (see
-[HTTP API](http-api.md#response-projection)).
+With `PHYTOMNI_DEBUG=1` the server can also include `raw`, a sanitized
+handler payload. It may contain provider fields and `raw.phytomni_state`.
+Do not rely on debug fields for display, tracking or authorization.
+[HTTP responses](http-api.md#response-projection) have different wrappers.
 
 ## Research/Design outbound interop controls
 
@@ -193,8 +178,10 @@ markers and reference metadata in the formatted response.
 ### `DataAgent`
 
 Use for natural-language questions that should be converted into
-SQL-backed botanical database queries. The MCP and HTTP surfaces return
-the result inline; it is not a remote async task.
+SQL-backed botanical database queries. MCP returns the result inline. A native HTTP
+run normally returns `202` and a run ID; poll that run before reading
+its answer and table. A synchronous HTTP `200` already carries the result.
+Background HTTP submission does not make this a remote platform task.
 
 Transient upstream NL2SQL gateway timeouts (for example HTTP 504) are
 surfaced as a failed DataAgent call. Phytomni-Bot does not change the
@@ -217,17 +204,17 @@ Use for a rich gene/transcript preamble — an introduction plus a
 `## Gene Profiles` block (Basic Genomic Information bullets and four
 analytical sections) built from BI annotations and retrieved
 literature. It expects a single gene/transcript identifier through
-`user_query` and does not accept uploaded files. DeepGenomeAgents mounts
+`user_query` and does not accept uploaded files. `DeepGenomeAgent` mounts
 this same preamble verbatim above its `## Bioinformatic Analysis` body.
 
 ## Async Tools
 
 The submit response is a submission acknowledgement, not a completed report.
-Use `GetTaskStatus` or `GET /v1/runs/{run_id}` for one non-blocking lookup. At
-the terminal HTTP run aggregate, a succeeded analyst-class task exposes
-`final_report`; Design and Network also expose their real artifact/output
-paths. Offline mocks validate the shape; this does not prove live backend
-acceptance.
+Use `GetTaskStatus` with the MCP task ID. For a native HTTP run, use
+`GET /v1/runs/{run_id}` with its run ID. Read the available report at
+`result.formatted.answer` and its state at `result.execution.report.state`;
+look for downloadable artifacts in `result.execution.artifacts`.
+An acknowledgement alone does not prove live backend acceptance.
 
 ### `AnalystAgent`
 
@@ -281,9 +268,10 @@ Use to check a previously submitted async task without blocking. Pass the
 `task_id` returned by `AnalystAgent`, `DeepGenomeAgent`,
 `InSilicoResearchAgent`, `DigitalDesignAgent`, or `GeneNetworkAgent`.
 
-Unrecorded ids return `status: "unknown"`. Known ids return the local
-registry state and output directory. Remote analysis-platform child
-tasks (and DeepGenome rows that carry a `source_task_id`) also receive
+Unknown IDs yield an unknown status. Check the status line and the
+`execution` block rather than expecting a top-level `status` or `output_dir`.
+Remote analysis-platform child tasks and DeepGenome rows that carry a
+`source_task_id` also receive
 one live platform status probe when available. A `DeepGenomeAgent`
 umbrella without `source_task_id` is local-only: reconcile skips the
 remote jobs probe and uses the in-process coordinator plus the persisted
@@ -293,12 +281,13 @@ local snapshot (including its latest `intermediate_report` and
 For a `DeepGenomeAgent` task, `formatted.answer` chooses the final report,
 then the latest intermediate report, then the `Task <id>: <status>` line. The
 workflow runs in the background and persists each report revision on the
-umbrella row; other agents keep the bare status line and surface their
-products through `metadata.output_dir` / `metadata.artifacts`.
+umbrella row; other agents keep the bare status line. Look for outputs in
+`execution.output_dirs` and `execution.artifacts`.
 
-The DeepGenome status metadata carries `report_stage`,
+Unlike the [HTTP snapshot](../contracts/deep-genome/README.md), MCP
+`formatted.metadata` carries `report_stage`,
 `report_completeness`, `report_revision`, `report_updated_at`, ordered
-`progress` counts, fixed-message `failures`, `degraded`, and sanitized
+`progress` counts, `degraded`, and sanitized
 `degraded_reason`. Optional analyses may fail independently. BriefGene is
 required; a BriefGene failure fails the umbrella without a report. Once
 BriefGene succeeds, a failed or still-running optional analysis leaves the

@@ -54,13 +54,15 @@ owns the bounded polling loop. `agents/deep_genome/dispatch.py` and
 task, and required BriefGene row in one transaction and applies compare-and-
 swap report revisions. A successful BriefGene profile is the launch barrier;
 optional analysis rows may fail independently, but synthesis needs at least
-one usable summary. The public snapshot is projected by
-`runtime/deep_genome_report_snapshot.py` and read by MCP `GetTaskStatus`, HTTP
-`GET /v1/runs/{run_id}`, and the HTTP-backed CLI. Those read paths do not poll
+one usable summary. The store derives report content in
+`runtime/deep_genome_report_snapshot.py`. MCP `GetTaskStatus` reads the
+umbrella task. HTTP `GET /v1/runs/{run_id}` and the HTTP-backed CLI use
+the [public projection](../contracts/deep-genome/README.md) from
+`runtime/deep_genome_store_projection.py`. Those read paths do not poll
 the analysis platform.
 
-The coordinator is deliberately process-local. A service restart does not
-resume after process restart; reconciliation settles an orphaned nonterminal
+The coordinator is deliberately process-local. The coordinator
+does not resume after process restart. Reconciliation settles an orphaned nonterminal
 umbrella at the fixed restart-failure boundary while retaining its latest
 intermediate report. This release has no cross-process durable worker, no
 DataAgent HTTP streaming surface, and no claim that production migration or
@@ -78,16 +80,16 @@ owned by the deployment process and are not implied by this architecture note.
 - Tool name to handler routing through `dispatch_tool`.
 - Shared raw invocation through `invoke_tool_raw(name, arguments)`.
 - Shared enveloped invocation through `invoke_tool_enveloped(name, arguments)`
-  returning a `ToolResultEnvelope(formatted, raw)`; `invoke_tool_formatted`
+  returning a `ToolResultEnvelope(formatted, raw, execution)`; `invoke_tool_formatted`
   is a back-compat shim over the same seam returning only the formatted half.
 - Citation/document formatting, DataAgent `tabular` field, DigitalDesign
   `output_dirs` tuple, and task-submission metadata in
   `mcp/result_formatting.py`. The same module's `_sanitize_raw` strips
   credential-pattern keys from the raw payload before it reaches the
   envelope.
-- MCP `TextContent` response serialization. The dispatch seam emits
-  `{"formatted": {...}, "raw": {...}}` so the MCP stdio and HTTP API
-  surfaces ship the identical envelope shape.
+- MCP `TextContent` carries JSON with `formatted` and `execution`. A debug
+  request can also expose sanitized `raw`. The HTTP API reuses those views
+  with [route-specific projections](../reference/http-api.md#response-projection).
 
 `mcp/handlers.py` adapts public tool requests to domain packages by loading
 configuration, expanding compatibility wrapper arguments, and calling agent

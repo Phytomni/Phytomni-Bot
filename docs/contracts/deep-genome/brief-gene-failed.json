@@ -4,29 +4,40 @@
   "origin": "remote",
   "status": "failed",
   "task_ids": ["dg-demo-umbrella-004"],
-  "answer": null,
+  "answer": "",
   "result": {
-    "intermediate_report": null,
-    "final_report": null,
-    "report_stage": "waiting_for_brief_gene",
-    "report_completeness": "none",
-    "report_revision": 1,
-    "report_updated_at": "2026-07-15T08:30:00Z",
-    "progress": {
-      "planning_complete": false,
-      "brief_gene_status": "failed",
-      "total": 0,
-      "planned": 0,
-      "submitted": 0,
-      "pending": 0,
-      "running": 0,
-      "succeeded": 0,
-      "failed": 0,
-      "cancelled": 0,
-      "timed_out": 0
+    "formatted": {
+      "answer": "",
+      "metadata": {
+        "deep_genome": {
+          "stage": "waiting_for_brief_gene",
+          "completeness": "none",
+          "revision": 1,
+          "updated_at": "2026-07-15T08:30:00Z",
+          "progress": {
+            "planning_complete": false,
+            "brief_gene_status": "failed",
+            "total": 0,
+            "planned": 0,
+            "submitted": 0,
+            "pending": 0,
+            "running": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "cancelled": 0,
+            "timed_out": 0
+          },
+          "degraded": true,
+          "failure_count": 0
+        }
+      }
     },
-    "degraded": false,
-    "degraded_reason": "brief gene profile failed",
-    "failures": []
+    "execution": {
+      "report": {
+        "state": "none",
+        "degraded": true,
+        "source_artifact_count": 0
+      }
+    }
   }
 }

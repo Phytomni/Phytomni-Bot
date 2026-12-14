@@ -19,7 +19,14 @@ from tests.support.markdown import parse_bold_records
 from mcp_server_phytomni.api.a2a.card import build_agent_card
 from mcp_server_phytomni.api.app import create_app
 from mcp_server_phytomni.config.defaults import ApiConfig
-from mcp_server_phytomni.mcp.schemas import PhytomniAgents
+from mcp_server_phytomni.mcp.schemas import (
+    AGENT_TOOL_DEFINITIONS,
+    GetTaskStatus,
+    PhytomniAgents,
+)
+from mcp_server_phytomni.runtime.background_policy import (
+    BACKGROUND_SUBMISSION_AGENT_SLUGS,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -222,6 +229,23 @@ def test_readme_and_mcp_reference_list_public_tools() -> None:
     assert readme_tools == tool_names
     assert reference_tools == tool_names
 
+    models = {name.value: model for name, _, model in AGENT_TOOL_DEFINITIONS}
+    models[PhytomniAgents.GET_TASK_STATUS.value] = GetTaskStatus
+    required = {
+        name: {
+            key
+            for key, info in model.model_fields.items()
+            if info.is_required()
+        }
+        for name, model in models.items()
+    }
+    for text in (readme_text, reference_text):
+        records = _markdown_bullet_records(text, "Tool")
+        assert len(records) == len(required)
+        for record in records:
+            fields = record["Required arguments"].replace("`", "")
+            assert set(fields.split(", ")) == required[record["Tool"]]
+
 
 def test_http_docs_list_public_fastapi_routes() -> None:
     """HTTP contract lists every public route; the runbook keeps probes."""
@@ -235,6 +259,21 @@ def test_http_docs_list_public_fastapi_routes() -> None:
     assert runbook < route_pairs
 
 
+def test_default_native_run_docs_match_background_policy() -> None:
+    """Distinguish native background runs from conversation turns."""
+    http = (ROOT / "docs/reference/http-api.md").read_text(encoding="utf-8")
+    native = http.split("## Native Agent Runs\n", 1)[1].split("\n### ", 1)[0]
+    records = _markdown_bullet_records(native, "Submission")
+    by_kind = {record["Submission"]: record for record in records}
+    detached = by_kind["Background"]
+    assert detached["HTTP"] == "202"
+    assert set(detached["Agents"].replace("`", "").split(", ")) == (
+        BACKGROUND_SUBMISSION_AGENT_SLUGS
+    )
+    assert "result.formatted" in native
+    assert "result.execution" in native
+
+
 def test_async_report_docs_distinguish_ack_status_and_terminal_report() -> (
     None
 ):
@@ -244,7 +283,9 @@ def test_async_report_docs_distinguish_ack_status_and_terminal_report() -> (
     e2e = (ROOT / "e2e/README.md").read_text(encoding="utf-8")
     for text in (mcp, http, e2e):
         assert "submission acknowledgement" in text
-        assert "final_report" in text
+        assert "GetTaskStatus" in text
+        assert "result.formatted.answer" in text
+        assert "result.execution.report.state" in text
     assert "does not prove live backend acceptance" in e2e
 
 
@@ -459,13 +500,10 @@ def test_cli_reference_covers_console_scripts() -> None:
         (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     )
     scripts = set(pyproject["project"]["scripts"])
-    cli_text = (ROOT / "docs/reference/cli.md").read_text(encoding="utf-8")
-
-    missing = [
-        script for script in sorted(scripts) if f"`{script}`" not in cli_text
-    ]
-
-    assert missing == []
+    for path in ("README.md", "docs/reference/cli.md"):
+        text = (ROOT / path).read_text(encoding="utf-8")
+        missing = [s for s in sorted(scripts) if f"`{s}`" not in text]
+        assert missing == [], path
 
 
 def test_readme_matches_the_current_interoperability_boundary() -> None:
@@ -488,18 +526,17 @@ def test_readme_matches_the_current_interoperability_boundary() -> None:
     assert _capability_status(
         readme, "A2A Agent Card and `/a2a` server", "Opt-in core"
     )
-    public_schemas = (
-        ROOT / "src/mcp_server_phytomni/mcp/schemas.py"
-    ).read_text(encoding="utf-8")
-    # C4.7 keeps the opt-in request controls aligned with the two public
-    # delegation-capable tools; the default remains local-only.
-    assert (
-        public_schemas.count(
-            'interop_mode: Literal["off", "auto", "required"]'
-        )
-        == 2
-    )
-    assert public_schemas.count("interop_targets: list[str]") == 2
+    opted_in = set()
+    for name, _, model in AGENT_TOOL_DEFINITIONS:
+        fields = model.model_json_schema()["properties"]
+        if {"interop_mode", "interop_targets"}.isdisjoint(fields):
+            continue
+        opted_in.add(name.value)
+        assert fields["interop_mode"]["enum"] == ["off", "auto", "required"]
+        assert fields["interop_mode"]["default"] == "off"
+        assert fields["interop_targets"]["type"] == "array"
+        assert fields["interop_targets"]["items"]["type"] == "string"
+    assert opted_in == {"InSilicoResearchAgent", "DigitalDesignAgent"}
     # C5.1-C5.4 define the domain, local store, and opt-in HTTP surface.
     assert (ROOT / "src/mcp_server_phytomni/runtime/memory/models.py").exists()
     assert (ROOT / "src/mcp_server_phytomni/runtime/memory/sqlite.py").exists()

@@ -46,6 +46,9 @@ Start from the table below, or browse a category directly.
   [research-input-resolution](contracts/research-input-resolution/README.md),
   [resumable-upload](contracts/resumable-upload/README.md)
 
+- **I want to…:** Verify curated reports, materials and citation numbering
+  **Read:** [Gene Examples](contracts/gene-examples/README.md)
+
 - **I want to…:** Understand the architecture
   **Read:** [explanation/architecture.md](explanation/architecture.md)
 
@@ -108,7 +111,6 @@ Start from the table below, or browse a category directly.
 These files record Bot-local dispositions. They go stale when HEAD
 moves. Do not treat them as the current operating procedure.
 
-- [Bot contract acceptance](ops/bot-contract-acceptance-runbook.md)
 - [Convergence ledger](ops/bot-contract-convergence-ledger.md)
 - [Compatibility register](ops/bot-compatibility-register.md)
 - [DataAgent incident ledger](ops/dataagent-incident-ledger.md)

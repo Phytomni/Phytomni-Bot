@@ -1,0 +1,39 @@
+{
+  "gap": {
+    "report": "Observation [1], comparison [3].\n\n## References\n[1] Field notes\n[3] Field notes\n",
+    "manifest": {
+      "schema_version": 1,
+      "gene_id": "ATDemoGap",
+      "report_file": "ATDemoGap_result.md",
+      "report_sha256": "b3d5b443011ada89d3db95e9ee3896858dafc0881987a4c89c9efe31672c6614",
+      "reference_count": 3,
+      "resources": [],
+      "reference_materials": [
+        {"reference_index": 1, "excerpt": "First observation.", "resource_ids": []},
+        {"reference_index": 2, "excerpt": "", "resource_ids": []},
+        {"reference_index": 3, "excerpt": "Third observation.", "resource_ids": []}
+      ]
+    },
+    "expected": {
+      "content": "Observation [1], comparison [3].\n\n",
+      "titles": ["Field notes", "", "Field notes"]
+    }
+  },
+  "empty": {
+    "report": "No sources cited.\n\n## References\n",
+    "manifest": {
+      "schema_version": 1,
+      "gene_id": "ATDemoEmpty",
+      "report_file": "ATDemoEmpty_result.md",
+      "report_sha256": "edb4c31fd1b970ed6853e75fe8d09f4e8e2035c94a4ae5ffb6c121d06fc6c748",
+      "reference_count": 0,
+      "resources": [],
+      "reference_materials": []
+    },
+    "expected": {"content": "No sources cited.\n\n", "titles": []}
+  },
+  "duplicate_number": {
+    "report": "Observation [1].\n\n## References\n[1] First\n[1] Second\n",
+    "expected_error": "errGeneReportReferences"
+  }
+}

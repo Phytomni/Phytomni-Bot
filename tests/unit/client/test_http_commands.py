@@ -7,13 +7,17 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import partial
+from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
 from mcp_client_phytomni import main as cli_main
 from mcp_client_phytomni.http_client import (
     HttpClientError,
+    PhytomniHttpClient,
     RunProtocolError,
     RunSnapshot,
     SubmittedRun,
@@ -21,6 +25,7 @@ from mcp_client_phytomni.http_client import (
 from mcp_client_phytomni.main import _build_parser, _main
 
 pytestmark = pytest.mark.unit
+_REAL_ASYNC_REQUEST = httpx.AsyncClient.request
 
 
 class _StubHttpClient:
@@ -404,3 +409,265 @@ async def test_follow_rejects_nonpositive_wait_before_http_call(
 
 async def _no_sleep(_delay: float) -> None:
     """Avoid wall-clock waits in follow-loop tests."""
+
+
+async def _run_transport_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    *runs: dict[str, Any],
+) -> int:
+    """Run the CLI through HTTPX, restoring dispatch only on this client."""
+    responses = iter(runs)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.path == "/v1/runs/run-1"
+        return httpx.Response(200, json={"run_id": "run-1", **next(responses)})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond)
+    ) as http:
+        monkeypatch.setattr(
+            http, "request", partial(_REAL_ASYNC_REQUEST, http)
+        )
+        monkeypatch.setattr(
+            cli_main,
+            "PhytomniHttpClient",
+            partial(PhytomniHttpClient, client=http),
+        )
+        monkeypatch.setenv("PHYTOMNI_API_KEY", "test-only")
+        monkeypatch.setattr(cli_main.asyncio, "sleep", _no_sleep)
+        return await _main(
+            ["--api-url", "https://bot.invalid", command, "run-1"]
+        )
+
+
+def _genome_run(status: str, revision: int, answer: str) -> dict[str, Any]:
+    """Build a degraded report with no public failure details."""
+    stage = "final" if status == "succeeded" else "intermediate"
+    return {
+        "agent": "deep_genome",
+        "status": status,
+        "task_ids": ["private"],
+        "result": {
+            "formatted": {
+                "answer": answer,
+                "metadata": {
+                    "deep_genome": {
+                        "revision": revision,
+                        "stage": stage,
+                        "completeness": "partial",
+                        "progress": {"failed": 1, "child_id": "private"},
+                        "degraded": True,
+                        "failure_count": 1,
+                    },
+                },
+            },
+            "execution": {
+                "report": {
+                    "state": stage,
+                    "degraded": True,
+                    "source_artifact_count": 0,
+                },
+            },
+            "raw": {"answer": "private"},
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"), [("running", 0), ("succeeded", 0), ("failed", 1)]
+)
+async def test_status_renders_public_degraded_report(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    status: str,
+    expected: int,
+) -> None:
+    """Degradation changes stderr, not report bytes or the run exit code."""
+    code = await _run_transport_cli(
+        monkeypatch, "status", _genome_run(status, 4, "# visible\n")
+    )
+    captured = capsys.readouterr()
+    assert code == expected
+    assert captured.out == "# visible\n"
+    assert f"status={status} revision=4" in captured.err
+    assert "progress=failed=1" in captured.err
+    assert "degraded=true" in captured.err
+    assert "failure_count=1" in captured.err
+    assert "private" not in captured.err
+
+
+@pytest.mark.parametrize(
+    ("revision", "answer", "expected"),
+    [
+        (2, "old", "# best"),
+        (4, "equal", "# best"),
+        (5, "", "# best"),
+        (5, "# newer", "# newer"),
+    ],
+)
+async def test_follow_keeps_latest_visible_report_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    revision: int,
+    answer: str,
+    expected: str,
+) -> None:
+    """A terminal status is authoritative even with a stale or empty body."""
+    code = await _run_transport_cli(
+        monkeypatch,
+        "follow",
+        _genome_run("running", 4, "# best"),
+        _genome_run("running", 3, "old"),
+        _genome_run("failed", revision, answer),
+    )
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == expected + "\n"
+    assert captured.err.count("revision=") == 2
+    assert "status=running revision=4" in captured.err
+    assert f"status=failed revision={max(4, revision)}" in captured.err
+
+
+async def test_follow_preserves_terminal_warning_on_older_revision(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A terminal warning must not be lost with an older report body."""
+    first = _genome_run("running", 4, "# best")
+    result = first["result"]
+    genome = result["formatted"]["metadata"]["deep_genome"]
+    genome.update(degraded=False, failure_count=0, progress={})
+    result["execution"]["report"]["degraded"] = False
+    code = await _run_transport_cli(
+        monkeypatch, "follow", first, _genome_run("failed", 3, "# old")
+    )
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == "# best\n"
+    assert "status=failed revision=4" in captured.err
+    assert "degraded=true" in captured.err
+    assert "failure_count=1" in captured.err
+
+
+@pytest.mark.parametrize("command", ["status", "follow"])
+async def test_cancelled_run_is_not_a_protocol_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    """A cancelled run is unsuccessful, but its status is valid."""
+    code = await _run_transport_cli(
+        monkeypatch, command, {"status": "cancelled", "result": {}}
+    )
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "status=cancelled" in captured.out
+
+
+async def test_follow_timeout_ignores_equal_revision(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Local timeout uses the accepted body even after a duplicate poll."""
+    ticks = iter([0, 1, 3601])
+    monkeypatch.setattr(
+        cli_main, "time", SimpleNamespace(monotonic=ticks.__next__)
+    )
+    code = await _run_transport_cli(
+        monkeypatch,
+        "follow",
+        _genome_run("running", 3, "# first"),
+        _genome_run("running", 3, "# duplicate"),
+    )
+    captured = capsys.readouterr()
+    assert code == 3
+    assert captured.out == "# first\n"
+    assert captured.err.count("revision=3") == 1
+
+
+@pytest.mark.parametrize(
+    ("agent", "answer", "expected"),
+    [
+        ("analyst", "# ready", "# ready"),
+        ("chat", "# ready", "# ready"),
+        ("chat", "", "status=succeeded"),
+    ],
+)
+async def test_follow_unversioned_answer_can_change_at_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    agent: str,
+    answer: str,
+    expected: str,
+) -> None:
+    """Absent DeepGenome revisions must not freeze another agent's answer."""
+    report = (
+        {"state": "final", "degraded": False} if agent == "analyst" else None
+    )
+    code = await _run_transport_cli(
+        monkeypatch,
+        "follow",
+        {
+            "status": "running",
+            "agent": agent,
+            "result": {
+                "formatted": {"answer": "pending"},
+                "execution": {"report": None},
+            },
+        },
+        {
+            "status": "succeeded",
+            "agent": agent,
+            "result": {
+                "formatted": {"answer": answer},
+                "execution": {"report": report},
+            },
+        },
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert captured.out == expected + "\n"
+    assert "status=succeeded" in captured.err
+
+
+async def test_status_ignores_flat_and_private_answers(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An empty public answer leaves only the status, even after a failure."""
+    code = await _run_transport_cli(
+        monkeypatch,
+        "status",
+        {
+            "status": "failed",
+            "answer": "private",
+            "result": {
+                "final_report": "private",
+                "formatted": {"answer": ""},
+                "execution": {
+                    "report": {"state": "degraded", "degraded": True},
+                },
+            },
+        },
+    )
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == "status=failed\n"
+    assert "degraded=true" in captured.err
+    assert "private" not in captured.err
+
+
+async def test_follow_rejects_bad_report_without_echoing_payload(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Malformed report state exits as a protocol error before rendering."""
+    run = _genome_run("succeeded", 5, "private")
+    run["result"]["execution"]["report"]["state"] = "private"
+    code = await _run_transport_cli(monkeypatch, "follow", run)
+    captured = capsys.readouterr()
+    assert code == 2
+    assert captured.out == ""
+    assert captured.err == "error: report state is invalid\n"

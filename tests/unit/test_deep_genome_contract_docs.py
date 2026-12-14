@@ -7,10 +7,16 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+from mcp_server_phytomni.contracts.deep_genome import (
+    DEEP_GENOME_PROGRESS_FIELDS,
+    DEEP_GENOME_REPORT_FIELDS,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -69,43 +75,45 @@ def assert_public_deep_genome_payload(payload: Any) -> None:
     assert isinstance(payload["task_ids"], list)
     result = payload["result"]
     assert isinstance(result, dict)
-    assert {
-        "intermediate_report",
-        "final_report",
-        "report_stage",
-        "report_completeness",
-        "report_revision",
-        "report_updated_at",
+    assert set(result) == {"formatted", "execution"}
+    assert not set(DEEP_GENOME_REPORT_FIELDS).intersection(result)
+    formatted = result["formatted"]
+    assert isinstance(formatted["answer"], str)
+    assert formatted["answer"] == payload["answer"]
+    info = formatted["metadata"]["deep_genome"]
+    assert set(info) == {
+        "stage",
+        "completeness",
+        "revision",
+        "updated_at",
         "progress",
         "degraded",
-        "degraded_reason",
-        "failures",
-    } <= set(result)
-    assert result["report_stage"] in {
+        "failure_count",
+    }
+    assert info["stage"] in {
         "waiting_for_brief_gene",
         "intermediate",
         "final",
     }
-    assert result["report_completeness"] in {"none", "partial", "complete"}
-    assert isinstance(result["report_revision"], int)
-    assert result["report_revision"] >= 0
-    assert isinstance(result["progress"], dict)
-    assert {
-        "planning_complete",
-        "brief_gene_status",
-        "total",
-        "planned",
-        "submitted",
-        "pending",
-        "running",
-        "succeeded",
-        "failed",
-        "cancelled",
-        "timed_out",
-    } <= set(result["progress"])
-    assert isinstance(result["failures"], list)
-    for failure in result["failures"]:
-        assert set(failure) == {"work_item_key", "status", "message"}
+    assert info["completeness"] in {"none", "partial", "complete"}
+    assert datetime.fromisoformat(info["updated_at"]).tzinfo is not None
+    progress = info["progress"]
+    assert set(progress) == set(DEEP_GENOME_PROGRESS_FIELDS)
+    assert isinstance(progress["planning_complete"], bool)
+    assert progress["brief_gene_status"] in {"succeeded", "failed"}
+    for count in (
+        info["revision"],
+        info["failure_count"],
+        *(progress[key] for key in DEEP_GENOME_PROGRESS_FIELDS[2:]),
+    ):
+        assert isinstance(count, int) and not isinstance(count, bool)
+        assert count >= 0
+    report = result["execution"]["report"]
+    assert report["state"] in {"none", "intermediate", "final"}
+    assert (report["state"] != "none") == bool(formatted["answer"])
+    assert isinstance(info["degraded"], bool)
+    assert report["degraded"] is info["degraded"]
+    assert (report["state"] == "final") == (payload["status"] == "succeeded")
 
 
 def test_public_deep_genome_fixtures_match_snapshot_schema() -> None:
@@ -125,9 +133,11 @@ def test_post_profile_failure_keeps_intermediate_report() -> None:
     )
     result = payload["result"]
     assert payload["status"] == "failed"
-    assert result["progress"]["brief_gene_status"] == "succeeded"
-    assert result["intermediate_report"]
-    assert result["final_report"] is None
+    info = result["formatted"]["metadata"]["deep_genome"]
+    assert info["progress"]["brief_gene_status"] == "succeeded"
+    assert result["formatted"]["answer"]
+    assert result["execution"]["report"]["state"] == "intermediate"
+    assert info["failure_count"] > 0
 
 
 def test_brief_gene_failure_has_no_optional_report_or_submission() -> None:
@@ -137,13 +147,14 @@ def test_brief_gene_failure_has_no_optional_report_or_submission() -> None:
     )
     result = payload["result"]
     assert payload["status"] == "failed"
-    assert result["progress"]["brief_gene_status"] == "failed"
-    assert result["intermediate_report"] is None
-    assert result["final_report"] is None
-    assert result["report_stage"] == "waiting_for_brief_gene"
-    assert result["report_completeness"] == "none"
-    assert result["progress"]["planned"] == 0
-    assert result["progress"]["submitted"] == 0
+    info = result["formatted"]["metadata"]["deep_genome"]
+    assert info["progress"]["brief_gene_status"] == "failed"
+    assert result["formatted"]["answer"] == ""
+    assert result["execution"]["report"]["state"] == "none"
+    assert info["stage"] == "waiting_for_brief_gene"
+    assert info["completeness"] == "none"
+    assert info["progress"]["planned"] == 0
+    assert info["progress"]["submitted"] == 0
 
 
 def test_rc_web_cases_are_mapped_to_local_evidence_and_external_pending() -> (

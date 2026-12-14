@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json as jsonlib
+from functools import partial
 from typing import Any, Self
 
 import httpx
@@ -20,6 +21,7 @@ from mcp_client_phytomni.http_client import (
 from mcp_server_phytomni.contracts.deep_genome import DEEP_GENOME_REPORT_FIELDS
 
 pytestmark = pytest.mark.unit
+_REAL_ASYNC_REQUEST = httpx.AsyncClient.request
 
 
 def _json_response(status: int, payload: Any) -> httpx.Response:
@@ -83,18 +85,41 @@ async def test_http_client_submits_and_reads_run() -> None:
                 200,
                 {
                     "run_id": "run-1",
+                    "agent": "deep_genome",
                     "status": "running",
+                    "answer": "must-drop",
                     "result": {
-                        "intermediate_report": "# partial",
-                        "report_stage": "intermediate",
-                        "report_completeness": "partial",
-                        "report_revision": 2,
-                        "progress": {
-                            "total": 12,
-                            "running": 3,
-                            "submitted_task_id": "must-drop",
+                        "formatted": {
+                            "answer": "# partial",
+                            "metadata": {
+                                "deep_genome": {
+                                    "stage": "intermediate",
+                                    "completeness": "partial",
+                                    "revision": 2,
+                                    "updated_at": "2026-07-01T12:00:00Z",
+                                    "progress": {
+                                        "total": 12,
+                                        "running": 3,
+                                        "failed": "must-drop",
+                                        "cancelled": True,
+                                        "submitted_task_id": "must-drop",
+                                    },
+                                    "degraded": True,
+                                    "failure_count": 1,
+                                },
+                            },
                         },
-                        "degraded": True,
+                        "execution": {
+                            "report": {
+                                "state": "intermediate",
+                                "degraded": True,
+                                "source_artifact_count": 0,
+                            },
+                            "tasks": [{"id": "must-drop"}],
+                        },
+                        "intermediate_report": "must-drop",
+                        "final_report": "must-drop",
+                        "report_revision": 99,
                         "degraded_reason": (
                             "1 of 12 optional analyses unavailable"
                         ),
@@ -123,25 +148,28 @@ async def test_http_client_submits_and_reads_run() -> None:
     assert submitted.run_id == "run-1"
     assert submitted.task_ids == ("task-1",)
     assert snapshot.status == "running"
+    assert snapshot.answer == "# partial"
     assert tuple(snapshot.__dict__) == (
         "run_id",
         "status",
         "answer",
         *DEEP_GENOME_REPORT_FIELDS,
+        "report_state",
+        "failure_count",
     )
     assert snapshot.intermediate_report == "# partial"
+    assert snapshot.final_report is None
+    assert snapshot.report_state == "intermediate"
+    assert snapshot.report_stage == "intermediate"
+    assert snapshot.report_completeness == "partial"
     assert snapshot.report_revision == 2
+    assert snapshot.report_updated_at == "2026-07-01T12:00:00Z"
     assert snapshot.progress == {"total": 12, "running": 3}
-    assert snapshot.degraded_reason == (
-        "1 of 12 optional analyses unavailable"
-    )
-    assert snapshot.failures == (
-        {
-            "work_item_key": "protein_design",
-            "status": "failed",
-            "message": "analysis task failed",
-        },
-    )
+    assert snapshot.degraded is True
+    assert snapshot.failure_count == 1
+    assert snapshot.degraded_reason is None
+    assert snapshot.failures == ()
+    assert "must-drop" not in repr(snapshot)
     assert not hasattr(snapshot, "task_ids")
     assert requests[0].url.path == "/v1/agents/deep_genome/runs"
     assert requests[0].headers["authorization"] == "Bearer top-secret"
@@ -149,6 +177,67 @@ async def test_http_client_submits_and_reads_run() -> None:
         "arguments": {"gene_id": "x"}
     }
     assert requests[1].url.path == "/v1/runs/run-1"
+
+
+@pytest.mark.parametrize(
+    ("agent", "state", "stage", "final"),
+    [
+        ("deep_genome", "final", "final", "# answer"),
+        ("deep_genome", "degraded", "intermediate", None),
+        ("analyst", "final", None, "# answer"),
+        ("chat", None, None, None),
+    ],
+)
+async def test_http_client_classifies_only_canonical_reports(
+    monkeypatch: pytest.MonkeyPatch,
+    agent: str,
+    state: str | None,
+    stage: str | None,
+    final: str | None,
+) -> None:
+    """A display answer is not necessarily a final or complete report."""
+    metadata = {}
+    if stage:
+        metadata["deep_genome"] = {
+            "stage": stage,
+            "revision": 4,
+            "completeness": "partial",
+            "failure_count": 1,
+            "degraded": True,
+        }
+    report = None
+    if state:
+        report = {
+            "state": state,
+            "degraded": agent == "deep_genome",
+            "source_artifact_count": 0,
+        }
+    payload = {
+        "run_id": "run-1",
+        "agent": agent,
+        "status": "failed" if state == "degraded" else "succeeded",
+        "result": {
+            "formatted": {"answer": "# answer", "metadata": metadata},
+            "execution": {"report": report, "tracking": {"degraded": True}},
+        },
+    }
+    transport = httpx.MockTransport(lambda _: _json_response(200, payload))
+    async with httpx.AsyncClient(transport=transport) as client:
+        monkeypatch.setattr(
+            client, "request", partial(_REAL_ASYNC_REQUEST, client)
+        )
+        api = PhytomniHttpClient("https://bot.invalid", "key", client=client)
+        snapshot = await api.get_run("run-1")
+
+    assert snapshot.answer == "# answer"
+    assert snapshot.report_state == state
+    assert snapshot.final_report == final
+    assert snapshot.intermediate_report == (
+        "# answer" if stage == "intermediate" else None
+    )
+    assert snapshot.degraded is (agent == "deep_genome")
+    assert snapshot.report_completeness == ("partial" if stage else "none")
+    assert snapshot.failure_count == (1 if stage else None)
 
 
 async def test_http_client_submit_sends_locale_at_request_root() -> None:
@@ -339,6 +428,8 @@ async def test_http_client_rejects_malformed_submit_shape(
         {"run_id": "run-1"},
         {"run_id": "run-1", "status": "queued"},
         {"run_id": "run-1", "status": "succeeded", "result": []},
+        {"run_id": "run-1", "status": []},
+        {"id": "run-1", "status": "running"},
     ],
 )
 async def test_http_client_rejects_malformed_run_shape(
@@ -350,6 +441,40 @@ async def test_http_client_rejects_malformed_run_shape(
         api = PhytomniHttpClient("https://bot.invalid", "key", client=client)
         with pytest.raises(RunProtocolError):
             await api.get_run("run-1")
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"formatted": []},
+        {"formatted": {"metadata": {"deep_genome": []}}},
+        {"formatted": {"metadata": {"deep_genome": {"stage": "must-drop"}}}},
+        {"formatted": {"metadata": {"deep_genome": {"completeness": []}}}},
+        {"execution": {"report": "invalid"}},
+        {"execution": {"report": {"state": "must-drop"}}},
+    ],
+)
+async def test_http_client_rejects_invalid_report_blocks(
+    result: dict[str, Any],
+) -> None:
+    """Invalid canonical shapes fail without echoing their contents."""
+    body = {"run_id": "run-1", "status": "running", "result": result}
+    client, _ = _scripted_client([_json_response(200, body)])
+    api = PhytomniHttpClient("https://bot.invalid", "key", client=client)
+    with pytest.raises(RunProtocolError) as excinfo:
+        await api.get_run("run-1")
+    assert "must-drop" not in str(excinfo.value)
+
+
+async def test_client_rejects_mismatched_run_identity() -> None:
+    """Never present a different run's report or leak that run's ID."""
+    other = {"status": "succeeded", "run_id": "private-run-id"}
+    client, _ = _scripted_client([_json_response(200, other)])
+    async with client:
+        api = PhytomniHttpClient("https://bot.invalid", "key", client=client)
+        with pytest.raises(RunProtocolError) as excinfo:
+            await api.get_run("run-1")
+    assert "private-run-id" not in str(excinfo.value)
 
 
 async def test_http_client_percent_encodes_path_and_repr_is_key_safe() -> None:

@@ -17,11 +17,14 @@ import os
 import sys
 import time
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import Any, NoReturn
 
 from .call_output import render_call_output
 from .client import PhytomniMcpClient, server_command_from_target
 from .http_client import HttpClientError, PhytomniHttpClient, RunSnapshot
+
+_UNSUCCESSFUL = frozenset({"failed", "cancelled"})
 
 
 def main() -> NoReturn:
@@ -162,7 +165,7 @@ async def _run_http_command(args: argparse.Namespace) -> int:
             if args.command == "status":
                 snapshot = await client.get_run(args.run_id)
                 _print_snapshot(snapshot)
-                return 1 if snapshot.status == "failed" else 0
+                return 1 if snapshot.status in _UNSUCCESSFUL else 0
 
             return await _follow_http_run(
                 client,
@@ -184,24 +187,57 @@ async def _follow_http_run(
 ) -> int:
     """Poll one run until terminal or the local monotonic deadline."""
     deadline = time.monotonic() + wait_timeout
-    previous_key: tuple[str, int] | None = None
-    last_snapshot: RunSnapshot | None = None
+    latest: RunSnapshot | None = None
+    visible: RunSnapshot | None = None
     while True:
         snapshot = await client.get_run(run_id)
-        last_snapshot = snapshot
-        progress_key = (snapshot.status, snapshot.report_revision)
-        if progress_key != previous_key:
+        # Run status can settle independently of the report revision.
+        if latest and snapshot.report_revision < latest.report_revision:
+            if snapshot.status == "running":
+                snapshot = latest
+            else:
+                snapshot = replace(
+                    latest,
+                    status=snapshot.status,
+                    degraded=latest.degraded or snapshot.degraded,
+                    failure_count=(
+                        snapshot.failure_count
+                        if snapshot.failure_count is not None
+                        else latest.failure_count
+                    ),
+                )
+        if (
+            latest is None
+            or snapshot.status != latest.status
+            or snapshot.report_revision > latest.report_revision
+        ):
             _print_snapshot_metadata(snapshot)
-            previous_key = progress_key
-        if snapshot.status in {"input_required", "succeeded", "failed"}:
-            _print_snapshot_report(snapshot)
-            return 1 if snapshot.status == "failed" else 0
+        latest = snapshot
+        if _new_visible_report(snapshot, visible):
+            visible = snapshot
+        if snapshot.status != "running":
+            _print_snapshot_report(visible or snapshot)
+            return 1 if snapshot.status in _UNSUCCESSFUL else 0
 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            _print_snapshot_report(last_snapshot)
+            _print_snapshot_report(visible or snapshot)
             return 3
         await asyncio.sleep(min(poll_interval, remaining))
+
+
+def _new_visible_report(
+    snapshot: RunSnapshot, visible: RunSnapshot | None
+) -> bool:
+    """Retain revisioned reports only; other agents use the current answer."""
+    if (
+        not snapshot.report_revision
+        and snapshot.report_stage == "waiting_for_brief_gene"
+    ):
+        return False
+    if visible and snapshot.report_revision <= visible.report_revision:
+        return False
+    return _snapshot_text(snapshot) is not None
 
 
 def _resolve_http_config(api_url: str | None) -> tuple[str, str]:
@@ -234,12 +270,22 @@ def _print_snapshot(snapshot: RunSnapshot) -> None:
     _print_snapshot_metadata(snapshot)
 
 
+def _snapshot_text(snapshot: RunSnapshot) -> str | None:
+    """Select visible Markdown, including answers without report metadata."""
+    for text in (
+        snapshot.final_report,
+        snapshot.intermediate_report,
+        snapshot.answer,
+    ):
+        if isinstance(text, str) and text.strip():
+            return text
+    return None
+
+
 def _print_snapshot_report(snapshot: RunSnapshot) -> None:
     """Print the best available report or a status line to stdout."""
-    report = snapshot.final_report
-    if not isinstance(report, str) or not report.strip():
-        report = snapshot.intermediate_report
-    if isinstance(report, str) and report.strip():
+    report = _snapshot_text(snapshot)
+    if report:
         sys.stdout.write(report)
         if not report.endswith("\n"):
             sys.stdout.write("\n")
@@ -259,6 +305,10 @@ def _print_snapshot_metadata(snapshot: RunSnapshot) -> None:
             for key, value in snapshot.progress.items()
         )
         fields.append(f"progress={progress}")
+    if snapshot.degraded:
+        fields.append("degraded=true")
+    if snapshot.failure_count is not None:
+        fields.append(f"failure_count={snapshot.failure_count}")
     if snapshot.degraded_reason:
         fields.append(
             f"degraded_reason={_safe_cli_line(snapshot.degraded_reason)}"

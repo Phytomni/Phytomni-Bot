@@ -1,46 +1,41 @@
 # DeepGenome report contract fixtures
 
-These four JSON files are synthetic shape goldens for the public DeepGenome
-snapshot returned by `GetTaskStatus` and `GET /v1/runs/{run_id}`. They contain
-demo identifiers, text, and timestamps only; they are not live backend
-acceptance evidence and do not prove Web/Go or production integration.
-See [Bot Ready versus Accepted](../../ops/bot-ready-versus-accepted.md).
+These four JSON files are synthetic shape goldens for selected fields of
+an owner-scoped `GET /v1/runs/{run_id}` response. They are excerpts, not
+full responses or MCP envelopes. The offline HTTP tests seed four runs
+independently and compare the report state, counters and revisions.
+Identifiers, prose and timestamps are illustrative. See
+[Bot Ready versus Accepted](../../ops/bot-ready-versus-accepted.md) for the
+separate Web/Go, live backend and production checks.
 
-Clients submit one DeepGenome request and retain the owner-scoped umbrella run
-ID. They read the persisted snapshot by that ID and never poll concrete remote
-analysis child IDs. `report_revision` is monotonic; a client must ignore stale
-or equal revisions instead of replacing a visible report with older content.
+## Reading a report
+
+Keep the HTTP run ID, not an analysis child ID. Read these fields together:
+
+- `status` describes the run, not whether every optional analysis succeeded.
+- `result.formatted.answer` contains the best available Markdown.
+- `result.execution.report` describes its `state`, `degraded` flag and
+  `source_artifact_count`. A final report can still have partial coverage.
+- `result.formatted.metadata.deep_genome` contains `stage`, `completeness`,
+  `revision`, `updated_at`, `progress`, `degraded` and `failure_count`.
+  Counters such as `planned` and `submitted` describe current states, not
+  cumulative totals.
+
+Keep the newest visible report per run. A stale or equal revision must
+not replace it, but a terminal run status still matters. Over MCP use
+the umbrella task ID with [GetTaskStatus](../../reference/mcp-tools.md#gettaskstatus);
+its `formatted.metadata.report_revision` is not a flat HTTP result field.
 
 ## Report states
 
-- **Fixture:** [`running.json`](running.json)
-  **Meaning:** BriefGene succeeded, an `intermediate_report` is visible, and
-  optional analysis work is still running.
-
-- **Fixture:** [`partial-final.json`](partial-final.json)
-  **Meaning:** At least one usable analysis completed, synthesis produced
-  `final_report`, and optional failures are exposed through
-  `degraded` and
-  `failures`.
-
-- **Fixture:** [`failed-with-intermediate.json`](failed-with-intermediate.json)
-  **Meaning:** BriefGene succeeded, later work or final synthesis failed, and
-  the last `intermediate_report` remains available while
-  `final_report` is null.
-
-- **Fixture:** [`brief-gene-failed.json`](brief-gene-failed.json)
-  **Meaning:** Required BriefGene failed before optional submission; both
-  reports are null and the report stage is
-  `waiting_for_brief_gene`.
-
-`intermediate_report` becomes visible after the required BriefGene profile and
-after each accepted optional-analysis transition. `final_report` appears only
-after at least one usable analysis summary and successful final synthesis.
-Every optional child is independently degradable: one failure does not erase a
-usable intermediate report or force unrelated children to fail. `degraded`,
-the progress counts, and fixed sanitized failure records explain partial
-outcomes; they are warning metadata and never permission to label an
-intermediate report complete.
+- [Running](running.json): BriefGene succeeded. A usable intermediate
+  report coexists with an optional failure and outstanding work.
+- [Partial final](partial-final.json): at least one analysis succeeded and
+  synthesis completed. Show the final answer with a degradation warning.
+- [Failed after the profile](failed-with-intermediate.json): all optional
+  analyses failed. The last intermediate answer is still useful, not final.
+- [BriefGene failed](brief-gene-failed.json): required input failed before
+  optional work began. Report state is `none` and the answer is empty.
 
 The coordinator is deliberately in-process. A service restart settles an
 orphaned non-terminal umbrella at the documented restart-failure boundary and

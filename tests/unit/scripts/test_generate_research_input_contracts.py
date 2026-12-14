@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
 from scripts.generate_research_input_contracts import (
     ERROR_CODES,
     EXPECTED_JSON_FILES,
@@ -38,6 +39,10 @@ from mcp_server_phytomni.runtime.run_registry_models import (
     RESEARCH_FAILURE_MESSAGES,
 )
 
+_PACKET = (
+    Path(__file__).resolve().parents[3]
+    / "docs/contracts/research-input-resolution"
+)
 FORBIDDEN_MARKERS = RESEARCH_CONTRACT_FORBIDDEN_MARKERS + (
     "/tmp/",
     "agent_data/",
@@ -57,6 +62,47 @@ def _json_files(root: Path) -> tuple[Path, ...]:
 def _load(path: Path) -> Any:
     """Parse one UTF-8 JSON fixture."""
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_checked_in_packet_matches_default_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catch missing, stale or extra goldens, including the manifest."""
+    for name in (
+        "API_MAX_USER_QUERY_CHARS",
+        "API_MAX_ATTACHMENTS_PER_REQUEST",
+        "API_MAX_RESEARCH_DATASET_PATHS",
+        "API_MAX_RESEARCH_INPUT_REFERENCES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(f"PHYTOMNI_{name}", raising=False)
+    generate_contracts(tmp_path)
+    expected = {path.relative_to(tmp_path) for path in _json_files(tmp_path)}
+    published = {path.relative_to(_PACKET) for path in _json_files(_PACKET)}
+    assert published == expected
+    for relative in sorted(expected):
+        actual = (_PACKET / relative).read_bytes()
+        assert actual == (tmp_path / relative).read_bytes(), relative
+
+
+def test_checked_in_errors_match_public_failure_contracts() -> None:
+    """Each published code must carry an allowed public failure tuple."""
+    errors = {
+        path.stem: _load(path) for path in _json_files(_PACKET / "errors")
+    }
+    assert errors.keys() == RESEARCH_FAILURE_CONTRACTS.keys()
+    for code, fixture in errors.items():
+        error = fixture["error"]
+        assert error["code"] == code
+        assert fixture["http_status"] == error["http_status_hint"]
+        _, projected = project_research_lifecycle("failed", None, error)
+        assert projected is not None, code
+        assert error == {**projected, "request_id": error["request_id"]}
+
+    goal = errors["research_goal_extraction_failed"]["error"]
+    assert goal["http_status_hint"] == 422
+    assert goal["retryable"] is False
+    assert goal["stage"] == "planning"
 
 
 def test_generation_is_byte_deterministic_and_complete(tmp_path: Path) -> None:

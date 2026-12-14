@@ -24,50 +24,33 @@ Default `uv run pytest` (the gate, CI) is unaffected: the root
 
 ## Entry policy
 
-Every test enters through `PhytomniMcpClient.call_tool(...)`, the
-public stdio client surface
-([`src/mcp_client_phytomni/client.py`](../src/mcp_client_phytomni/client.py)).
-That is the user-facing path and the one this suite proves works.
-
-If the client cannot start the server subprocess, the suite fails fast
-rather than falling back to handler-direct dispatch or wrapper-direct
-calls — those layers are already covered by
-[`../tests/server/`](../tests/server/) and
-[`../tests/agents/`](../tests/agents/) respectively, and the failure
-itself is the bug worth surfacing.
+The stdio suite calls [`PhytomniMcpClient.call_tool`](../src/mcp_client_phytomni/client.py).
+The HTTP suites exercise the public API with an authenticated client.
+A subprocess startup failure fails the smoke test; do not fall back to
+handler or agent calls. Offline checks of those layers live in
+[server tests](../tests/server/) and [agent tests](../tests/agents/).
 
 ## Response shape
 
-`PhytomniMcpClient.call_tool(...)` returns a `FormattedToolResult`
-deserialised from the server's `{formatted, raw}` envelope. The
-client-path tests bind to `response.formatted.answer` (per-agent
-validators in [`helpers/assertions.py`](helpers/assertions.py)),
-`response.formatted.tabular` for DataAgent, and
-`response.formatted.output_dirs` for DigitalDesign fan-out.
+- **MCP:** `McpToolResponse.formatted` is the typed display view. The
+  [business assertions](helpers/assertions.py) check the answer and, for
+  DataAgent, the table. Read task IDs and outputs from the public
+  `response.raw_payload["execution"]`. Poll MCP task IDs with `GetTaskStatus`.
+- **Chat completions:** read completed answers from
+  `choices[0].message.content`. A Review pause requires an action before
+  there is a completed answer.
+- **Native HTTP:** `202` is a submission acknowledgement. Poll the owner's
+  `GET /v1/runs/{run_id}` with the returned run ID. The concurrent DataAgent
+  smoke accepts either a synchronous result or a successful polled result;
+  failure, cancellation and timeout are not successful answers.
+  Check `result.formatted.answer` and, for reports,
+  `result.execution.report.state`. A failed run can retain an intermediate
+  report.
 
-The HTTP-path smokes ([`test_api_http_e2e.py`](test_api_http_e2e.py)
-and [`test_concurrent_http_e2e.py`](test_concurrent_http_e2e.py))
-parse the same envelope from the wire:
-
-- Chat completions: `body["choices"][0]["message"]["content"]` for the
-  OpenAI canonical view, `body["formatted"][...]` for the typed
-  display view, `body["raw"][...]` for provider-returned
-  `reasoning_content` / `usage` / forward-compatible extensions.
-- Native agent runs: `body["result"]["formatted"][...]` for the
-  display view, `body["result"]["raw"][...]` for the same
-  raw block.
-
-The submit response is a submission acknowledgement, not a completed report.
-Use `GetTaskStatus` or `GET /v1/runs/{run_id}` for one non-blocking lookup. A
-succeeded analyst-class task exposes `final_report`; Design and Network also
-expose their real artifact/output paths. Offline mocks validate the shape; this
-does not prove live backend acceptance.
-
-See [`../docs/reference/http-api.md`](../docs/reference/http-api.md) for the
-full
-envelope contract and
-[`../docs/reference/mcp-tools.md`](../docs/reference/mcp-tools.md)
-for the per-tool formatted view.
+Neither transport requires the debug-only `raw` block. Offline fixtures
+verify response shape; this does not prove live backend acceptance.
+See the [HTTP contract](../docs/reference/http-api.md) and
+[MCP reference](../docs/reference/mcp-tools.md).
 
 ### Citation database lifecycle
 
@@ -88,7 +71,7 @@ business workflow only; they do not prove bibliographic enrichment.
    filling in real credentials:
 
    ```bash
-   cp src/mcp_server_phytomni/config/.env.example \
+   cp -n src/mcp_server_phytomni/config/.env.example \
       src/mcp_server_phytomni/config/.env
    # edit .env with your API keys, OBS credentials, etc.
    ```
@@ -170,15 +153,14 @@ Additional knobs read by the polling path:
 
 ### HTTP API e2e
 
-`test_api_http_e2e.py` and `test_concurrent_http_e2e.py` are the two
-files that drive the API over real HTTP instead of the stdio MCP
-client. Both boot `phytomni-api` as a uvicorn subprocess and mint a
-per-session key through the shared `helpers/api_server.py` helper
-(`boot_phytomni_api`, which also runs the health-gate); see "Layout"
-below. `test_api_http_e2e.py` then drives every cutover-relevant HTTP
-route over real HTTP. Review and BriefGene each block the synchronous
-endpoint ~10 min, so the file runs ~20 min and all four model calls run
-by default (no opt-in flag):
+`test_api_http_e2e.py` and `test_concurrent_http_e2e.py` boot
+`phytomni-api` and create a per-session key using `helpers/api_server.py`.
+The first checks the cutover routes, including all four chat models.
+The concurrent smoke uses those four models plus a native DataAgent run.
+The dedicated Review check can resume a pause. The concurrent check
+expects a completed chat response; a pause is not a passing answer.
+Archive and Research acceptance have separate entry points below.
+Run only with authorization for live requests:
 
 ```bash
 PHYTOMNI_RUN_INTEGRATION=1 PHYTOMNI_ALLOW_NETWORK=1 \
@@ -304,9 +286,10 @@ e2e/
 │   ├── api_server.py            # shared phytomni-api uvicorn boot
 │   ├── assertions.py            # shared keyword/markdown assertions
 │   ├── client.py                # PhytomniMcpClient context manager
+│   ├── http_runs.py             # native data and report checks
 │   ├── obs_publish.py           # per-session demo_data upload
 │   └── polling.py               # async task polling
-├── test_*_e2e.py                # one file per public MCP tool
+├── test_*_e2e.py                # per-agent and cross-cutting live checks
 ├── test_rerank_probe_e2e.py       # rerank hop isolation (fixture-fed)
 ├── test_concurrent_client_e2e.py  # five chat-like agents over MCP stdio
 ├── test_concurrent_http_e2e.py    # five chat-like agents over HTTP

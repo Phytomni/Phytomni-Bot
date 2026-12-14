@@ -207,6 +207,16 @@ these files do not claim that cross-repository integration is complete.
 
 ### Error matrix (`chat_confirm/errors/` and `review_confirm/errors/`)
 
+The JSON files below record the status and **internal scenario detail**,
+not the serialized HTTP error envelope. On the wire read the HTTP status
+and `error.code` (string), `error.message` (sanitized) and
+`error.request_id`. Do not compare the numeric fixture code or detail text
+with public error fields. The public mappings for these scenarios are:
+
+- `400` → `invalid_argument` / `invalid request`
+- `404` → `not_found` / `resource not found` (also for another owner)
+- `409` → `run_state_conflict` / `request conflicts with current state`
+
 | File                          | HTTP status | Detail message                |
 | ----------------------------- | ----------- | ----------------------------- |
 | `widget_mismatch_400.json`    | 400         | widget mismatch               |
@@ -219,7 +229,16 @@ Form and choice directories do not duplicate error goldens; consumers should
 reference the shared matrix under `chat_confirm/errors/` or
 `review_confirm/errors/`.
 
-## Out of scope
+## Gateway verification boundary
 
-Go gateway passthrough implementation remains open for Web/Go consumers to
-follow these goldens.
+The passthrough rules above are the agreed target. Bot fixtures alone
+cannot verify the gateway. The current Web implementation forwards the
+action body and can normalize citation references and a matching trailing
+bibliography in successful responses. That is not byte-for-byte downlink
+passthrough. Streamed citation handling is a separate path.
+
+Check the public status, error body, run and surface IDs, widget state and
+any subsequent `input_required` response independently. A second interrupt
+does not require a completed `result`. Distinguish gateway-originated
+errors from forwarded Bot errors. Any exception to the unchanged-body
+rule requires separate agreement by the Bot and Web owners.

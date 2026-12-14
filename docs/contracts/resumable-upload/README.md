@@ -43,9 +43,9 @@ classified as safe or omitted.
 - `create_request.json` and `renew_request.json` are control-plane bodies.
   `owner_subject` is the trusted owner assertion and is never returned as a
   provider coordinate.
-- `create_response.json` and `renew_response.json` contain only the opaque
-  capability and the Bot upload URL. The capability strings in these files are
-  synthetic placeholders, not credentials.
+- `create_response.json` and `renew_response.json` include the Bot upload
+  URL and opaque capability alongside public session metadata. These are
+  the only responses that issue a capability. Fixtures use synthetic values.
 - `HEAD` returns no JSON body. Its browser-visible state is represented by
   `head_headers.json`; `head_response.json` is the equivalent typed Bot model
   used to derive those headers.
@@ -57,7 +57,9 @@ classified as safe or omitted.
   model with `status: "aborted"`.
 - Web/Go gateways must preserve the public field names and status/header
   semantics. They must not add provider bucket names, object keys, upload IDs,
-  or capability material to the client contract.
+  or credentials to the response. Forward the capability only on creation
+  or renewal; use it as a Bearer token on the data plane. Keep it out of
+  logs, persisted browser state and subsequent response bodies.
 
 ## Ownership and acceptance boundary
 
@@ -69,8 +71,14 @@ not grant access to any real asset.
 The files are synthetic and redacted. They prove JSON/header shape and digest
 stability only. Real OBS credentials, four-part 10 GiB throughput and peak
 RSS, interruption/restart recovery, staging, production, flag activation, and
-Go legacy-relay removal remain separate owner evidence. The resumable-upload
-feature flag stays disabled until those external checks are accepted.
+Go legacy-relay removal remain separate owner evidence.
+
+The Bot advertises `obs-multipart-v2` through `GET /v1/agents`; route
+registration is not a Web rollout switch. The Web gateway additionally
+checks its activation settings, protocol version and public upload origin.
+Verify the deployed size limits on both sides: a configurable Bot ceiling
+does not raise the Web client's 10 GiB ceiling. Keep the external activation
+and rollback decision with the deployment owners.
 
 ## File index
 
