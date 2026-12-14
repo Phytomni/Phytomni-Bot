@@ -234,6 +234,7 @@ CLAUDE.md
 
 # Local agent context
 .codex
+/GEMINI.md
 AGENTS.md
 AGENTS.local.md
 AGENTS.md.pre-compose.bak

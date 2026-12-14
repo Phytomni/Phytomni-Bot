@@ -79,6 +79,7 @@ dev = [
     "flake8>=7.3.0",
     "ipykernel>=7.2.0",
     "mdformat>=1.0.0",
+    "mdformat-frontmatter>=2.2.0",
     "mdformat-gfm>=1.0.0",
     "mypy>=2.0.0",
     "pylint>=4.0.5",
@@ -236,6 +237,10 @@ never-returning-functions = [
 ]
 
 [tool.pylint.similarities]
+
+[tool.pymarkdown.extensions.front-matter]
+# Project SKILL.md files start with YAML metadata, not a Markdown heading.
+enabled = true
 
 [tool.pymarkdown.plugins.md024]
 # CHANGELOG.md repeats ``### Added`` / ``### Changed`` per version block;
