@@ -4,8 +4,14 @@ set -eu
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 
-if command -v python3 >/dev/null 2>&1; then
-    exec python3 scripts/scan_secrets.py --staged
+python_bin=python3
+if ! command -v python3 >/dev/null 2>&1; then
+    python_bin=python
 fi
 
-exec python scripts/scan_secrets.py --staged
+"$python_bin" -B scripts/scan_secrets.py --staged
+if ! git diff --cached --check >/dev/null; then
+    printf '%s\n' 'pre-commit: check staged whitespace with git diff --cached --check' >&2
+    exit 1
+fi
+exec "$python_bin" -B scripts/check_staged.py

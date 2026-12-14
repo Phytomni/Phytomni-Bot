@@ -11,29 +11,24 @@ cd "$repo_root"
 # ---------------------------------------------------------------------------
 # Scoped quality gate ("区域门禁").
 #
-# Runs the same tools/flags as scripts/validate_local.sh, but only over the
-# files in the active change region, so parallel dev agents are not blocked by
-# a full-tree pre-push. Default CI / other agents are unaffected: the pre-push
-# hook still runs validate_local.sh by default and only delegates here when
-# PHYTOMNI_SCOPED_GATE=1.
+# Manual previews select checks for the active change region. The installed
+# pre-push hook always runs scripts/validate_local.sh, never this script.
 #
 # Usage: scripts/scoped_gate.sh <precommit|prepush|scoped>
-#   precommit  scope = staged index (matches pre-commit timing)
+#   precommit  scope = staged snapshot only
 #   prepush    scope = BASE..work-tree (BASE = @{upstream} else merge-base main)
-#   scoped     alias of prepush
+#   scoped     staged snapshot if present, otherwise current local edits
 # ---------------------------------------------------------------------------
 
 mode=${1:-prepush}
 case "$mode" in
-precommit | prepush | scoped) ;;
+precommit | scoped) exec python3 scripts/gate_snapshot.py "$mode" ;;
+snapshot | prepush) ;;
 *)
     printf 'usage: scripts/scoped_gate.sh <precommit|prepush|scoped>\n' >&2
     exit 2
     ;;
 esac
-if [ "$mode" = scoped ]; then
-    mode=prepush
-fi
 
 run() {
     printf '\n==> %s\n' "$*"
@@ -42,13 +37,17 @@ run() {
 
 # ---------------------------------------------------------------------------
 # Resolve the change region and the changed-file set.
-#   precommit : staged index only.
+#   snapshot  : private index built by gate_snapshot.py.
 #   prepush   : BASE = @{upstream} if it resolves, else merge-base HEAD main,
 #               UNION untracked-not-ignored files.
 # ---------------------------------------------------------------------------
 BASE=""
-if [ "$mode" = precommit ]; then
-    changed=$(git diff --cached --name-only --diff-filter=ACMR)
+# Include deleted inputs and both sides of renames for contract checks.
+# Path lists below split on newlines, never shell glob patterns.
+set -f
+if [ "$mode" = snapshot ]; then
+    changed=$(git -c core.quotePath=false diff --cached --name-only \
+        --no-renames --diff-filter=ACDM)
 else
     if BASE=$(git rev-parse --verify --quiet '@{upstream}'); then
         :
@@ -61,16 +60,15 @@ else
             >&2
         exit 1
     fi
-    tracked=$(git diff --name-only --diff-filter=ACMR "$BASE")
-    untracked=$(git ls-files --others --exclude-standard)
+    tracked=$(git -c core.quotePath=false diff --name-only --no-renames \
+        --diff-filter=ACDM "$BASE")
+    untracked=$(git -c core.quotePath=false ls-files --others --exclude-standard)
     changed=$(printf '%s\n%s\n' "$tracked" "$untracked" |
         sort -u | sed '/^[[:space:]]*$/d')
 fi
 
 if [ "$mode" = prepush ]; then
     printf '==> scoped gate (prepush) BASE=%s\n' "$BASE"
-else
-    printf '==> scoped gate (precommit, staged)\n'
 fi
 
 # ---------------------------------------------------------------------------
@@ -84,7 +82,6 @@ json_files=""
 sh_files=""
 md_files=""
 toml_files=""
-test_files=""
 demo_changed=0
 policy_changed=0
 
@@ -95,8 +92,18 @@ for f in $changed; do
     if [ -z "$f" ]; then
         continue
     fi
-    # ACMR keeps the new path on rename and excludes deletes; a path can still
-    # vanish in a racing worktree, so drop anything no longer on disk.
+    # Git still quotes control characters. Do not silently skip an index
+    # path that cannot be represented by the line-oriented tool lists.
+    if [ "$mode" = snapshot ]; then
+        case "$f" in
+        \"*)
+            printf 'scoped_gate: unsupported quoted path: %s\n' "$f" >&2
+            exit 1
+            ;;
+        -*) f="./$f" ;;
+        esac
+    fi
+    # Deleted inputs select tests but cannot be passed to formatters.
     if [ ! -e "$f" ]; then
         continue
     fi
@@ -108,7 +115,7 @@ for f in $changed; do
     case "$f" in
     static-analysis-exemptions.toml | pyproject.toml | .flake8 | Makefile | \
         scripts/check_static_analysis_exemptions.py | scripts/check_*.py | \
-        scripts/scoped_gate.sh | \
+        scripts/scoped_gate.sh | scripts/gate_snapshot.py | \
         scripts/scan_secrets.py | scripts/validate_commit_messages.py | \
         scripts/validate_local.sh | \
         scripts/static_analysis/* | .github/workflows/* | .githooks/*)
@@ -119,12 +126,6 @@ for f in $changed; do
     *.py)
         py_files="${py_files}${f}
 "
-        case "$f" in
-        tests/*test_*.py)
-            test_files="${test_files}${f}
-"
-            ;;
-        esac
         ;;
     *.yaml | *.yml)
         yaml_files="${yaml_files}${f}
@@ -163,7 +164,6 @@ json_files=$(printf '%s' "$json_files" | sed '/^[[:space:]]*$/d')
 sh_files=$(printf '%s' "$sh_files" | sed '/^[[:space:]]*$/d')
 md_files=$(printf '%s' "$md_files" | sed '/^[[:space:]]*$/d')
 toml_files=$(printf '%s' "$toml_files" | sed '/^[[:space:]]*$/d')
-test_files=$(printf '%s' "$test_files" | sed '/^[[:space:]]*$/d')
 
 # Workflow files are a strict subset of yaml_files (still linted by yamllint
 # unchanged); the subset is what actionlint targets. Filter once here so the
@@ -184,7 +184,7 @@ workflow_files=$(printf '%s' "$workflow_files" | sed '/^[[:space:]]*$/d')
 # ---------------------------------------------------------------------------
 # scan_secrets — scoped variant per mode (mirrors validate_local.sh tool).
 # ---------------------------------------------------------------------------
-if [ "$mode" = precommit ]; then
+if [ "$mode" = snapshot ]; then
     run python3 scripts/scan_secrets.py --staged
 else
     run python3 scripts/validate_commit_messages.py --not-on-remotes HEAD
@@ -194,7 +194,7 @@ fi
 # ---------------------------------------------------------------------------
 # whitespace check (cheap, always; mirrors validate_local.sh).
 # ---------------------------------------------------------------------------
-if [ "$mode" = precommit ]; then
+if [ "$mode" = snapshot ]; then
     run git diff --cached --check
 else
     run git diff --check
@@ -449,22 +449,13 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# pytest — scoped: changed tests/**/test_*.py PLUS the 3 structural tests
-# whenever any .py changed (they scan all tracked .py, so a non-test .py change
-# can still break them). Nothing to run when no .py changed. e2e/ is never
-# added (root pyproject testpaths already excludes it).
+# Select from all changed paths, not just the files passed to linters.
+# Never call pytest without targets: that would run the entire suite.
 # ---------------------------------------------------------------------------
-if [ -z "$py_files" ]; then
-    printf '\n==> no changed .py files; skipping pytest\n'
+pytest_targets=$(printf '%s\n' "$changed" | python3 scripts/scoped_tests.py)
+if [ -z "$pytest_targets" ]; then
+    printf '\n==> no matching test targets; skipping pytest\n'
 else
-    pytest_targets=$(
-        {
-            printf '%s\n' "$test_files"
-            printf '%s\n' tests/unit/test_style_naming.py
-            printf '%s\n' tests/unit/test_pytest_layers.py
-            printf '%s\n' tests/unit/test_package_boundaries.py
-        } | sed '/^[[:space:]]*$/d' | sort -u
-    )
     set --
     old_ifs=$IFS
     IFS='
