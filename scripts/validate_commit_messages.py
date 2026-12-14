@@ -16,14 +16,33 @@ import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
 
+# The hook also runs in a clean Python installation before dependencies.
+# Cover the project's pictographs, including variation selectors and joins.
+PICTOGRAPH = (
+    r"[\u231a-\u23ff\u2600-\u27bf\u2b00-\u2bff\U0001f300-\U0001faff]"
+    r"\ufe0f?[\U0001f3fb-\U0001f3ff]?"
+)
 SUBJECT_PATTERN = re.compile(
-    r"^(?P<emoji>\S+) (?P<prefix>[A-Z][A-Za-z0-9-]*): " + r"(?P<summary>\S.*)$"
+    rf"{PICTOGRAPH}(?:\u200d{PICTOGRAPH})* [A-Z][A-Za-z0-9-]*: [A-Z].*"
+)
+INTERNAL_LABEL = re.compile(
+    r"\b(?:(?i:phase|stage|step|wave|batch|task|plan)[ -]?"
+    r"(?:\d+[a-zA-Z]?|[A-Z](?:\+?\.\d+)?)|(?i:pr)[ -]?\d+"
+    r"|R[1-9]\d?|C\d+\.\d+"
+    r"|(?i:this (?:phase|stage|wave)|subsequent steps will))\b"
 )
 TRAILER_PATTERN = re.compile(
-    r"^(?:Co-authored-by|Signed-off-by|Reviewed-by|Acked-by|Tested-by|"
-    + r"Fixes|Refs): .+$",
+    r"(?:(?:Co-authored-by|Signed-off-by|Reviewed-by|Acked-by|Tested-by): "
+    r"(?P<identity>.+)|(?:Fixes|Refs): \S.*)",
     re.IGNORECASE,
 )
+IDENTITY = re.compile(r"(?P<name>[^<>]+) <(?P<email>[^\s<>@]+@[^\s<>@]+)>")
+AI_TOOL = re.compile(
+    r"\b(?:claude code|claude (?:opus|sonnet|haiku)|codex|chatgpt|copilot|"
+    r"gemini cli|cursor agent|ai assistant)\b|^(?:claude|gemini|cursor|ai)$",
+    re.IGNORECASE,
+)
+GENERATOR = re.compile(r"(?:🤖 )?generated (?:with|by) (.+)", re.IGNORECASE)
 ZERO_OBJECT_ID = "0" * 40
 
 Violation = tuple[int, str]
@@ -47,13 +66,18 @@ def _clean_lines(message: str) -> list[str]:
     return lines
 
 
-def _subject_is_valid(subject: str) -> bool:
-    """Return whether a subject matches the repository prefix convention."""
-    match = SUBJECT_PATTERN.fullmatch(subject)
-    if match is None:
-        return False
-    marker = match.group("emoji")
-    return unicodedata.category(marker[0]).startswith("S")
+def _prose_violations(lines: Sequence[str]) -> list[Violation]:
+    """Check public prose without treating names in trailers as prose."""
+    violations: list[Violation] = []
+    for number, line in enumerate(lines, start=1):
+        if any(
+            ch.isalpha() and "LATIN" not in unicodedata.name(ch, "")
+            for ch in line
+        ):
+            violations.append((number, "write commit prose in English"))
+        if INTERNAL_LABEL.search(line):
+            violations.append((number, "remove internal planning labels"))
+    return violations
 
 
 def _body_end(lines: Sequence[str]) -> int:
@@ -66,6 +90,28 @@ def _body_end(lines: Sequence[str]) -> int:
     if trailer_start < len(lines) and lines[trailer_start - 1] == "":
         return trailer_start - 1
     return len(lines)
+
+
+def _credit_error(line: str) -> str | None:
+    """Check attribution, not ordinary discussion of a tool in prose."""
+    text = line.removeprefix("- ").strip()
+    credit = GENERATOR.fullmatch(text)
+    if credit and AI_TOOL.search(credit[1]):
+        return "remove AI generation credits"
+    trailer = TRAILER_PATTERN.fullmatch(text)
+    if not trailer or not trailer["identity"]:
+        return None
+    if line.startswith("- "):
+        return "put contributor trailers after the bullet body"
+    person = IDENTITY.fullmatch(trailer["identity"])
+    if not person or not person["name"].strip():
+        return "use Name <email> for contributor trailers"
+    if AI_TOOL.search(person["name"].strip()) or person["email"].lower() in {
+        "noreply@anthropic.com",
+        "noreply@openai.com",
+    }:
+        return "AI tools are not contributor identities"
+    return None
 
 
 def _trailing_whitespace_violations(lines: Sequence[str]) -> list[Violation]:
@@ -82,11 +128,8 @@ def _body_violations(lines: Sequence[str]) -> list[Violation]:
     if len(lines) < 3 or lines[1] != "":
         return [(2, "a blank line and bullet body are required")]
 
-    body_end = _body_end(lines)
-    body = list(lines[2:body_end])
-    while body and body[-1] == "":
-        body.pop()
-    if not body:
+    body = lines[2:]
+    if not any(body):
         return [(3, "a non-empty bullet body is required")]
 
     violations: list[Violation] = []
@@ -112,21 +155,26 @@ def _body_violations(lines: Sequence[str]) -> list[Violation]:
     return violations
 
 
-def validate_message(message: str) -> list[Violation]:
+def validate_message(message: str, *, merge: bool = False) -> list[Violation]:
     """Return deterministic line-level style violations for one message."""
     lines = _clean_lines(message)
     if not lines:
         return [(1, "subject is required")]
 
     violations = _trailing_whitespace_violations(lines)
+    for number, line in enumerate(lines, start=1):
+        if reason := _credit_error(line):
+            violations.append((number, reason))
 
-    if lines[0].startswith("Merge "):
+    if merge and lines[0].startswith("Merge "):
         return violations
 
-    if not _subject_is_valid(lines[0]):
+    if not SUBJECT_PATTERN.fullmatch(lines[0]):
         violations.append((1, "subject must match 'emoji + Word: summary'"))
 
-    violations.extend(_body_violations(lines))
+    prose = lines[: _body_end(lines)]
+    violations.extend(_prose_violations(prose))
+    violations.extend(_body_violations(prose))
     return violations
 
 
@@ -144,6 +192,16 @@ def _git(*arguments: str) -> str:
             f"{result.returncode}"
         )
     return result.stdout
+
+
+def _pending_merge(path: Path) -> bool:
+    """Only Git's message for this worktree's pending merge is exempt."""
+    if path.name not in {"MERGE_MSG", "COMMIT_EDITMSG"}:
+        return False
+    if not (path.parent / "MERGE_HEAD").is_file():
+        return False
+    git_dir = _git("rev-parse", "--absolute-git-dir").strip()
+    return path.parent.resolve() == Path(git_dir)
 
 
 def _range_commits(revision_range: str) -> list[str]:
@@ -245,8 +303,10 @@ def _validate_commits(commits: Sequence[str]) -> list[str]:
     """Return formatted violations for the supplied commit objects."""
     failures: list[str] = []
     for commit in commits:
-        message = _git("show", "--no-patch", "--format=%B", commit)
-        for line_number, detail in validate_message(message):
+        record = _git("show", "--no-patch", "--format=%P%x00%B", commit)
+        parents, message = record.split("\0", maxsplit=1)
+        violations = validate_message(message, merge=len(parents.split()) > 1)
+        for line_number, detail in violations:
             failures.append(f"{commit[:12]}: line {line_number}: {detail}")
     return failures
 
@@ -277,9 +337,12 @@ def main(arguments: Sequence[str] | None = None) -> int:
     try:
         if options.message_file is not None:
             message = options.message_file.read_text(encoding="utf-8")
+            merge = _pending_merge(options.message_file)
             failures = [
                 f"commit message: line {line_number}: {detail}"
-                for line_number, detail in validate_message(message)
+                for line_number, detail in validate_message(
+                    message, merge=merge
+                )
             ]
             status = _report_failures(failures)
             if status == 0:
