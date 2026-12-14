@@ -61,6 +61,9 @@ Start from the table below, or browse a category directly.
 - **I want to…:** Set up for local development
   **Read:** [guides/development.md](guides/development.md)
 
+- **I want to…:** Add an agent or change an interface or setting
+  **Read:** [guides/extending-phytomni.md](guides/extending-phytomni.md)
+
 - **I want to…:** Run the live e2e suite
   **Read:** [../e2e/README.md](../e2e/README.md)
 

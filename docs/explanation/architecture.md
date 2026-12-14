@@ -24,7 +24,7 @@ src/mcp_server_phytomni/
   config/             settings plus models/ (defaults.py is a facade)
   func_cache/         SQLite function cache
 src/mcp_client_phytomni/
-  stdio client, phytomni CLI, and formatted-result shim
+  stdio and HTTP clients, phytomni CLI, routing and result formatters
 ```
 
 `config/defaults.py` re-exports the classes in `config/models/` so
@@ -130,8 +130,9 @@ packages:
 
 ## Configuration Ownership
 
-Non-secret defaults live in `config/defaults.py`. Secrets and environment
-loading live in `config/settings.py` via `pydantic-settings`.
+Non-secret defaults live in `config/models/`. Secrets and environment
+loading live in `config/settings.py` via `pydantic-settings`. For the steps
+to introduce a setting, see the [extension guide](../guides/extending-phytomni.md).
 
 Wrapper override logic lives in `config/overrides.py`. It maps historical
 keyword arguments such as `model_url`, `coder_api_key`, `output_dir`, and
@@ -143,7 +144,7 @@ the test suite inject dummy secrets. Do not use that mode for real service
 runs.
 
 The bundled static datasets (`species_data_list.json`, `region_map.json`,
-`.prompts.yaml`) are validated by Pydantic schemas in `config/defaults.py`
+`.prompts.yaml`) are validated by schemas in `config/models/reference.py`
 and consumed through `config/data_loaders.py`. If their shape changes,
 adjust the schema and data together.
 
@@ -219,10 +220,9 @@ origins, paths, allowlists, timeouts, and capability names, while
 `SensitiveConfig.INTEROP_CREDENTIALS` resolves a `credential_ref` only after
 the endpoint passes the security policy.
 
-Trusted platform backends use the process-owned outbound runtime in
-`runtime/outbound/`: twelve typed logical pools, two httpx profiles
-(`trusted` and `direct_upstream`), and one `AsyncOpenAI` client with
-`max_retries=0`. External MCP and A2A peers must use
+Trusted platform backends use the process-owned
+[outbound request runtime](#outbound-request-runtime).
+External MCP and A2A peers must use
 the separate interop transport, which disables environment proxies,
 redirects, and transparent retries; resolves and validates DNS/IP results;
 pins the connection to the validated address while preserving Host/SNI; and

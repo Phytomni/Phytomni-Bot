@@ -4,6 +4,8 @@ This document covers local setup, validation gates, CI, demo fixtures,
 dependency policy, and common development troubleshooting. Configuration
 variables are documented in [Configuration](../reference/configuration.md), and
 installed commands are documented in [CLI Reference](../reference/cli.md).
+For changes spanning more than one layer, start with the
+[extension guide](extending-phytomni.md).
 
 ## Requirements
 
@@ -389,9 +391,12 @@ does not isolate every validation tool from the shared `.venv`.
 
 ## Documentation Checks
 
-Tracked Markdown files are checked for formatting and lint shape through
-`mdformat` and `pymarkdown`. The unit test suite also pins repository
-documentation to code-owned surfaces:
+Tracked Markdown outside `demo_data/` is checked by `mdformat` and
+`pymarkdown`. Install the `dev` extra before formatting: it includes
+`mdformat-frontmatter` to preserve YAML headers in the
+[project checklists](extending-phytomni.md). PyMarkdown reads the same
+headers through its built-in front matter extension in `pyproject.toml`.
+The unit test suite also pins repository documentation to code-owned surfaces:
 
 - Markdown relative links must point to existing tracked or workspace files.
 - `README.md` and [MCP Tool Reference](../reference/mcp-tools.md) must list
@@ -453,13 +458,15 @@ because GaussDB rejects that default asyncpg reset query. Keep the deployment
 role and authorized live probe as separate Operations evidence; offline tests
 must not imply that external permissions have been verified.
 
+### LangGraph compatibility
+
 `langgraph` is intentionally constrained to `>=1.2.0,<1.3`. The repository
 depends on the 1.2 public contracts for runtime context, node-local stream
 writers, interrupt/resume, and compilation with a checkpointer and store.
 The next minor line must pass the API contract test and the full Python
 3.12–3.14 matrix before this compatibility cap is widened.
 
-When changing dependencies:
+### Dependency change checklist
 
 - update `project.dependencies` for runtime packages
 - update `[project.optional-dependencies].dev` or `.demo` for development

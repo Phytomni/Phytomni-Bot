@@ -4,6 +4,23 @@ Thanks for your interest in contributing. This guide covers the setup,
 local validation gate, test markers, commit convention, and dependency
 policy for working in this repository.
 
+## Before you change behavior
+
+For a new feature or agent, an architectural change, or a change to a
+public interface, permission or data model, agree on the design first.
+Read and follow any applicable OpenSpec or other approved design. Link
+to it instead of writing a second proposal. Otherwise, a short decision
+record or structured Markdown document is enough. No particular design
+tool is required.
+
+Keep the decision and testable acceptance criteria in version control.
+Identify affected consumers, ownership, failure cases and how to verify
+the change. Confirm cross-repository commitments with their owners.
+Routine fixes and documentation edits need no separate proposal.
+
+Use the [extension guide](docs/guides/extending-phytomni.md) to identify
+the code, tests and reference material owned by each interface.
+
 ## Setup
 
 Using `uv`:
@@ -87,10 +104,10 @@ the pre-push gate and CI run the same checker over their effective ranges.
 
 ## Dependency Policy
 
-Runtime and development dependencies are declared in `pyproject.toml`
-as lower bounds (`>=`). `[project.optional-dependencies]` is the
-single source of truth for the `dev` and `demo` extras. Do not commit
-`uv.lock`; it may exist locally but stays ignored.
+Explain the need, alternatives, license, maintenance, security, size
+and performance impact before proposing a dependency. Follow the
+[dependency policy and checks](docs/guides/development.md#dependency-policy)
+for declarations, version constraints and validation.
 
 ## Further Reading
 

@@ -182,19 +182,10 @@ README-style prose may wrap the same copyright text across lines.
 
 ## Dependency Policy
 
-- Do not commit `uv.lock` for this repository.
-- Runtime and development dependency lower bounds live in `pyproject.toml`.
-- Keep dependency specifiers as lower bounds (`>=`) unless a specific package
-  needs a documented upper bound or exact pin for compatibility.
-- CI resolves dependencies from `pyproject.toml` and the configured official
-  PyPI index.
-- When upgrading dependencies, update all affected `project.dependencies`
-  and `[project.optional-dependencies].dev` or `.demo` entries.
-- `[project.optional-dependencies]` is the single source of truth for the
-  `dev` and `demo` extras; `[dependency-groups]` is intentionally absent
-  so contributors have one list to maintain.
-- After dependency changes, run the full quality gates and
-  `uv pip check --python .venv/bin/python` before committing.
+Follow the [dependency policy](docs/guides/development.md#dependency-policy)
+for package declarations, version bounds, local lock files and required
+checks. Review the [proposal criteria](CONTRIBUTING.md#dependency-policy)
+before adding a package.
 
 ## Tests
 
