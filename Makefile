@@ -5,9 +5,8 @@
 
 # Scoped quality gate ("区域门禁") + safe push wrapper.
 #
-# Every gate target is a thin wrapper that execs scripts/scoped_gate.sh, so
-# the opt-in pre-push hook and Make share one source of truth (mirroring how
-# .githooks/pre-push execs scripts/validate_local.sh today).
+# The three local previews share scripts/scoped_gate.sh. None replaces the
+# full validation required for publication.
 
 SHELL := /bin/sh
 
@@ -22,14 +21,13 @@ GIT_SSH_KEEPALIVE := ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=120 -o
 help:
 	@printf 'Phytomni-Bot quality gate targets:\n\n'
 	@printf '  make commit-check  validate unpublished commit messages\n'
-	@printf '  make precommit   scoped gate over the STAGED index\n'
-	@printf '  make prepush     scoped gate over BASE..work-tree\n'
-	@printf '  make scoped      alias of prepush (range scope)\n'
-	@printf '  make full        full validate_local.sh (CI parity, no scoping)\n'
-	@printf '  make push        git push with SSH keepalive (gate still runs)\n'
+	@printf '  make scoped      staged snapshot or, if empty, current edits\n'
+	@printf '  make precommit   staged snapshot only\n'
+	@printf '  make prepush     manual branch and working-tree preview only\n'
+	@printf '  make full        run the full local gate without pushing\n'
+	@printf '  make push        git push with SSH keepalive\n'
 	@printf '  make help        this message\n\n'
-	@printf 'Fast opt-in pre-push:  PHYTOMNI_SCOPED_GATE=1 git push\n'
-	@printf 'Combine both:          PHYTOMNI_SCOPED_GATE=1 make push\n'
+	@printf 'The installed pre-push hook always runs the full local gate.\n'
 
 commit-check:
 	@python3 scripts/validate_commit_messages.py --not-on-remotes HEAD
