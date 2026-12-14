@@ -52,7 +52,9 @@ TERMINAL_STATUSES = frozenset(
 )
 SUCCESS_STATUSES = frozenset({"succeeded", "success", "completed", "done"})
 RUNNING_STATUSES = frozenset({"running"})
-HTTP_TERMINAL_STATUSES = frozenset({"input_required", "succeeded", "failed"})
+HTTP_TERMINAL_STATUSES = frozenset(
+    {"input_required", "succeeded", "failed", "cancelled"}
+)
 HTTP_RUNNING_OR_TERMINAL_STATUSES = HTTP_TERMINAL_STATUSES | RUNNING_STATUSES
 _HTTP_RUN_DEADLINE_MESSAGE = (
     "HTTP run did not reach a terminal status before the deadline"
@@ -277,11 +279,17 @@ async def _poll_http_run(
         ), f"run status returned HTTP {response.status_code}"
         body = response.json()
         assert isinstance(body, dict), "run status response was not an object"
+        assert (
+            body.get("run_id", run_id) == body.get("id", run_id) == run_id
+        ), "run_id mismatch"
         status = str(body.get("status", "")).lower()
+        assert (
+            status in HTTP_RUNNING_OR_TERMINAL_STATUSES
+        ), "invalid run status"
         result = body.get("result")
         if not isinstance(result, dict):
             result = {}
-        revision = result.get("report_revision")
+        revision = _http_genome_metadata(result).get("revision")
         if isinstance(revision, int) and not isinstance(revision, bool):
             if revisions and revision < revisions[-1]:
                 raise AssertionError("run report revision regressed")
@@ -291,15 +299,13 @@ async def _poll_http_run(
         if remaining_seconds <= 0:
             break
         if status in spec.stop_statuses:
+            execution = _mapping(result.get("execution")) or {}
+            artifacts = execution.get("artifacts")
             _logger.info(
                 "live run terminal status=%s revisions=%s artifacts=%s",
                 status,
                 len(revisions),
-                (
-                    len(result.get("artifacts", []))
-                    if isinstance(result.get("artifacts"), list)
-                    else 0
-                ),
+                len(artifacts) if isinstance(artifacts, list) else 0,
             )
             return HttpRunTerminal(
                 status=status,
@@ -528,6 +534,13 @@ async def _reconciled_task_state(
     if status == "unknown":
         return _read_task_state(resolved_db, task_id)
     return task_state_from_mapping(reconciled, task_id=task_id)
+
+
+def _http_genome_metadata(result: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Return the optional public DeepGenome block from a native result."""
+    formatted = _mapping(result.get("formatted")) or {}
+    metadata = _mapping(formatted.get("metadata")) or {}
+    return _mapping(metadata.get("deep_genome")) or {}
 
 
 def task_state_from_mapping(

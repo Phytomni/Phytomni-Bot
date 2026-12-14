@@ -46,6 +46,11 @@
       "trailing_newline": true
     },
     {
+      "path": "errors/research_goal_extraction_failed.json",
+      "sha256": "5438ee7a153bcc08cc34a23bb0f2e5c16ef744edc2286bd08673c85b54f978c1",
+      "trailing_newline": true
+    },
+    {
       "path": "errors/research_idempotency_conflict.json",
       "sha256": "62ee8f0038ad3a1707774090aa40d8a410c544eca2270d602795a11abdaf6d7e",
       "trailing_newline": true

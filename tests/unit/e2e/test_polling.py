@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -15,6 +16,8 @@ from typing import cast
 import httpx
 import pytest
 from e2e.helpers import polling
+from e2e.helpers.assertions import assert_deep_genome_terminal
+from e2e.helpers.http_runs import deep_genome_http_state
 from tests.unit.e2e.state_fakes import build_task_state
 
 from mcp_client_phytomni import McpToolResponse
@@ -143,15 +146,26 @@ async def test_http_poll_records_distinct_monotonic_revisions() -> None:
                     Response(
                         {
                             "status": "running",
-                            "result": {"report_revision": 1},
+                            "result": {
+                                "formatted": {
+                                    "metadata": {
+                                        "deep_genome": {"revision": 1}
+                                    }
+                                }
+                            },
                         }
                     ),
                     Response(
                         {
                             "status": "succeeded",
                             "result": {
-                                "report_revision": 2,
-                                "final_report": "# final",
+                                "formatted": {
+                                    "metadata": {
+                                        "deep_genome": {"revision": 2}
+                                    },
+                                    "answer": "# final",
+                                },
+                                "execution": {"report": {"state": "final"}},
                             },
                         }
                     ),
@@ -184,9 +198,32 @@ async def test_http_poll_records_distinct_monotonic_revisions() -> None:
 
     assert terminal.status == "succeeded"
     assert terminal.revisions == (1, 2)
-    assert terminal.result["final_report"] == "# final"
+    assert terminal.result["formatted"]["answer"] == "# final"
     assert client.request_count == 2
     assert client.paths == ["/v1/runs/run-1", "/v1/runs/run-1"]
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "running",
+        "partial-final",
+        "failed-with-intermediate",
+        "brief-gene-failed",
+    ],
+)
+def test_deep_genome_http_snapshot_projection(sample: str) -> None:
+    """Check the live smoke's interpretation of published HTTP samples."""
+    root = Path(__file__).resolve().parents[3] / "docs/contracts/deep-genome"
+    body = json.loads((root / f"{sample}.json").read_text(encoding="utf-8"))
+    terminal = polling.HttpRunTerminal(body["status"], body["result"], ())
+    state = deep_genome_http_state(terminal, task_id=body["run_id"])
+    assert state.report_revision > 0
+    if sample == "running":
+        assert state.intermediate_report == body["answer"]
+        assert state.final_report is None
+    else:
+        assert_deep_genome_terminal(state)
 
 
 @pytest.mark.asyncio

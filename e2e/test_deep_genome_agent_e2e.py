@@ -26,10 +26,8 @@ from .helpers.api_server import (
     make_async_client,
 )
 from .helpers.assertions import assert_deep_genome_terminal
-from .helpers.polling import (
-    poll_http_run_to_running_or_terminal,
-    task_state_from_mapping,
-)
+from .helpers.http_runs import deep_genome_http_state
+from .helpers.polling import poll_http_run_to_running_or_terminal
 
 pytestmark = pytest.mark.live
 
@@ -75,10 +73,9 @@ async def test_deep_genome_agent_e2e_polls_http_terminal_report(
         run_id,
         headers=auth_header(deep_genome_api_server),
     )
-    state_payload = {**terminal.result, "status": terminal.status}
-    state = task_state_from_mapping(state_payload, task_id=run_id)
     if terminal.status == "running":
         return
+    state = deep_genome_http_state(terminal, task_id=run_id)
     assert terminal.revisions, "DeepGenome exposed no report revision"
     assert terminal.revisions == tuple(sorted(set(terminal.revisions)))
     assert_deep_genome_terminal(state)

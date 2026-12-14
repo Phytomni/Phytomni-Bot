@@ -26,18 +26,21 @@ pip install -e ".[dev,demo]"
 ```
 
 Python 3.12, 3.13, and 3.14 are all supported; 3.12 is the default
-local example. Copy `src/mcp_server_phytomni/config/.env.example` to
-`src/mcp_server_phytomni/config/.env` for local runs — never commit
-real secrets.
+local example. For live runs, copy
+`src/mcp_server_phytomni/config/.env.example` to
+`src/mcp_server_phytomni/config/.env` only if the destination is absent.
+Do not overwrite local settings or commit real secrets.
 
 ## The Local Gate
 
-Run the full gate before pushing (the pre-push hook runs the same
-script, so passing it locally matches CI):
+Install repository hooks with `./scripts/install_git_hooks.sh`. The
+default pre-push hook runs the full local gate. To run it without pushing:
 
 ```bash
-./scripts/validate_local.sh
+make full
 ```
+
+Local success is not a CI result or live service acceptance.
 
 For faster feedback while iterating, run the scoped gate over just the
 active change region:
@@ -61,10 +64,13 @@ Default `pytest` runs offline tests only. Tests are grouped by marker:
 - `unit` — fast offline unit tests.
 - `server` — MCP server schema and dispatch tests.
 - `agent` — offline agent smoke tests with mocked external services.
-- `integration` — configured external-service tests; run with
-  `PHYTOMNI_RUN_INTEGRATION=1`.
-- `network` — real network, OBS, or LLM calls; run with
-  `PHYTOMNI_ALLOW_NETWORK=1`.
+- `integration` — configured external-service tests.
+- `network` — real network, OBS, or LLM calls.
+
+The default marker expression excludes both external groups. An authorized
+run must select the relevant markers and enable `PHYTOMNI_RUN_INTEGRATION=1`
+or `PHYTOMNI_ALLOW_NETWORK=1` respectively (both for dual-marked tests).
+The separate [live suite](e2e/README.md) has its own configuration.
 
 For behavior changes, add or update focused tests covering the change.
 
@@ -75,8 +81,8 @@ Subject line: `emoji + Word: summary` (e.g. `🐛 Fix:`, `✨ Add:`,
 blank line between bullets; the first bullet states the problem.
 Commit subjects and bodies are English-only.
 
-Install `.githooks/commit-msg` with `./scripts/install_git_hooks.sh` for
-immediate feedback. `make commit-check` validates every unpublished commit;
+The installer enables `pre-commit`, `commit-msg` and `pre-push`.
+`make commit-check` validates every unpublished commit;
 the pre-push gate and CI run the same checker over their effective ranges.
 
 ## Dependency Policy

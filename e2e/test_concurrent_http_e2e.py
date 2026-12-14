@@ -36,7 +36,6 @@ from collections.abc import (
     Awaitable,
     Callable,
     Iterator,
-    Mapping,
 )
 from pathlib import Path
 from typing import Any
@@ -59,6 +58,7 @@ from .helpers.assertions import (
     assert_review_answer,
     markdown_body,
 )
+from .helpers.http_runs import post_agent_run
 
 pytestmark = pytest.mark.live
 
@@ -176,47 +176,6 @@ async def _post_chat_completion(
     return markdown_body(body["choices"][0]["message"]["content"])
 
 
-async def _post_agent_run(
-    client: httpx.AsyncClient,
-    server: ApiServer,
-    slug: str,
-    arguments: Mapping[str, Any],
-) -> str:
-    """POST one ``/v1/agents/{slug}/runs`` call and return ``result.answer``.
-
-    Used for tools that are not OpenAI-compatible models, currently
-    DataAgent (``slug="data"``). Accepts both the sync 200 and the
-    remote-submit 202 shapes the route can return; this smoke targets
-    sync agents, so we surface non-200/202 as an assertion.
-
-    Args:
-        client: Bound async HTTP client.
-        server: Running API details (for auth).
-        slug: Agent slug from ``_AGENT_SLUG_TO_TOOL``.
-        arguments: Tool-specific kwargs forwarded as ``{"arguments": ...}``.
-
-    Returns:
-        The ``result.answer`` string from the agent.run envelope.
-
-    Raises:
-        AssertionError: When the HTTP call returns an unexpected
-            status code or a malformed envelope.
-    """
-    response = await client.post(
-        f"/v1/agents/{slug}/runs",
-        json={"arguments": dict(arguments)},
-        headers=auth_header(server),
-    )
-    assert response.status_code in (200, 202), (
-        f"/v1/agents/{slug}/runs returned {response.status_code}: "
-        f"{response.text}"
-    )
-    body = response.json()
-    result = body.get("result") or {}
-    formatted = result.get("formatted") or {}
-    return str(formatted.get("answer", ""))
-
-
 def _collect_failure(
     case: tuple[str, str | None, str, Callable[[str], None]],
     result: str | BaseException,
@@ -273,7 +232,7 @@ async def test_concurrent_http_e2e_five_chat_like_agents(
         if model_id is None:
             payload = load_payload(payload_name)
             coros.append(
-                _post_agent_run(
+                post_agent_run(
                     api_client,
                     api_server,
                     slug=tool_name.lower().replace("agent", ""),

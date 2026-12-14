@@ -6,12 +6,17 @@ and approved future producers; it is not production acceptance evidence.
 
 ## Access
 
-Bot exposes this catalog only through authenticated `relay:obs` reads. The
-public Web gene page does not make the Bot relay anonymous.
+Bot exposes this catalog only through authenticated OBS relay reads.
+With `RELAY_ENABLED=1`, the caller key needs `relay:obs` (the broader
+`relay:*` also satisfies this check). An empty scope set does not qualify.
+Use `GET /v1/relay/obs/object` with an exact `path` or
+`GET /v1/relay/obs/list` with `prefix=gene-examples/md/`. Response-size
+caps, streaming cleanup, and metadata-only audit still apply.
 
-The relay must be enabled with `RELAY_ENABLED=1`, and the caller key must
-carry the `relay:obs` scope. Response-size caps, streaming cleanup, and
-metadata-only audit remain active for these reads.
+Web handles access separately. Its Go router groups Gene list, detail and
+resource reads under authenticated routes and serves example PNGs through
+a separate image route. Neither a Web mount nor a browser image URL grants
+anonymous access to Bot.
 
 ## Objects
 
@@ -53,7 +58,10 @@ production acceptance remain external work.
 
 A future DeepGenome workflow may target this catalog only after curation
 approval and must emit the exact object and image-reference layout above.
-Ordinary DeepGenome output is not automatically curated.
+Ordinary DeepGenome output is not automatically curated. For a numbered
+bibliography, set `reference_count` to the highest declared position, or
+zero for an empty bibliography. Supply every slot in order, including gaps.
+Do not count lines, merge equal titles, or infer excerpts from report text.
 
 ## Explicit Material Manifest, Version 1
 
@@ -135,6 +143,39 @@ Readers return 404 for missing objects or unregistered/stale resource keys,
 409 for malformed or changed manifest bindings, 413 for oversized content,
 422 for malformed content, and 502 for upstream unavailability. These codes
 do not grant anonymous access or expose internal storage details.
+
+## Numbered citation samples
+
+[citation-cases.json](citation-cases.json) contains hand-written synthetic
+reports. The case wrapper is test data, not a request or response schema.
+Encode each decoded `report` string as UTF-8, including the final newline.
+The manifest digest covers those bytes, not just the body before the
+top-level `## References` heading.
+
+Check the consumer behavior separately:
+
+- `gap`: keep "Field notes" at `[1]` and `[3]`, with `[2]` empty.
+- `empty`: an empty bibliography yields zero references and zero slots.
+- `duplicate_number`: Go rejects two `[1]` rows before loading a manifest.
+
+Bot's offline tests check the sample bytes, manifest bindings and declared
+slots. Bot does not parse the bibliography. A two-slot manifest with two
+ordered entries can be internally consistent and still conflict with the
+three positions in `gap`.
+
+Check consumers separately against the same samples:
+
+- **Go:** Compare `buildGeneReport` output with `expected.content` and
+  `expected.titles` (the ordered `references[].title` values). Check
+  `report_revision` against `report_sha256` and verify that
+  `parseGeneManifest` rejects a position count mismatch. `expected_error`
+  names a Go test expectation, not an HTTP error.
+- **Frontend:** Pass the Go detail response through `decodeGeneDetailResponse`.
+  Inspect `ResearchEvidencePanel` for one row per position. Match excerpts by
+  `referenceIndex`, not title. The empty slot retains `resourceIds: []`;
+  Go omits its empty `excerpt`, so it has no excerpt button.
+
+Passing the Bot tests does not establish Web or deployment acceptance.
 
 ## Offline Import and Check
 

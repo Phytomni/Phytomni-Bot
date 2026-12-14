@@ -9,7 +9,7 @@ research decomposition, gene networks, and digital design.
 The package ships two importable libraries from one wheel:
 
 - `mcp_server_phytomni`: the MCP server and authenticated HTTP API.
-- `mcp_client_phytomni`: a stdio client, CLI, and tool-result formatters.
+- `mcp_client_phytomni`: stdio and HTTP clients, CLI, and result formatters.
 
 ## Quick Start
 
@@ -36,10 +36,12 @@ If import-time tooling prints a pydub / ffmpeg `RuntimeWarning`, you can
 ignore it — Phytomni-Bot does not require a system ffmpeg install for
 normal MCP or HTTP use.
 
-Copy the local environment template and fill in real credentials:
+Offline tests need no credentials. For a direct deployment, copy the
+template only if you do not already have a local configuration, then set
+the required endpoints, credentials and outbound budgets:
 
 ```bash
-cp src/mcp_server_phytomni/config/.env.example \
+cp -n src/mcp_server_phytomni/config/.env.example \
   src/mcp_server_phytomni/config/.env
 ```
 
@@ -74,7 +76,8 @@ phytomni --api-url http://127.0.0.1:8080 follow run-1
 
 DeepGenome keeps a local revisioned report. BriefGene must succeed before
 remote analysis; HTTP, MCP `GetTaskStatus`, and the HTTP-backed CLI read
-that snapshot. A service restart does not resume after process restart.
+the latest available report. A service restart preserves the last snapshot
+but does not resume the in-process coordinator.
 See [Architecture](docs/explanation/architecture.md) and the
 [DeepGenome contract fixtures](docs/contracts/deep-genome/README.md).
 
@@ -133,6 +136,10 @@ authenticated user's namespace; only the explicit CRUD API writes memory.
 There is no autonomous `langmem` writer and no embedding or semantic index.
 
 ## Available MCP Tools
+
+The kinds below describe MCP calls. Native HTTP runs have their own
+[lifecycle](docs/reference/http-api.md): a `202` acknowledges submission;
+poll `GET /v1/runs/{run_id}` before consuming the result.
 
 For tools that include `obs_file_list`, pass an empty list (`[]`) when no
 document upload is needed. See [MCP Tool Reference](docs/reference/mcp-tools.md)
@@ -202,11 +209,9 @@ documents](docs/reference/mcp-tools.md#uploading-documents-for-obs_file_list).
   **Required arguments:** `task_id`
   **Purpose:** Non-blocking status lookup for a previously submitted async task.
 
-Async tools submit work to a backend and return a `task_id`. A missing
-or blank `task_id` is formatted as a failed submit (not
-`Task created successfully:None`). Poll a real id through
-`GetTaskStatus`; the lookup is non-blocking and returns
-`status: "unknown"` for an unrecorded id.
+For an asynchronous MCP submission, read accepted task identifiers from
+`execution.tasks[].id`. Poll each with `GetTaskStatus`; a missing identifier
+is not a successful submission. Keep the HTTP `run_id` separate.
 
 Identical analysis submissions are fingerprint-deduplicated through
 `runtime/task_dedup.py` after a live remote-status check. See
@@ -214,28 +219,19 @@ Identical analysis submissions are fingerprint-deduplicated through
 
 ## Response Envelope
 
-Every MCP tool and HTTP API response is shaped as a two-block envelope:
+MCP tool results contain two public blocks by default:
 
-- `formatted`: the normalized display view with `answer`,
-  `follow_up_questions`, `metadata`, `references`, plus `tabular` for
-  DataAgent (`{"headers": [...], "rows": [...]}`) and `output_dirs`
-  for DigitalDesign fan-out paths.
-- `raw`: the sanitized handler payload preserving provider-returned
-  `choices[].message.reasoning_content`, `usage`, `tool_calls`,
-  `system_fingerprint`, forward-compatible extensions, and a
-  `phytomni_state` namespace carrying the agent's LangGraph
-  intermediate state (`retrieved_docs`, `gene_id`, `rewrite_query`,
-  `research_dimensions`, `plan`, `tool_usages`, ...).
+- `formatted`: display data such as `answer`, references, follow-up
+  questions and DataAgent tables.
+- `execution`: task handles, warnings, artifacts, report state and delivery.
 
-**Default mode**: MCP stdio responses include only the `formatted`
-block; the `raw` block is omitted to reduce response volume. Set
-`PHYTOMNI_DEBUG=1` (or pass the HTTP per-request `debug` flag) to
-include `raw` in every response.
+For native HTTP runs these blocks are under `result`. A completed, non-streamed
+chat response keeps them at the top level and puts the answer in
+`choices[0].message.content`. A pause is not a completed answer.
 
-Credential-pattern keys are stripped recursively before `raw` reaches the
-wire. See [MCP Tool Reference](docs/reference/mcp-tools.md) for the per-tool
-formatted view and [HTTP API](docs/reference/http-api.md) for the full envelope
-contract on `/v1/chat/completions` and `/v1/agents/{agent}/runs`.
+`raw` is a sanitized, debug-only view. Public consumers should not depend on
+it. See [MCP results](docs/reference/mcp-tools.md#response-envelope) and
+[HTTP projections](docs/reference/http-api.md#response-projection).
 
 ## Architecture
 
@@ -275,9 +271,11 @@ analysis, task, and OBS call through an operator-hosted relay
 object paths under the operator-assigned `RELAY_USER_ID` tenant namespace
 (the operator's OBS relay confines each key to its own namespace). Copy
 [`config/.env.customer.example`](src/mcp_server_phytomni/config/.env.customer.example)
-to `.env` and fill in only the `PHYTOMNI_RELAY_*` values. The operator
-side is documented in [HTTP API](docs/reference/http-api.md) *Relay* and the
-[runbook](docs/ops/http-api-runbook.md) *Relay Operations*.
+to `.env` only if absent. Configure the relay connection, identity and all twelve
+[outbound pool settings](docs/reference/configuration.md#outbound-logical-pool-variables).
+Relay mode exempts operator endpoints and secrets, not these local budgets.
+For the operator side see [HTTP API](docs/reference/http-api.md) and
+[Relay Operations](docs/ops/http-api-runbook.md#relay-operations).
 
 ## Demo Data and Live E2E
 
@@ -312,7 +310,7 @@ Default tests are offline, secret-free, and network-blocked:
 uv run pytest
 ```
 
-The full local gate mirrors CI and the pre-push hook:
+Run the full offline gate locally. CI also checks multiple Python versions:
 
 ```bash
 ./scripts/validate_local.sh
@@ -363,7 +361,7 @@ for the approval and remediation contract.
 - [Bot compatibility register](docs/ops/bot-compatibility-register.md):
   migration bridges that remain gated until paired consumer evidence exists.
 - [CLI Reference](docs/reference/cli.md): `phytomni`, `phytomni-api`,
-  `phytomni-api-key`, and `phytomni-cache`.
+  `phytomni-api-key`, `phytomni-cache`, and `phytomni-task-db`.
 - [Configuration](docs/reference/configuration.md): local `.env`, encrypted
   envelopes, API variables, cache paths, and live e2e tunables.
 - [Deployment and Storage](docs/guides/deployment.md): encrypted customer
@@ -372,7 +370,7 @@ for the approval and remediation contract.
   demo fixtures, E2E commands, and troubleshooting.
 - [STYLE.md](STYLE.md): naming, docstrings, imports, compatibility rules,
   and repository-specific code style.
-- [CHANGELOG.md](CHANGELOG.md): dated release history (0.1.0–0.1.4).
+- [CHANGELOG.md](CHANGELOG.md): dated release history.
 - [CONTRIBUTING.md](CONTRIBUTING.md): setup, local gate, test markers,
   commit convention, and dependency policy.
 - [SECURITY.md](SECURITY.md): supported versions, vulnerability

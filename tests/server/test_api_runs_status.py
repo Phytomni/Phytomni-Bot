@@ -12,7 +12,9 @@ runs without provider polling or mutation.
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any, Literal, cast
 from unittest.mock import AsyncMock
 
@@ -22,6 +24,7 @@ from tests.agents.shared.deep_genome_fixtures import (
     assert_report_metadata,
     attach_formatted_result,
     seed_partial_deep_genome_run,
+    seed_terminal_deep_genome_run,
 )
 from tests.support.http_fakes import open_asgi_client
 from tests.support.run_registry_fakes import (
@@ -61,6 +64,10 @@ from mcp_server_phytomni.runtime.task_manager import (
 )
 
 pytestmark = pytest.mark.server
+
+_GENOME_SAMPLES = (
+    Path(__file__).resolve().parents[2] / "docs/contracts/deep-genome"
+)
 
 
 _DELIVERY_DIGEST = "sha256:" + "a" * 64
@@ -726,6 +733,65 @@ async def test_get_run_does_not_reconcile_non_terminal_children(
     record = registry.get_run("run-r-1", owner="u1")
     assert record is not None
     assert record.status == "running"
+
+
+@pytest.mark.parametrize(
+    "example",
+    [
+        "running",
+        "partial-final",
+        "failed-with-intermediate",
+        "brief-gene-failed",
+    ],
+)
+async def test_deep_genome_examples_match_owner_read(
+    example: str,
+    api_client: httpx.AsyncClient,
+    issued_api_key: str,
+    tasks_db_path: str,
+) -> None:
+    """Match curated HTTP excerpts to four independently seeded runs."""
+    if example == "running":
+        run_id = seed_partial_deep_genome_run(tasks_db_path)
+    elif example == "brief-gene-failed":
+        store = DeepGenomeStore(tasks_db_path)
+        run_id = "run-profile-failure"
+        store.reserve_run(
+            run_id=run_id,
+            umbrella_task_id="dg-profile",
+            owner="u1",
+            output_dir="/obs/deep-genome",
+        )
+        store.apply_brief_gene_transition("dg-profile", status="failed")
+        store.fail_umbrella("dg-profile", reason="brief gene profile failed")
+    else:
+        run_id = seed_terminal_deep_genome_run(
+            tasks_db_path,
+            owner="u1",
+            all_failed=example == "failed-with-intermediate",
+        )
+
+    response = await api_client.get(
+        f"/v1/runs/{run_id}",
+        headers={"Authorization": f"Bearer {issued_api_key}"},
+    )
+    assert response.status_code == 200
+    actual = response.json()
+    sample_path = _GENOME_SAMPLES / f"{example}.json"
+    expected = json.loads(sample_path.read_text(encoding="utf-8"))
+    for field in ("status", "agent", "origin"):
+        assert actual[field] == expected[field]
+    result = actual["result"]
+    excerpt = expected["result"]
+    assert set(result) == set(excerpt) == {"formatted", "execution"}
+    assert result["execution"]["report"] == excerpt["execution"]["report"]
+    assert bool(result["formatted"]["answer"]) == bool(
+        excerpt["formatted"]["answer"]
+    )
+    # IDs, example prose and times are synthetic; counters are not.
+    live = result["formatted"]["metadata"]["deep_genome"]
+    sample = excerpt["formatted"]["metadata"]["deep_genome"]
+    assert live == {**sample, "updated_at": live["updated_at"]}
 
 
 async def test_get_deep_genome_run_refreshes_intermediate_snapshot(

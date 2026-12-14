@@ -26,18 +26,14 @@ envelope includes structured blocks, it also prints:
 
 - a TSV table for DataAgent `tabular` headers/rows
 - a numbered list for cited-tool `references`
-- a one-line `task_id` / `output_dir` / `status` / `failures` summary
-  for async submit tools
 
-When `formatted.metadata.failures` is non-empty, read those entries for
-the per-task `message` (and `task_label` / `kind` when present). The CLI
-prints a `failures={count}` token on the metadata line and up to three
-capped `label: message` detail lines beneath it. `formatted.answer` often
-already carries a human failure sentence for submit-style tools — check
-answer first, then metadata.
+Do not parse task IDs or failures from the printed metadata line. Use
+the Python client's `response.raw_payload["execution"]` for operational
+fields, including `tasks` and `output_dirs`.
 
-Research and Design calls may also include an `interop` summary in the
-metadata line when `interop_mode` is `auto` or `required`. It contains only
+For Research and Design, read the optional `interop` summary from
+`response.formatted.metadata` when `interop_mode` is `auto` or `required`.
+It contains only
 the operator target id, transport kind (`mcp` / `a2a`), capability, status,
 and bounded latency. A `degraded_interop=true` token means `auto` could not
 obtain external evidence and continued with the local Analyst path; in
@@ -75,22 +71,27 @@ phytomni [--api-url URL] follow <run_id> [--poll-interval 5.0] [--wait-timeout
 3600.0]
 ```
 
-`submit` writes only the accepted run id to stdout. Accepted task ids and the
-initial status go to stderr. `status` and `follow` write the best available
-Markdown to stdout, choosing `final_report`, then `intermediate_report`, and
-finally a status line. Their one-line status/progress and sanitized
-`degraded_reason` metadata goes to stderr, so stdout remains safe to pipe into
-a Markdown file. A failed run still prints its last intermediate report.
+`submit` expects an asynchronous `202`. It writes the accepted run ID to
+stdout and initial status and task information to stderr. Use the run ID,
+not a child task ID, for `status` and `follow`.
 
-Exit codes are **0 success, 1 task failure, 2 client error, 3 local timeout**.
-`follow` uses a local monotonic deadline, does not cancel the remote run, and
-prints progress only when the `(status, report_revision)` pair changes. The
-HTTP-backed CLI is a reader of the API-owned snapshot: it chooses
-`final_report`, then `intermediate_report`, and never polls child task ids
-directly. A restart of the API process does not resume after process restart;
-use the persisted local snapshot for reads and the operator recovery procedure
-for orphaned work. This is an in-process coordinator boundary, not a durable
-worker guarantee.
+`status` reads one snapshot. `follow` polls until success, failure,
+`input_required` or a local deadline. A pause requires a separate action.
+The HTTP-backed CLI prints the best available answer to stdout, or a status
+line if none is available. Progress, degradation and any public failure
+count go to stderr.
+
+For DeepGenome, read `result.formatted.answer` together with
+`result.execution.report.state` and `result.formatted.metadata.deep_genome`.
+A stale or equal revision cannot replace a visible report. Run status
+can still settle independently, so failure can leave an intermediate
+report on stdout. The CLI never polls child tasks. See the
+[report examples and restart boundary](../contracts/deep-genome/README.md).
+
+Exit codes: **0 success, 1 task failure, 2 client error, 3 local timeout**.
+A cancelled run is unsuccessful (exit `1`). A successful status lookup or
+pause is not proof of completed analysis.
+The monotonic timeout does not cancel the remote run.
 
 Live backend tests and remote-ref publication are deployment-owner activities
 separate from the local CLI smoke; this reference does not claim production or

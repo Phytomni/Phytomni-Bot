@@ -20,7 +20,6 @@ Using `uv`:
 ```bash
 uv venv --python=3.12 .venv
 source .venv/bin/activate
-uv pip install -e .
 uv pip install -e ".[dev,demo]"
 ```
 
@@ -176,8 +175,8 @@ Every tracked production file under `src/mcp_server_phytomni/` and
 `src/mcp_client_phytomni/` must reach 80% branch-enabled coverage.
 `[tool.coverage.report].fail_under` enforces the global floor;
 `scripts/check_module_coverage.py` fail-closes on any below-target or
-missing file. Full coverage is part of `make push`. Scoped per-commit
-checks do not replace that full gate.
+missing file. The default installed pre-push hook runs the coverage gate.
+Scoped per-commit checks do not replace that full gate.
 
 ```bash
 uv run pytest \
@@ -191,7 +190,9 @@ uv run python scripts/check_module_coverage.py
 Tests are grouped by directory and automatically marked as `unit`, `server`,
 `agent`, or `integration`. `integration` tests stay skipped unless
 `PHYTOMNI_RUN_INTEGRATION=1` is set. Tests marked `network` stay skipped
-unless `PHYTOMNI_ALLOW_NETWORK=1` is set.
+unless `PHYTOMNI_ALLOW_NETWORK=1` is set. The variables permit execution;
+they do not override default marker deselection. Live tests require
+separate authorization and an explicit selection.
 
 Resource leaks, unawaited coroutines, and unraisable exceptions are failures:
 the shared pytest configuration promotes `ResourceWarning`, `RuntimeWarning`,
@@ -251,8 +252,8 @@ add broad suppression flags to local commands.
 - `demo_data/` idempotency
 - offline pytest
 
-The pre-push hook invokes the same script. Passing it locally should match the
-CI Pylint semantics and the local hook gate:
+The default installed pre-push hook runs this script. A local pass is
+evidence for this checkout, not a CI or deployment result:
 
 ```bash
 ./scripts/validate_local.sh
@@ -296,18 +297,19 @@ make scoped        # alias of prepush
 make push          # git push with SSH keepalive; hook still runs
 ```
 
-If the remote branch advances and Git rejects a push as non-fast-forward,
-fetch the target branch and rebase the local commits onto it. Do not merge or
-force-push without explicit authorization; after resolving any conflict, run
-`make scoped` and then `make push` again.
+The hook installer (`./scripts/install_git_hooks.sh`) enables `pre-commit`,
+`commit-msg` and `pre-push`. `make precommit` selects paths from the index;
+checks may read working files. Avoid mixed staged and unstaged edits to one
+path. Range checks use the upstream or the merge base with `main` and
+include non-ignored untracked files. The full tracked-file inventory
+and `make precommit` have different scopes.
 
-The scoped gate runs the same tools and flags but only over the active
-change region when practical. It always runs structural tests
-(`test_style_naming`, `test_pytest_layers`, `test_package_boundaries`) when
-any Python file changed.
-
-Export `PHYTOMNI_SCOPED_GATE=1` to make `.githooks/pre-push` run the scoped
-gate instead of the full gate. Unset, it runs the full gate.
+`make scoped` and `make prepush` give local feedback. They run selected
+tests and structural checks for Python changes, not the full suite. The
+installed pre-push hook currently recognizes `PHYTOMNI_SCOPED_GATE=1`;
+leave it unset for publication. `make push` adds SSH keepalive, not a
+replacement for installing hooks. If the remote has diverged, inspect
+the history and agree on integration before retrying the push.
 
 ## Config Normalization
 
@@ -393,14 +395,13 @@ documentation to code-owned surfaces:
 
 - Markdown relative links must point to existing tracked or workspace files.
 - `README.md` and [MCP Tool Reference](../reference/mcp-tools.md) must list
-  every public
-  MCP tool from `mcp/schemas.py`.
+  each public MCP tool and its required arguments from `mcp/schemas.py`.
 - [HTTP API](../reference/http-api.md) must list every public FastAPI
-  route from `api/app.py`. The
-  [HTTP API Operations Runbook](../ops/http-api-runbook.md) keeps
+  route registered by `create_app()` and reflect the native background
+  submission policy. The [operations runbook](../ops/http-api-runbook.md) keeps
   operator probes and links to that contract instead of duplicating it.
-- [CLI Reference](../reference/cli.md) must cover every console script in
-  `pyproject.toml`.
+- `README.md` and the [CLI reference](../reference/cli.md) must cover
+  every console script in `pyproject.toml`.
 
 ## Dependency Policy
 

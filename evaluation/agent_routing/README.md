@@ -251,7 +251,9 @@ verify_workbook_sources(cases, root); print(f'verified {len(cases)} cases')"
 
 ## Selector Evaluation
 
-Run the selector-only evaluation from the repository root:
+The selector makes live provider requests. Run it from the repository root
+only with authorization and a request budget. Workbook source verification
+above is separate and requires the external source files.
 
 ```bash
 uv run python scripts/evaluate_agent_routing.py --mode quick
@@ -270,9 +272,9 @@ failure. The selected agents are never executed: only the selector and its
 schema/core-argument result are measured. Benchmark runs require a clean
 working tree unless `--allow-dirty` is supplied; that override records a
 diagnostic report rather than a stable baseline. `--enforce-thresholds` is
-available only for benchmark mode and changes threshold failure to exit code
+available only for benchmark mode.
 
-1. Exit codes are 0 for a completed run, 1 for an enforced threshold failure,
-   2 for invalid configuration/data or a blocked dirty benchmark, and 3 for an
-   incomplete or cancelled run. JSON and Markdown artifacts are written under
-   `evaluation/agent_routing/results/`, which is intentionally ignored.
+Exit codes: `0` completed, `1` enforced threshold failure, `2` invalid
+configuration/data or a blocked dirty benchmark, `3` incomplete or cancelled.
+JSON and Markdown artifacts go to the ignored
+`evaluation/agent_routing/results/` directory.

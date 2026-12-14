@@ -9,7 +9,7 @@ never be committed, printed in logs, or baked into a public image layer.
 Copy the example file and fill in real credentials:
 
 ```bash
-cp src/mcp_server_phytomni/config/.env.example \
+cp -n src/mcp_server_phytomni/config/.env.example \
   src/mcp_server_phytomni/config/.env
 ```
 
@@ -172,7 +172,10 @@ through the upstream relay via `RELAY_BASE_URL` / `RELAY_API_KEY`, and roots
 its OBS object paths under the operator-assigned tenant id `RELAY_USER_ID`
 (which must match the user id the operator bound to the relay key, since
 the operator's OBS relay confines each key to its own tenant namespace). See
-`config/.env.customer.example` for the minimal child variable set.
+`config/.env.customer.example` for relay settings. Relay mode still requires
+all eleven outbound capacities and the wait-warning threshold. Check the
+[pool variables](#outbound-logical-pool-variables) against `config/.env.example`;
+do not copy operator credentials into a relay child.
 
 - **Variable:** `TOKEN_URL`
   **Aliased as:** `PHYTOMNI_TOKEN_URL`
@@ -968,6 +971,9 @@ timeouts, and a full pool waits until a borrower releases its lease.
 - **Variable:** `OUTBOUND_OBS_CONCURRENCY`
 - **Variable:** `OUTBOUND_RELAY_CONTROL_CONCURRENCY`
 - **Variable:** `OUTBOUND_INTEROP_CONCURRENCY`
+
+Template values are examples, not built-in defaults, throughput guarantees
+or deployment quotas. Supply all 12 variables in direct and relay modes.
 
 Each capacity is a required integer greater than or equal to `0` and is not
 sensitive. LLM completion and stream requests share the LLM pool. The

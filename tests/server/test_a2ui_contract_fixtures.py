@@ -419,7 +419,7 @@ def test_error_golden_matches_api_detail(
     contract_name: str,
     filename: str,
 ) -> None:
-    """Error goldens mirror api/app.py HTTPException detail strings."""
+    """Scenario details here are not public HTTP error envelopes."""
     status, message = _EXPECTED_ERRORS[filename]
     raw = _load(_contract_root(contract_name) / "errors" / filename)
     assert raw["status"] == status

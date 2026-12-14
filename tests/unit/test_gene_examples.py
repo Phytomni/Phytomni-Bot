@@ -29,6 +29,10 @@ GENE = "Os01g0177400"
 REPORT = b"# Approved report\r\n\n[Protocol](./protocol.md) [1]\n"
 PROTOCOL = "# Protocol\r\n\nApproved α procedure.\n".encode()
 PNG = b"\x89PNG\r\n\x1a\n" + b"fixture"
+CITATION_CASES = (
+    Path(__file__).resolve().parents[2]
+    / "docs/contracts/gene-examples/citation-cases.json"
+)
 
 
 def digest(raw: bytes) -> str:
@@ -69,6 +73,45 @@ def manifest_data() -> dict:
 def encoded(data: dict) -> bytes:
     """Encode the public schema fixture as UTF-8 JSON."""
     return json.dumps(data, ensure_ascii=False).encode()
+
+
+@pytest.mark.parametrize(
+    "name,body,trailer,titles,excerpts",
+    [
+        (
+            "gap",
+            "Observation [1], comparison [3].\n\n",
+            "[1] Field notes\n[3] Field notes\n",
+            ["Field notes", "", "Field notes"],
+            ["First observation.", "", "Third observation."],
+        ),
+        ("empty", "No sources cited.\n\n", "", [], []),
+    ],
+    ids=["gap", "empty"],
+)
+def test_citation_pack_bindings(name, body, trailer, titles, excerpts):
+    """Check report bytes and slots against hand-labelled consumer cases."""
+    assert CITATION_CASES.is_file()
+    case = json.loads(CITATION_CASES.read_bytes())[name]
+    manifest = decode_gene_manifest(encoded(case["manifest"]))
+    validate_report_bytes(case["report"].encode(), manifest.report_sha256)
+    assert case["report"] == body + "## References\n" + trailer
+    assert case["expected"] == {"content": body, "titles": titles}
+    assert manifest.reference_count == len(titles)
+    assert manifest.resources == []
+    assert [slot.model_dump() for slot in manifest.reference_materials] == [
+        {"reference_index": i, "excerpt": excerpt, "resource_ids": []}
+        for i, excerpt in enumerate(excerpts, 1)
+    ]
+
+
+def test_duplicate_citation_number_is_a_consumer_negative_case():
+    """Bot validates text bytes, not the Go reader's bibliography grammar."""
+    assert CITATION_CASES.is_file()
+    case = json.loads(CITATION_CASES.read_bytes())["duplicate_number"]
+    validate_report_bytes(case["report"].encode())
+    assert case["report"].endswith("## References\n[1] First\n[1] Second\n")
+    assert case["expected_error"] == "errGeneReportReferences"
 
 
 def test_manifest_preserves_order_and_explicit_empty_slots():
