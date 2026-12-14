@@ -51,7 +51,8 @@ Do not overwrite local settings or commit real secrets.
 ## The Local Gate
 
 Install repository hooks with `./scripts/install_git_hooks.sh`. The
-default pre-push hook runs the full local gate. To run it without pushing:
+installed pre-push hook always runs the full local gate. To run the
+same checks without pushing:
 
 ```bash
 make full
@@ -93,10 +94,23 @@ For behavior changes, add or update focused tests covering the change.
 
 ## Commit Convention
 
-Subject line: `emoji + Word: summary` (e.g. `🐛 Fix:`, `✨ Add:`,
-`♻️ Reorg:`, `📝 Docs:`, `🧪 Tests:`). Body is bullets-only with a
-blank line between bullets; the first bullet states the problem.
-Commit subjects and bodies are English-only.
+Write the subject and body in English. Start with one emoji, a capitalized
+category and a capitalized imperative. Leave a blank line after the subject
+and between bullets. Start each bullet with a hyphen and a space.
+State the problem first, then describe the change.
+
+```text
+🐛 Fix: Keep staged checks independent of local edits
+
+- Editing a file after staging it could change the validation result.
+
+- Read the staged version and leave the working file untouched.
+```
+
+Describe the technical change without internal planning labels. Never add
+automatic co-author or AI credits. See the
+[commit message checks](docs/guides/development.md#commit-message-checks)
+for attribution, references and the generated merge exception.
 
 The installer enables `pre-commit`, `commit-msg` and `pre-push`.
 `make commit-check` validates every unpublished commit;

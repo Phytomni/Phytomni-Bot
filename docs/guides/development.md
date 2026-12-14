@@ -177,7 +177,7 @@ Every tracked production file under `src/mcp_server_phytomni/` and
 `src/mcp_client_phytomni/` must reach 80% branch-enabled coverage.
 `[tool.coverage.report].fail_under` enforces the global floor;
 `scripts/check_module_coverage.py` fail-closes on any below-target or
-missing file. The default installed pre-push hook runs the coverage gate.
+missing file. The installed pre-push hook always runs the coverage gate.
 Scoped per-commit checks do not replace that full gate.
 
 ```bash
@@ -238,12 +238,12 @@ add broad suppression flags to local commands.
 
 ## Local Quality Gate
 
-`./scripts/validate_local.sh` runs the full gate over tracked files:
+`./scripts/validate_local.sh` runs the full local gate:
 
-- staged and tree secret scan
+- secret scan of tracked files in the working tree
 - unpublished commit-message convention
 - compileall
-- `git diff --check`
+- `git diff --check` and `git diff --cached --check`
 - black, ruff, flake8, mypy, pyright, pylint
 - shellcheck and shfmt for shell scripts
 - yamllint and actionlint for YAML and workflows
@@ -254,7 +254,7 @@ add broad suppression flags to local commands.
 - `demo_data/` idempotency
 - offline pytest
 
-The default installed pre-push hook runs this script. A local pass is
+The installed pre-push hook runs this script. A local pass is
 evidence for this checkout, not a CI or deployment result:
 
 ```bash
@@ -267,25 +267,98 @@ The `Makefile` adds a scoped gate for faster feedback:
 make help          # list targets
 make commit-check  # validate unpublished commit messages
 make full          # full validate_local.sh
-make precommit     # scoped gate over the staged index
-make prepush       # scoped gate over @{upstream}..work-tree
-make scoped        # alias of prepush
+make scoped        # staged snapshot, or current edits when nothing is staged
+make precommit     # staged snapshot only
+make prepush       # manual branch and working-tree preview only
 make push          # git push with SSH keepalive; hook still runs
 ```
 
-The hook installer (`./scripts/install_git_hooks.sh`) enables `pre-commit`,
-`commit-msg` and `pre-push`. `make precommit` selects paths from the index;
-checks may read working files. Avoid mixed staged and unstaged edits to one
-path. Range checks use the upstream or the merge base with `main` and
-include non-ignored untracked files. The full tracked-file inventory
-and `make precommit` have different scopes.
+Run `make scoped` before each commit. If anything is staged, even just a
+deletion, both `make scoped` and `make precommit` check the contents of the
+index in a temporary checkout. For a partially staged file, later edits
+neither fix nor break the result. The checks reuse the installed development
+environment without syncing it. They do not stash edits or update your index.
 
-`make scoped` and `make prepush` give local feedback. They run selected
-tests and structural checks for Python changes, not the full suite. The
-installed pre-push hook currently recognizes `PHYTOMNI_SCOPED_GATE=1`;
-leave it unset for publication. `make push` adds SSH keepalive, not a
-replacement for installing hooks. If the remote has diverged, inspect
-the history and agree on integration before retrying the push.
+With an empty index diff, `make precommit` has nothing to check. In that
+case `make scoped` previews local changes since `HEAD`, including non-ignored
+untracked files. Stage the intended changes and rerun it for the commit
+verdict. Only `make prepush` includes earlier branch changes: it compares
+the working tree with the upstream or the merge base with `main` and
+includes non-ignored untracked files.
+
+### Which tests run in a preview?
+
+All three manual previews use the [same selection rules](../../scripts/scoped_tests.py).
+They combine the checks for every changed path, including deleted files
+and both sides of a rename. Each test file runs once. Python changes still
+run the three structural checks and any changed test files that remain.
+Other inputs can select offline tests even when no Python file changed:
+
+- Markdown outside `demo_data/` selects documentation consistency and
+  public documentation boundary checks.
+- HTTP and MCP definitions and their references select contract checks.
+  Changes under `docs/contracts/` select the tests for that fixture family.
+- Settings, example environment files and the configuration reference
+  select checks for defaults, required fields and forwarding. Bundled JSON
+  and prompt changes select data loader or prompt checks.
+- CLI entry points select their command tests. The CLI reference and
+  root `pyproject.toml` select checks across all five console scripts.
+- The three [project checklists](extending-phytomni.md) select checks for
+  agent development, configuration or public contracts, respectively.
+
+If nothing matches, the preview skips pytest. It never selects live
+`e2e/` tests. When adding a new public surface, update the selection
+rules and [their tests](../../tests/unit/scripts/test_scoped_tests.py)
+together. A preview does not replace `make full`.
+
+### Git Hooks
+
+The hook installer (`./scripts/install_git_hooks.sh`) enables `pre-commit`,
+`commit-msg` and `pre-push`. The automatic `pre-commit` hook is a quick
+check, not a replacement for `make scoped` or `make precommit`. It scans the
+index for secrets first, then checks staged whitespace, JSON syntax and
+Black formatting for staged `.py` and `.pyi` files. It reads the staged
+`pyproject.toml` and checks a temporary copy of the Python files. It never
+formats or stages files for you.
+
+Only Python changes require Black. The hook uses the environment selected
+by `UV_PROJECT_ENVIRONMENT`, otherwise the project's `.venv`, or Black on
+`PATH` when neither is present. If Black is missing, install the development
+extra before retrying. The hook does not download tools or sync dependencies.
+After a failure, fix and explicitly stage the affected paths, then rerun
+`make scoped` before committing.
+
+The installed `pre-push` hook always runs `scripts/validate_local.sh`,
+the same gate as `make full`. A failure blocks the push. Running
+`make prepush` only previews changes; it neither pushes nor replaces
+the full gate. `make push` adds SSH keepalive but does not install hooks.
+If the remote has diverged, inspect the history and agree on integration
+before retrying the push.
+
+### Commit Message Checks
+
+The `commit-msg` hook and history checks use the same
+[validator](../../scripts/validate_commit_messages.py). Follow the
+[commit convention](../../CONTRIBUTING.md#commit-convention).
+The checker flags non-Latin letters in the subject and bullets and common
+internal labels such as `Phase 1`, `Step B+.5`, `PR1`, `R2` and `C1.4`.
+Use public issue or pull request references such as `#123` instead.
+Reviewers still check the English wording, imperative and rationale.
+
+If needed, put trailers together at the end, separated from the last
+bullet by a blank line. Use `Name <email>` for `Signed-off-by`,
+`Reviewed-by`, `Acked-by`, `Tested-by` and explicitly agreed human
+`Co-authored-by` credits. Only record contributions or approvals that
+actually took place. Use `Refs:` or `Fixes:` for references. Known AI
+identities and generation credits are rejected; describing a tool in
+the change itself is fine.
+
+A generated `Merge …` subject is exempt from the subject and bullet format
+only during an actual Git merge or on a commit with multiple parents.
+Whitespace and attribution checks still apply. For an explicit history
+range, run `python3 scripts/validate_commit_messages.py --range BASE..HEAD`
+with the intended base revision. This also works after publication, when
+`make commit-check` may have no unpublished commits to inspect.
 
 ## Config Normalization
 
