@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from fastapi import HTTPException
@@ -72,6 +72,8 @@ def context_execution_thread_id(
 def context_response(
     prepared: PreparedTurn,
     envelope: ConversationEnvelopeV1,
+    *,
+    verify_research: Callable[[str], None] | None = None,
 ) -> JSONResponse:
     """Return a staged terminal payload or a bounded context retry signal."""
     if prepared.status is PrepareStatus.REBUILD_REQUIRED:
@@ -82,6 +84,18 @@ def context_response(
         raise HTTPException(
             status_code=500, detail="conversation context failed"
         )
+    # A stored turn may surface either on inspection or during execution.
+    # Only the Research admission path can authorize its cached run.
+    stored = prepared.stored_turn
+    if (
+        prepared.context is None
+        and stored is not None
+        and stored.selected_agent_id == "InSilicoResearchAgent"
+    ):
+        run_id = prepared.result.get("run_id")
+        if verify_research is None or not isinstance(run_id, str):
+            raise HTTPException(status_code=404, detail="run not found")
+        verify_research(run_id)
     response = dict(prepared.result)
     if prepared.context_persistence_degraded:
         response["conversation_context_degraded"] = True

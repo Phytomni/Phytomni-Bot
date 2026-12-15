@@ -62,6 +62,15 @@ class AsyncAgentAcceptance:
     status_code: int
 
 
+class AsyncLaunchError(RuntimeError):
+    """A delegate reserved a run but failed to launch its worker."""
+
+    def __init__(self, run_id: str, error: Exception) -> None:
+        super().__init__("asynchronous launch failed")
+        self.run_id = run_id
+        self.error = error
+
+
 class AsyncAcceptanceError(RuntimeError):
     """An async delegate returned no durable accepted-run identity."""
 
@@ -86,6 +95,7 @@ class PreparedTurn:
 __all__ = [
     "AsyncAcceptanceError",
     "AsyncAgentAcceptance",
+    "AsyncLaunchError",
     "AgentOutcome",
     "AgentSelection",
     "ContextStageMetadata",

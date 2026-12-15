@@ -48,6 +48,7 @@ __all__ = [
     "ResolvedAttachmentInput",
     "attachment_not_supported_error",
     "build_expert_research_admission",
+    "expert_research_input",
     "expert_attachment_channels",
     "expert_attachment_requirement",
     "filter_expert_attachment_candidates",
@@ -301,11 +302,34 @@ def build_expert_research_admission(
     asset_ids = tuple(
         asset.asset_id for asset in resolved_input.bundle.all_assets
     )
-    return ResearchHttpAdmissionInput(
-        owner=resolved_input.attachment_owner,
+    return expert_research_input(
+        payload,
+        attachment_owner=resolved_input.attachment_owner,
         idempotency_key=idempotency_key,
-        conversation=payload.conversation,
-        original_query=payload.user_query,
+        asset_ids=asset_ids,
+        route_source=route_source,
+    )
+
+
+def expert_research_input(
+    payload: ExpertQueryRequest,
+    *,
+    attachment_owner: str,
+    idempotency_key: str | None,
+    asset_ids: tuple[str, ...],
+    route_source: str,
+) -> ResearchHttpAdmissionInput:
+    """Bind identical caller facts before and after asset resolution."""
+    envelope = payload.conversation
+    return ResearchHttpAdmissionInput.for_caller(
+        attachment_owner=attachment_owner,
+        idempotency_key=idempotency_key,
+        conversation=envelope,
+        original_query=(
+            envelope.current_message.content
+            if envelope is not None
+            else payload.user_query
+        ),
         managed_asset_ids=asset_ids,
         locale=current_effective_locale(),
         interop_mode="off",

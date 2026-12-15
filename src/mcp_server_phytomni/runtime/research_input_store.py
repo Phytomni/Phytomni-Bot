@@ -9,6 +9,7 @@ import hashlib
 import json
 import sqlite3
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
 from sqlite3 import Connection, Cursor, Row
@@ -24,6 +25,7 @@ from .research_input_store_support import (
 )
 from .research_input_types import (
     ResearchAdmissionReservation,
+    ResearchRequestIdentity,
     ResearchWorkUnitRecord,
 )
 from .sqlite import sqlite_transaction
@@ -50,11 +52,44 @@ _WORK_STATES = frozenset(
 )
 
 
-class ResearchInputStore(_ResearchInputStoreBindings):
+@dataclass(slots=True, eq=False)
+class ResearchAdmissionLookup:
+    """Check existing bindings without running schema initialization."""
+
+    db_path: str
+
+    def lookup_admission(
+        self,
+        *,
+        owner: str,
+        identity: ResearchRequestIdentity,
+        client_fingerprint: str,
+        expected_run_id: str | None = None,
+    ) -> tuple[bool, ResearchAdmissionReservation | None]:
+        """Match a cached run before binding an alias in this transaction."""
+        request = {
+            "owner": owner,
+            "identity_digest": identity.canonical_digest,
+            "header_alias_digest": identity.header_alias_digest,
+            "client_fingerprint": client_fingerprint,
+            "expected_run_id": expected_run_id,
+        }
+        with sqlite_transaction(self.db_path, timeout=30.0) as connection:
+            connection.row_factory = Row
+            alias = identity.header_alias_digest
+            connection.execute("BEGIN IMMEDIATE" if alias else "BEGIN")
+            if not _table_columns(connection, "research_idempotency_bindings"):
+                return False, None
+            return _read_existing_admission(connection, request)
+
+    retry_admission_available = _s.retry_admission_available
+
+
+class ResearchInputStore(ResearchAdmissionLookup, _ResearchInputStoreBindings):
     """Store durable private Research coordination state."""
 
     def __init__(self, db_path: str) -> None:
-        self.db_path = db_path
+        super().__init__(db_path)
         self.initialize()
 
     def initialize(self) -> None:
@@ -88,11 +123,6 @@ class ResearchInputStore(_ResearchInputStoreBindings):
                 found, replay = _read_existing_admission(connection, request)
                 if found:
                     return replay
-                alias_digest = request.get("header_alias_digest")
-                if alias_digest is not None and _alias_is_bound(
-                    connection, request["owner"], alias_digest
-                ):
-                    return None
                 _insert_admission(connection, request, now)
                 return ResearchAdmissionReservation(
                     request["run_id"], False, "running"
@@ -110,32 +140,6 @@ class ResearchInputStore(_ResearchInputStoreBindings):
                     if connection.in_transaction:
                         connection.rollback()
                     return None
-
-    def lookup_admission(
-        self,
-        *,
-        owner: str,
-        identity_digest: str,
-        header_alias_digest: str | None,
-        client_fingerprint: str,
-    ) -> tuple[bool, ResearchAdmissionReservation | None]:
-        """Look up an exact admission replay."""
-        request = {
-            "owner": owner,
-            "identity_digest": identity_digest,
-            "header_alias_digest": header_alias_digest,
-            "client_fingerprint": client_fingerprint,
-        }
-        with sqlite_transaction(self.db_path, timeout=30.0) as connection:
-            connection.row_factory = Row
-            connection.execute("BEGIN IMMEDIATE")
-            found, replay = _read_existing_admission(connection, request)
-            alias_bound = header_alias_digest is not None and _alias_is_bound(
-                connection, owner, header_alias_digest
-            )
-            if not found and alias_bound:
-                found = True
-            return found, replay
 
     def persist_resolution(self, run_id: str, **fields: Any) -> bool:
         """Persist structured resolution state."""
@@ -651,7 +655,7 @@ def _read_existing_admission(
     connection: Connection, request: Mapping[str, Any]
 ) -> tuple[bool, ResearchAdmissionReservation | None]:
     row = connection.execute(
-        "SELECT run_id, client_fingerprint "
+        "SELECT run_id, client_fingerprint, alias_digest "
         "FROM research_idempotency_bindings "
         "WHERE owner = ? AND operation = ? AND idempotency_digest = ?",
         (
@@ -660,16 +664,16 @@ def _read_existing_admission(
             request["identity_digest"],
         ),
     ).fetchone()
-    if row is None:
+    expected = request.get("expected_run_id")
+    if expected is not None and (row is None or row["run_id"] != expected):
         return False, None
+    alias = request.get("header_alias_digest")
+    if row is None:
+        key = alias or request["identity_digest"]
+        return _header_in_use(connection, request["owner"], key), None
     if row["client_fingerprint"] != request["client_fingerprint"]:
         return True, None
-    if not _attach_alias(
-        connection,
-        request["owner"],
-        row["run_id"],
-        request.get("header_alias_digest"),
-    ):
+    if not _attach_alias(connection, request["owner"], row, alias):
         return True, None
     status = connection.execute(
         "SELECT status FROM runs WHERE run_id = ?", (row["run_id"],)
@@ -775,14 +779,14 @@ _ROOT_RESOLUTION_INSERT_SQL = (
 )
 
 
-def _alias_is_bound(
-    connection: Connection, owner: str, alias_digest: str
-) -> bool:
+def _header_in_use(connection: Connection, owner: str, key: str) -> bool:
+    """One caller's header cannot name both a turn and a standalone run."""
     return (
         connection.execute(
             "SELECT 1 FROM research_idempotency_bindings "
-            "WHERE owner = ? AND operation = ? AND alias_digest = ?",
-            (owner, RESEARCH_OPERATION, alias_digest),
+            "WHERE owner = ? AND operation = ? "
+            "AND (alias_digest = ? OR idempotency_digest = ?)",
+            (owner, RESEARCH_OPERATION, key, key),
         ).fetchone()
         is not None
     )
@@ -791,28 +795,16 @@ def _alias_is_bound(
 def _attach_alias(
     connection: Connection,
     owner: str,
-    run_id: str,
+    binding: Row,
     alias_digest: str | None,
 ) -> bool:
     if alias_digest is None:
         return True
-    alias_row = connection.execute(
-        "SELECT run_id FROM research_idempotency_bindings "
-        "WHERE owner = ? AND operation = ? AND alias_digest = ?",
-        (owner, RESEARCH_OPERATION, alias_digest),
-    ).fetchone()
-    if alias_row is not None and alias_row["run_id"] != run_id:
+    if binding["alias_digest"] is not None:
+        return binding["alias_digest"] == alias_digest
+    if _header_in_use(connection, owner, alias_digest):
         return False
-    binding = connection.execute(
-        "SELECT alias_digest FROM research_idempotency_bindings "
-        "WHERE run_id = ? AND owner = ? AND operation = ?",
-        (run_id, owner, RESEARCH_OPERATION),
-    ).fetchone()
-    if binding is None:
-        return False
-    current_alias = binding["alias_digest"]
-    if current_alias is not None:
-        return current_alias == alias_digest
+    run_id = binding["run_id"]
     connection.execute(
         "UPDATE research_idempotency_bindings SET alias_digest = ?, "
         "updated_at = ? WHERE run_id = ? AND owner = ? AND operation = ? "

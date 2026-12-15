@@ -22,7 +22,10 @@ from .sqlite import sqlite_transaction
 from .task_manager import _expires_at_for
 
 if TYPE_CHECKING:
-    from .research_input_store import ResearchInputStore
+    from .research_input_store import (
+        ResearchAdmissionLookup,
+        ResearchInputStore,
+    )
 
 
 _GRANT_REVOKE_COLUMNS = (
@@ -127,6 +130,62 @@ def ensure_admission_run(
     )
 
 
+_SPECULATIVE_V2_TABLES: frozenset[str] = frozenset(
+    {
+        "execution_commands_v2",
+        "execution_event_idempotency_v2",
+        "execution_events_v2",
+        "execution_log_artifacts_v2",
+        "execution_operations_v2",
+        "execution_projection_v2",
+        "execution_spans",
+        "execution_target_bindings_v2",
+        "execution_work_units",
+    }
+)
+
+
+def discard_unadmitted_research_reservation(
+    db_path: str,
+    *,
+    owner: str,
+    execution_id: str,
+    run_id: str,
+) -> None:
+    """Remove a speculative V2 reservation when Research admission failed."""
+    with sqlite_transaction(db_path) as connection:
+        existing_tables = {
+            str(row[0])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        if "research_input_admissions" in existing_tables:
+            admitted = connection.execute(
+                "SELECT 1 FROM research_input_admissions WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if admitted is not None:
+                return
+        for table in sorted(_SPECULATIVE_V2_TABLES & existing_tables):
+            connection.execute(
+                f"DELETE FROM {table} WHERE owner_ref = ? "
+                "AND execution_id = ?",
+                (owner, execution_id),
+            )
+        for table in ("run_event_projection", "run_events"):
+            if table in existing_tables:
+                connection.execute(
+                    f"DELETE FROM {table} WHERE run_id = ?",
+                    (run_id,),
+                )
+        if "runs" in existing_tables:
+            connection.execute(
+                "DELETE FROM runs WHERE run_id = ? AND user_id = ?",
+                (run_id, owner),
+            )
+
+
 @dataclass(frozen=True, slots=True)
 class ResearchCancellationOutcome:
     """Durable, owner-scoped cancellation result."""
@@ -185,18 +244,6 @@ class _ResearchInputStoreBindings:
     ) -> ResearchAdmissionReservation | None:
         """Atomically reclaim one retryable idempotent admission."""
         return retry_admission(
-            self, run_id, owner, identity_digest, client_fingerprint
-        )
-
-    def retry_admission_available(
-        self: Any,
-        run_id: str,
-        owner: str,
-        identity_digest: str,
-        client_fingerprint: str,
-    ) -> bool:
-        """Check retry eligibility without changing durable state."""
-        return retry_admission_available(
             self, run_id, owner, identity_digest, client_fingerprint
         )
 
@@ -351,7 +398,7 @@ def retry_admission(
 
 
 def retry_admission_available(
-    store: ResearchInputStore,
+    store: ResearchAdmissionLookup,
     run_id: str,
     owner: str,
     identity_digest: str,

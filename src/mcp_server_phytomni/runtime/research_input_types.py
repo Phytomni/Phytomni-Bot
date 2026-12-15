@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +54,15 @@ class ResearchWorkUnitRecord(_ResearchWorkUnitProvider):
 
 
 @dataclass(frozen=True, slots=True)
+class ResearchRequestIdentity:
+    """Digest-only identity for a header or authoritative conversation turn."""
+
+    kind: Literal["header", "conversation"]
+    canonical_digest: str
+    header_alias_digest: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class ResearchAdmissionReservation:
     """Atomic admission result before a post-commit worker launch."""
 
@@ -62,4 +71,8 @@ class ResearchAdmissionReservation:
     status: str
 
 
-__all__ = ["ResearchAdmissionReservation", "ResearchWorkUnitRecord"]
+__all__ = [
+    "ResearchAdmissionReservation",
+    "ResearchRequestIdentity",
+    "ResearchWorkUnitRecord",
+]

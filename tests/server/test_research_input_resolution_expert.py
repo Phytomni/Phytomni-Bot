@@ -161,6 +161,10 @@ _HTTP_COUNT_CASES = (
     _HttpCountCase(129, 64, 65, 64, 64, 128, False),
     _HttpCountCase(256, 128, 128, 128, 129, 256, True),
     _HttpCountCase(257, 128, 129, 128, 129, 256, False),
+    pytest.param(_HttpCountCase(10, 5, 5, 10, 10, 10, True), id="10-of-10"),
+    pytest.param(_HttpCountCase(11, 5, 6, 10, 10, 10, False), id="11-of-10"),
+    pytest.param(_HttpCountCase(64, 32, 32, 64, 64, 64, True), id="64-of-64"),
+    pytest.param(_HttpCountCase(65, 32, 33, 64, 64, 64, False), id="65-of-64"),
 )
 
 

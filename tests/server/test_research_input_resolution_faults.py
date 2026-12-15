@@ -306,12 +306,26 @@ def test_research_limit_schema_accepts_256_but_not_257() -> None:
         ApiLimitsConfig(API_MAX_ATTACHMENTS_PER_REQUEST=257)
 
 
+_MANAGED_TEN = ApiLimitsConfig(API_MAX_ATTACHMENTS_PER_REQUEST=10)
+_PASTED_TEN = ApiLimitsConfig(API_MAX_RESEARCH_DATASET_PATHS=10)
+
+
 @pytest.mark.parametrize(
     ("managed_count", "pasted_count", "config", "accepted"),
     (
+        (10, 0, ApiLimitsConfig(), True),
         (11, 0, ApiLimitsConfig(), True),
         (64, 0, ApiLimitsConfig(), True),
         (65, 0, ApiLimitsConfig(), False),
+        (0, 10, ApiLimitsConfig(), True),
+        (0, 11, ApiLimitsConfig(), True),
+        (0, 64, ApiLimitsConfig(), True),
+        (0, 65, ApiLimitsConfig(), False),
+        (9, 1, ApiLimitsConfig(), True),
+        (10, 0, _MANAGED_TEN, True),
+        (11, 0, _MANAGED_TEN, False),
+        (0, 10, _PASTED_TEN, True),
+        (0, 11, _PASTED_TEN, False),
         (64, 64, ApiLimitsConfig(), True),
         (64, 65, ApiLimitsConfig(), False),
         (
@@ -335,7 +349,25 @@ def test_research_limit_schema_accepts_256_but_not_257() -> None:
             False,
         ),
     ),
-    ids=("11", "64", "65", "128", "129", "256", "257"),
+    ids=(
+        "10",
+        "11",
+        "64",
+        "65",
+        "pasted-10",
+        "pasted-11",
+        "pasted-64",
+        "pasted-65",
+        "combined-10",
+        "managed-limit-10-at",
+        "managed-limit-10-over",
+        "pasted-limit-10-at",
+        "pasted-limit-10-over",
+        "128",
+        "129",
+        "256",
+        "257",
+    ),
 )
 async def test_research_preflight_enforces_hidden_count_boundaries(
     tmp_path: Path,
@@ -344,7 +376,7 @@ async def test_research_preflight_enforces_hidden_count_boundaries(
     config: ApiLimitsConfig,
     accepted: bool,
 ) -> None:
-    """No native admission path retains the historical ten-item cap."""
+    """Apply each configured lane limit independently before admission."""
     request = _count_request(
         managed_count=managed_count,
         pasted_count=pasted_count,
@@ -356,8 +388,9 @@ async def test_research_preflight_enforces_hidden_count_boundaries(
     ) -> tuple[ManagedResearchAssetSnapshot, ...]:
         return tuple(_managed_snapshot(asset_id) for asset_id in asset_ids)
 
+    store = _store(tmp_path)
     preflight = ResearchRoutePreflight(
-        store=_store(tmp_path),
+        store=store,
         config=config,
         managed_snapshot_resolver=resolve,
     )
@@ -367,12 +400,11 @@ async def test_research_preflight_enforces_hidden_count_boundaries(
         assert outcome.status_code == 202
         assert outcome.worker_owner is True
         return
-    with pytest.raises(ValueError) as caught:
+    with pytest.raises(ResearchInputFailure) as caught:
         await preflight.admit(request)
-    assert (
-        getattr(caught.value, "code", None) == "research_input_limit_exceeded"
-    )
-    assert getattr(caught.value, "http_status_hint", None) == 413
+    assert caught.value.code == "research_input_limit_exceeded"
+    assert caught.value.http_status_hint == 413
+    assert not RunRegistry(store.db_path).list_runs(owner=request.owner)
 
 
 @pytest.mark.parametrize("count", (11, 64, 65, 128, 129, 256, 257))

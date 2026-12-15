@@ -24,6 +24,7 @@ from ...agents.expert.routing_observability import (
     record_expert_route_outcome,
 )
 from ...runtime.conversation_context.adapters import (
+    ContextExecutionOptions,
     ConversationContextExecutor,
 )
 from ...runtime.conversation_context.models import ConversationEnvelopeV1
@@ -34,6 +35,7 @@ from ...runtime.conversation_context.service import (
     ContextStoreUnavailableError,
     PreparedTurn,
 )
+from ...runtime.conversation_context.store import StoredTurn
 from ..attachments import ManagedAttachmentEvidence
 from ..expert_routing_errors import (
     expert_routing_contract_error,
@@ -65,6 +67,7 @@ class ContextLifecycleHttpRequest:
     delegate_async: Callable[..., Awaitable[Any]]
     selection_failure_detail: str
     selected_arguments: Mapping[str, Any] | None = None
+    retry_turn: StoredTurn | None = None
 
 
 async def execute_context_lifecycle(
@@ -73,7 +76,7 @@ async def execute_context_lifecycle(
     envelope: ConversationEnvelopeV1,
     invoke: Callable[..., Awaitable[Any]],
     delegate_async: Callable[..., Awaitable[Any]],
-    selected_arguments: Mapping[str, Any] | None = None,
+    options: ContextExecutionOptions = ContextExecutionOptions(),
 ) -> PreparedTurn:
     """Run one context turn and translate pre-outcome store failures."""
     try:
@@ -81,7 +84,7 @@ async def execute_context_lifecycle(
             envelope=envelope,
             invoke=invoke,
             delegate_async=delegate_async,
-            selected_arguments=selected_arguments,
+            options=options,
         )
     except ContextStoreUnavailableError as exc:
         raise conversation_context_unavailable_error() from exc
@@ -119,7 +122,10 @@ async def execute_context_lifecycle_http(
             envelope=request.envelope,
             invoke=request.invoke,
             delegate_async=request.delegate_async,
-            selected_arguments=request.selected_arguments,
+            options=ContextExecutionOptions(
+                selected_arguments=request.selected_arguments,
+                retry_turn=request.retry_turn,
+            ),
         )
     except ReviewMutationLockTimeoutError as exc:
         raise HTTPException(

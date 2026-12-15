@@ -11,7 +11,7 @@ import logging
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -68,6 +68,7 @@ from .review_support import (
     _REVIEW_SETTLEMENT_FENCE_LIMIT,
     _REVIEW_SETTLEMENT_TOKEN_LIMIT,
     ReviewSettlementClaim,
+    _json,
     _now,
     _review_candidate_thread_id,
     _ReviewCleanupEntry,
@@ -531,6 +532,51 @@ class ConversationContextStore:
         "__signature__",
         _COMMIT_STAGED_TURN_SIGNATURE,
     )
+
+    def mark_launch_failed(
+        self, turn: StoredTurn, agent_id: str, route_source: str, run_id: str
+    ) -> None:
+        """Bind a failed launch to its run without staging a public result."""
+        with self._write() as connection:
+            connection.execute(
+                "UPDATE conversation_turns SET state='failed', "
+                "selected_agent_id=?, route_source=?, result_json=?, "
+                "updated_at=? WHERE conversation_key=? AND turn_id=? "
+                "AND state='in_progress' AND updated_at=?",
+                (
+                    agent_id,
+                    route_source,
+                    _json({"run_id": run_id}),
+                    _now(),
+                    turn.conversation_key,
+                    turn.turn_id,
+                    turn.updated_at,
+                ),
+            )
+
+    def reclaim_failed_turn(self, turn: StoredTurn) -> StoredTurn | None:
+        """Claim only the inspected failure and keep its run until staging."""
+        if turn.state != "failed" or turn.result is None:
+            return None
+        now = _now()
+        with self._write() as connection:
+            claimed = connection.execute(
+                "UPDATE conversation_turns "
+                "SET state='in_progress', updated_at=? "
+                "WHERE conversation_key=? AND turn_id=? AND state='failed' "
+                "AND updated_at=? AND selected_agent_id=? AND result_json=?",
+                (
+                    now,
+                    turn.conversation_key,
+                    turn.turn_id,
+                    turn.updated_at,
+                    turn.selected_agent_id,
+                    _json(turn.result),
+                ),
+            )
+        if claimed.rowcount != 1:
+            return None
+        return replace(turn, state="in_progress", updated_at=now)
 
     def mark_turn_failed(self, key: str, turn_id: str) -> None:
         """Mark a context turn failed without changing its result payload."""

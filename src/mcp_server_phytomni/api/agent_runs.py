@@ -36,21 +36,10 @@ from ..agents.research.input_inventory import (
 from ..config.defaults import ApiConfig, ServerConfig
 from ..mcp.app import invoke_tool_enveloped, validate_tool_arguments
 from ..mcp.result_formatting import strip_agent_result
-from ..runtime.execution_entrypoint_v2 import (
-    bind_routed_reservation_identity,
-    invoke_public_agent,
-)
+from ..runtime.execution_entrypoint_v2 import invoke_public_agent
 from ..runtime.execution_identity_v2 import new_execution_id
 from ..runtime.execution_instrumentation_v2 import current_execution_boundary
-from ..runtime.execution_reservation_v2 import (
-    ExecutionReservationConflictError,
-    ExecutionReservationNotFoundError,
-    SQLiteExecutionReservationRepository,
-)
-from ..runtime.execution_runtime_contracts import (
-    ExecutionCommand,
-    ExecutionRuntimeError,
-)
+from ..runtime.execution_runtime_contracts import ExecutionRuntimeError
 from ..runtime.locale import current_effective_locale
 from ..runtime.research_input_store import ResearchInputStore
 from ..runtime.run_registry import RunRegistry
@@ -58,13 +47,24 @@ from ..runtime.stage_trace import DataStage
 from ..runtime.submission_outcome import (
     project_submission_warnings as _project_warnings,
 )
-from ..storage.path_policy import IdFactory
 from . import research_capabilities, run_lifecycle
 from .agent_run_pipeline import (
     AgentRunPreflight as _AgentRunPreflight,
 )
 from .agent_run_pipeline import (
     AgentRunPreparation as _AgentRunPreparation,
+)
+from .agent_run_pipeline import (
+    ResearchRuntimeCallbacks as _ResearchRuntimeCallbacks,
+)
+from .agent_run_pipeline import (
+    ResearchRuntimeIdentity as _ResearchRuntimeIdentity,
+)
+from .agent_run_pipeline import (
+    ResearchRuntimeInvocation as _ResearchRuntimeInvocation,
+)
+from .agent_run_pipeline import (
+    ResearchRuntimeLocation as _ResearchRuntimeLocation,
 )
 from .agent_run_pipeline import (
     existing_execution_identity as _existing_execution_identity,
@@ -74,6 +74,9 @@ from .agent_run_pipeline import (
 )
 from .agent_run_pipeline import (
     format_agent_run_result as _format_agent_run_result,
+)
+from .agent_run_pipeline import (
+    invoke_research_runtime as _invoke_research_runtime,
 )
 from .agent_run_pipeline import preflight_agent_run as _preflight_agent_run
 from .agent_run_pipeline import prepare_agent_run as _prepare_agent_run
@@ -98,11 +101,11 @@ from .lifecycle_contract import (
 )
 from .research_capabilities import research_input_runtime_capability
 from .research_input import (
+    ResearchAdmissionOutcome,
     ResearchHttpAdmissionInput,
     ResearchInventoryValidator,
     ResearchRoutePreflight,
     launch_research_input_worker,
-    parse_idempotency_identity,
     research_input_root_worker_ready,
 )
 from .resolvers import apply_runs_resolver
@@ -117,34 +120,6 @@ class ResearchHttpRuntimeOptions:
     """Runtime policy for the private Research HTTP adapter seam."""
 
     allow_uninstalled: bool = True
-
-
-@dataclass(frozen=True, slots=True)
-class _ResearchRuntimeLocation:
-    """Configuration and storage location for Research admission."""
-
-    config: ApiConfig
-    db_path: str
-
-
-@dataclass(frozen=True, slots=True)
-class _ResearchRuntimeIdentity:
-    """Public execution identity and transport for Research admission."""
-
-    execution_id: str | None
-    transport: str
-
-
-@dataclass(frozen=True, slots=True)
-class _ResearchRuntimeInvocation:
-    """Compact request passed into the public Research Runtime root."""
-
-    request: ResearchHttpAdmissionInput
-    attachment_bundle: Any
-    arguments: Mapping[str, Any]
-    location: _ResearchRuntimeLocation
-    identity: _ResearchRuntimeIdentity
-    runtime_options: ResearchHttpRuntimeOptions
 
 
 class _ResearchRuntimeCallOptions(TypedDict):
@@ -179,6 +154,7 @@ __all__ = [
     "execute_native_research_http",
     "invoke_research_http_run",
     "invoke_research_http_run_via_runtime",
+    "research_admission_response",
     "ResearchHttpRuntimeOptions",
 ]
 
@@ -237,8 +213,8 @@ async def execute_native_research_http(**options: Any) -> JSONResponse:
             )
         return resolved
 
-    admission = ResearchHttpAdmissionInput(
-        owner=attachment_owner,
+    admission = ResearchHttpAdmissionInput.for_caller(
+        attachment_owner=attachment_owner,
         idempotency_key=request.headers.get("Idempotency-Key"),
         conversation=payload.conversation,
         original_query=next(
@@ -422,14 +398,7 @@ async def invoke_research_http_run(
         outcome = await preflight.admit(request)
     except ValueError as exc:
         raise _research_admission_error(exc) from exc
-    if outcome.status_code == 200:
-        return _research_replay_response(
-            outcome.run_id, request.owner, db_path
-        )
-    return running_agent_run_response(
-        run_id=outcome.run_id,
-        agent="research",
-    )
+    return research_admission_response(outcome, request.owner, db_path)
 
 
 async def invoke_research_http_run_via_runtime(
@@ -454,107 +423,13 @@ async def invoke_research_http_run_via_runtime(
             runtime_options=options.get(
                 "runtime_options", ResearchHttpRuntimeOptions()
             ),
+            callbacks=_ResearchRuntimeCallbacks(
+                invoke_http_run=invoke_research_http_run,
+                admission_response=research_admission_response,
+                admission_error=_research_admission_error,
+            ),
         )
     )
-
-
-async def _invoke_research_runtime(
-    invocation: _ResearchRuntimeInvocation,
-) -> tuple[dict[str, Any], int]:
-    """Bind one prepared Research admission to its execution identity."""
-    request = invocation.request
-    db_path = invocation.location.db_path
-    public_execution_id = (
-        invocation.identity.execution_id or _research_execution_id(request)
-    )
-    repository = SQLiteExecutionReservationRepository(db_path)
-    selected_command = ExecutionCommand(
-        agent_slug="research",
-        arguments=dict(invocation.arguments),
-    )
-    try:
-        with bind_routed_reservation_identity(
-            db_path=db_path,
-            owner=request.owner,
-            execution_id=public_execution_id,
-            command=selected_command,
-        ):
-            try:
-                reservation = repository.get(
-                    owner=request.owner,
-                    execution_id=public_execution_id,
-                )
-            except ExecutionReservationNotFoundError:
-                reservation = None
-            if reservation is not None and reservation.agent_slug != (
-                "research"
-            ):
-                raise SafeApiError(
-                    status_code=409,
-                    code="execution_identity_conflict",
-                    message="Execution identity conflicts with this request.",
-                    stage="execution_admission",
-                    retryable=False,
-                )
-            run_id = (
-                reservation.run_id
-                if reservation is not None
-                else IdFactory().new_id("run", "research")
-            )
-            runtime_request = ResearchHttpAdmissionInput(
-                **request.as_dict(), runtime_run_id=run_id
-            )
-
-            async def admit() -> tuple[dict[str, Any], int]:
-                return await invoke_research_http_run(
-                    runtime_request,
-                    invocation.attachment_bundle,
-                    config=invocation.location.config,
-                    db_path=db_path,
-                    runtime_options=invocation.runtime_options,
-                )
-
-            return await invoke_public_agent(
-                db_path=db_path,
-                owner=request.owner,
-                execution_id=public_execution_id,
-                agent_slug="research",
-                arguments=dict(invocation.arguments),
-                transport=invocation.identity.transport,
-                call=admit,
-                fingerprint_version=(
-                    reservation.fingerprint_version
-                    if reservation is not None
-                    else 1
-                ),
-                fingerprint=(
-                    reservation.fingerprint
-                    if reservation is not None
-                    else None
-                ),
-                run_id=run_id,
-            )
-    except (ExecutionReservationConflictError, ExecutionRuntimeError) as exc:
-        if isinstance(exc, ExecutionRuntimeError) and exc.code != (
-            "execution_identity_conflict"
-        ):
-            raise
-        raise SafeApiError(
-            status_code=409,
-            code="execution_identity_conflict",
-            message="Execution identity conflicts with this request.",
-            stage="execution_admission",
-            retryable=False,
-        ) from exc
-
-
-def _research_execution_id(request: ResearchHttpAdmissionInput) -> str:
-    """Derive a stable fallback only when a caller omitted its execution ID."""
-    identity = parse_idempotency_identity(
-        request.idempotency_key,
-        request.conversation,
-    )
-    return f"turn-research-{identity.canonical_digest[:32]}"
 
 
 def _research_inventory_validator(
@@ -600,10 +475,13 @@ def _research_admission_error(exc: ValueError) -> SafeApiError:
     )
 
 
-def _research_replay_response(
-    run_id: str, owner: str, db_path: str
+def research_admission_response(
+    outcome: ResearchAdmissionOutcome, owner: str, db_path: str
 ) -> tuple[dict[str, Any], int]:
-    """Project an exact terminal replay as a canonical agent.run body."""
+    """Project a running admission or an owner-checked terminal replay."""
+    run_id = outcome.run_id
+    if outcome.status_code == 202:
+        return running_agent_run_response(run_id=run_id, agent="research")
     record = RunRegistry(db_path).get_run(run_id, owner=owner)
     if record is None:
         raise SafeApiError(

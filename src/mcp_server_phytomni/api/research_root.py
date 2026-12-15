@@ -157,7 +157,7 @@ def build_default_research_root_request_factory(
                     "Research managed asset resolver is unavailable"
                 )
             managed_resolver = bind_research_asset_resolver(
-                owner=admission.owner,
+                owner=admission.attachment_owner,
                 resolver=asset_resolver_factory(),
             )
         downloader = _ManagedDocumentDownloader(source)

@@ -300,6 +300,14 @@ def native_history_from_context(
     return tuple(completed)
 
 
+@dataclass(frozen=True, slots=True)
+class ContextExecutionOptions:
+    """Server-side inputs to a turn, never read from the public envelope."""
+
+    selected_arguments: Mapping[str, Any] | None = None
+    retry_turn: StoredTurn | None = None
+
+
 class ConversationContextExecutor:
     """Run one shared service with request-local HTTP transport callbacks."""
 
@@ -721,13 +729,13 @@ class ConversationContextExecutor:
         envelope: ConversationEnvelopeV1,
         invoke: SyncInvoker,
         delegate_async: AsyncInvoker,
-        selected_arguments: Mapping[str, Any] | None = None,
+        options: ContextExecutionOptions = ContextExecutionOptions(),
     ) -> PreparedTurn:
         """Bind one transport and execute the durable context lifecycle."""
         sync_token = self._bindings.sync_invoker.set(invoke)
         async_token = self._bindings.async_invoker.set(delegate_async)
         arguments_token = self._bindings.selected_arguments.set(
-            dict(selected_arguments or {})
+            dict(options.selected_arguments or {})
         )
         review_token = self._bindings.review_adapter.set(None)
         try:
@@ -735,7 +743,9 @@ class ConversationContextExecutor:
                 service = self._service_for_request()
             except (sqlite3.Error, OSError):
                 raise ContextStoreUnavailableError from None
-            prepared = await service.execute_turn(envelope)
+            prepared = await service.execute_turn(
+                envelope, retry_turn=options.retry_turn
+            )
             adapter = self._bindings.review_adapter.get()
             if adapter is not None:
                 ready_to_stage = (
@@ -918,6 +928,7 @@ install_review_settlement_facade(ConversationContextExecutor)
 
 __all__ = [
     "ContextAgentInvocation",
+    "ContextExecutionOptions",
     "ConversationContextExecutor",
     "brief_gene_agent_invocation",
     "canonical_agent_invocation",

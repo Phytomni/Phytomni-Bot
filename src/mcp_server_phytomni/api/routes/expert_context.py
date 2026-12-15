@@ -20,13 +20,16 @@ from ...runtime.conversation_context.models import ConversationEnvelopeV1
 from ...runtime.conversation_context.service import (
     AgentOutcome,
     AsyncAgentAcceptance,
+    PreparedTurn,
 )
+from ...runtime.conversation_context.service_types import AsyncLaunchError
 from ...runtime.locale import current_effective_locale
-from ...runtime.research_input_store import ResearchInputStore
+from ...runtime.research_input_store import ResearchAdmissionLookup
 from ..agent_capabilities import (
     agent_uses_user_query,
     filter_tools_for_attachment_channels,
 )
+from ..agent_runs import research_admission_response
 from ..app_support import resolve_http_locale
 from ..attachments import redact_managed_attachment_values
 from ..lifecycle_contract import SafeApiError
@@ -34,6 +37,7 @@ from ..research_fingerprint import (
     research_client_fingerprint_for_http_input,
 )
 from ..research_input import (
+    ResearchAdmissionOutcome,
     ResearchHttpAdmissionInput,
     lookup_research_admission,
     parse_idempotency_identity,
@@ -46,6 +50,7 @@ from .attachment_inputs import (
     build_expert_research_admission,
     expert_attachment_channels,
     expert_attachment_requirement,
+    expert_research_input,
     filter_expert_attachment_candidates,
     prepare_selected_expert_arguments,
     resolve_attachment_input,
@@ -64,6 +69,7 @@ from .context_types import (
 )
 
 type InvokeContextAgent = Callable[..., Awaitable[AgentOutcome]]
+_RESEARCH_TOOL = "InSilicoResearchAgent"
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,20 +92,138 @@ class PreparedExpertAttachments:
 class _ResearchContextAdmission:
     """Research-only immutable admission facts for one Expert turn."""
 
-    request: Any
+    request: ResearchHttpAdmissionInput
     bundle: Any
 
 
 @dataclass(frozen=True, slots=True)
-class _ResearchReplayAliasRequest:
-    """Caller-owned facts needed to bind a replay header alias."""
+class ExpertResearchReplay:
+    """Check the caller's Research binding before resolving attachments."""
 
-    replay: Any
     payload: ExpertQueryRequest
-    envelope: ConversationEnvelopeV1
-    owner: str
-    idempotency_key: str | None
+    request: ResearchHttpAdmissionInput
     db_path: str
+
+    @classmethod
+    def for_payload(
+        cls,
+        payload: ExpertQueryRequest,
+        attachment_owner: str,
+        idempotency_key: str | None,
+        db_path: str,
+    ) -> ExpertResearchReplay:
+        """Build the identity from ordered opaque IDs, without file I/O."""
+        request = expert_research_input(
+            payload,
+            attachment_owner=attachment_owner,
+            idempotency_key=idempotency_key,
+            asset_ids=tuple(item.asset_id for item in payload.attachments),
+            route_source="expert",
+        )
+        return cls(payload, request, db_path)
+
+    def _lookup(
+        self, expected_run_id: str | None = None
+    ) -> tuple[ResearchAdmissionOutcome | None, bool]:
+        """Distinguish an exact replay from a failed, reclaimable launch."""
+        request = self.request
+        envelope = request.conversation
+        if (
+            _RESEARCH_TOOL not in self.payload.allowed_tools
+            or self.payload.forced_tool not in (None, _RESEARCH_TOOL)
+            or (envelope is None and request.idempotency_key is None)
+        ):
+            return None, False
+        if envelope is not None and not _permits_research(envelope):
+            return None, False
+        store = ResearchAdmissionLookup(self.db_path)
+        try:
+            identity = parse_idempotency_identity(
+                request.idempotency_key, envelope
+            )
+            fingerprint = research_client_fingerprint_for_http_input(
+                request, identity.canonical_digest if envelope else None
+            )
+            admission = lookup_research_admission(
+                owner=request.owner,
+                identity=identity,
+                client_fingerprint=fingerprint,
+                store=store,
+                expected_run_id=expected_run_id,
+            )
+        except ResearchInputFailure as exc:
+            raise _research_replay_error(exc) from exc
+        retry = (
+            admission is not None
+            and admission.status_code == 200
+            and store.retry_admission_available(
+                admission.run_id,
+                request.owner,
+                identity.canonical_digest,
+                fingerprint,
+            )
+        )
+        return admission, retry
+
+    def verify(self, run_id: str) -> None:
+        """Prove the stored turn belongs to this caller before returning it."""
+        admission, _ = self._lookup(run_id)
+        if admission is None:
+            raise HTTPException(status_code=404, detail="run not found")
+
+    def _response(self, admission: ResearchAdmissionOutcome) -> JSONResponse:
+        body, status = research_admission_response(
+            admission, self.request.owner, self.db_path
+        )
+        return JSONResponse(body, status_code=status)
+
+    def context(
+        self, turn: PreparedTurn, envelope: ConversationEnvelopeV1
+    ) -> JSONResponse | None:
+        """Reopen only a retryable launch of the very same stored run."""
+        stored = turn.stored_turn
+        if (
+            stored is None
+            or stored.state != "failed"
+            or stored.selected_agent_id != _RESEARCH_TOOL
+        ):
+            return context_response(
+                turn, envelope, verify_research=self.verify
+            )
+        run_id = (stored.result or {}).get("run_id")
+        if not isinstance(run_id, str):
+            raise HTTPException(status_code=404, detail="run not found")
+        admission, retry = self._lookup(run_id)
+        if admission is None:
+            raise HTTPException(status_code=404, detail="run not found")
+        return None if retry else self._response(admission)
+
+    async def standalone(
+        self,
+        dependencies: AgentRouteDependencies,
+        *,
+        execution_id: str | None = None,
+    ) -> JSONResponse | None:
+        """Skip selection for a known run; only retries revalidate inputs."""
+        admission, retry = self._lookup()
+        if admission is None:
+            return None
+        if not retry:
+            return self._response(admission)
+        resolved = resolve_attachment_input(
+            self.payload.attachments,
+            attachment_owner=self.request.delegated_owner
+            or self.request.owner,
+            resolver=dependencies.upload.asset_resolver,
+        )
+        body, status = await dependencies.native.invoke_agent_run(
+            agent="research",
+            arguments={"user_query": self.request.original_query},
+            research_http_input=self.request,
+            research_attachment_bundle=resolved.bundle,
+            execution_id=execution_id,
+        )
+        return JSONResponse(body, status_code=status)
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,7 +315,11 @@ class _ExpertContextCallbacks:
         )
 
 
-__all__ = ["ExpertContextHelpers", "execute_context_expert"]
+__all__ = [
+    "ExpertContextHelpers",
+    "ExpertResearchReplay",
+    "execute_context_expert",
+]
 
 
 async def execute_context_expert(
@@ -211,24 +339,37 @@ async def execute_context_expert(
         accept_language=None,
         latest_user_query=envelope.current_message.content,
     )
-    replay_response = await _expert_replay_response(
+    research = ExpertResearchReplay.for_payload(
         payload,
-        dependencies,
-        envelope,
-        options,
+        options["attachment_owner"],
+        options.get("idempotency_key"),
+        dependencies.tasks_db_path(),
     )
-    if replay_response is not None:
-        return replay_response
-    effective_forced_tool = envelope.requested_agent_id or payload.forced_tool
+
+    replay = await inspect_context_replay(
+        executor=dependencies.context.executor,
+        envelope=envelope,
+        selection_failure_detail=(
+            "router did not resolve one permitted agent"
+        ),
+    )
+    if replay is not None:
+        response = research.context(replay, envelope)
+        if response is not None:
+            return response
     payload = payload.model_copy(
         update={
             "user_query": envelope.current_message.content,
-            "allowed_tools": list(
-                restrict_expert_candidates_for_research(
-                    envelope.current_message.content,
-                    ServerConfig().BUCKET_NAME,
-                    payload.allowed_tools,
-                    effective_forced_tool,
+            "allowed_tools": (
+                [_RESEARCH_TOOL]
+                if replay
+                else list(
+                    restrict_expert_candidates_for_research(
+                        envelope.current_message.content,
+                        ServerConfig().BUCKET_NAME,
+                        payload.allowed_tools,
+                        envelope.requested_agent_id or payload.forced_tool,
+                    )
                 )
             ),
         }
@@ -267,83 +408,23 @@ async def execute_context_expert(
             executor=dependencies.context.executor,
             delegate_async=callbacks.delegate_async,
             selected_arguments=options.get("selected_arguments"),
+            retry_turn=replay.stored_turn if replay else None,
             selection_failure_detail=(
                 "router did not resolve one permitted agent"
             ),
         )
     )
-    return context_response(prepared, envelope)
-
-
-async def _expert_replay_response(
-    payload: ExpertQueryRequest,
-    dependencies: AgentRouteDependencies,
-    envelope: ConversationEnvelopeV1,
-    options: _ExecuteExpertOptions,
-) -> JSONResponse | None:
-    """Return a durable replay response before resolving fresh attachments."""
-    replay = await inspect_context_replay(
-        executor=dependencies.context.executor,
-        envelope=envelope,
-        selection_failure_detail=(
-            "router did not resolve one permitted agent"
-        ),
+    return context_response(
+        prepared, envelope, verify_research=research.verify
     )
-    if replay is None:
-        return None
-    _attach_research_replay_alias(
-        _ResearchReplayAliasRequest(
-            replay,
-            payload,
-            envelope,
-            options["attachment_owner"],
-            options.get("idempotency_key"),
-            dependencies.tasks_db_path(),
-        )
-    )
-    return context_response(replay, envelope)
 
 
-def _attach_research_replay_alias(
-    request_input: _ResearchReplayAliasRequest,
-) -> None:
-    """Atomically attach a replay alias without reopening Research inputs."""
-    stage = request_input.replay.stage
-    if (
-        request_input.idempotency_key is None
-        or stage is None
-        or stage.selected_agent_id != "InSilicoResearchAgent"
-    ):
-        return
-    request = ResearchHttpAdmissionInput(
-        owner=request_input.owner,
-        idempotency_key=request_input.idempotency_key,
-        conversation=request_input.envelope,
-        original_query=request_input.envelope.current_message.content,
-        managed_asset_ids=tuple(
-            getattr(item, "asset_id", None)
-            for item in request_input.payload.attachments
-        ),
-        locale=request_input.envelope.current_message.locale,
-        interop_mode="off",
-        interop_targets=(),
-        route_source="expert",
+def _permits_research(envelope: ConversationEnvelopeV1) -> bool:
+    """Respect the conversation's own routing constraints on replay."""
+    return (
+        _RESEARCH_TOOL in envelope.allowed_agent_ids
+        and envelope.requested_agent_id in (None, _RESEARCH_TOOL)
     )
-    try:
-        identity = parse_idempotency_identity(
-            request.idempotency_key, request.conversation
-        )
-        fingerprint = research_client_fingerprint_for_http_input(
-            request, identity.canonical_digest
-        )
-        lookup_research_admission(
-            owner=request.owner,
-            identity=identity,
-            client_fingerprint=fingerprint,
-            store=ResearchInputStore(request_input.db_path),
-        )
-    except ResearchInputFailure as exc:
-        raise _research_replay_error(exc) from exc
 
 
 def _research_replay_error(exc: ResearchInputFailure) -> SafeApiError:
@@ -458,7 +539,7 @@ def _prepare_expert_attachments(
                     ),
                     resolved_input.bundle,
                 )
-                if tool_name == "InSilicoResearchAgent"
+                if tool_name == _RESEARCH_TOOL
                 else None
             ),
         )
@@ -509,9 +590,16 @@ async def _delegate_context_expert_async(
     if research_admission is not None:
         options["research_http_input"] = research_admission.request
         options["research_attachment_bundle"] = research_admission.bundle
-    body, status_code = await request.dependencies.native.invoke_agent_run(
-        **options
-    )
+    try:
+        body, status_code = await request.dependencies.native.invoke_agent_run(
+            **options
+        )
+    except SafeApiError as exc:
+        if research_admission is not None:
+            run_id = research_admission.request.failed_run_id
+            if run_id is not None:
+                raise AsyncLaunchError(run_id, exc) from exc
+        raise
     if request.attachments.evidence is not None:
         body = redact_managed_attachment_values(
             body, request.attachments.evidence

@@ -7,10 +7,9 @@ from __future__ import annotations
 
 import hashlib
 import inspect
-import json
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict, dataclass
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 from ..agents.analyst.agent import AnalystAgent
 from ..agents.research.dispatch_runtime import ResearchDispatchRuntime
@@ -34,11 +33,17 @@ from ..config.settings import get_sensitive_config
 from ..runtime.conversation_context.models import ConversationEnvelopeV1
 from ..runtime.locale import SUPPORTED_LOCALES, SupportedLocale
 from ..runtime.research_input_store import (
+    ResearchAdmissionLookup,
     ResearchAdmissionReservation,
     ResearchInputStore,
 )
+from ..runtime.research_input_types import ResearchRequestIdentity
 from ..runtime.task_reconcile import bind_research_relaunch_outbox
 from ..storage.path_policy import IdFactory
+from .research_fingerprint import (
+    ResearchClientFingerprintInput,
+    compute_research_client_fingerprint,
+)
 from .research_http_input import ResearchHttpAdmissionInput
 from .research_launch import launch_worker
 from .research_root import bind_default_research_root_request_factory
@@ -63,7 +68,7 @@ __all__ = [
 ]
 
 _IDENTITY_VERSION = b"research-idempotency/v1\x00"
-_FINGERPRINT_VERSION = "research-client-fingerprint/v1"
+
 _DIGEST_LENGTH = 64
 
 
@@ -230,41 +235,6 @@ async def launch_research_input_worker(
 
 
 @dataclass(frozen=True, slots=True)
-class ResearchRequestIdentity:
-    """Digest-only identity for a header or authoritative conversation turn."""
-
-    kind: Literal["header", "conversation"]
-    canonical_digest: str
-    header_alias_digest: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class _ResearchFingerprintQuery:
-    """Query and managed-asset fields in the client fingerprint."""
-
-    original_query_digest: str
-    original_query_length: int
-    managed_asset_ids: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _ResearchFingerprintOptions(_ResearchFingerprintQuery):
-    """Locale, interop, and conversation fields in the fingerprint."""
-
-    locale: SupportedLocale
-    interop_mode: ResearchInteropMode
-    interop_targets: tuple[str, ...]
-    conversation_identity_digest: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class ResearchClientFingerprintInput(_ResearchFingerprintOptions):
-    """The versioned caller-owned semantics bound to one idempotency key."""
-
-    protocol_version: Literal[1] = 1
-
-
-@dataclass(frozen=True, slots=True)
 class _ResearchAdmissionIdentity:
     """Identity fields shared by an admitted Research request."""
 
@@ -291,6 +261,16 @@ class ResearchAdmissionRequest(_ResearchAdmissionSemantics):
 
     parsed_input: ParsedResearchInput
     managed_snapshot: tuple[ManagedResearchAssetSnapshot, ...]
+    delegated_owner: str | None = None
+
+    @property
+    def attachment_owner(self) -> str:
+        """Recheck files under the authority used for the snapshot."""
+        return (
+            self.owner
+            if self.delegated_owner is None
+            else self.delegated_owner
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,26 +351,15 @@ class ResearchRoutePreflight:
         identity = parse_idempotency_identity(
             request.idempotency_key, request.conversation
         )
-        query_digest = hashlib.sha256(
-            request.original_query.encode("utf-8")
-        ).hexdigest()
-        query_length = len(request.original_query)
-        locale = cast(SupportedLocale, request.locale or "en-US")
-        fingerprint = compute_research_client_fingerprint(
-            ResearchClientFingerprintInput(
-                original_query_digest=query_digest,
-                original_query_length=query_length,
-                managed_asset_ids=request.managed_asset_ids,
-                locale=locale,
-                interop_mode=request.interop_mode,
-                interop_targets=request.interop_targets,
-                conversation_identity_digest=(
-                    identity.canonical_digest
-                    if identity.kind == "conversation"
-                    else None
-                ),
-            )
+        inputs = ResearchClientFingerprintInput.from_request(
+            request,
+            (
+                identity.canonical_digest
+                if identity.kind == "conversation"
+                else None
+            ),
         )
+        fingerprint = compute_research_client_fingerprint(inputs)
         replay = lookup_research_admission(
             owner=request.owner,
             identity=identity,
@@ -409,7 +378,10 @@ class ResearchRoutePreflight:
         if replay is not None and not retryable:
             return replay
         self._ensure_runtime_ready()
-        if query_length > context.config.API_MAX_USER_QUERY_CHARS:
+        if (
+            inputs.original_query_length
+            > context.config.API_MAX_USER_QUERY_CHARS
+        ):
             raise research_input_failure(
                 "research_input_limit_exceeded",
                 "Research query exceeds the allowed limit.",
@@ -446,7 +418,8 @@ class ResearchRoutePreflight:
             client_fingerprint=fingerprint,
             original_query=request.original_query,
             managed_asset_ids=request.managed_asset_ids,
-            locale=locale,
+            locale=inputs.locale,
+            delegated_owner=request.delegated_owner,
             interop_mode=request.interop_mode,
             interop_targets=request.interop_targets,
             route_source=request.route_source,
@@ -462,13 +435,17 @@ class ResearchRoutePreflight:
                 run_id=request.get("runtime_run_id"),
             )
         )
-        await launch_worker(
-            context.worker_launcher,
-            request,
-            admitted,
-            admission_request,
-            context.store,
-        )
+        try:
+            await launch_worker(
+                context.worker_launcher,
+                request,
+                admitted,
+                admission_request,
+                context.store,
+            )
+        except ResearchInputFailure:
+            request.failed_run_id = admitted.run_id
+            raise
         return admitted
 
     async def preflight(
@@ -660,31 +637,13 @@ def parse_idempotency_identity(
     return ResearchRequestIdentity("conversation", canonical, alias)
 
 
-def compute_research_client_fingerprint(
-    value: ResearchClientFingerprintInput,
-) -> str:
-    """Hash precisely the versioned caller-owned semantic inputs."""
-    return _canonical_digest(
-        {
-            "version": _FINGERPRINT_VERSION,
-            "protocol_version": value.protocol_version,
-            "original_query_digest": value.original_query_digest,
-            "original_query_length": value.original_query_length,
-            "managed_asset_ids": value.managed_asset_ids,
-            "locale": value.locale,
-            "interop_mode": value.interop_mode,
-            "interop_targets": value.interop_targets,
-            "conversation_identity_digest": value.conversation_identity_digest,
-        }
-    )
-
-
 def lookup_research_admission(
     *,
     owner: str,
     identity: ResearchRequestIdentity,
     client_fingerprint: str,
-    store: ResearchInputStore,
+    store: ResearchAdmissionLookup,
+    expected_run_id: str | None = None,
 ) -> ResearchAdmissionOutcome | None:
     """Look up an exact replay using identity fields only.
 
@@ -703,9 +662,9 @@ def lookup_research_admission(
         return None
     found, reservation = store.lookup_admission(
         owner=owner,
-        identity_digest=identity.canonical_digest,
-        header_alias_digest=identity.header_alias_digest,
+        identity=identity,
         client_fingerprint=client_fingerprint,
+        expected_run_id=expected_run_id,
     )
     if not found:
         return None
@@ -787,19 +746,13 @@ def _validate_caller_preflight(
     request: ResearchAdmissionRequest,
 ) -> tuple[str, int]:
     """Validate caller fields before binding lookup or parsed-input access."""
-    if not isinstance(request, ResearchAdmissionRequest):
-        raise research_input_failure(
-            "research_input_resolution_failed", "Research request is invalid."
-        )
-    if not isinstance(request.owner, str) or not request.owner.strip():
-        raise research_input_failure(
-            "research_input_resolution_failed", "Research request is invalid."
-        )
-    if not _valid_identity(request.identity):
-        raise research_input_failure(
-            "research_input_resolution_failed", "Research request is invalid."
-        )
-    if not _valid_digest(request.client_fingerprint):
+    if (
+        not isinstance(request, ResearchAdmissionRequest)
+        or not isinstance(request.owner, str)
+        or not request.owner.strip()
+        or not _valid_identity(request.identity)
+        or not _valid_digest(request.client_fingerprint)
+    ):
         raise research_input_failure(
             "research_input_resolution_failed", "Research request is invalid."
         )
@@ -807,11 +760,7 @@ def _validate_caller_preflight(
         raise research_input_failure(
             "research_input_resolution_failed", "Research query is invalid."
         )
-    query_digest = hashlib.sha256(
-        request.original_query.encode("utf-8")
-    ).hexdigest()
-    query_length = len(request.original_query)
-    if query_length > _max_query_chars():
+    if len(request.original_query) > _max_query_chars():
         raise research_input_failure(
             "research_input_limit_exceeded",
             "Research query exceeds the allowed limit.",
@@ -821,26 +770,18 @@ def _validate_caller_preflight(
         raise research_input_failure(
             "research_input_resolution_failed", "Research request is invalid."
         )
-    expected_fingerprint = compute_research_client_fingerprint(
-        ResearchClientFingerprintInput(
-            original_query_digest=query_digest,
-            original_query_length=query_length,
-            managed_asset_ids=request.managed_asset_ids,
-            locale=request.locale,
-            interop_mode=request.interop_mode,
-            interop_targets=request.interop_targets,
-            conversation_identity_digest=(
-                request.identity.canonical_digest
-                if request.identity.kind == "conversation"
-                else None
-            ),
-        )
+    identity = request.identity
+    inputs = ResearchClientFingerprintInput.from_request(
+        request,
+        identity.canonical_digest if identity.kind == "conversation" else None,
     )
-    if request.client_fingerprint != expected_fingerprint:
+    if request.client_fingerprint != compute_research_client_fingerprint(
+        inputs
+    ):
         raise research_input_failure(
             "research_input_resolution_failed", "Research request is invalid."
         )
-    return query_digest, query_length
+    return inputs.original_query_digest, inputs.original_query_length
 
 
 def _validate_admission_request(
@@ -959,15 +900,6 @@ def _digest_parts(kind: str, *parts: str) -> str:
         encoded.extend(len(item).to_bytes(4, "big"))
         encoded.extend(item)
     return _digest_bytes(bytes(encoded))
-
-
-def _canonical_digest(value: object) -> str:
-    """Return the SHA-256 of canonical semantic JSON bytes."""
-    return _digest_bytes(
-        json.dumps(
-            value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        ).encode("utf-8")
-    )
 
 
 def _digest_bytes(value: bytes) -> str:

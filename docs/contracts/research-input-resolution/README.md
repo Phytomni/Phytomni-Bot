@@ -55,19 +55,26 @@ object key, bucket, owner, or child request body.
 
 ## Idempotency and query grammars
 
-Identity is owner-scoped. Outside a conversation, supply an `Idempotency-Key`
+The authenticated caller owns the run and its idempotency keys, even when
+using another owner's file. This applies to both native and Expert requests,
+including conversation turns. File ownership alone does not grant access to
+the run, its cancellation, or a cached turn response.
+
+Outside a conversation, supply an `Idempotency-Key`
 of 1–255 visible ASCII characters. A missing or empty key fails with
 `research_idempotency_key_required` (`400`); malformed nonempty keys fail
 validation with the same code (`422`). Neither creates a run. For conversation
 turns, `(conversation_key, turn_id, request_id)` is authoritative. A supplied
 header is a validated alias, not a replacement identity. Once bound, the
 alias cannot be changed or reused for another turn by the same owner.
+A caller cannot use the same key for both a standalone request and a
+conversation alias, whichever was accepted first.
 
 For a retry, reuse the original identity and client fingerprint: keep the
-original query, ordered managed asset ids, locale, interop mode and targets
-unchanged. A conflicting fingerprint or an alias bound to another turn
-returns `409` `research_idempotency_conflict`. Use a new identity for a
-different request.
+original query, ordered managed asset ids, delegated file owner (if any),
+locale, interop mode and targets unchanged. A conflicting fingerprint or
+a key bound to another request returns `409` `research_idempotency_conflict`.
+Use a new identity for a different request.
 
 Bot reserves the parent before launching work. An exact replay skips input
 resolution and child submission. A retryable admission failure is different:
@@ -93,8 +100,11 @@ Malformed explicit `data:` syntax fails rather than becoming prose.
 
 ## Exact-key trust and limits
 
-Managed assets resolve only through the authenticated owner and completed
-server-side asset records. The server retains request order and uses the
+Bot checks completed managed assets against the caller or the file owner
+identified by an authorized `owner_subject` assertion (`files:delegate`).
+Background revalidation uses the same file owner. See the
+[attachment contract](../../reference/http-api.md#attachment-invocation-contract).
+The server retains request order and uses the
 persisted purpose, safe filename, size, media hint, and snapshot. Pasted
 dataset references use a configured-bucket, exact-key metadata/use port. The
 port performs metadata `HEAD`/snapshot checks only: it has no list, body-read,
