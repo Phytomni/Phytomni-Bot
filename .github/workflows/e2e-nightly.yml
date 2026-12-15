@@ -67,9 +67,9 @@ jobs:
               e2e/test_remote_run_terminal_payload_e2e.py
               e2e/test_result_delivery_retry_e2e.py
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install dependencies (dev + demo extras)
@@ -203,7 +203,7 @@ jobs:
         run: python scripts/check_ci_config.py --artifact-root e2e/output/
       - name: Upload e2e output artifacts
         if: always() && steps.artifact_boundary.outcome == 'success'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-output-${{ matrix.shard }}
           path: e2e/output/
