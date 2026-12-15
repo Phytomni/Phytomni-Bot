@@ -126,6 +126,7 @@ _RULES = {
     "conftest.py": _CONFIG,
     "scripts/check_ci_config.py": _CONFIG,
     ".github/workflows/e2e-nightly.yml": _CONFIG,
+    ".github/workflows/*.yml": ("tests/unit/test_github_actions.py",),
     ".github/workflows/lint.yml": ("tests/unit/test_pytest_layers.py",),
     "src/mcp_client_phytomni/client.py": _CONFIG,
     "src/mcp_client_phytomni/*.py": _CLIENT,

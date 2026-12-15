@@ -207,8 +207,21 @@ def test_ci_pytest_job_writes_coverage_report():
     assert "--cov-report=xml" in workflow
     assert "--cov-report=json:coverage.json" in workflow
     assert "scripts/check_module_coverage.py" in workflow
-    assert "actions/upload-artifact@v4" in workflow
-    assert "coverage.xml" in workflow
+    steps = yaml.safe_load(workflow)["jobs"]["pytest"]["steps"]
+    (upload,) = [
+        step
+        for step in steps
+        if step.get("uses", "").startswith("actions/upload-artifact@")
+    ]
+    assert upload["uses"] == "actions/upload-artifact@v7"
+    assert upload["if"] == "${{ !cancelled() }}"
+    assert upload["with"]["name"] == (
+        "coverage-xml-python-${{ matrix.python-version }}"
+    )
+    assert set(upload["with"]["path"].splitlines()) == {
+        "coverage.xml",
+        "coverage.json",
+    }
 
 
 def test_ci_exercises_minimum_and_latest_dependency_resolution() -> None:
