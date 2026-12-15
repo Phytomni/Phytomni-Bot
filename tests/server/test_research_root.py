@@ -347,7 +347,8 @@ def test_root_factory_closures_and_managed_resolver_bind(
         cast(
             Any,
             SimpleNamespace(
-                owner="owner-1",
+                owner="caller",
+                attachment_owner="owner-1",
                 parsed_input=parse_research_input("query", "research-bucket"),
                 managed_snapshot=(object(),),
                 locale="en-US",

@@ -22,7 +22,10 @@ from .sqlite import sqlite_transaction
 from .task_manager import _expires_at_for
 
 if TYPE_CHECKING:
-    from .research_input_store import ResearchInputStore
+    from .research_input_store import (
+        ResearchAdmissionLookup,
+        ResearchInputStore,
+    )
 
 
 _GRANT_REVOKE_COLUMNS = (
@@ -149,18 +152,6 @@ class _ResearchInputStoreBindings:
     ) -> ResearchAdmissionReservation | None:
         """Atomically reclaim one retryable idempotent admission."""
         return retry_admission(
-            self, run_id, owner, identity_digest, client_fingerprint
-        )
-
-    def retry_admission_available(
-        self: Any,
-        run_id: str,
-        owner: str,
-        identity_digest: str,
-        client_fingerprint: str,
-    ) -> bool:
-        """Check retry eligibility without changing durable state."""
-        return retry_admission_available(
             self, run_id, owner, identity_digest, client_fingerprint
         )
 
@@ -315,7 +306,7 @@ def retry_admission(
 
 
 def retry_admission_available(
-    store: ResearchInputStore,
+    store: ResearchAdmissionLookup,
     run_id: str,
     owner: str,
     identity_digest: str,

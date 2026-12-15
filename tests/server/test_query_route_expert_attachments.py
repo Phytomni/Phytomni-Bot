@@ -9,7 +9,9 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from tests.server.test_api_agent_context_runs import (
@@ -615,21 +617,34 @@ def _patch_expert_preparation(
 
 def _patch_expert_invocation(
     monkeypatch: pytest.MonkeyPatch,
-    run_id: str,
 ) -> list[dict[str, Any]]:
-    """Count the downstream Expert Agent boundary for replay assertions."""
+    """Count real local admissions so replay must prove ownership."""
     calls: list[dict[str, Any]] = []
+    invoke = agent_runs_module.invoke_research_http_run
 
-    async def fake_research(
+    async def counted(
         admission: ResearchHttpAdmissionInput,
         bundle: Any,
-        **_kwargs: Any,
+        *,
+        config: Any,
+        db_path: str,
+        **kwargs: Any,
     ) -> tuple[dict[str, Any], int]:
         calls.append({"admission": admission, "bundle": bundle})
-        return running_agent_run_body(run_id, "research"), 202
+        return await invoke(
+            admission, bundle, config=config, db_path=db_path, **kwargs
+        )
 
+    monkeypatch.setattr(agent_runs_module, "invoke_research_http_run", counted)
     monkeypatch.setattr(
-        agent_runs_module, "invoke_research_http_run", fake_research
+        agent_runs_module,
+        "launch_research_input_worker",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(
+        agent_runs_module,
+        "research_input_runtime_capability",
+        lambda *_: SimpleNamespace(ready=True),
     )
     return calls
 
@@ -677,7 +692,7 @@ async def test_expert_context_replay_mismatch_keeps_502(
     """Replace/rebuild probes still map Expert mismatch to HTTP 502."""
     context, assets, key = _enable_expert_context_assets(monkeypatch, tmp_path)
     resolver_calls = _patch_expert_resolver(monkeypatch)
-    invoke_calls = _patch_expert_invocation(monkeypatch, "expert-mismatch")
+    invoke_calls = _patch_expert_invocation(monkeypatch)
     request = {
         "user_query": "original expert query",
         "allowed_tools": ["InSilicoResearchAgent"],
@@ -727,7 +742,7 @@ async def test_expert_context_exact_replay_skips_preparation_and_mutation(
     resolver_calls = _patch_expert_resolver(monkeypatch)
     preparation_calls = _patch_expert_preparation(monkeypatch)
     selection_calls = _patch_expert_selection(monkeypatch)
-    invoke_calls = _patch_expert_invocation(monkeypatch, "expert-replay")
+    invoke_calls = _patch_expert_invocation(monkeypatch)
     mutation_calls = _count_context_mutations(monkeypatch)
     request = {
         "user_query": "original expert query",
@@ -740,8 +755,6 @@ async def test_expert_context_exact_replay_skips_preparation_and_mutation(
             content="original expert query",
         ),
     }
-    replay_request = json.loads(json.dumps(request))
-    replay_request["attachments"] = [{"asset_id": "file_aaaaaaaaaaaaaaaa"}]
 
     async with open_asgi_client(
         monkeypatch, assets.app, base_url="http://api.expert-replay.test"
@@ -754,9 +767,19 @@ async def test_expert_context_exact_replay_skips_preparation_and_mutation(
         replay = await client.post(
             "/v1/query/route",
             headers=_auth(key),
-            json=replay_request,
+            json=request,
+        )
+        changed = await client.post(
+            "/v1/query/route",
+            headers=_auth(key),
+            json={
+                **request,
+                "attachments": [{"asset_id": "file_aaaaaaaaaaaaaaaa"}],
+            },
         )
 
+    assert changed.status_code == 409, changed.text
+    assert changed.json()["error"]["code"] == "research_idempotency_conflict"
     assert first.status_code == 202, first.text
     assert replay.status_code == 202, replay.text
     assert replay.json() == first.json()
@@ -829,20 +852,7 @@ async def _run_expert_context_parity(
     api_key: str,
 ) -> tuple[Any, Any, list[dict[str, Any]]]:
     """Drive context + ordinary + replay Expert calls for parity asserts."""
-    invoke_calls: list[dict[str, Any]] = []
-
-    async def fake_research(
-        admission: ResearchHttpAdmissionInput,
-        bundle: Any,
-        **_kwargs: Any,
-    ) -> tuple[dict[str, Any], int]:
-        invoke_calls.append({"admission": admission, "bundle": bundle})
-        run_id = f"expert-ctx-{len(invoke_calls)}"
-        return running_agent_run_body(run_id, "research"), 202
-
-    monkeypatch.setattr(
-        agent_runs_module, "invoke_research_http_run", fake_research
-    )
+    invoke_calls = _patch_expert_invocation(monkeypatch)
     _patch_select(
         monkeypatch,
         ToolSelection(
@@ -887,7 +897,7 @@ async def _run_expert_context_parity(
         )
         ordinary = await client.post(
             "/v1/query/route",
-            headers=_auth(api_key),
+            headers={**_auth(api_key), "Idempotency-Key": "expert-ordinary"},
             json={
                 "user_query": "original expert query",
                 "allowed_tools": [

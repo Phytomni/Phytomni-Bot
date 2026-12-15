@@ -70,6 +70,7 @@ from .lifecycle_contract import (
 )
 from .research_capabilities import research_input_runtime_capability
 from .research_input import (
+    ResearchAdmissionOutcome,
     ResearchHttpAdmissionInput,
     ResearchInventoryValidator,
     ResearchRoutePreflight,
@@ -116,6 +117,7 @@ __all__ = [
     "_sync_agent_run_response",
     "execute_native_research_http",
     "invoke_research_http_run",
+    "research_admission_response",
     "ResearchHttpRuntimeOptions",
 ]
 
@@ -174,8 +176,8 @@ async def execute_native_research_http(**options: Any) -> JSONResponse:
             )
         return resolved
 
-    admission = ResearchHttpAdmissionInput(
-        owner=attachment_owner,
+    admission = ResearchHttpAdmissionInput.for_caller(
+        attachment_owner=attachment_owner,
         idempotency_key=request.headers.get("Idempotency-Key"),
         conversation=payload.conversation,
         original_query=next(
@@ -358,14 +360,7 @@ async def invoke_research_http_run(
         outcome = await preflight.admit(request)
     except ValueError as exc:
         raise _research_admission_error(exc) from exc
-    if outcome.status_code == 200:
-        return _research_replay_response(
-            outcome.run_id, request.owner, db_path
-        )
-    return running_agent_run_response(
-        run_id=outcome.run_id,
-        agent="research",
-    )
+    return research_admission_response(outcome, request.owner, db_path)
 
 
 def _research_inventory_validator(
@@ -411,10 +406,13 @@ def _research_admission_error(exc: ValueError) -> SafeApiError:
     )
 
 
-def _research_replay_response(
-    run_id: str, owner: str, db_path: str
+def research_admission_response(
+    outcome: ResearchAdmissionOutcome, owner: str, db_path: str
 ) -> tuple[dict[str, Any], int]:
-    """Project an exact terminal replay as a canonical agent.run body."""
+    """Project a running admission or an owner-checked terminal replay."""
+    run_id = outcome.run_id
+    if outcome.status_code == 202:
+        return running_agent_run_response(run_id=run_id, agent="research")
     record = RunRegistry(db_path).get_run(run_id, owner=owner)
     if record is None:
         raise SafeApiError(

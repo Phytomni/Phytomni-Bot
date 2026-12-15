@@ -85,7 +85,11 @@ from .context_types import (
     execute_context_lifecycle_http,
     inspect_context_replay,
 )
-from .expert_context import ExpertContextHelpers, execute_context_expert
+from .expert_context import (
+    ExpertContextHelpers,
+    ExpertResearchReplay,
+    execute_context_expert,
+)
 from .uploads import AgentUploadDependencies, register_upload_routes
 
 __all__ = [
@@ -696,6 +700,17 @@ def _register_native_routes(
         payload = restrict_expert_payload_for_research(
             payload, ServerConfig().BUCKET_NAME
         )
+        resolve_http_locale(
+            explicit=payload.locale,
+            accept_language=request.headers.get("accept-language"),
+            latest_user_query=payload.user_query,
+        )
+        key = request.headers.get("Idempotency-Key")
+        replay = await ExpertResearchReplay.for_payload(
+            payload, attachment_owner, key, dependencies.tasks_db_path()
+        ).standalone(dependencies)
+        if replay is not None:
+            return replay
         resolved_input = resolve_attachment_input(
             payload.attachments,
             attachment_owner=attachment_owner,
@@ -706,16 +721,11 @@ def _register_native_routes(
             payload.obs_file_list,
         )
         payload = filter_expert_attachment_candidates(payload, requirement)
-        resolve_http_locale(
-            explicit=payload.locale,
-            accept_language=request.headers.get("accept-language"),
-            latest_user_query=payload.user_query,
-        )
         body, status_code = await dependencies.native.route_expert_query(
             payload,
             debug=dependencies.chat.projection.resolve_debug(None),
             attachment_input=resolved_input,
-            idempotency_key=request.headers.get("Idempotency-Key"),
+            idempotency_key=key,
         )
         return JSONResponse(body, status_code=status_code)
 

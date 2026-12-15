@@ -1232,6 +1232,11 @@ or conflicting managed references return `409`. Callers cannot turn an
 arbitrary OBS path, object key, or incomplete asset into an authenticated
 attachment reference.
 
+Delegation changes the file lookup only. For native and Expert
+[Research submissions](../contracts/research-input-resolution/README.md#idempotency-and-query-grammars),
+the authenticated caller owns the run and its replay identity. A file
+owner cannot poll or cancel the caller's run by virtue of owning the file.
+
 Purpose is not repeated at submission time. Managed assets are projected only
 from their persisted class and the selected Agent's final channel shape before
 dispatch. A document-only Agent receives every managed class in ordered
@@ -1319,9 +1324,10 @@ acknowledgement and a sanitized `run_id`. Same-identity/same-fingerprint
 replay returns the durable run without a second input-resolution or child
 submission. Same identity with a different query, attachment identity,
 locale, or execution fingerprint returns `409`
-`research_idempotency_conflict`. Missing or malformed non-conversation
-identity returns `400` `research_idempotency_key_required` without creating a
-run. `GET /v1/runs/{run_id}`, list, and refresh use the same projection.
+`research_idempotency_conflict`. Outside a conversation, a missing or
+empty `Idempotency-Key` returns `400`; a malformed nonempty key returns
+`422`. Both return `research_idempotency_key_required` without creating
+a run. `GET /v1/runs/{run_id}`, list, and refresh use the same projection.
 
 Only these public nonterminal stages are valid:
 `input_resolution`, `planning`, `execution`, and `report_assembly`. A stage

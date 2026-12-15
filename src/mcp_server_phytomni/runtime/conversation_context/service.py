@@ -533,7 +533,10 @@ class ConversationContextService:
         return PreparedTurn(PrepareStatus.IN_PROGRESS, stored_turn=turn)
 
     async def _prepare_locked(
-        self, envelope: ConversationEnvelopeV1
+        self,
+        envelope: ConversationEnvelopeV1,
+        *,
+        retry_turn: StoredTurn | None = None,
     ) -> PreparedTurn:
         """Prepare a turn while the conversation lock is held."""
         key = self._key(envelope)
@@ -545,7 +548,16 @@ class ConversationContextService:
         )
         turn = begun.turn
         if not begun.created:
-            if self._should_reopen_existing_turn(turn, envelope):
+            if retry_turn is not None:
+                if turn != retry_turn or turn.state != "failed":
+                    return self._project_existing_turn(
+                        turn, envelope, inspect_only=False
+                    )
+                claimed = self.store.reclaim_failed_turn(turn)
+                if claimed is None:
+                    return PreparedTurn(PrepareStatus.IN_PROGRESS)
+                turn = claimed
+            elif self._should_reopen_existing_turn(turn, envelope):
                 turn = self.store.reopen_turn(
                     key,
                     envelope.turn_id,
@@ -620,7 +632,10 @@ class ConversationContextService:
         )
 
     async def execute_turn(
-        self, envelope: ConversationEnvelopeV1
+        self,
+        envelope: ConversationEnvelopeV1,
+        *,
+        retry_turn: StoredTurn | None = None,
     ) -> PreparedTurn:
         """Run the full prepare, invoke, stage lifecycle."""
         if not isinstance(envelope, ConversationEnvelopeV1):
@@ -628,7 +643,9 @@ class ConversationContextService:
         key = self._key(envelope)
         async with self._lock(key):
             try:
-                prepared = await self._prepare_locked(envelope)
+                prepared = await self._prepare_locked(
+                    envelope, retry_turn=retry_turn
+                )
             except (sqlite3.Error, OSError):
                 raise ContextStoreUnavailableError from None
             if prepared.status is not PrepareStatus.READY:
@@ -641,7 +658,7 @@ class ConversationContextService:
             rebuilt = prepared.context.version == 0
             try:
                 selection, route_source = await select_agent_for_turn(
-                    self, envelope, context
+                    self, envelope, context, retry_turn=retry_turn
                 )
             except BaseException:
                 try:

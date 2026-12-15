@@ -653,9 +653,9 @@ def test_exact_replay_lookup_precedes_parsed_input_and_asset_resolution() -> (
             """Return the preconfigured identity lookup result."""
             assert request == {
                 "owner": "owner-1",
-                "identity_digest": identity.canonical_digest,
-                "header_alias_digest": identity.header_alias_digest,
+                "identity": identity,
                 "client_fingerprint": fingerprint,
+                "expected_run_id": None,
             }
             return self.result
 
@@ -667,6 +667,7 @@ def test_exact_replay_lookup_precedes_parsed_input_and_asset_resolution() -> (
         """Expose caller fields while hiding parser fields on replay."""
 
         owner = "owner-1"
+        delegated_owner = template.delegated_owner
         identity = request_identity
         client_fingerprint = fingerprint
         original_query = template.original_query

@@ -25,6 +25,7 @@ from .service_types import (
     AgentSelection,
     AsyncAcceptanceError,
     AsyncAgentAcceptance,
+    AsyncLaunchError,
     ContextStageMetadata,
     PreparedTurn,
     PrepareStatus,
@@ -134,8 +135,19 @@ async def select_agent_for_turn(
     service: ConversationContextService,
     envelope: ConversationEnvelopeV1,
     context: BusinessContext,
+    *,
+    retry_turn: StoredTurn | None = None,
 ) -> tuple[AgentSelection, str]:
-    """Select an agent and retain the source of the routing decision."""
+    """Select once and retain the original route during a launch retry."""
+    if retry_turn is not None:
+        agent = retry_turn.selected_agent_id
+        source = retry_turn.route_source
+        if not agent or source not in {"explicit_selection", "router"}:
+            raise ValueError("missing original selection")
+        reason = (
+            "ROUTER_SELECTED" if source == "router" else "EXPLICIT_SELECTION"
+        )
+        return AgentSelection(agent, reason), source
     if envelope.mode == "instant":
         return AgentSelection("ChatAgent", "INSTANT_LOCK"), "instant_lock"
     if envelope.requested_agent_id is not None:
@@ -162,6 +174,16 @@ async def delegate_async_turn(
         acceptance = await service.delegate_async(
             request.selection.selected_agent_id, request.envelope
         )
+    except AsyncLaunchError as exc:
+        turn = request.prepared_turn.stored_turn
+        assert turn is not None
+        service.store.mark_launch_failed(
+            turn,
+            request.selection.selected_agent_id,
+            request.route_source,
+            exc.run_id,
+        )
+        raise exc.error from None
     except BaseException:
         service.store.mark_turn_failed(request.key, request.envelope.turn_id)
         raise

@@ -55,6 +55,7 @@ def _admission(**overrides: Any) -> Any:
     """Build one admission namespace with optional field overrides."""
     values: dict[str, Any] = {
         "owner": "owner-1",
+        "attachment_owner": "owner-1",
         "parsed_input": parse_research_input(
             "Analyze rice drought genes",
             "research-bucket",
