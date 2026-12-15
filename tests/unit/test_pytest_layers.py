@@ -5,13 +5,18 @@
 """Tests for repository pytest layer conventions."""
 
 import re
+import shlex
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
 import pytest
+import yaml
 
 pytestmark = pytest.mark.unit
 
+MATRIX_VERSIONS = ("3.12", "3.13", "3.14")
 EXPECTED_LAYER_DIRS = {
     "unit": "unit",
     "server": "server",
@@ -134,6 +139,59 @@ def test_pytest_coverage_reporting_is_configured_for_ci():
         ],
     }
     assert coverage_config["xml"] == {"output": "coverage.xml"}
+
+
+@pytest.mark.parametrize("name", ["mypy", "pyright", "pylint", "pytest"])
+def test_ci_matrix_binds_and_checks_the_uv_interpreter(name: str) -> None:
+    """Installing Python on PATH alone lets uv use the first project pin."""
+    workflow = _project_root() / ".github/workflows/lint.yml"
+    job = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"][name]
+    versions = job["strategy"]["matrix"]["python-version"]
+    assert sorted(versions) == list(MATRIX_VERSIONS)
+    version = "${{ matrix.python-version }}"
+    assert job.get("env", {}).get("UV_PYTHON") == version
+    setup = next(
+        step
+        for step in job["steps"]
+        if step.get("uses", "").startswith("actions/setup-python@")
+    )
+    assert setup["with"]["python-version"] == version
+    commands = []
+    for step in job["steps"]:
+        assert "UV_PYTHON" not in step.get("env", {})
+        script = step.get("run", "").replace("\\\n", " ")
+        for line in script.splitlines():
+            if line.strip().startswith("uv "):
+                commands.append(shlex.split(line))
+
+    sync, guard, *checks = commands
+    assert sync[:2] == ["uv", "sync"]
+    assert guard[:2] == ["uv", "run"]
+    assert guard[-3:] == ["python", "scripts/check_ci_python.py", version]
+    assert all("--python" not in command for command in commands)
+    if name == "pytest":
+        invocation = next(cmd for cmd in checks if "pytest" in cmd)
+        index = invocation.index("pytest")
+        assert invocation[:index][-2:] == ["python", "-m"]
+
+
+@pytest.mark.parametrize("expected", MATRIX_VERSIONS)
+def test_ci_python_guard_rejects_the_wrong_minor(expected: str) -> None:
+    """A mismatched runner must fail before any coverage can be uploaded."""
+    actual = f"{sys.version_info.major}.{sys.version_info.minor}"
+    result = subprocess.run(
+        [sys.executable, "scripts/check_ci_python.py", expected],
+        cwd=_project_root(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if expected == actual:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode == 1, result.stderr
+        assert expected in result.stderr
+        assert actual in result.stderr
 
 
 def test_ci_pytest_job_writes_coverage_report():

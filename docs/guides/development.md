@@ -467,8 +467,11 @@ Three workflows live under `.github/workflows/`:
   coverage, yamllint, actionlint, shellcheck, shfmt, mdformat,
   pymarkdown, toml-sort, validate-pyproject, jsonlint, commit-message
   range validation, and
-  `normalize_json.py --check`. The matrix covers Python 3.12, 3.13, and
-  3.14 for the type checkers and pytest; the remaining tools run on 3.12.
+  `normalize_json.py --check`. The `mypy`, `pyright`, `pylint`, and `pytest`
+  jobs run on Python 3.12, 3.13, and 3.14. Each sets `UV_PYTHON` to its
+  matrix version and checks the actual interpreter after `uv sync`.
+  A major or minor version mismatch fails the job before checks run.
+  The other Python jobs use 3.12.
   A separate Python 3.12 `dependency-floor` job installs direct dependencies
   with uv's `lowest-direct` resolution, checks the environment, and runs the
   complete offline test suite. The regular jobs use uv's default

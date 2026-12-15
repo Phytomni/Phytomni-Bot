@@ -47,6 +47,7 @@ SERVER = "src/mcp_server_phytomni"
         ("pyproject.toml", "unit/test_version_contract"),
         ("pyproject.toml", "unit/scripts/test_wheel_contents"),
         ("pyproject.toml", "unit/scripts/test_release_gate"),
+        (".github/workflows/lint.yml", "unit/test_pytest_layers"),
         (f"{SERVER}/version.py", "unit/test_version_contract"),
         ("scripts/release_gate.py", "unit/scripts/test_release_gate"),
         ("scripts/wheel_smoke.py", "unit/scripts/test_release_gate"),
