@@ -1,6 +1,6 @@
 [project]
 name = "mcp_server_phytomni"
-version = "0.1.4"
+dynamic = ["version"]
 description = "Phytomni MCP server, FastAPI HTTP API, and stdio CLI client packaging LangGraph agents for plant-science research workflows."
 readme = "README.md"
 license = {file = "LICENSE"}
@@ -106,8 +106,13 @@ demo = [
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.hatch.version]
+path = "src/mcp_server_phytomni/version.py"
+pattern = '^__version__:\s*Final\s*=\s*"(?P<version>[^"]+)"$'
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/mcp_server_phytomni", "src/mcp_client_phytomni"]
+exclude = ["**/.env*", "**/.license_key"]
 
 [tool.black]
 line-length = 79

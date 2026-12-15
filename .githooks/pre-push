@@ -4,4 +4,6 @@ set -eu
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 
-exec scripts/validate_local.sh
+entry=$(git --no-replace-objects cat-file blob HEAD:scripts/push_bootstrap.py)
+test -n "$entry"
+exec python3 -ISB -c "$entry" pre-push

@@ -22,10 +22,36 @@ SERVER = "src/mcp_server_phytomni"
         ("docs/ops/http-api-runbook.md", "unit/test_public_docs_boundary"),
         ("docs/reference/cli.md", "unit/client/test_http_commands"),
         ("docs/reference/configuration.md", "unit/config/test_required_env"),
+        (
+            f"{SERVER}/config/.env.customer.example",
+            "unit/config/test_environment_templates",
+        ),
+        (
+            f"{SERVER}/config/models/outbound.py",
+            "unit/config/test_environment_templates",
+        ),
+        (f"{SERVER}/api/routes/runs.py", "server/test_delegated_ownership"),
+        (f"{SERVER}/api/routes/agents.py", "server/test_delegated_ownership"),
+        (f"{SERVER}/api/agent_runs.py", "server/test_delegated_ownership"),
+        (
+            f"{SERVER}/api/routes/attachment_inputs.py",
+            "server/test_delegated_ownership",
+        ),
+        (
+            f"{SERVER}/api/routes/expert_context.py",
+            "server/test_research_input_resolution_expert",
+        ),
         ("docs/reference/mcp-tools.md", "server/test_tool_schemas"),
         ("docs/reference/http-api.md", "unit/test_contract_evidence_docs"),
         ("pyproject.toml", "unit/test_docs_consistency"),
         ("pyproject.toml", "unit/test_version_contract"),
+        ("pyproject.toml", "unit/scripts/test_wheel_contents"),
+        ("pyproject.toml", "unit/scripts/test_release_gate"),
+        (f"{SERVER}/version.py", "unit/test_version_contract"),
+        ("scripts/release_gate.py", "unit/scripts/test_release_gate"),
+        ("scripts/wheel_smoke.py", "unit/scripts/test_release_gate"),
+        ("scripts/wheel_contents.py", "unit/scripts/test_wheel_contents"),
+        ("Makefile", "unit/scripts/test_release_gate"),
         ("src/mcp_client_phytomni/main.py", "unit/client/test_main"),
         (f"{SERVER}/api/server.py", "server/test_api_server_launcher"),
         (f"{SERVER}/api/keys.py", "unit/test_api_keys_cli"),
@@ -52,7 +78,27 @@ SERVER = "src/mcp_server_phytomni"
             f"{SERVER}/config/.prompts.yaml",
             "unit/utils/test_prompt_placeholder_coverage",
         ),
+        (
+            f"{SERVER}/api/app_support.py",
+            "server/test_resumable_upload_capability",
+        ),
+        (
+            f"{SERVER}/api/factory.py",
+            "server/test_resumable_upload_capability",
+        ),
+        (
+            f"{SERVER}/api/upload_runtime.py",
+            "server/test_resumable_upload_capability",
+        ),
         ("scripts/scoped_gate.sh", "unit/scripts/test_scoped_gate"),
+        ("Makefile", "unit/scripts/test_push_gate"),
+        (".githooks/pre-push", "unit/scripts/test_push_gate"),
+        ("scripts/validate_local.sh", "unit/scripts/test_push_gate"),
+        ("scripts/validate_commit_messages.py", "unit/scripts/test_push_gate"),
+        ("scripts/gate_snapshot.py", "unit/scripts/test_push_gate"),
+        ("scripts/push_gate.py", "unit/scripts/test_push_gate"),
+        ("scripts/push_bootstrap.py", "unit/scripts/test_push_gate"),
+        ("scripts/__init__.py", "unit/scripts/test_push_gate"),
         ("scripts/scoped_tests.py", "unit/scripts/test_scoped_tests"),
         (
             f"{SERVER}/config/.env.customer.example",
@@ -60,6 +106,16 @@ SERVER = "src/mcp_server_phytomni"
         ),
         (f"{SERVER}/config/.env.example", "unit/config/test_required_env"),
         ("skills/phytomni-config-sync/SKILL.md", "unit/test_docs_consistency"),
+        (
+            "skills/phytomni-agent-development/SKILL.md",
+            "unit/test_project_skills",
+        ),
+        ("skills/renamed/SKILL.md", "unit/test_project_skills"),
+        ("skills/removed/references/check.txt", "unit/test_project_skills"),
+        ("docs/guides/extending-phytomni.md", "unit/test_project_skills"),
+        ("scripts/scoped_tests.py", "unit/test_project_skills"),
+        ("tests/support/markdown.py", "unit/test_project_skills"),
+        ("tests/support/markdown.py", "unit/test_docs_consistency"),
         (
             "skills/phytomni-config-sync/SKILL.md",
             "unit/scripts/test_check_ci_config",
@@ -88,6 +144,19 @@ def test_public_input_selects_its_consumer(path: str, check: str) -> None:
         ("a2ui", "server/test_a2ui_contract_fixtures"),
         ("http", "unit/test_contract_evidence_docs"),
         ("deep-genome", "unit/test_deep_genome_contract_docs"),
+        ("deep-genome", "unit/client/test_http_client"),
+        ("deep-genome", "unit/client/test_http_commands"),
+        (
+            "research-input-resolution",
+            "server/test_research_input_resolution_faults",
+        ),
+        (
+            "research-input-resolution",
+            "server/test_research_input_resolution_expert",
+        ),
+        ("resumable-upload", "server/test_delegated_ownership"),
+        ("research-input-resolution", "server/test_delegated_ownership"),
+        ("research-input-resolution", "server/test_research_delegation"),
         ("gene-examples", "unit/test_gene_examples"),
         (
             "research-input-resolution",
@@ -105,6 +174,37 @@ def test_fixture_selects_its_contract(family: str, check: str) -> None:
     targets = select_tests([f"docs/contracts/{family}/errors/old.json"])
     assert f"tests/{check}.py" in targets
     assert all(Path(target).is_file() for target in targets)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "api/agent_runs.py",
+        "api/app.py",
+        "api/research_fingerprint.py",
+        "api/research_input.py",
+        "api/research_launch.py",
+        "api/research_root.py",
+        "api/routes/agents.py",
+        "api/routes/attachment_inputs.py",
+        "api/routes/context_helpers.py",
+        "api/routes/context_types.py",
+        "api/routes/expert_context.py",
+        "runtime/conversation_context/adapters.py",
+        "runtime/conversation_context/service.py",
+        "runtime/conversation_context/service_execution.py",
+        "runtime/conversation_context/service_types.py",
+        "runtime/conversation_context/store.py",
+        "runtime/request_context.py",
+        "runtime/research_input_store.py",
+        "runtime/research_input_store_support.py",
+        "runtime/research_input_types.py",
+    ],
+)
+def test_research_source_alone_selects_delegation(source: str) -> None:
+    """Changing a producer alone must run replay and ownership regressions."""
+    selected = select_tests([f"{SERVER}/{source}"])
+    assert "tests/server/test_research_delegation.py" in selected
 
 
 def test_mixed_selection_runs_each_offline_check_once() -> None:
