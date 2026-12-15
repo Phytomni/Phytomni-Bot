@@ -236,17 +236,20 @@ UV_CACHE_DIR=/tmp/phytomni-routing-uv \
   tests/unit/evaluation/test_agent_routing_dataset.py -q
 ```
 
-Verify every workbook coordinate against the source inputs:
+Verify the 135 workbook-backed cases against the source inputs. The other
+15 cases are authored Chat prompts and have no workbook coordinates.
 
 ```bash
 UV_CACHE_DIR=/tmp/phytomni-routing-uv \
   uv run --no-sync python -c \
   "from pathlib import Path; from scripts.agent_routing_eval.dataset import (\
-load_dataset, verify_workbook_sources); root=Path('../manuscript/1.submittion/\
+WorkbookSource, load_dataset, verify_workbook_sources); \
+root=Path('../manuscript/1.submittion/\
 2025-11-31329A-Z_Source_Data/Supplementary Data'); cases=load_dataset(\
 Path('evaluation/agent_routing/datasets/dev_v1.jsonl')) + load_dataset(\
 Path('evaluation/agent_routing/datasets/test_v1.jsonl')); \
-verify_workbook_sources(cases, root); print(f'verified {len(cases)} cases')"
+rows=[c for c in cases if isinstance(c.source, WorkbookSource)]; \
+verify_workbook_sources(rows, root); print(f'verified {len(rows)} workbook cases')"
 ```
 
 ## Selector Evaluation

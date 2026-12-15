@@ -1,12 +1,9 @@
 # Phytomni-Bot Live Business E2E Suite
 
-This directory holds the live business-layer end-to-end tests that
-exercise every MCP tool through real `PhytomniMcpClient` stdio calls
-against fully configured external backends (LLM, OBS, NL2SQL service,
-analysis platform, etc.). It is the project's "highlight" suite: clone
-the repo, fill in `.env`, run one command, and watch every agent
-respond with realistic output using the small fixtures committed under
-[`../demo_data/`](../demo_data/).
+These tests call real services over MCP stdio and HTTP. For example,
+DeepGenome submits and polls through the native HTTP API. The suite uses
+the [demo fixtures](../demo_data/) and requires authorized access to its
+configured backends, including the LLM, OBS and analysis platform.
 
 ## Why it lives outside `tests/`
 
@@ -189,14 +186,16 @@ The Web cutover smoke set covers, beyond the four chat completions:
 The boot helper sets `PHYTOMNI_API_SERVICE_TOKEN` to a fixture-known
 value so admin routes are exercisable without a second uvicorn boot.
 
-To validate just the subprocess/key/HTTP harness without paying the
-~20 min agent calls, restrict to the cheap smoke/negative cases:
+To check service startup, model discovery and request rejection without
+submitting agent work, select just these tests. The server still needs its
+normal startup configuration. Streaming and run-history tests can submit
+real chat requests. The upload check creates a multipart session; it
+does not verify a completed object.
 
 ```bash
 PHYTOMNI_RUN_INTEGRATION=1 PHYTOMNI_ALLOW_NETWORK=1 \
     uv run pytest e2e/test_api_http_e2e.py -v \
-    -k "healthz or models or auth or unknown or stream or obs \
-        or api_keys or runs_history or files_upload"
+    -k "healthz_ok or models_lists_four or auth_rejected_without_key or unknown_model_404"
 ```
 
 Tunables: `PHYTOMNI_E2E_API_STARTUP_SECONDS` (health-gate budget,

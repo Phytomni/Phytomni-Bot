@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from markdown_it import MarkdownIt
 from tests.support.a2ui_contract_fakes import gene_id_form_props
 
 from mcp_server_phytomni.agents.shared.a2ui import (
@@ -24,6 +25,7 @@ from mcp_server_phytomni.agents.shared.a2ui import (
     build_submitted_value,
     validate_a2ui_surface,
 )
+from mcp_server_phytomni.mcp.formatting.agui import custom
 
 pytestmark = pytest.mark.server
 
@@ -211,6 +213,18 @@ def _load(path: Path) -> Any:
 
 def _contract_root(name: str) -> Path:
     return _A2UI_ROOT / name
+
+
+def test_documented_downlink_matches_the_wire_frame() -> None:
+    """The copyable sample must dispatch under the actual event type."""
+    readme = (_A2UI_ROOT / "README.md").read_text(encoding="utf-8")
+    samples = [
+        json.loads(token.content)
+        for token in MarkdownIt().parse(readme)
+        if token.type == "fence" and token.info == "json"
+    ]
+    downlink = _load(_contract_root("chat_confirm") / "downlink.json")
+    assert custom("phyto.a2ui", downlink).data in samples
 
 
 @pytest.mark.parametrize("contract", _CONFIRM_CONTRACTS, ids=lambda c: c.name)

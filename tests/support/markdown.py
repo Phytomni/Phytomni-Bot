@@ -2,18 +2,31 @@
 # Chinese Academy of Agricultural Sciences. 2024-2026. All rights reserved.
 # Author: xieshang (xieshang0608@gmail.com)
 #         guxiaofeng (guxiaofeng@caas.cn)
-"""Small Markdown parsers shared by documentation contract tests."""
+"""Project Markdown discovery and parsing for documentation tests."""
 
 from __future__ import annotations
 
 import re
+import subprocess
 from collections.abc import Iterable
+from pathlib import Path
 
-__all__ = ["parse_bold_records"]
+__all__ = ["parse_bold_records", "project_markdown_files"]
 
 _BOLD_FIELD_PATTERN = re.compile(
     r"^\s*(?:-\s+)?\*\*(?P<key>[^*]+):\*\*\s*(?P<value>.*)$"
 )
+
+
+def project_markdown_files(root: Path) -> list[Path]:
+    """Include non-ignored new docs when working outside a staged snapshot."""
+    # NUL-separated cached and untracked paths, excluding ignored files.
+    files = subprocess.check_output(
+        ["git", "ls-files", "-zco", "--exclude-standard", "--", "*.md"],
+        cwd=root,
+        text=True,
+    )
+    return [root / name for name in files.split("\0") if name]
 
 
 def parse_bold_records(

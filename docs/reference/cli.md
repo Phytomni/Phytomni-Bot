@@ -71,7 +71,10 @@ phytomni [--api-url URL] follow <run_id> [--poll-interval 5.0] [--wait-timeout
 3600.0]
 ```
 
-`submit` expects an asynchronous `202`. It writes the accepted run ID to
+`submit` expects an asynchronous `202`. It does not set `Idempotency-Key`;
+submit non-conversation [Research requests](../contracts/research-input-resolution/README.md#idempotency-and-query-grammars)
+directly over HTTP with that header instead. For supported submissions,
+the CLI writes the accepted run ID to
 stdout and initial status and task information to stderr. Use the run ID,
 not a child task ID, for `status` and `follow`.
 

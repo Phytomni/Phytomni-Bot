@@ -392,10 +392,10 @@ uv pip install -e ".[demo]"
 python demo_data/scripts/generate_demo_data.py
 ```
 
-The OBS paths inside the payloads use the placeholder prefix
-`/obs/phytomni/demo/`. The E2E conftest rewrites them at runtime to
-point at the per-session upload location (see
-[../e2e/helpers/obs_publish.py](../e2e/helpers/obs_publish.py)).
+The E2E suite rewrites only published files under `/obs/phytomni/demo/`
+to [per-session uploads](../e2e/helpers/obs_publish.py). Analyst uses
+fixed benchmark paths instead. Those inputs must already be accessible
+to the test deployment; generating demo files does not provision them.
 """
 
 
