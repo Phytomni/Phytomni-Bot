@@ -452,10 +452,10 @@ def bind_research_input_state(
 async def _http_lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     """Own the process-wide outbound runtime and Gauss clients."""
     validate_citation_database()
+    state = getattr(_app, "state", None)
     await init_outbound_runtime()
     try:
         await refresh_research_relay_capability(ApiConfig())
-        state = getattr(_app, "state", None)
         root_request_factory = getattr(
             state, "research_input_root_request_factory", None
         )
@@ -472,8 +472,13 @@ async def _http_lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         await recover_registered_startup()
         yield
     finally:
-        await aclose_outbound_runtime()
-        await aclose_gauss_pool()
+        try:
+            uploads = getattr(state, "upload_runtime", None)
+            if uploads is not None:
+                await uploads.drain_cleanup()
+        finally:
+            await aclose_outbound_runtime()
+            await aclose_gauss_pool()
 
 
 __all__ = [
