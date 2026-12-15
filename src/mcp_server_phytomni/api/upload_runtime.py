@@ -9,8 +9,10 @@ import asyncio
 import logging
 import sqlite3
 from collections.abc import AsyncIterator, Callable
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from threading import Lock, Thread
 from time import monotonic
@@ -58,9 +60,13 @@ class UploadRuntime:
     asset_resolver: AssetResolver | None = None
     _cleanup_lock: Lock = field(default_factory=Lock, init=False, repr=False)
     _last_cleanup: float | None = field(default=None, init=False, repr=False)
-    _cleanup_running: bool = field(default=False, init=False, repr=False)
+    _cleanup_done: Future[None] | None = field(
+        default=None, init=False, repr=False
+    )
 
-    def get_upload_service(self) -> ResumableUploadService:
+    def get_upload_service(
+        self, *, loop: asyncio.AbstractEventLoop | None = None
+    ) -> ResumableUploadService:
         """Build the upload service at the Bot storage boundary once."""
         if self.upload_service is None:
             config = self.config_factory()
@@ -87,7 +93,7 @@ class UploadRuntime:
                 registry,
                 BoundedMultipartStorage(
                     runtime=outbound.obs,
-                    loop=asyncio.get_running_loop(),
+                    loop=loop or asyncio.get_running_loop(),
                 ),
                 UploadServiceConfig(
                     bucket_name=config.API_UPLOAD_V2_BUCKET,
@@ -151,8 +157,16 @@ class UploadRuntime:
         if not claimed:
             return False
         try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # Synchronous triggers may reuse an already bound service.
+            factory = self.get_upload_service
+        else:
+            # SQLite setup stays on the worker; OBS runs on the HTTP loop.
+            factory = partial(self.get_upload_service, loop=loop)
+        try:
             Thread(
-                target=self._cleanup_expired_best_effort,
+                target=partial(self._cleanup_expired_best_effort, factory),
                 daemon=True,
             ).start()
         except _UPLOAD_RUNTIME_ERRORS as error:
@@ -161,10 +175,25 @@ class UploadRuntime:
             return False
         return True
 
-    def _cleanup_expired_best_effort(self) -> None:
+    async def drain_cleanup(self) -> None:
+        """Keep the OBS loop available while the last worker finishes."""
+        with self._cleanup_lock:
+            done = self._cleanup_done
+        if done is not None:
+            # A timeout must not cancel the worker's completion signal.
+            _, pending = await asyncio.wait(
+                {asyncio.wrap_future(done)},
+                timeout=self.config_factory().API_GRACEFUL_SHUTDOWN,
+            )
+            if pending:
+                self.logger.warning("Upload cleanup shutdown timed out")
+
+    def _cleanup_expired_best_effort(
+        self, factory: Callable[[], ResumableUploadService]
+    ) -> None:
         """Run cleanup in a daemon worker and contain unexpected failures."""
         try:
-            self._cleanup_expired()
+            self._cleanup_expired(factory)
         except _UPLOAD_RUNTIME_ERRORS as error:
             self._log_cleanup_failure(error)
         finally:
@@ -214,23 +243,25 @@ class UploadRuntime:
         interval = self.config_factory().API_UPLOAD_V2_CLEANUP_INTERVAL_SECONDS
         current = monotonic()
         with self._cleanup_lock:
-            if self._cleanup_running:
+            if self._cleanup_done is not None:
                 return False
             if (
                 self._last_cleanup is not None
                 and current - self._last_cleanup < interval
             ):
                 return False
-            self._cleanup_running = True
+            self._cleanup_done = Future()
             self._last_cleanup = current
             return True
 
     def _release_cleanup_slot(self, *, reset_interval: bool = False) -> None:
         """Release the process-local worker claim after every exit path."""
         with self._cleanup_lock:
-            self._cleanup_running = False
+            done, self._cleanup_done = self._cleanup_done, None
             if reset_interval:
                 self._last_cleanup = None
+        if done is not None:
+            done.set_result(None)
 
     def _log_cleanup_failure(self, error: Exception) -> None:
         """Log only an exception class, never provider or upload values."""

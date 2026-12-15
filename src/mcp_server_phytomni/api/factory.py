@@ -864,6 +864,7 @@ def build_app(
     """Build the complete FastAPI application from typed route seams."""
     app = _build_base_app()
     runtime = _RuntimeState(rate_limit=_app_attr("make_rate_limiter")())
+    app.state.upload_runtime = runtime.upload_runtime
     app_support.bind_research_input_state(
         app, research_input_root_request_factory, runtime
     )

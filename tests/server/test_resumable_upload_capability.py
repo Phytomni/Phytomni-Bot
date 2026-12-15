@@ -14,13 +14,15 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+from threading import Thread
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from tests.support.http_fakes import open_asgi_client
 
+from mcp_server_phytomni.api import app_support
 from mcp_server_phytomni.api import factory as factory_module
 from mcp_server_phytomni.api import upload_runtime as upload_runtime_module
 from mcp_server_phytomni.api.agent_capabilities import (
@@ -264,6 +266,134 @@ def test_upload_runtime_applies_configured_provisional_ttl(
         loop.close()
 
     assert service.registry.provisional_ttl == timedelta(seconds=60)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
+async def test_cleanup_uses_request_loop_for_provider_abort(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, warm: bool
+) -> None:
+    """A real worker expires a stale upload even on the first request."""
+    config = ApiConfig(
+        API_TASKS_DB_PATH=str(tmp_path / "uploads.sqlite"),
+        API_UPLOAD_V2_BUCKET="test-bucket",
+    )
+    registry = ResumableUploadRegistry(config.API_TASKS_DB_PATH)
+    seed = ResumableUploadService(
+        registry,
+        FakeMultipartStorage(),
+        UploadServiceConfig(
+            bucket_name=config.API_UPLOAD_V2_BUCKET,
+            upload_origin="https://bot.example",
+            now=lambda: datetime(2000, 1, 1, tzinfo=UTC),
+        ),
+    )
+    expired = seed.create(_create_request("stale"))
+    loops: list[asyncio.AbstractEventLoop] = []
+    abort = Mock(return_value=SimpleNamespace(status=204))
+
+    async def run(_profile: Any, operation: Callable[[Any], Any]) -> Any:
+        loops.append(asyncio.get_running_loop())
+        return operation(SimpleNamespace(abortMultipartUpload=abort))
+
+    monkeypatch.setattr(
+        upload_runtime_module,
+        "current_outbound_runtime",
+        lambda: SimpleNamespace(obs=SimpleNamespace(run=run)),
+    )
+    runtime = UploadRuntime(lambda: config, logging.getLogger(__name__))
+    if warm:
+        runtime.get_upload_service()
+    workers: list[Thread] = []
+
+    def track(target: Callable[[], None], *, daemon: bool) -> Thread:
+        worker = Thread(target=target, daemon=daemon)
+        workers.append(worker)
+        return worker
+
+    monkeypatch.setattr(upload_runtime_module, "Thread", track)
+    async for _ in runtime.schedule_cleanup():
+        assert not workers
+    assert len(workers) == 1
+    await asyncio.to_thread(workers[0].join, 5)
+    assert not workers[0].is_alive()
+    assert loops == [asyncio.get_running_loop()]
+    abort.assert_called_once()
+    asset = registry.get_asset(expired.asset_id, owner="owner-1")
+    assert asset is not None and asset.status == "expired"
+
+
+@pytest.mark.asyncio
+async def test_shutdown_drains_cleanup_before_closing_outbound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker can still use its owning loop during shutdown."""
+    events: list[str] = []
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    def cleanup(_factory: Callable[[], Any]) -> tuple[str, ...]:
+        loop.call_soon_threadsafe(started.set)
+        asyncio.run_coroutine_threadsafe(release.wait(), loop).result(5)
+        events.append("cleanup")
+        loop.call_soon_threadsafe(finished.set)
+        return ()
+
+    async def close() -> None:
+        events.append("close")
+
+    runtime = UploadRuntime(ApiConfig, logging.getLogger(__name__))
+    monkeypatch.setattr(runtime, "_cleanup_expired", cleanup)
+    monkeypatch.setattr(factory_module, "UploadRuntime", lambda *_: runtime)
+    monkeypatch.setattr(app_support, "validate_citation_database", Mock())
+    monkeypatch.setattr(app_support, "init_outbound_runtime", AsyncMock())
+    monkeypatch.setattr(app_support, "aclose_outbound_runtime", close)
+    monkeypatch.setattr(app_support, "aclose_gauss_pool", AsyncMock())
+    monkeypatch.setattr(
+        app_support, "refresh_research_relay_capability", AsyncMock()
+    )
+    monkeypatch.setattr(app_support, "ensure_research_input_runtime", Mock())
+    monkeypatch.setattr(app_support, "recover_registered_startup", AsyncMock())
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        assert runtime.trigger_cleanup()
+        await asyncio.wait_for(started.wait(), timeout=5)
+        release.set()
+    await asyncio.wait_for(finished.wait(), timeout=5)
+    assert events == ["cleanup", "close"]
+
+
+@pytest.mark.asyncio
+async def test_cleanup_shutdown_timeout_preserves_worker_claim(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Stopping the wait must not cancel a worker or admit another one."""
+    starts: list[Callable[[], None]] = []
+    config = ApiConfig(
+        API_GRACEFUL_SHUTDOWN=0, API_UPLOAD_V2_CLEANUP_INTERVAL_SECONDS=30
+    )
+    clock = [0.0]
+    monkeypatch.setattr(upload_runtime_module, "monotonic", lambda: clock[0])
+    runtime = UploadRuntime(lambda: config, logging.getLogger(__name__))
+    monkeypatch.setattr(
+        upload_runtime_module,
+        "Thread",
+        lambda target, *, daemon: _controlled_thread(
+            target, daemon=daemon, starts=starts
+        ),
+    )
+    monkeypatch.setattr(runtime, "_cleanup_expired", Mock(return_value=()))
+    assert runtime.trigger_cleanup()
+    await runtime.drain_cleanup()
+    clock[0] += 31
+    assert not runtime.trigger_cleanup()
+    starts.pop()()
+    await runtime.drain_cleanup()
+    assert caplog.text.count("Upload cleanup shutdown timed out") == 1
+    assert runtime.trigger_cleanup()
+    starts.pop()()
 
 
 def test_cleanup_trigger_starts_at_most_one_worker_per_interval(
