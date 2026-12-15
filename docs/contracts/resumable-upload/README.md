@@ -10,9 +10,9 @@ credentials. The fixtures are not `Accepted` evidence; see
 
 The Bot owns these routes:
 
-- `POST /v1/files` uses the service scope.
+- `POST /v1/files` requires explicit `files:delegate` scope.
   `create_request.json` -> `create_response.json`
-- `POST /v1/files/{asset_id}/capability` uses the service scope.
+- `POST /v1/files/{asset_id}/capability` requires explicit `files:delegate` scope.
   `renew_request.json` -> `renew_response.json`
 - `HEAD /v1/files/{asset_id}` uses the asset capability.
   `head_headers.json` and `head_response.json`
@@ -25,8 +25,10 @@ The Bot owns these routes:
 
 The public capability descriptor is pinned in `capability.json`. It is the
 serialized output of `serialize_file_upload_capability()` and includes the
-inclusive 10 GiB limit, 128 MiB part size, four-part concurrency limit, and
-the seven-day session lifetime. Protocol identity is advertised separately by
+inclusive 10 GiB limit, 128 MiB part size, advertised default concurrency of
+four parts and seven-day session lifetime. Use the advertised concurrency
+for the client, not as a guarantee of server throughput. Protocol identity
+is advertised separately by
 the top-level `protocols` map in `GET /v1/agents`; it is not duplicated inside
 the capability descriptor.
 

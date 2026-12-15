@@ -25,9 +25,14 @@ uplink goldens in each widget directory.
 
 ## Go passthrough rules
 
+These are the agreed targets. For the observed difference on successful
+responses, see the [gateway verification boundary](#gateway-verification-boundary).
+
 - Auth and owner checks happen at the gateway.
 - Forward uplink body bytes unchanged to Bot.
-- Return Bot HTTP status and body unchanged to the client.
+- Preserve the upstream HTTP status and valid Bot error responses. The
+  target is an unchanged success body too. Do not rewrite run IDs, surface
+  IDs, widget state or other business fields.
 
 ## Auth note
 
@@ -62,7 +67,7 @@ Downlink values arrive wrapped in an AG-UI `Custom` frame:
 
 ```json
 {
-  "type": "custom",
+  "type": "Custom",
   "name": "phyto.a2ui",
   "value": {
     "catalog_version": "v1.0",

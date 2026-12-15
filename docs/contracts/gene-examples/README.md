@@ -219,6 +219,7 @@ remote availability or protocol applicability.
 
 ## Safe Probes
 
-Use the non-production probes in the [HTTP API runbook](../../ops/http-api-runbook.md#curated-gene-examples-obs-reads).
+Use the **Curated gene-example reads** probes in the
+[Relay Operations runbook](../../ops/http-api-runbook.md#relay-operations).
 They demonstrate list, Markdown, image, and forbidden-write behavior without
 printing credentials or response bodies into the operator record.

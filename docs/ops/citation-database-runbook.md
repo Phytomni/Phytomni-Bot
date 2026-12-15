@@ -223,7 +223,8 @@ opened the prior artifact finish against that inode; the next lookup opens the
 replacement. If a replacement is corrupt or incompatible after startup,
 lookups preserve answers; a corrupt-artifact lookup failure still degrades
 selected references to title-only until a valid artifact is restored or the
-process restarts. Unmatched IDs under the default omit switch still omit.
+process restarts. With a valid database, unmatched IDs keep their titles
+by default. Only `CITATION_OMIT_UNMATCHED=true` drops those references.
 A restart revalidates the artifact and refuses an invalid one.
 
 To roll back, restore the prior validated artifact and restart, or redeploy

@@ -7,14 +7,15 @@
 from __future__ import annotations
 
 import re
-import subprocess
 import tomllib
 from collections.abc import Sequence
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import pytest
-from tests.support.markdown import parse_bold_records
+from markdown_it import MarkdownIt
+from mdit_py_plugins.anchors import anchors_plugin
+from tests.support.markdown import parse_bold_records, project_markdown_files
 
 from mcp_server_phytomni.api.a2a.card import build_agent_card
 from mcp_server_phytomni.api.app import create_app
@@ -45,9 +46,7 @@ _ARCHITECTURE_DOC_PATHS = (
 ARCHITECTURE_DOCS = tuple(
     path for path in _ARCHITECTURE_DOC_PATHS if path.is_file()
 )
-INLINE_LINK_PATTERN = re.compile(r"!?\[[^\]]+\]\(([^)]+)\)")
-FENCED_BLOCK_PATTERN = re.compile(r"```.*?```", re.DOTALL)
-INLINE_CODE_PATTERN = re.compile(r"`[^`\n]+`")
+_MARKDOWN = MarkdownIt().enable("table").use(anchors_plugin, max_level=6)
 README_TOOL_PATTERN = re.compile(r"\| `([^`]+)`\s+\|")
 MCP_TOOL_PATTERN = re.compile(r"\|\s*`([^`]+)`\s*\|\s*(?:sync|async)\s*\|")
 ENDPOINT_ROW_PATTERN = re.compile(
@@ -55,49 +54,11 @@ ENDPOINT_ROW_PATTERN = re.compile(
 )
 
 
-def _git_ls_files(*patterns: str) -> list[Path]:
-    """Return git-tracked files matching the supplied pathspecs."""
-    result = subprocess.run(
-        ["git", "ls-files", *patterns],
-        check=True,
-        cwd=ROOT,
-        text=True,
-        capture_output=True,
-    )
-    return [ROOT / line for line in result.stdout.splitlines() if line]
-
-
-def _strip_fenced_blocks(markdown: str) -> str:
-    """Remove code blocks and spans before Markdown link extraction."""
-    without_fences = FENCED_BLOCK_PATTERN.sub("", markdown)
-    return INLINE_CODE_PATTERN.sub("", without_fences)
-
-
 def _read_architecture_docs() -> str:
     """Read the durable guidance surfaces as one consistency corpus."""
     return "\n".join(
         path.read_text(encoding="utf-8") for path in ARCHITECTURE_DOCS
     )
-
-
-def _is_external_or_anchor(target: str) -> bool:
-    """Return True when a Markdown target is not a local file path."""
-    return bool(
-        target.startswith("#") or re.match(r"^[a-z][a-z0-9+.-]*:", target)
-    )
-
-
-def _local_link_target(source: Path, raw_target: str) -> Path | None:
-    """Resolve a Markdown link target to a local path when applicable."""
-    target = raw_target.strip()
-    if target.startswith("<") and target.endswith(">"):
-        target = target[1:-1]
-    if _is_external_or_anchor(target):
-        return None
-    target = unquote(target.split("#", 1)[0])
-    if not target:
-        return None
-    return (source.parent / target).resolve()
 
 
 def _public_tool_names() -> set[str]:
@@ -180,23 +141,75 @@ def _api_endpoint_pairs() -> set[tuple[str, str]]:
     return pairs
 
 
-def test_tracked_markdown_links_resolve_to_local_files() -> None:
-    """Verify tracked Markdown relative links point at existing files."""
-    failures = []
-    markdown_files = [
-        path
-        for path in _git_ls_files("*.md")
-        if path.exists()
-        and not path.relative_to(ROOT).as_posix().startswith("demo_data/docs/")
-    ]
-    for path in markdown_files:
-        text = _strip_fenced_blocks(path.read_text(encoding="utf-8"))
-        for raw_target in INLINE_LINK_PATTERN.findall(text):
-            target = _local_link_target(path, raw_target)
-            if target is not None and not target.exists():
-                rel_source = path.relative_to(ROOT).as_posix()
-                failures.append(f"{rel_source}: {raw_target}")
+def _section_ids(path: Path) -> set[str]:
+    """Read rendered heading IDs, including inline code and de-duplication."""
+    return {
+        str(token.attrGet("id"))
+        for token in _MARKDOWN.parse(path.read_text(encoding="utf-8"))
+        if token.type == "heading_open"
+    }
 
+
+def _broken_links(
+    page: Path, root: Path, sections: dict[Path, set[str]]
+) -> list[str]:
+    """Check Markdown links and images without reading outside the tree."""
+    links = (
+        child.attrGet("src" if child.type == "image" else "href")
+        for token in _MARKDOWN.parse(page.read_text(encoding="utf-8"))
+        for child in token.children or ()
+        if child.type in {"link_open", "image"}
+    )
+    failures: list[str] = []
+    for href in links:
+        if not isinstance(href, str):
+            continue
+        url = urlsplit(href)
+        if url.scheme or url.netloc:
+            continue
+        target = page.parent / unquote(url.path) if url.path else page
+        target = target.resolve()
+        if not target.is_relative_to(root) or not target.exists():
+            failures.append(href)
+        elif url.fragment and target.suffix == ".md" and target.is_file():
+            if target not in sections:
+                sections[target] = _section_ids(target)
+            if unquote(url.fragment) not in sections[target]:
+                failures.append(href)
+    return failures
+
+
+def test_local_links_check_headings_without_following_external_files(
+    tmp_path: Path,
+) -> None:
+    """Check fragments even for code labels and reference-style links."""
+    page = tmp_path / "page.md"
+    page.write_text(
+        "# Same title\n\n# Same title\n\n"
+        "[ok](#same-title-1) [`bad`](#absent) [external][target]\n\n"
+        "[target]: ../outside.md#section\n\n"
+        "`[example](#missing)`\n",
+        encoding="utf-8",
+    )
+    assert _broken_links(page, tmp_path, {}) == [
+        "#absent",
+        "../outside.md#section",
+    ]
+
+
+def test_tracked_markdown_links_resolve_to_local_files() -> None:
+    """Verify relative links and heading fragments in project Markdown."""
+    failures: list[str] = []
+    sections: dict[Path, set[str]] = {}
+    for path in project_markdown_files(ROOT):
+        if path.is_relative_to(ROOT / "demo_data/docs"):
+            continue
+        assert path.resolve().is_relative_to(ROOT), path
+        if path.is_file():
+            failures.extend(
+                f"{path.relative_to(ROOT)}: {target}"
+                for target in _broken_links(path, ROOT, sections)
+            )
     assert not failures
 
 

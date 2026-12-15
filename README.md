@@ -45,7 +45,10 @@ cp -n src/mcp_server_phytomni/config/.env.example \
   src/mcp_server_phytomni/config/.env
 ```
 
-Run the MCP stdio server:
+Before starting either the HTTP or the MCP service, mount a validated
+CSS citation SQLite database read-only and set `CITATION_DB_PATH`. See
+the [citation database runbook](docs/ops/citation-database-runbook.md#mount-and-environment)
+for the build and startup checks. Then run the MCP stdio server:
 
 ```bash
 python -m mcp_server_phytomni.server
@@ -66,8 +69,11 @@ a one-shot `phytomni call` exits the server subprocess and cancels
 in-process background work. Details: [CLI Reference](docs/reference/cli.md).
 
 For asynchronous HTTP runs, set `PHYTOMNI_API_URL` and
-`PHYTOMNI_API_KEY`, then use the report-safe `submit`, `status`, and `follow`
-commands. `follow` prints the final or latest intermediate Markdown to stdout
+`PHYTOMNI_API_KEY`. Use `submit` only for routes returning HTTP 202 that
+need no extra request headers. For non-conversation Research requests,
+use an [HTTP request with an Idempotency-Key](docs/contracts/research-input-resolution/README.md#idempotency-and-query-grammars)
+instead. Use the run ID with `status` or `follow`.
+`follow` prints the final or latest intermediate Markdown to stdout
 and progress to stderr:
 
 ```bash
