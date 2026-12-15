@@ -50,9 +50,11 @@ Do not overwrite local settings or commit real secrets.
 
 ## The Local Gate
 
-Install repository hooks with `./scripts/install_git_hooks.sh`. The
-installed pre-push hook always runs the full local gate. To run the
-same checks without pushing:
+Install repository hooks with `./scripts/install_git_hooks.sh`. Use
+`make push` to check the active hooks before publishing. The
+[pre-push gate](docs/guides/development.md#git-hooks) runs once per
+distinct outgoing commit tip in a disposable checkout. To run the
+full checks on your working tree without pushing:
 
 ```bash
 make full

@@ -296,14 +296,15 @@ make full          # full validate_local.sh
 make scoped        # staged snapshot, or current edits when nothing is staged
 make precommit     # staged snapshot only
 make prepush       # manual branch and working-tree preview only
-make push          # git push with SSH keepalive; hook still runs
+make push          # check installed hooks, then push with SSH keepalive
 ```
 
 Run `make scoped` before each commit. If anything is staged, even just a
 deletion, both `make scoped` and `make precommit` check the contents of the
 index in a temporary checkout. For a partially staged file, later edits
-neither fix nor break the result. The checks reuse the installed development
-environment without syncing it. They do not stash edits or update your index.
+neither fix nor break the result. Ordinary previews reuse the installed
+development environment without syncing it. They do not stash edits or
+update your index.
 
 With an empty index diff, `make precommit` has nothing to check. In that
 case `make scoped` previews local changes since `HEAD`, including non-ignored
@@ -311,6 +312,23 @@ untracked files. Stage the intended changes and rerun it for the commit
 verdict. Only `make prepush` includes earlier branch changes: it compares
 the working tree with the upstream or the merge base with `main` and
 includes non-ignored untracked files.
+
+### When does a preview run the full gate?
+
+All three previews compare parsed project requirements in the selected
+snapshot against their Git base. TOML comments, formatting and requirement
+list order do not by themselves trigger a reinstall. A change to runtime,
+development or demo requirements, dependency groups or uv resolution
+settings instead creates a fresh environment in the disposable checkout,
+installs `.[dev,demo]` and all declared dependency groups, runs
+`uv pip check` and requires `make full`. Nested checks use a controlled
+environment without application settings or caller Make overrides.
+Python support and build-system changes also require
+[`make wheel-check`](releasing.md#verify-the-wheel). Changes confined to
+Hatch build or version settings and dynamic metadata add that wheel check
+to the ordinary scoped checks without a full reinstall. Allow for package
+downloads or provide a populated offline cache. A failed check stops the
+preview. Neither a preview nor a push constitutes release approval.
 
 ### Which tests run in a preview?
 
@@ -325,12 +343,17 @@ Other inputs can select offline tests even when no Python file changed:
 - HTTP and MCP definitions and their references select contract checks.
   Changes under `docs/contracts/` select the tests for that fixture family.
 - Settings, example environment files and the configuration reference
-  select checks for defaults, required fields and forwarding. Bundled JSON
-  and prompt changes select data loader or prompt checks.
+  select checks for defaults, required fields, forwarding and direct and
+  relay startup with synthetic inputs. Bundled JSON and prompt changes
+  select data loader or prompt checks.
 - CLI entry points select their command tests. The CLI reference and
   root `pyproject.toml` select checks across all five console scripts.
-- The three [project checklists](extending-phytomni.md) select checks for
-  agent development, configuration or public contracts, respectively.
+- The Makefile, pre-push hook, push and snapshot helpers, full-gate
+  script and message validator select local Git publication tests.
+- Changes to the [project checklists](extending-phytomni.md) check the
+  canonical file set, metadata, navigation and referenced paths. Each
+  checklist also selects its agent, configuration or contract checks.
+  These tests do not establish automatic discovery by a particular client.
 
 If nothing matches, the preview skips pytest. It never selects live
 `e2e/` tests. When adding a new public surface, update the selection
@@ -354,12 +377,44 @@ extra before retrying. The hook does not download tools or sync dependencies.
 After a failure, fix and explicitly stage the affected paths, then rerun
 `make scoped` before committing.
 
-The installed `pre-push` hook always runs `scripts/validate_local.sh`,
-the same gate as `make full`. A failure blocks the push. Running
-`make prepush` only previews changes; it neither pushes nor replaces
-the full gate. `make push` adds SSH keepalive but does not install hooks.
-If the remote has diverged, inspect the history and agree on integration
-before retrying the push.
+Both `make push` and the installed `pre-push` hook start the Python
+launcher from the current checkout's `HEAD`. Before importing gate code,
+it checks that `scripts/push_bootstrap.py`, `scripts/__init__.py`,
+`scripts/push_gate.py` and `scripts/gate_snapshot.py` are regular files
+matching that commit. It loads a private copy from Git, not local Python
+modules or bytecode. Review and commit changes to these files together
+with their entry points before pushing. The local Makefile and installed
+hook are still trusted entry points.
+
+`make push` checks that Git resolves all three hooks to executable
+project files matching the current checkout's `HEAD`. A missing, changed
+or misdirected hook stops the command before it contacts the remote.
+Review any local changes first. The installer configures the hook path
+and permissions; it does not restore missing or edited files. The push
+command does not install hooks or change your Git configuration.
+
+Git sends the `pre-push` hook the proposed ref updates. For each update
+the hook checks commit messages in the remote-tip-to-local-tip range
+using the validator in the outgoing commit.
+For a new ref, it checks commits not reachable from local remote-tracking
+refs. Local branches alone do not establish publication. The hook peels
+annotated tags to commits and runs `scripts/validate_local.sh` (the
+`make full` gate) once per distinct outgoing tip, even if several refs
+name it. Deletions and up-to-date refs have no new tip to test.
+
+Each run uses a disposable checkout of that commit and its own index.
+It uses the installed development and demo environment without syncing
+it. Staged, unstaged and untracked files do not enter the checked tree.
+An unknown base, invalid target, checkout error or failed gate blocks
+the push. Fetch and inspect missing history before retrying. Never
+substitute the `make prepush` preview for this check.
+
+After a non-fast-forward rejection, inspect both histories. Consider a
+rebase only with a clean index and worktree, when all unpublished commits
+belong to this work and no other contributor's changes or ambiguous
+conflicts are involved. Stop for review otherwise. The wrapper never
+stashes, merges, rebases or retries automatically. Revalidate any new
+commit IDs; do not force a push or bypass hooks.
 
 ### Commit Message Checks
 
@@ -471,7 +526,8 @@ Tracked Markdown outside `demo_data/` is checked by `mdformat` and
 headers through its built-in front matter extension in `pyproject.toml`.
 The unit test suite also pins repository documentation to code-owned surfaces:
 
-- Markdown relative links must point to existing tracked or workspace files.
+- Local Markdown links must stay in the repository and resolve to a file
+  or directory. A fragment on a Markdown page must match a heading.
 - `README.md` and [MCP Tool Reference](../reference/mcp-tools.md) must list
   each public MCP tool and its required arguments from `mcp/schemas.py`.
 - [HTTP API](../reference/http-api.md) must list every public FastAPI
@@ -482,6 +538,9 @@ The unit test suite also pins repository documentation to code-owned surfaces:
   every console script in `pyproject.toml`.
 
 ## Dependency Policy
+
+For candidate builds and evidence retention, see the
+[release guide](releasing.md).
 
 Runtime and development dependencies are declared in `pyproject.toml`.
 This repository does not commit `uv.lock`; the lock file may exist locally,

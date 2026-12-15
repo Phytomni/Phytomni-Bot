@@ -15,6 +15,46 @@ Newest first.
 
 ______________________________________________________________________
 
+## [Unreleased]
+
+Upgrading from 0.1.4 requires [new retrieval settings and a matching
+citation database](docs/ops/upgrading.md).
+
+### Added
+
+- Direct deployments can supply configuration through the process
+  environment without a local file. The stdio client forwards required
+  settings by their canonical names, the citation path and CSS TLS options.
+
+### Changed
+
+- Huawei CSS replaces KooSearch for general, data, tool and protocol
+  searches. CSS reranks results by default. External reranking is optional.
+  Evolution defaults to `All` unless the graph receives target taxonomy IDs;
+  it no longer consults the species FAQ.
+- Citation lookup requires the CSS SQLite layout. Unmatched references now
+  keep their titles and set `citation_metadata_degraded` by default.
+- Context packing uses `MAX_CONTEXT_CHARS` (262144) separately from
+  `MAX_TOKENS` (131072). Knowledge, Review and Brief Gene now default to
+  `TOP_N=16`.
+
+### Fixed
+
+- Native and Expert Research runs now belong to the authenticated caller
+  when using delegated attachments. Replays check the caller and the file
+  authority. A caller cannot reserve the same key for a standalone request
+  and a conversation turn. This change does not reassign existing runs.
+- The HTTP client checks the returned run ID and reads the public report
+  fields. CLI polling keeps the newest visible DeepGenome report while
+  honoring terminal status, including cancellation.
+- Failed Expert selection releases only its own unstarted turn. Routing
+  history excludes incomplete exchanges.
+- Chat retries eligible SDK status errors before a stream opens.
+- Research waits for dispatch attachment callbacks.
+- Cache entries with a nonpositive lifetime expire immediately.
+- Network now requests a producer manifest. Artifact listings limit scans
+  on mounted storage and OBS without losing the root manifest to pagination.
+
 ## [0.1.4] — 2026-09-25
 
 Operator-visible changes in the 0.1.4 release since 0.1.3.

@@ -88,6 +88,11 @@ Start from the table below, or browse a category directly.
 - **I want to…:** Upgrade 0.1.1 → 0.1.2
   **Read:** [ops/upgrading.md](ops/upgrading.md)
 
+- **I want to…:** Check a release candidate and record acceptance
+  **Read:** [Release guide](guides/releasing.md),
+  [acceptance checklist](ops/release-acceptance.md) and
+  [pending operator actions](ops/upgrading.md#014--unreleased)
+
 - **I want to…:** See release history
   **Read:** [../CHANGELOG.md](../CHANGELOG.md)
 
