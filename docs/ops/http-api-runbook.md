@@ -245,8 +245,16 @@ VPN/firewall allow-list. Do not use uvicorn as the public edge.
   principal for run ownership and polling.
 - **Managed assets:** Only a service with explicit `files:delegate` may
   assert `owner_subject` for an asset. Bot checks the recorded owner.
-  Delegating asset access does not transfer run ownership. The data plane
-  uses an asset capability.
+  The data plane uses an asset capability. Delegation must not transfer
+  run ownership. Keep delegated Research submissions out of rollout until
+  the native and Expert paths both pass a paired ownership check: the
+  caller can poll the run and the asset owner cannot access it through
+  file ownership alone. See the [acceptance checklist](release-acceptance.md).
+  Test cancellation and replay with both identities, including Expert
+  conversation retries without a header. Existing records keep their
+  original ownership. Do not resubmit older delegated work automatically:
+  a retry under a different owner can create a second run. Reconcile
+  outstanding runs with the service owner before switching traffic.
 - **Operators:** Verify service configuration, storage, restart behavior
   and rollback in the target environment. Fixtures do not certify deployment.
 

@@ -3,6 +3,57 @@
 Operator upgrade manuals per release. See [CHANGELOG](../../CHANGELOG.md)
 for the full change list.
 
+## 0.1.4 → Unreleased
+
+The 0.1.4 KooSearch configuration and citation SQLite file are incompatible
+with this build. Both HTTP and MCP reject the old citation schema at startup.
+
+### Preflight
+
+1. Keep the 0.1.4 wheel or image, configuration and citation file together
+   for rollback. Check that the new environment supports `anyio>=4.14.0`.
+1. On direct servers and operator relays, replace `RETRIEVE_URL`, `RERANK_URL`,
+   repository IDs, `REPO_ID_DICT` and SPA FAQ settings with
+   [Huawei CSS settings](../reference/configuration.md#deployment-endpoints-and-uuids).
+   Set `CSS_URL`, `CSS_USERNAME`, `CSS_PASSWORD`, `CSS_GENERAL_KB_ID`,
+   `CSS_DATA_KB_ID`, `CSS_TOOL_KB_ID` and `CSS_PROTOCOL_KB_ID`. Check TLS
+   trust and access to each knowledge base. Leave `CSS_RERANK_URL` empty
+   unless you also use an external `/v1/score` service.
+1. In **both direct and relay mode**, replace `OUTBOUND_RETRIEVAL_CONCURRENCY`
+   and `OUTBOUND_RERANK_CONCURRENCY` with `OUTBOUND_CSS_SEARCH_CONCURRENCY`
+   and `OUTBOUND_CSS_RERANK_CONCURRENCY`. Remove `OUTBOUND_SPA_FAQ_CONCURRENCY`.
+   Supply all [11 capacities and the wait threshold](../reference/configuration.md#outbound-logical-pool-variables),
+   even if external reranking is off.
+1. Upgrade relay operators and children together. Check access to
+   `POST /v1/relay/css/search` (`relay:css-search`) and, if configured,
+   `POST /v1/relay/css/rerank` (`relay:css-rerank`). Keep CSS connection
+   settings on the operator.
+1. Follow the [citation runbook](citation-database-runbook.md#offline-build-and-validation)
+   to build and validate a separate local SQLite file with
+   `scripts/citation_db.py`. Use metadata keyed to CSS document IDs and pass
+   the matching `--kb-id`. Expect `user_version=0`, `citation_records`,
+   `document_mapping` and `build_info`. Mount it read-only at `CITATION_DB_PATH`.
+   To omit unmatched citations and renumber the remaining references, set
+   `CITATION_OMIT_UNMATCHED=true` in the serving process. The stdio client
+   does not forward this switch automatically.
+
+### Verification
+
+Start disposable HTTP and MCP processes with the new configuration before
+switching traffic. Run the [synchronous and streaming citation checks](citation-database-runbook.md#disposable-startup-and-cited-smokes).
+Verify enrichment for a known match and title-only output for a miss under
+the default policy. For relay deployments, repeat through a child.
+
+After HTTP 202, poll `GET /v1/runs/{run_id}` as the submitting owner. Check the
+run ID and terminal status independently of the report revision. CLI
+`status` and `follow` exit 1 for both `failed` and `cancelled`.
+
+### Rollback
+
+Drain traffic and stop the new processes. Restore the 0.1.4 binaries,
+relay pair where applicable, KooSearch configuration and original citation
+file together. Restart and repeat the cited checks before reopening traffic.
+
 ## 0.1.3 → 0.1.4
 
 The installed package version is `0.1.4`. This section covers the
