@@ -46,6 +46,9 @@ def _gate_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for name in (
         "scoped_gate.sh",
         "gate_snapshot.py",
+        "push_gate.py",
+        "push_bootstrap.py",
+        "__init__.py",
         "scoped_tests.py",
         "scan_secrets.py",
         "validate_commit_messages.py",
@@ -200,8 +203,10 @@ def test_pre_push_rejects_failure_outside_preview(
 
     preview = _make(repo, "prepush")
     assert preview.returncode == 0, preview
+    tip = _git(repo, "rev-parse", "HEAD").strip()
     result = subprocess.run(
-        ["git", "hook", "run", "pre-push", "--", "origin", "."],
+        [str(ROOT / ".githooks/pre-push"), "origin", "."],
+        input=f"refs/heads/main {tip} refs/heads/main {'0' * len(tip)}\n",
         cwd=repo,
         capture_output=True,
         text=True,
@@ -438,3 +443,159 @@ def test_pre_commit_applies_staged_black_options(hook_repo: Path) -> None:
     shutil.copy2(ROOT / "pyproject.toml", config)
     result = _commit(hook_repo)
     assert result.returncode == 0, result
+
+
+_BASE_PROJECT = """
+[project]
+requires-python = ">=3.12"
+dependencies = ["a>=1", "b"]
+[project.optional-dependencies]
+dev = ["lint"]
+demo = ["pdf"]
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+[tool.hatch.version]
+path = "version.py"
+[tool.hatch.build.targets.wheel]
+packages = ["client", "server"]
+exclude = ["private"]
+"""
+
+
+@pytest.fixture(name="build_repo")
+def _build_repo(repo: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Log installs outside the checkout; never resolve real dependencies."""
+    fake = repo.parent / "uv"
+    fake.write_text(
+        "#!/bin/sh\nset -eu\n"
+        'echo "uv $* in $UV_PROJECT_ENVIRONMENT"\n'
+        'case "$1" in\n'
+        'venv|pip) test "$UV_PROJECT_ENVIRONMENT" = "$PWD/.venv"\n'
+        "test ! -L .venv ;; esac\n"
+        'case "$*" in *"--group broken"*) exit 18 ;; esac\n'
+        'if [ "$2" = check ] && [ -e "$0.fail" ]; then exit 17; fi\n',
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(repo.parent))
+    (repo / "pyproject.toml").write_text(_BASE_PROJECT, encoding="utf-8")
+    (repo / "Makefile").write_text(
+        "scoped precommit prepush:\n\t@scripts/scoped_gate.sh $@\n"
+        "full wheel-check:\n\t@echo checked-$@\n"
+        '\t@test -z "$$PHYTOMNI_SENTINEL"\n'
+        '\t@test "$$UV_PROJECT_ENVIRONMENT" = "$$PWD/.venv"\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", "pyproject.toml", "Makefile")
+    _git(
+        repo, "commit", "-qm", "🧪 Tests: Add build\n\n- Define requirements."
+    )
+    return repo
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "impact"),
+    [
+        ("a>=1", "a>=2", "full"),
+        ("lint", "lint>=2", "full"),
+        ("pdf", "pdf>=2", "full"),
+        (">=3.12", ">=3.13", "build"),
+        ("hatchling.build", "other.build", "build"),
+        ("hatchling", "other", "build"),
+        ('"client", ', "", "wheel"),
+        ("version.py", "other.py", "wheel"),
+        ("private", "internal", "wheel"),
+        ("[project]", '[project]\ndynamic = ["version"]', "wheel"),
+        ('"a>=1", "b"', '"b",\n  "a>=1",', "scoped"),
+        ("[project]", "# edited\n[project]", "scoped"),
+    ],
+)
+def test_dependency_impact_uses_staged_toml(
+    build_repo: Path, old: str, new: str, impact: str
+) -> None:
+    """Only semantic changes upgrade the exact staged preview."""
+    project = build_repo / "pyproject.toml"
+    project.write_text(_BASE_PROJECT.replace(old, new), encoding="utf-8")
+    _git(build_repo, "add", "pyproject.toml")
+    project.write_text("not valid toml", encoding="utf-8")
+    result = _make(build_repo, "scoped")
+    assert result.returncode == 0, result
+    output = result.stdout
+    full = impact in {"full", "build"}
+    assert ("uv pip install " in output) == full
+    assert ("uv pip check " in output) == full
+    assert ("checked-full" in output) == full
+    assert ("checked-wheel-check" in output) == (impact in {"wheel", "build"})
+    assert project.read_text(encoding="utf-8") == "not valid toml"
+    assert not (build_repo / ".venv").exists()
+
+
+@pytest.mark.parametrize("target", ["scoped", "precommit", "prepush"])
+def test_dependency_failure_stops_preview(
+    build_repo: Path, target: str
+) -> None:
+    """Fail before the full suite, also for an earlier branch commit."""
+    _git(build_repo, "checkout", "-qb", "topic")
+    path = build_repo / "pyproject.toml"
+    path.write_text(_BASE_PROJECT.replace("pdf", "pdf>=2"), encoding="utf-8")
+    if target != "scoped":
+        _git(build_repo, "add", "pyproject.toml")
+    if target == "prepush":
+        _git(build_repo, "commit", "-qm", "🧪 Tests: Pin PDF\n\n- Test input.")
+    (build_repo.parent / "uv.fail").touch()
+    result = _make(build_repo, target)
+    assert result.returncode != 0, result
+    assert "uv pip check " in result.stdout, result
+    assert "checked-full" not in result.stdout
+
+
+def test_nested_make_uses_private_environment(
+    build_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Application settings and outer Make assignments cannot reach full."""
+    (build_repo / "pyproject.toml").write_text(
+        _BASE_PROJECT.replace("pdf", "pdf>=1"), encoding="utf-8"
+    )
+    monkeypatch.setenv("PHYTOMNI_SENTINEL", "synthetic")
+    result = subprocess.run(
+        ["make", "scoped", "UV_PROJECT_ENVIRONMENT=/not-the-snapshot"],
+        cwd=build_repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert "checked-full" in result.stdout
+    assert result.returncode == 0, result
+
+
+def test_unresolvable_group_blocks_preview(build_repo: Path) -> None:
+    """The resolver must see dependency groups as well as extras."""
+    (build_repo / "pyproject.toml").write_text(
+        _BASE_PROJECT + '\n[dependency-groups]\nbroken = ["missing"]\n',
+        encoding="utf-8",
+    )
+    result = _make(build_repo, "scoped")
+    assert result.returncode != 0
+    assert "--group broken" in result.stdout
+    assert "checked-full" not in result.stdout
+
+
+@pytest.mark.parametrize("target", ["full", "wheel-check"])
+def test_build_preview_propagates_failure(
+    build_repo: Path, target: str
+) -> None:
+    """A failed nested Make target cannot be reported as a scoped pass."""
+    rules = build_repo / "Makefile"
+    rules.write_text(
+        rules.read_text(encoding="utf-8") + f'\t@test "$@" != "{target}"\n',
+        encoding="utf-8",
+    )
+    (build_repo / "pyproject.toml").write_text(
+        _BASE_PROJECT.replace(">=3.12", ">=3.13"), encoding="utf-8"
+    )
+    result = _make(build_repo, "scoped")
+    assert result.returncode != 0
+    assert f"checked-{target}" in result.stdout
+    if target == "full":
+        assert "checked-wheel-check" not in result.stdout

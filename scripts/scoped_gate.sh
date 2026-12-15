@@ -41,14 +41,7 @@ run() {
 #   prepush   : BASE = @{upstream} if it resolves, else merge-base HEAD main,
 #               UNION untracked-not-ignored files.
 # ---------------------------------------------------------------------------
-BASE=""
-# Include deleted inputs and both sides of renames for contract checks.
-# Path lists below split on newlines, never shell glob patterns.
-set -f
-if [ "$mode" = snapshot ]; then
-    changed=$(git -c core.quotePath=false diff --cached --name-only \
-        --no-renames --diff-filter=ACDM)
-else
+if [ "$mode" = prepush ]; then
     if BASE=$(git rev-parse --verify --quiet '@{upstream}'); then
         :
     elif BASE=$(git merge-base HEAD main 2>/dev/null); then
@@ -60,16 +53,18 @@ else
             >&2
         exit 1
     fi
-    tracked=$(git -c core.quotePath=false diff --name-only --no-renames \
-        --diff-filter=ACDM "$BASE")
-    untracked=$(git -c core.quotePath=false ls-files --others --exclude-standard)
-    changed=$(printf '%s\n%s\n' "$tracked" "$untracked" |
-        sort -u | sed '/^[[:space:]]*$/d')
+    printf '==> scoped gate (prepush) BASE=%s\n' "$BASE"
+    run python3 scripts/validate_commit_messages.py --not-on-remotes HEAD
+    run python3 scripts/scan_secrets.py --git-range "$BASE..HEAD"
+    exec python3 scripts/gate_snapshot.py prepush "$BASE"
 fi
 
-if [ "$mode" = prepush ]; then
-    printf '==> scoped gate (prepush) BASE=%s\n' "$BASE"
-fi
+# Include deleted inputs and both sides of renames for contract checks.
+# Path lists below split on newlines, never shell glob patterns.
+set -f
+set -- ${2:+"$2"}
+changed=$(git -c core.quotePath=false diff --cached --name-only \
+    --no-renames --diff-filter=ACDM "$@")
 
 # ---------------------------------------------------------------------------
 # Partition the change set into per-kind newline lists. An empty list means
@@ -94,15 +89,13 @@ for f in $changed; do
     fi
     # Git still quotes control characters. Do not silently skip an index
     # path that cannot be represented by the line-oriented tool lists.
-    if [ "$mode" = snapshot ]; then
-        case "$f" in
-        \"*)
-            printf 'scoped_gate: unsupported quoted path: %s\n' "$f" >&2
-            exit 1
-            ;;
-        -*) f="./$f" ;;
-        esac
-    fi
+    case "$f" in
+    \"*)
+        printf 'scoped_gate: unsupported quoted path: %s\n' "$f" >&2
+        exit 1
+        ;;
+    -*) f="./$f" ;;
+    esac
     # Deleted inputs select tests but cannot be passed to formatters.
     if [ ! -e "$f" ]; then
         continue
@@ -184,21 +177,12 @@ workflow_files=$(printf '%s' "$workflow_files" | sed '/^[[:space:]]*$/d')
 # ---------------------------------------------------------------------------
 # scan_secrets — scoped variant per mode (mirrors validate_local.sh tool).
 # ---------------------------------------------------------------------------
-if [ "$mode" = snapshot ]; then
-    run python3 scripts/scan_secrets.py --staged
-else
-    run python3 scripts/validate_commit_messages.py --not-on-remotes HEAD
-    run python3 scripts/scan_secrets.py --git-range "$BASE..HEAD"
-fi
+run python3 scripts/scan_secrets.py --staged
 
 # ---------------------------------------------------------------------------
 # whitespace check (cheap, always; mirrors validate_local.sh).
 # ---------------------------------------------------------------------------
-if [ "$mode" = snapshot ]; then
-    run git diff --cached --check
-else
-    run git diff --check
-fi
+run git diff --cached --check
 
 # ---------------------------------------------------------------------------
 # Python toolchain — only when .py files changed. $@ is rebuilt at the top

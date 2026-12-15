@@ -13,6 +13,7 @@ from pathlib import Path
 
 _SERVER = "src/mcp_server_phytomni"
 _DOCS = ("tests/unit/test_docs_consistency.py",)
+_SKILLS = ("tests/unit/test_project_skills.py",)
 _HTTP = _DOCS + (
     "tests/unit/test_contract_evidence_docs.py",
     "tests/server/test_a2ui_contract_fixtures.py",
@@ -24,6 +25,7 @@ _MCP = _DOCS + (
 )
 _CONFIG = _DOCS + (
     "tests/unit/config/test_required_env.py",
+    "tests/unit/config/test_environment_templates.py",
     "tests/unit/config/test_defaults.py",
     "tests/unit/config/test_settings.py",
     "tests/unit/config/test_api_config.py",
@@ -43,7 +45,23 @@ _SERVER_CLI = {
     "runtime/deep_genome_admin.py": "tests/unit/test_deep_genome_admin.py",
 }
 _ALL_CLI = _CLIENT + tuple(_SERVER_CLI.values())
+_RELEASE = (
+    "tests/unit/test_version_contract.py",
+    "tests/unit/scripts/test_release_gate.py",
+    "tests/unit/scripts/test_wheel_contents.py",
+)
 _CAPABILITIES = ("tests/server/test_agent_capabilities.py",)
+_OWNERSHIP = ("tests/server/test_delegated_ownership.py",)
+_PUSH = (
+    "tests/unit/scripts/test_push_gate.py",
+    "tests/unit/scripts/test_scoped_gate.py",
+)
+_UPLOAD = ("tests/server/test_resumable_upload_capability.py",)
+_REPLAY = ("tests/server/test_research_delegation.py",)
+_RESEARCH = _REPLAY + (
+    "tests/server/test_research_input_resolution_faults.py",
+    "tests/server/test_research_input_resolution_expert.py",
+)
 _DEEP_GENOME = (
     "tests/unit/test_deep_genome_contract_docs.py",
     "tests/server/test_api_runs_status.py",
@@ -65,18 +83,34 @@ _RULES = {
     "docs/contracts/agents/*": _CAPABILITIES,
     "docs/contracts/http/*": _HTTP,
     "docs/contracts/a2ui/*": _HTTP,
-    "docs/contracts/deep-genome/*": _DEEP_GENOME,
+    "docs/contracts/deep-genome/*": _DEEP_GENOME + _CLIENT,
     "docs/contracts/gene-examples/*": ("tests/unit/test_gene_examples.py",),
-    "docs/contracts/research-input-resolution/*": (
-        "tests/unit/scripts/test_generate_research_input_contracts.py",
-    ),
-    "docs/contracts/resumable-upload/*": (
-        "tests/server/test_resumable_upload_contract_fixtures.py",
-    ),
+    "docs/contracts/research-input-resolution/*": _RESEARCH
+    + _OWNERSHIP
+    + ("tests/unit/scripts/test_generate_research_input_contracts.py",),
+    "docs/contracts/resumable-upload/*": _OWNERSHIP
+    + ("tests/server/test_resumable_upload_contract_fixtures.py",),
     "docs/contracts/unified-attachments/*": (
         "tests/server/test_unified_attachment_contract_fixtures.py",
     ),
     f"{_SERVER}/api/*.py": _HTTP + _CAPABILITIES,
+    f"{_SERVER}/api/agent_runs.py": _OWNERSHIP + _RESEARCH,
+    f"{_SERVER}/api/app.py": _REPLAY,
+    f"{_SERVER}/api/upload_runtime.py": _UPLOAD,
+    f"{_SERVER}/api/factory.py": _UPLOAD,
+    f"{_SERVER}/api/app_support.py": _UPLOAD,
+    f"{_SERVER}/api/routes/agents.py": _OWNERSHIP + _RESEARCH,
+    f"{_SERVER}/api/routes/attachment_inputs.py": _OWNERSHIP + _RESEARCH,
+    f"{_SERVER}/api/routes/expert_context.py": _OWNERSHIP + _RESEARCH,
+    f"{_SERVER}/api/routes/runs.py": _OWNERSHIP,
+    f"{_SERVER}/api/routes/uploads.py": _OWNERSHIP,
+    f"{_SERVER}/api/routes/context_*.py": _REPLAY,
+    f"{_SERVER}/api/research_*.py": _RESEARCH,
+    f"{_SERVER}/runtime/request_context.py": _REPLAY,
+    f"{_SERVER}/runtime/conversation_context/adapters.py": _REPLAY,
+    f"{_SERVER}/runtime/conversation_context/service*.py": _REPLAY,
+    f"{_SERVER}/runtime/conversation_context/store*.py": _REPLAY,
+    f"{_SERVER}/runtime/research_input*.py": _RESEARCH,
     f"{_SERVER}/runtime/background_policy.py": _DOCS,
     f"{_SERVER}/contracts/*.py": _HTTP + _CLIENT,
     f"{_SERVER}/mcp/*.py": _MCP,
@@ -99,13 +133,29 @@ _RULES = {
         for path, test in _SERVER_CLI.items()
     },
     "pyproject.toml": _ALL_CLI
-    + (
-        "tests/unit/test_dependency_contract.py",
-        "tests/unit/test_version_contract.py",
-    ),
-    "scripts/scoped_gate.sh": ("tests/unit/scripts/test_scoped_gate.py",),
-    "scripts/gate_snapshot.py": ("tests/unit/scripts/test_scoped_gate.py",),
-    "scripts/scoped_tests.py": ("tests/unit/scripts/test_scoped_tests.py",),
+    + _PUSH
+    + _RELEASE
+    + ("tests/unit/test_dependency_contract.py",),
+    f"{_SERVER}/version.py": _RELEASE,
+    "scripts/release_gate.py": _RELEASE,
+    "scripts/wheel_smoke.py": _RELEASE,
+    "scripts/wheel_contents.py": _RELEASE,
+    "scripts/scoped_gate.sh": _PUSH,
+    "Makefile": _PUSH + _RELEASE,
+    ".githooks/pre-push": _PUSH,
+    "scripts/gate_snapshot.py": _PUSH,
+    "scripts/push_gate.py": _PUSH,
+    "scripts/push_bootstrap.py": _PUSH,
+    "scripts/__init__.py": _PUSH,
+    "scripts/validate_local.sh": _PUSH,
+    "scripts/validate_commit_messages.py": _PUSH
+    + ("tests/unit/scripts/test_validate_commit_messages.py",),
+    "scripts/scoped_tests.py": _SKILLS
+    + ("tests/unit/scripts/test_scoped_tests.py",),
+    "skills/*": _SKILLS,
+    "*/SKILL.md": _SKILLS,
+    "docs/guides/extending-phytomni.md": _SKILLS,
+    "tests/support/markdown.py": _DOCS + _SKILLS,
     "skills/phytomni-agent-development/*": _MCP + _CAPABILITIES,
     "skills/phytomni-config-sync/*": _CONFIG,
     "skills/phytomni-contract-sync/*": _CLIENT + _HTTP + _DEEP_GENOME,

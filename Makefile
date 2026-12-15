@@ -17,6 +17,7 @@ GIT_SSH_KEEPALIVE := ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=120 -o
 
 .DEFAULT_GOAL := help
 .PHONY: help commit-check scoped precommit prepush full push
+.PHONY: wheel-check release-check
 
 help:
 	@printf 'Phytomni-Bot quality gate targets:\n\n'
@@ -25,9 +26,11 @@ help:
 	@printf '  make precommit   staged snapshot only\n'
 	@printf '  make prepush     manual branch and working-tree preview only\n'
 	@printf '  make full        run the full local gate without pushing\n'
-	@printf '  make push        git push with SSH keepalive\n'
+	@printf '  make wheel-check   build and test fresh installs (preview)\n'
+	@printf '  make release-check verify a frozen candidate; see release guide\n'
+	@printf '  make push        check active hooks; push with SSH keepalive\n'
 	@printf '  make help        this message\n\n'
-	@printf 'The installed pre-push hook always runs the full local gate.\n'
+	@printf 'The installed pre-push hook checks each outgoing commit tip.\n'
 
 commit-check:
 	@python3 scripts/validate_commit_messages.py --not-on-remotes HEAD
@@ -44,5 +47,11 @@ prepush:
 full:
 	@scripts/validate_local.sh
 
+wheel-check release-check:
+	@python3 -B -m scripts.release_gate $@
+
 push:
-	@GIT_SSH_COMMAND='$(GIT_SSH_KEEPALIVE)' git push $(ARGS)
+	@set -eu; \
+	entry=$$(git --no-replace-objects cat-file blob HEAD:scripts/push_bootstrap.py); \
+	test -n "$$entry"; \
+	GIT_SSH_COMMAND='$(GIT_SSH_KEEPALIVE)' python3 -ISB -c "$$entry" push $(ARGS)

@@ -2,7 +2,7 @@
 # Chinese Academy of Agricultural Sciences. 2024-2026. All rights reserved.
 # Author: xieshang (xieshang0608@gmail.com)
 #         guxiaofeng (guxiaofeng@caas.cn)
-"""Run the manual scoped gate in a disposable local Git checkout."""
+"""Prepare disposable local checkouts for preview and publication gates."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 
@@ -41,7 +42,7 @@ def _staged_entries() -> bytes:
     return bytes(entries)
 
 
-def _snapshot_environment(snapshot: Path) -> dict[str, str]:
+def snapshot_environment(snapshot: Path) -> dict[str, str]:
     """Keep Git local to the snapshot and reuse the installed tools."""
     env = os.environ.copy()
     for name in _git("rev-parse", "--local-env-vars").decode().splitlines():
@@ -53,10 +54,142 @@ def _snapshot_environment(snapshot: Path) -> dict[str, str]:
     return env
 
 
-def _check_snapshot(snapshot: Path, staged: bytes) -> int:
+def link_tools(snapshot: Path, env: dict[str, str]) -> None:
+    """Expose installed tools without syncing the developer's environment."""
+    root = Path.cwd()
+    for name in ("shfmt", "actionlint"):
+        for tool in root.glob(f".cache/phytomni/{name}-v*/{name}"):
+            link = snapshot / tool.relative_to(root)
+            if link.resolve() != link:
+                sys.exit("gate: unexpected link in snapshot tool path")
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(tool)
+    # Pyright resolves venvPath relative to the snapshot's pyproject.toml.
+    if Path(env["UV_PROJECT_ENVIRONMENT"]).is_dir():
+        (snapshot / ".venv").symlink_to(env["UV_PROJECT_ENVIRONMENT"])
+
+
+def _requirements(source: str) -> tuple[object, object, object]:
+    """Compare TOML values, ignoring comments and requirement list order."""
+    config = tomllib.loads(source)
+    project = config.get("project", {})
+    build = config.get("build-system", {})
+    if "requires" in build:
+        build["requires"] = sorted(build["requires"])
+    extras = project.get("optional-dependencies", {})
+    hatch = config.get("tool", {}).get("hatch", {})
+    return (
+        (project.get("requires-python"), build),
+        (
+            sorted(project.get("dependencies", [])),
+            {key: sorted(values) for key, values in extras.items()},
+            config.get("dependency-groups", {}),
+            config.get("tool", {}).get("uv", {}),
+        ),
+        (
+            sorted(project.get("dynamic", [])),
+            hatch.get("version"),
+            hatch.get("build"),
+        ),
+    )
+
+
+def dependency_impact(snapshot: Path, base: str) -> str:
+    """Compare against HEAD for edits or the upstream for a branch."""
+    path = "pyproject.toml"
+    previous = b""
+    if base and _git("ls-tree", base, "--", path):
+        previous = _git("show", f"{base}:{path}")
+    target = snapshot / path
+    if target.is_symlink() or (previous and not target.is_file()):
+        sys.exit("gate: missing or linked pyproject.toml")
+    current = target.read_bytes() if target.exists() else b""
+    if current == previous:
+        return ""
+    old_build, old_deps, old_wheel = _requirements(previous.decode())
+    new_build, new_deps, new_wheel = _requirements(current.decode())
+    if old_build != new_build:
+        return "build"
+    if old_wheel != new_wheel:
+        return "wheel" if old_deps == new_deps else "build"
+    return "full" if old_deps != new_deps else ""
+
+
+def build_environment() -> dict[str, str]:
+    """Do not inherit Make overrides, application settings or active envs."""
+    env = {
+        key: os.environ[key]
+        for key in (
+            "HOME",
+            "LANG",
+            "UV_CACHE_DIR",
+            "UV_OFFLINE",
+            "UV_PYTHON_DOWNLOADS",
+            "UV_PYTHON_INSTALL_DIR",
+        )
+        if key in os.environ
+    }
+    active = {
+        Path(os.environ.get(key, ".venv")).absolute() / "bin"
+        for key in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT")
+    }
+    env["PATH"] = os.pathsep.join(
+        part
+        for part in os.get_exec_path()
+        if part and Path(part).is_absolute() and Path(part) not in active
+    )
+    return env
+
+
+def _verify_dependencies(snapshot: Path, impact: str) -> None:
+    """Install the candidate only into a new environment in its checkout."""
+    venv = snapshot / ".venv"
+    if venv.exists() or venv.is_symlink():
+        sys.exit("gate: expected an empty environment path")
+    env = build_environment()
+    env["UV_PROJECT_ENVIRONMENT"] = str(venv)
+    env["UV_NO_SYNC"] = "1"
+
+    def run(*args: str) -> None:
+        subprocess.run(args, cwd=snapshot, env=env, check=True)
+
+    run(sys.executable, "scripts/scan_secrets.py", "--staged")
+    run("git", "diff", "--cached", "--check")
+    if impact == "wheel":
+        run("make", "wheel-check")
+        return
+    print("==> dependency change: checking isolated install", flush=True)
+    link_tools(snapshot, env)
+    run("uv", "venv", ".venv")
+    env["PATH"] = str(venv / "bin") + os.pathsep + env["PATH"]
+    python = str(venv / "bin/python")
+    with (snapshot / "pyproject.toml").open("rb") as stream:
+        config = tomllib.load(stream)
+    groups = [
+        arg
+        for name in config.get("dependency-groups", {})
+        for arg in ("--group", name)
+    ]
+    run(
+        "uv",
+        "pip",
+        "install",
+        "--python",
+        python,
+        "-e",
+        ".[dev,demo]",
+        *groups,
+    )
+    run("uv", "pip", "check", "--python", python)
+    run("make", "full")
+    if impact == "build":
+        run("make", "wheel-check")
+
+
+def _check_snapshot(snapshot: Path, staged: bytes, upstream: str) -> int:
     """Build a private index before materializing any working files."""
     root = Path.cwd()
-    env = _snapshot_environment(snapshot)
+    env = snapshot_environment(snapshot)
 
     def git(*args: str, data: bytes | None = None) -> None:
         subprocess.run(
@@ -64,11 +197,12 @@ def _check_snapshot(snapshot: Path, staged: bytes) -> int:
         )
 
     git("clone", "-q", "--local", "--shared", "--no-checkout", str(root), ".")
-    if _git("rev-parse", "--revs-only", "HEAD"):
-        git("read-tree", "HEAD")
+    head = _git("rev-parse", "--revs-only", "HEAD").decode().strip()
+    if head:
+        git("read-tree", head)
     if staged:
         git("update-index", "-z", "--index-info", data=staged)
-    else:
+    if not staged or upstream:
         paths = _git(
             "ls-files", "-z", "--modified", "--others", "--exclude-standard"
         )
@@ -81,18 +215,15 @@ def _check_snapshot(snapshot: Path, staged: bytes) -> int:
             "--stdin",
             data=paths,
         )
-    # Reuse only the tools the existing runners look up by pinned version.
-    for name in ("shfmt", "actionlint"):
-        for tool in root.glob(f".cache/phytomni/{name}-v*/{name}"):
-            link = snapshot / tool.relative_to(root)
-            link.parent.mkdir(parents=True, exist_ok=True)
-            link.symlink_to(tool)
     git("checkout-index", "--all")
-    # Pyright resolves venvPath relative to the snapshot's pyproject.toml.
-    if Path(env["UV_PROJECT_ENVIRONMENT"]).is_dir():
-        (snapshot / ".venv").symlink_to(env["UV_PROJECT_ENVIRONMENT"])
+    impact = dependency_impact(snapshot, upstream or head)
+    if impact:
+        _verify_dependencies(snapshot, impact)
+        if impact != "wheel":
+            return 0
+    link_tools(snapshot, env)
     return subprocess.run(
-        ["sh", "scripts/scoped_gate.sh", "snapshot"],
+        ["sh", "scripts/scoped_gate.sh", "snapshot", upstream],
         cwd=snapshot,
         env=env,
         check=False,
@@ -105,11 +236,15 @@ def main(mode: str) -> int:
     if not staged and mode == "precommit":
         print("==> no staged changes; nothing to check")
         return 0
-    scope = "staged" if staged else "worktree"
+    upstream = sys.argv[2] if mode == "prepush" else ""
+    scope = "staged" if staged and not upstream else "worktree"
     print(f"==> scoped gate ({mode}, {scope})", flush=True)
     with tempfile.TemporaryDirectory(prefix="phytomni-gate-") as temp:
-        return _check_snapshot(Path(temp), staged)
+        return _check_snapshot(Path(temp).resolve(), staged, upstream)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1]))
+    try:
+        raise SystemExit(main(sys.argv[1]))
+    except subprocess.CalledProcessError as exc:
+        sys.exit(f"gate: {exc.cmd[0]} failed (exit {exc.returncode})")
