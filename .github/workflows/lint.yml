@@ -122,6 +122,8 @@ jobs:
 
   mypy:
     runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
     strategy:
       fail-fast: false
       matrix:
@@ -137,6 +139,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install uv
           uv sync --extra dev
+          uv run --extra dev python scripts/check_ci_python.py \
+            "${{ matrix.python-version }}"
       - name: Type check with mypy
         run: |
           uv run --extra dev python --version
@@ -146,6 +150,8 @@ jobs:
 
   pyright:
     runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
     strategy:
       fail-fast: false
       matrix:
@@ -161,6 +167,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install uv
           uv sync --extra dev
+          uv run --extra dev python scripts/check_ci_python.py \
+            "${{ matrix.python-version }}"
       - name: Type check with pyright
         run: >-
           uv run --extra dev pyright --pythonversion
@@ -168,6 +176,8 @@ jobs:
 
   pylint:
     runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
     strategy:
       fail-fast: false
       matrix:
@@ -183,6 +193,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install uv
           uv sync --extra dev --extra demo
+          uv run --extra dev --extra demo python scripts/check_ci_python.py \
+            "${{ matrix.python-version }}"
       - name: Analyse code and exact exemptions with pylint
         run: >-
           uv run --extra dev --extra demo python
@@ -217,6 +229,8 @@ jobs:
 
   pytest:
     runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
     strategy:
       fail-fast: false
       matrix:
@@ -234,6 +248,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install uv
           uv sync --extra dev
+          uv run --extra dev python scripts/check_ci_python.py \
+            "${{ matrix.python-version }}"
       - name: Run offline tests with coverage
         env:
           # Several agents/* modules call SensitiveConfig.load() at
@@ -262,7 +278,7 @@ jobs:
         run: |
           uv run --extra dev python --version
           uv run --extra dev uv pip list --format freeze
-          uv run --extra dev pytest \
+          uv run --extra dev python -m pytest \
             --cov=mcp_server_phytomni \
             --cov=mcp_client_phytomni \
             --cov-report=term-missing \
