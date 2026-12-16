@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -114,6 +115,47 @@ def test_package_snapshot_records_versions_not_sources() -> None:
         wheel_smoke.package_snapshot([], {"indirect": "/private/path"})
 
 
+@pytest.mark.parametrize(
+    ("requirements", "resolved"),
+    [
+        (["one>=1"], "0.5"),
+        (["one>=1,<2"], "2.0"),
+        (["one!=1.2.*", "One>=1"], "1.2.3"),
+        (["one>=1", "ONE[extra]~=1.1"], "2.0"),
+        (['one>=2; python_version == "3.12"'], "1.0"),
+        (['one<2; python_full_version == "3.12.1"'], "2.0"),
+        (["one>=1"], "invalid"),
+    ],
+)
+def test_snapshot_checks_every_applicable_specifier(
+    requirements: list[str], resolved: str
+) -> None:
+    """A second declaration must not overwrite a tighter constraint."""
+    with pytest.raises(ValueError, match="requirement"):
+        wheel_smoke.package_snapshot(
+            requirements, {"One": resolved}, python="3.12.1"
+        )
+
+
+@pytest.mark.parametrize("python", ["3.12", "3.12.1"])
+def test_snapshot_selects_constraints_for_recorded_python(python: str) -> None:
+    """An inactive bound cannot reject a valid runtime or promote a dep."""
+    report = wheel_smoke.package_snapshot(
+        [
+            "Example_Thing[extra]>=1.9",
+            'example-thing~=1.10; python_version == "3.12"',
+            'example-thing>=2; python_full_version >= "3.12.2"',
+            'other<1; python_version != "3.12"',
+        ],
+        {"Example.Thing": "1.10.1", "other": "2"},
+        python=python,
+    )
+    assert report == {
+        "direct": {"example-thing": "1.10.1"},
+        "transitive": {"other": "2"},
+    }
+
+
 @pytest.mark.parametrize("count", [0, 2])
 def test_requires_one_wheel(tmp_path: Path, count: int) -> None:
     """Do not select an arbitrary wheel when a build is incomplete."""
@@ -123,9 +165,20 @@ def test_requires_one_wheel(tmp_path: Path, count: int) -> None:
         release_gate.single_wheel(tmp_path)
 
 
-@pytest.mark.parametrize("mode", ["wheel-check", "release-check"])
+def test_prepare_rejects_linked_destination(
+    candidate: Path, tmp_path: Path
+) -> None:
+    """A path through a symlink must not redirect the release packet."""
+    link = tmp_path / "alias"
+    link.symlink_to(tmp_path)
+    with pytest.raises(CaptureError):
+        release_gate.output_path(candidate, str(link / "new"))
+
+
+@pytest.mark.parametrize("mode", ["wheel-check", "release-prepare"])
 @pytest.mark.parametrize(
-    "failure", ["none", "install", "sha", "wheel", "incomplete", "cli"]
+    "failure",
+    ["none", "install", "sha", "wheel", "swapped", "incomplete", "cli"],
 )
 def test_same_wheel_and_evidence_boundary(
     candidate: Path, monkeypatch: pytest.MonkeyPatch, mode: str, failure: str
@@ -136,10 +189,10 @@ def test_same_wheel_and_evidence_boundary(
     used: list[tuple[Path, str]] = []
 
     def build(
-        _root: Path, temp: Path, version: str, sha: str | None
+        _root: Path, temp: Path, config: dict[str, object], sha: str | None
     ) -> tuple[Path, str]:
-        assert bool(sha) == (mode == "release-check")
-        path = temp / f"test-{version}.whl"
+        assert (config, bool(sha)) == (project, mode == "release-prepare")
+        path = temp / f"test-{config['version']}.whl"
         path.write_bytes(b"package")
         return path, "test 1.0"
 
@@ -154,12 +207,16 @@ def test_same_wheel_and_evidence_boundary(
             (candidate / "scratch").touch()
         if failure == "wheel":
             path.write_bytes(b"different")
+        if failure == "swapped":
+            path.write_bytes(b"different" if py == "3.12" else b"package")
         if failure == "incomplete":
             return {"python": py}
         return {
             "python": f"{py}.0",
+            "version": VERSION,
             "checks": dict.fromkeys(
-                ["pip_check", "imports", "cli", "versions"], "passed"
+                ["pip_check", "imports", "cli", "versions", "resources"],
+                "passed",
             ),
             "cli": list("abcd" if failure == "cli" else "abcde"),
             "dependencies": {"direct": {"one": "1.0"}, "transitive": {}},
@@ -168,7 +225,21 @@ def test_same_wheel_and_evidence_boundary(
     monkeypatch.setattr(release_gate, "project_metadata", lambda _: project)
     monkeypatch.setattr(release_gate, "_build", build)
     monkeypatch.setattr(release_gate, "verify_install", smoke)
-    formal = mode == "release-check"
+    monkeypatch.setattr(
+        release_gate,
+        "development_snapshot",
+        lambda *_: {
+            "python": "3.12.13",
+            "version": VERSION,
+            "cli": list("abcde"),
+            "checks": dict.fromkeys(
+                ("pip_check", "imports", "cli", "versions", "resources"),
+                "passed",
+            ),
+            "dependencies": {"direct": {"dev": "1.1"}, "transitive": {}},
+        },
+    )
+    formal = mode == "release-prepare"
     if failure not in {"none", "sha"} or (formal and failure == "sha"):
         with pytest.raises(ValueError):
             release_gate.main(mode)
@@ -184,6 +255,24 @@ def test_same_wheel_and_evidence_boundary(
     assert len(report["sha256"]) == 64
     assert (output / report["wheel"]).read_bytes() == b"package"
     assert set(report["runtime"]) == {"3.12", "3.13", "3.14"}
+    for record in report["runtime"].values():
+        assert record["wheel_sha256"] == report["sha256"]
+        assert record["version"] == VERSION
+        assert record["checks"]["resources"] == "passed"
+    if formal:
+        assert report["repository"] == "Phytomni/Phytomni-Bot"
+        assert report["size"] == 7
+        assert report["development"]["python"] == "3.12.13"
+        assert report["execution_id"]
+        assert report["build_python"]
+        assert (
+            report["built_utc"] <= report["verified_utc"]
+            and report["development"]["wheel_sha256"] == report["sha256"]
+        )
+        checks = (output / "checksums.sha256").read_text().splitlines()
+        for file in (output / report["wheel"], output / "dependencies.json"):
+            digest = hashlib.sha256(file.read_bytes()).hexdigest()
+            assert f"{digest}  {file.name}" in checks
 
 
 def test_hidden_edit_cannot_certify_candidate(candidate: Path) -> None:

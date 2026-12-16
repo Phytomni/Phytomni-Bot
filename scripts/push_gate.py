@@ -11,9 +11,19 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from time import monotonic
 
-from scripts.gate_snapshot import link_tools, snapshot_environment
+from scripts.gate_snapshot import (
+    build_environment,
+    dependency_impact,
+    prepare_environment,
+    snapshot_environment,
+)
+
+_HOOKS = ("pre-commit", "commit-msg", "pre-push")
 
 
 def _git(*args: str) -> str:
@@ -23,11 +33,12 @@ def _git(*args: str) -> str:
 
 def _check_hooks() -> None:
     """Check the effective Git path, permission and committed hook content."""
-    for name in ("pre-commit", "commit-msg", "pre-push"):
+    for name in _HOOKS:
         hook = Path(".githooks") / name
         active = Path(_git("rev-parse", "--git-path", f"hooks/{name}"))
         if (
-            not active.is_file()
+            active.absolute() != hook.absolute()
+            or not active.is_file()
             or not os.access(active, os.X_OK)
             or active.resolve(strict=True) != hook.absolute()
             or _git("hash-object", "--no-filters", str(active))
@@ -87,11 +98,34 @@ def _published_refs(bases: set[str]) -> bytes:
     )
 
 
+@contextmanager
+def _timed(label: str) -> Iterator[None]:
+    """Record partial durations on failure as well as successful checks."""
+    start = monotonic()
+    try:
+        yield
+    finally:
+        print(f"==> pre-push: {label} {monotonic() - start:.2f}s", flush=True)
+
+
+@contextmanager
+def _workspace() -> Iterator[Path]:
+    """Time destruction even if a child process fails."""
+    with ExitStack() as stack:
+        temp = stack.enter_context(
+            tempfile.TemporaryDirectory(prefix="phytomni-push-")
+        )
+        try:
+            yield Path(temp).resolve()
+        finally:
+            with _timed("cleanup"):
+                stack.close()
+
+
 def _check_tip(tip: str, bases: set[str]) -> None:
     """Run the full gate at exactly the commit Git is about to send."""
     print(f"==> pre-push: full gate at {tip}", flush=True)
-    with tempfile.TemporaryDirectory(prefix="phytomni-push-") as temp:
-        snapshot = Path(temp).resolve()
+    with _workspace() as snapshot:
         env = snapshot_environment(snapshot)
         env["GIT_NO_REPLACE_OBJECTS"] = "1"
 
@@ -137,8 +171,14 @@ def _check_tip(tip: str, bases: set[str]) -> None:
             capture=True,
         ):
             sys.exit(f"pre-push: expected a clean checkout of {tip}")
-        link_tools(snapshot, env)
+        env = build_environment()
+        env["GIT_NO_REPLACE_OBJECTS"] = "1"
+        # Scan tracked inputs before invoking any package build backend.
+        run(sys.executable, "-ISB", "scripts/scan_secrets.py", "--all")
+        wheel = False
         for base in sorted(bases):
+            if not base or dependency_impact(snapshot, base) == "build":
+                wheel = True
             selection = (
                 ["--range", f"{base}..{tip}"]
                 if base
@@ -146,16 +186,25 @@ def _check_tip(tip: str, bases: set[str]) -> None:
             )
             run(
                 sys.executable,
+                "-ISB",
                 "scripts/validate_commit_messages.py",
                 *selection,
             )
-        run("scripts/validate_local.sh")
+        with _timed("environment"):
+            env = prepare_environment(snapshot)
+        with _timed("validation"):
+            run("scripts/validate_local.sh")
+            if wheel:
+                run("make", "wheel-check")
 
 
 def main() -> None:
     """Start Git only after checking the local publication entrypoint."""
-    if sys.argv[1] == "push":
+    if sys.argv[1] in {"hooks-check", "push"}:
         _check_hooks()
+        if sys.argv[1] == "hooks-check":
+            print("Active project hooks: " + ", ".join(_HOOKS))
+            return
         args = sys.argv[2:]
         if any(arg.startswith("--no-v") for arg in args):
             sys.exit("push: cannot bypass the project hooks")
