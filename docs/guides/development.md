@@ -266,6 +266,7 @@ The `Makefile` adds a scoped gate for faster feedback:
 ```bash
 make help          # list targets
 make commit-check  # validate unpublished commit messages
+make hooks-check   # verify active hooks and launcher without pushing
 make full          # full validate_local.sh
 make scoped        # staged snapshot, or current edits when nothing is staged
 make precommit     # staged snapshot only
@@ -297,12 +298,18 @@ settings instead creates a fresh environment in the disposable checkout,
 installs `.[dev,demo]` and all declared dependency groups, runs
 `uv pip check` and requires `make full`. Nested checks use a controlled
 environment without application settings or caller Make overrides.
-Python support and build-system changes also require
-[`make wheel-check`](releasing.md#verify-the-wheel). Changes confined to
-Hatch build or version settings and dynamic metadata add that wheel check
-to the ordinary scoped checks without a full reinstall. Allow for package
-downloads or provide a populated offline cache. A failed check stops the
-preview. Neither a preview nor a push constitutes release approval.
+Changes to runtime requirements, Python support, the build backend,
+Hatch packaging settings, version sources, package resources or project
+metadata require both the full gate and
+[`make wheel-check`](releasing.md#verify-the-wheel). The root `README.md`
+and `LICENSE` are build inputs too; editing either triggers both checks.
+Unrelated Markdown (including `docs/README.md`) does not trigger a build
+on its own. The same packaging rules cover adding,
+removing or renaming a CLI and changing its callable without changing
+the command name. Changes confined to dev/demo dependencies or dependency
+groups require the full gate without the additional wheel check.
+Use installed interpreters and a populated offline cache. A failed check
+stops the preview. Neither a preview nor a push constitutes release approval.
 
 ### Which tests run in a preview?
 
@@ -351,7 +358,7 @@ extra before retrying. The hook does not download tools or sync dependencies.
 After a failure, fix and explicitly stage the affected paths, then rerun
 `make scoped` before committing.
 
-Both `make push` and the installed `pre-push` hook start the Python
+`make hooks-check`, `make push` and the installed `pre-push` hook start the Python
 launcher from the current checkout's `HEAD`. Before importing gate code,
 it checks that `scripts/push_bootstrap.py`, `scripts/__init__.py`,
 `scripts/push_gate.py` and `scripts/gate_snapshot.py` are regular files
@@ -360,9 +367,11 @@ modules or bytecode. Review and commit changes to these files together
 with their entry points before pushing. The local Makefile and installed
 hook are still trusted entry points.
 
-`make push` checks that Git resolves all three hooks to executable
+`make hooks-check` checks that Git resolves all three hooks to executable
 project files matching the current checkout's `HEAD`. A missing, changed
-or misdirected hook stops the command before it contacts the remote.
+or misdirected hook fails the check. It does not install hooks, stage
+changes, edit Git configuration or contact the remote. `make push` repeats
+this check before starting Git with SSH keepalive.
 Review any local changes first. The installer configures the hook path
 and permissions; it does not restore missing or edited files. The push
 command does not install hooks or change your Git configuration.
@@ -376,12 +385,20 @@ annotated tags to commits and runs `scripts/validate_local.sh` (the
 `make full` gate) once per distinct outgoing tip, even if several refs
 name it. Deletions and up-to-date refs have no new tip to test.
 
-Each run uses a disposable checkout of that commit and its own index.
-It uses the installed development and demo environment without syncing
-it. Staged, unstaged and untracked files do not enter the checked tree.
-An unknown base, invalid target, checkout error or failed gate blocks
-the push. Fetch and inspect missing history before retrying. Never
-substitute the `make prepush` preview for this check.
+Each distinct tip gets its own temporary checkout, index and new `.venv`.
+The gate installs that tip's `.[dev,demo]` and dependency groups, runs
+`uv pip check` and verifies both Python packages import from the snapshot
+using the project's synthetic settings. The developer's environment, local
+edits and untracked lock file do not supply packages or source. The gate
+uses installed interpreters and cached dependencies, not automatic downloads.
+If anything is missing, provision the required tools or cache separately.
+
+New refs require a wheel check. For updates, the same packaging rules as
+previews apply: if any destination needs the check, it runs once for that
+tip after the full gate. The hook reports environment, validation and
+cleanup times. An unknown base, invalid target, checkout error or failed
+check blocks the entire push. Fetch and inspect missing history before
+retrying. Never substitute the `make prepush` preview for this check.
 
 After a non-fast-forward rejection, inspect both histories. Consider a
 rebase only with a clean index and worktree, when all unpublished commits

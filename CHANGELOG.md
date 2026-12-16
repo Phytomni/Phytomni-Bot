@@ -32,6 +32,9 @@ citation database](docs/ops/upgrading.md).
   searches. CSS reranks results by default. External reranking is optional.
   Evolution defaults to `All` unless the graph receives target taxonomy IDs;
   it no longer consults the species FAQ.
+- Direct and relay configuration examples now use concurrency limits of
+  25 for LLM calls, 4 for CSS searches and 2 for external reranking. These
+  are example settings, not runtime defaults or throughput guarantees.
 - Citation lookup requires the CSS SQLite layout. Unmatched references now
   keep their titles and set `citation_metadata_degraded` by default.
 - Context packing uses `MAX_CONTEXT_CHARS` (262144) separately from
@@ -47,6 +50,11 @@ citation database](docs/ops/upgrading.md).
 - The HTTP client checks the returned run ID and reads the public report
   fields. CLI polling keeps the newest visible DeepGenome report while
   honoring terminal status, including cancellation.
+- Expired upload cleanup can now initialize storage on its first request.
+  HTTP shutdown waits up to `API_GRACEFUL_SHUTDOWN` for active cleanup
+  before closing outbound connections.
+- Local result paths with Windows separators now resolve to their parent
+  run. Relative paths to shared output are no longer reused as caller output.
 - Failed Expert selection releases only its own unstarted turn. Routing
   history excludes incomplete exchanges.
 - Chat retries eligible SDK status errors before a stream opens.

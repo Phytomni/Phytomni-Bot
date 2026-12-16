@@ -36,6 +36,13 @@ with this build. Both HTTP and MCP reject the old citation schema at startup.
    To omit unmatched citations and renumber the remaining references, set
    `CITATION_OMIT_UNMATCHED=true` in the serving process. The stdio client
    does not forward this switch automatically.
+1. Before enabling delegated Research submissions, reconcile outstanding
+   runs with their original owners. Do not resubmit them automatically:
+   a different owner can create a second run. Verify [ownership checks](http-api-runbook.md#responsibility-by-boundary)
+   on native and Expert requests with both the caller and the asset owner.
+   Test polling, cancellation and replay; file access alone must not confer
+   run access. Keep delegated submissions disabled until the paired check
+   passes.
 
 ### Verification
 
