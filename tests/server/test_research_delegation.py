@@ -136,6 +136,33 @@ def _request(route: str, asset_id: str) -> tuple[str, dict[str, Any]]:
     return _EXPERT, body
 
 
+@pytest.mark.parametrize("route", ["native", "expert"])
+@pytest.mark.parametrize(
+    ("key", "status"),
+    [(None, 400), ("", 400), ("not valid", 422), ("a" * 256, 422)],
+)
+async def test_invalid_key_stops_before_research_reservation(
+    api_client: httpx.AsyncClient,
+    case: _Case,
+    route: str,
+    key: str | None,
+    status: int,
+) -> None:
+    """The two non-conversation routes share the same admission boundary."""
+    path, body = _request(route, case.asset.asset_id)
+    headers = dict(case.gateway)
+    if key is not None:
+        headers["Idempotency-Key"] = key
+    response = await api_client.post(path, headers=headers, json=body)
+    assert response.status_code == status
+    assert response.json()["error"]["code"] == (
+        "research_idempotency_key_required"
+    )
+    assert not case.registry.list_runs(owner="gateway")
+    assert not case.registry.list_runs(owner="u1")
+    assert not case.launches
+
+
 @pytest.mark.parametrize(
     "route", ["native", "expert", "native-context", "expert-context"]
 )
@@ -283,6 +310,10 @@ async def test_replay_cannot_change_asset_authority(
     assert changed.status_code == 409
     assert changed.json()["error"]["code"] == "research_idempotency_conflict"
     assert first.json()["run_id"] not in changed.text
+    (original,) = case.registry.list_runs(owner="gateway")
+    assert original.spec.run_id == first.json()["run_id"]
+    assert not case.registry.list_runs(owner="u1")
+    assert not case.registry.list_runs(owner="other")
     assert len(case.launches) == 1
 
 

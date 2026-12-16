@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Iterator
+from io import StringIO
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -31,10 +33,15 @@ from mcp_server_phytomni.agents.expert import (
     select_expert_tool,
 )
 from mcp_server_phytomni.agents.expert import router as expert_router
+from mcp_server_phytomni.agents.expert.routing_observability import (
+    ExpertProviderAttemptResult,
+    record_expert_provider_attempt,
+)
 from mcp_server_phytomni.config.defaults import ServerConfig
 from mcp_server_phytomni.mcp.schemas import agent_openai_tool_specs
 from mcp_server_phytomni.runtime.outbound import OutboundPoolName
 from tests.support.expert_router_fakes import patch_expert_router
+from tests.support.logging_helpers import capture_non_propagating_logger
 from tests.support.outbound_fakes import (
     assert_started_pool_attempts,
     recording_openai_resources,
@@ -896,6 +903,48 @@ def _provider_records(
     ]
 
 
+@pytest.fixture(
+    name="provider_log_sink", params=[True, False], ids=["root", "package"]
+)
+def _provider_log_sink(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> Iterator[bool]:
+    """Capture at the root or the HTTP package boundary, never the child."""
+    package = logging.getLogger("mcp_server_phytomni")
+    propagate = request.param
+    if propagate:
+        monkeypatch.setattr(package, "propagate", True)
+        yield propagate
+    else:
+        with capture_non_propagating_logger(package.name, caplog.handler):
+            yield propagate
+
+
+def test_provider_attempt_reaches_expected_handlers(
+    provider_log_sink: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Both paths reach the package; only propagation reaches the root."""
+    caplog.set_level(logging.INFO, logger=_PROVIDER_LOGGER)
+    package = logging.getLogger("mcp_server_phytomni")
+    root = logging.getLogger()
+    local, upstream = StringIO(), StringIO()
+    with pytest.MonkeyPatch.context() as patch:
+        for logger, stream in ((package, local), (root, upstream)):
+            handlers = [*logger.handlers, logging.StreamHandler(stream)]
+            patch.setattr(logger, "handlers", handlers)
+        record_expert_provider_attempt(
+            ExpertProviderAttemptResult.OK, duration_ms=7, attempt=0
+        )
+
+    (record,) = _provider_records(caplog)
+    message = record.getMessage()
+    assert local.getvalue().count(message) == 1
+    assert upstream.getvalue().count(message) == int(provider_log_sink)
+
+
+@pytest.mark.usefixtures("provider_log_sink")
 async def test_complete_expert_routing_logs_ok_duration(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -925,6 +974,7 @@ async def test_complete_expert_routing_logs_ok_duration(
     assert _PROVIDER_SENTINEL not in caplog.text
 
 
+@pytest.mark.usefixtures("provider_log_sink")
 async def test_complete_expert_routing_logs_timeout_without_payload(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
