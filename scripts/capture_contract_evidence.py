@@ -17,10 +17,22 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from scripts.ci_evidence import (
+    SUPPORTED_PYTHON,
+    CaptureError,
+    parse_python_matrix,
+    validate_ci,
+)
+from scripts.evidence_packet import (
+    hash_lines,
+    new_packet,
+    read_members,
+    write_members,
+)
+
 _ROOT = Path(__file__).resolve().parents[1]
-_SHA_PATTERN = re.compile(r"\bbot_sha=([^\s]+)")
-_EXIT_PATTERN = re.compile(r"\bexit_code=(-?\d+)\b")
-_VERSION_PATTERN = re.compile(r"3\.1[234]")
+_SHA_PATTERN = re.compile(r"\bbot_sha=(\S*)")
+_EXIT_PATTERN = re.compile(r"\bexit_code=(\S*)")
 _SHA_VALUE = re.compile(r"^[0-9a-f]{40}$")
 _FORBIDDEN_TEXT = (
     "Bearer ",
@@ -29,7 +41,6 @@ _FORBIDDEN_TEXT = (
     "PROVIDER-PAYLOAD",
     "PRIVATE_RESULT",
 )
-SUPPORTED_PYTHON = ("3.12", "3.13", "3.14")
 A2UI_FIXTURES = (
     "docs/contracts/a2ui/chat_confirm/downlink.json",
     "docs/contracts/a2ui/chat_form/downlink.json",
@@ -68,22 +79,24 @@ __all__ = [
     "ArtifactInputs",
     "CaptureError",
     "CaptureOptions",
+    "Checkout",
     "ContractHashes",
     "GateEvidence",
     "HTTP_GOLDENS",
     "SUPPORTED_PYTHON",
     "capture_evidence",
+    "checkout",
     "ensure_output_root",
+    "json_object",
+    "load_ci",
+    "load_gate",
     "main",
     "parse_gate_log",
     "parse_python_matrix",
     "validate_public_json",
+    "verify_packet",
     "write_artifact",
 ]
-
-
-class CaptureError(RuntimeError):
-    """Raised when evidence is incomplete, stale, or unsafe to publish."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,9 +120,8 @@ class GateEvidence:
 class AcceptanceEvidence:
     """Public manifest fields for one current-SHA evidence packet."""
 
-    bot_sha: str
-    branch: str
-    worktree_clean: bool
+    source: Checkout
+    ci_execution_id: str
     hashes: ContractHashes
     gates: GateEvidence
     generated_at: str
@@ -132,8 +144,7 @@ class ArtifactInputs:
 
     focused_log: str
     full_gate_log: str
-    python_matrix: dict[str, str]
-    worktree_text: str
+    python_matrix: Mapping[str, Any]
 
 
 def _validate_sha(value: str, *, label: str = "SHA") -> str:
@@ -171,52 +182,12 @@ def parse_gate_log(text: str, *, expected_sha: str | None = None) -> int:
     exits = _EXIT_PATTERN.findall(text)
     if len(exits) != 1:
         raise CaptureError("gate log must contain exactly one exit_code")
+    if not re.fullmatch(r"-?[0-9]{1,10}", exits[0]):
+        raise CaptureError("invalid gate exit code")
     exit_code = int(exits[0])
     if exit_code != 0:
         raise CaptureError(f"gate exit code is {exit_code}")
     return exit_code
-
-
-def _matrix_from_jobs(value: Mapping[str, Any]) -> dict[str, str]:
-    """Extract supported interpreter conclusions from a GitHub job payload."""
-    jobs = value.get("jobs")
-    if not isinstance(jobs, list):
-        return {}
-    result: dict[str, str] = {}
-    for job in jobs:
-        if not isinstance(job, Mapping):
-            continue
-        name = str(job.get("name", ""))
-        match = _VERSION_PATTERN.search(name)
-        conclusion = job.get("conclusion")
-        if match and isinstance(conclusion, str):
-            result[match.group()] = conclusion.lower()
-    return result
-
-
-def parse_python_matrix(value: Mapping[str, Any]) -> dict[str, str]:
-    """Require successful Python 3.12, 3.13, and 3.14 evidence."""
-    direct = {
-        version: str(value[version]).lower()
-        for version in SUPPORTED_PYTHON
-        if version in value
-    }
-    statuses = direct or _matrix_from_jobs(value)
-    missing = [
-        version for version in SUPPORTED_PYTHON if version not in statuses
-    ]
-    if missing:
-        raise CaptureError("Python matrix missing " + ", ".join(missing))
-    failures = [
-        version
-        for version in SUPPORTED_PYTHON
-        if statuses[version] != "success"
-    ]
-    if failures:
-        raise CaptureError(
-            "Python matrix requires success for " + ", ".join(failures)
-        )
-    return {version: statuses[version] for version in SUPPORTED_PYTHON}
 
 
 def ensure_output_root(repository: Path, output_root: Path) -> Path:
@@ -235,7 +206,7 @@ def _run_git(repository: Path, *args: str) -> str:
     """Run one read-only Git query and return stdout."""
     try:
         completed = subprocess.run(
-            ["git", *args],
+            ["git", "--no-replace-objects", *args],
             cwd=repository,
             check=True,
             capture_output=True,
@@ -249,8 +220,8 @@ def _run_git(repository: Path, *args: str) -> str:
 def _read_text(path: Path, *, label: str) -> str:
     """Read a UTF-8 evidence input without accepting missing files."""
     try:
-        value = path.read_text(encoding="utf-8")
-    except OSError as exc:
+        value = path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeError) as exc:
         raise CaptureError(f"{label} could not be read") from exc
     _validate_text(value, label=label)
     return value
@@ -258,8 +229,20 @@ def _read_text(path: Path, *, label: str) -> str:
 
 def _read_json(path: Path, *, label: str) -> Mapping[str, Any]:
     """Read one JSON evidence input as an object."""
+    return json_object(_read_text(path, label=label), label=label)
+
+
+def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Prevent a later field from silently replacing an earlier result."""
+    if len(dict(pairs)) != len(pairs):
+        raise CaptureError("duplicate JSON field")
+    return dict(pairs)
+
+
+def json_object(text: str, *, label: str) -> Mapping[str, Any]:
+    """Decode the exact bytes previously checked by the packet reader."""
     try:
-        value = json.loads(_read_text(path, label=label))
+        value = json.loads(text, object_pairs_hook=_unique)
     except json.JSONDecodeError as exc:
         raise CaptureError(f"{label} is not valid JSON") from exc
     if not isinstance(value, Mapping):
@@ -306,21 +289,157 @@ def _validate_worktree(status: str, explained: Sequence[str]) -> bool:
     return not dirty
 
 
-def _write_text(path: Path, value: str) -> None:
-    """Write one UTF-8 packet member with a final newline where needed."""
-    try:
-        path.write_text(value, encoding="utf-8")
-    except OSError as exc:
-        raise CaptureError("evidence packet could not be written") from exc
+@dataclass(frozen=True, slots=True)
+class Checkout:
+    """Git identity and cleanliness observed at a gate boundary."""
+
+    sha: str
+    branch: str
+    tree: str
+    status: str
+    clean: bool
 
 
-def _write_hashes(path: Path, values: Mapping[str, str]) -> None:
-    """Write deterministic ``sha256  relative-path`` lines."""
-    content = "".join(
-        f"{digest}  {relative}\n"
-        for relative, digest in sorted(values.items())
+def checkout(repository: Path, explained: Sequence[str]) -> Checkout:
+    """Reject hidden index changes even when status appears clean."""
+    branch = _run_git(repository, "symbolic-ref", "--short", "HEAD")
+    _validate_text(branch, label="gate branch")
+    sha = _validate_sha(_run_git(repository, "rev-parse", "HEAD"))
+    tree = _validate_sha(_run_git(repository, "rev-parse", "HEAD^{tree}"))
+    status = _run_git(
+        repository,
+        "status",
+        "--porcelain",
+        "--branch",
+        "--untracked-files=all",
     )
-    _write_text(path, content)
+    index = _run_git(repository, "ls-files", "-v", "-z")
+    if not branch or any(
+        not item.startswith("H ") for item in index.split("\0") if item
+    ):
+        raise CaptureError("expected a branch and visible index entries")
+    return Checkout(
+        sha, branch, tree, status, _validate_worktree(status, explained)
+    )
+
+
+def _field(log: str, key: str) -> str:
+    values = re.findall(rf"^{key}=(.*)$", log, re.MULTILINE)
+    if len(values) != 1:
+        raise CaptureError(f"expected one gate {key}")
+    return values[0]
+
+
+def load_gate(path: Path, sha: str) -> str:
+    """Check the separately sealed original before consuming its fields."""
+    if path.name != "gate.log" or path.parent.parent.name != sha:
+        raise CaptureError("expected a gate execution for HEAD")
+    log = read_members(path.parent, {"gate.log"})["gate.log"]
+    if path.parent.name != "gate-" + _field(log, "gate_execution_id"):
+        raise CaptureError("wrong gate execution directory")
+    return log
+
+
+def _gate_run(
+    log: str, kind: str, evidence: AcceptanceEvidence
+) -> dict[str, str]:
+    """Bind the gate to the actual source, not just the collection time."""
+    parse_gate_log(log, expected_sha=evidence.source.sha)
+    run = {
+        key: _field(log, key)
+        for key in (
+            "gate",
+            "gate_execution_id",
+            "branch",
+            "git_tree",
+            "clean_before",
+            "clean_after",
+            "output_sha256",
+        )
+    }
+    if (
+        run["gate"] != kind
+        or not re.fullmatch("[a-f0-9]{32}", run["gate_execution_id"])
+        or run["branch"] != evidence.source.branch
+        or run["git_tree"] != _validate_sha(evidence.source.tree)
+    ):
+        raise CaptureError("inconsistent gate identity")
+    if (
+        run["clean_before"] not in {"true", "false"}
+        or run["clean_after"] != run["clean_before"]
+        or not re.fullmatch("[a-f0-9]{64}", run["output_sha256"])
+    ):
+        raise CaptureError("inconsistent gate execution")
+    return run
+
+
+def _members(
+    destination: Path,
+    evidence: AcceptanceEvidence,
+    report: Mapping[str, Any],
+    logs: tuple[str, str],
+) -> dict[str, str]:
+    """Render only validated, bounded fields, never arbitrary log output."""
+    sha = _validate_sha(evidence.source.sha)
+    runs = {
+        "focused": _gate_run(logs[0], "focused", evidence),
+        "full": _gate_run(logs[1], "full", evidence),
+    }
+    identities = {k: run["gate_execution_id"] for k, run in runs.items()}
+    if identities["focused"] == identities["full"]:
+        raise CaptureError("reused gate identity")
+    clean = evidence.source.clean and all(
+        run["clean_before"] == "true" for run in runs.values()
+    )
+    if not re.fullmatch(r"ci-[a-zA-Z0-9_-]+", evidence.ci_execution_id):
+        raise CaptureError("invalid CI execution ID")
+    matrix = validate_ci(report, sha=sha, branch=evidence.source.branch)
+    if evidence.gates != GateEvidence(0, 0, matrix):
+        raise CaptureError("gate summary does not match verified results")
+    focused_digest, full_digest = (
+        hashlib.sha256(log.encode()).hexdigest() for log in logs
+    )
+    manifest = {
+        "execution_id": destination.name,
+        "ci_execution_id": evidence.ci_execution_id,
+        "gate_execution_ids": identities,
+        "bot_sha": sha,
+        "branch": evidence.source.branch,
+        "git_tree": evidence.source.tree,
+        "worktree_clean": clean,
+        "fixture_sha256": evidence.hashes.fixture_sha256,
+        "http_body_sha256": evidence.hashes.http_body_sha256,
+        "focused_exit_code": evidence.gates.focused_exit_code,
+        "full_gate_exit_code": evidence.gates.full_gate_exit_code,
+        "focused_log_sha256": focused_digest,
+        "full_gate_log_sha256": full_digest,
+        "python_matrix": matrix,
+        "generated_at": evidence.generated_at,
+    }
+    validate_public_json(manifest)
+    validate_public_json(report)
+
+    def receipt(kind: str, digest: str, result: int) -> str:
+        values = "".join(f"{k}={v}\n" for k, v in runs[kind].items())
+        return (
+            f"bot_sha={sha}\n{values}log_sha256={digest}\nexit_code={result}\n"
+        )
+
+    return {
+        "acceptance.json": json.dumps(manifest, sort_keys=True, indent=2)
+        + "\n",
+        "fixture-sha256.txt": hash_lines(evidence.hashes.fixture_sha256),
+        "http-body-sha256.txt": hash_lines(evidence.hashes.http_body_sha256),
+        "focused-tests.log": receipt(
+            "focused", focused_digest, evidence.gates.focused_exit_code
+        ),
+        "full-gate.log": receipt(
+            "full", full_digest, evidence.gates.full_gate_exit_code
+        ),
+        "python-matrix.json": json.dumps(report, sort_keys=True, indent=2)
+        + "\n",
+        "worktree.txt": f"clean={clean}\n",
+    }
 
 
 def write_artifact(
@@ -329,87 +448,136 @@ def write_artifact(
     evidence: AcceptanceEvidence,
     inputs: ArtifactInputs,
 ) -> Path:
-    """Write an immutable-shaped packet under ``output_root/<bot_sha>``."""
-    destination_root = ensure_output_root(repository, output_root)
-    _validate_sha(evidence.bot_sha)
-    _validate_text(inputs.focused_log, label="focused log")
-    _validate_text(inputs.full_gate_log, label="full gate log")
-    _validate_text(inputs.worktree_text, label="worktree evidence")
-    matrix = parse_python_matrix(inputs.python_matrix)
-    destination = destination_root / evidence.bot_sha
-    try:
-        destination.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise CaptureError(
-            "evidence packet directory could not be created"
-        ) from exc
-    manifest = {
-        "bot_sha": evidence.bot_sha,
-        "branch": evidence.branch,
-        "worktree_clean": evidence.worktree_clean,
-        "fixture_sha256": evidence.hashes.fixture_sha256,
-        "http_body_sha256": evidence.hashes.http_body_sha256,
-        "focused_exit_code": evidence.gates.focused_exit_code,
-        "full_gate_exit_code": evidence.gates.full_gate_exit_code,
-        "python_matrix": matrix,
-        "generated_at": evidence.generated_at,
-    }
-    try:
-        rendered = json.dumps(
-            manifest,
-            ensure_ascii=False,
-            indent=2,
-            sort_keys=True,
-        )
-    except (TypeError, ValueError) as exc:
-        raise CaptureError(
-            "evidence manifest is not JSON serializable"
-        ) from exc
-    _write_text(destination / "acceptance.json", rendered + "\n")
-    _write_hashes(
-        destination / "fixture-sha256.txt",
-        evidence.hashes.fixture_sha256,
+    """Validate both log receipts and retain each capture independently."""
+    _validate_text(evidence.source.status, label="worktree evidence")
+    destination = new_packet(
+        repository, output_root, evidence.source.sha, "contract"
     )
-    _write_hashes(
-        destination / "http-body-sha256.txt",
-        evidence.hashes.http_body_sha256,
+    write_members(
+        destination,
+        _members(
+            destination,
+            evidence,
+            inputs.python_matrix,
+            (inputs.focused_log, inputs.full_gate_log),
+        ),
     )
-    _write_text(destination / "focused-tests.log", inputs.focused_log)
-    _write_text(destination / "full-gate.log", inputs.full_gate_log)
-    _write_text(
-        destination / "python-matrix.json",
-        json.dumps(matrix, indent=2, sort_keys=True) + "\n",
-    )
-    _write_text(destination / "worktree.txt", inputs.worktree_text + "\n")
     return destination
+
+
+def _contract_hashes(root: Path) -> ContractHashes:
+    """Recompute all expected names and hashes from the actual checkout."""
+    return ContractHashes(
+        fixture_sha256=_hash_contracts(root, A2UI_FIXTURES),
+        http_body_sha256=_hash_contracts(root, HTTP_GOLDENS),
+    )
+
+
+def _original(packet: Path, key: str) -> str:
+    """Resolve a gate ID within this SHA, never an arbitrary input path."""
+    if not re.fullmatch(r"[a-f0-9]{32}", key):
+        raise CaptureError("invalid gate execution ID")
+    return load_gate(
+        packet.parent / f"gate-{key}" / "gate.log", packet.parent.name
+    )
+
+
+def verify_packet(
+    packet: Path, *, sha: str, branch: str, repository: Path = _ROOT
+) -> dict[str, Any]:
+    """Check bytes and recompute the decision for the requested checkout."""
+    if packet.parent.name != _validate_sha(sha) or not re.fullmatch(
+        r"contract-[a-zA-Z0-9_-]+", packet.name
+    ):
+        raise CaptureError("unexpected packet SHA")
+    files = read_members(
+        packet,
+        {
+            "acceptance.json",
+            "fixture-sha256.txt",
+            "http-body-sha256.txt",
+            "focused-tests.log",
+            "full-gate.log",
+            "python-matrix.json",
+            "worktree.txt",
+        },
+    )
+    try:
+        manifest = json.loads(
+            files["acceptance.json"], object_pairs_hook=_unique
+        )
+        report = json.loads(
+            files["python-matrix.json"], object_pairs_hook=_unique
+        )
+        if (
+            not isinstance(report, dict)
+            or not isinstance(manifest, dict)
+            or not isinstance(manifest["worktree_clean"], bool)
+            or datetime.fromisoformat(manifest["generated_at"]).tzinfo != UTC
+        ):
+            raise CaptureError("invalid evidence fields")
+        gates = GateEvidence(
+            parse_gate_log(files["focused-tests.log"], expected_sha=sha),
+            parse_gate_log(files["full-gate.log"], expected_sha=sha),
+            validate_ci(report, sha=sha, branch=branch),
+        )
+        evidence = AcceptanceEvidence(
+            source=Checkout(
+                sha=sha,
+                branch=branch,
+                tree=_run_git(repository, "rev-parse", "HEAD^{tree}"),
+                status="",
+                clean=manifest["worktree_clean"],
+            ),
+            ci_execution_id=manifest["ci_execution_id"],
+            hashes=_contract_hashes(repository),
+            gates=gates,
+            generated_at=manifest["generated_at"],
+        )
+        ids = manifest["gate_execution_ids"]
+        if files != _members(
+            packet,
+            evidence,
+            report,
+            (
+                _original(packet, ids["focused"]),
+                _original(packet, ids["full"]),
+            ),
+        ):
+            raise CaptureError("inconsistent packet contents")
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise CaptureError("invalid contract packet") from exc
+    return manifest
+
+
+def load_ci(path: Path, sha: str) -> Mapping[str, Any]:
+    """Read only a complete collector output from this SHA directory."""
+    if path.parent.parent.name != sha or path.name != "github-ci.json":
+        raise CaptureError("expected the collected CI packet for HEAD")
+    members = read_members(path.parent, {"github-ci.json"})
+    return json_object(members["github-ci.json"], label="CI")
 
 
 def capture_evidence(repository: Path, options: CaptureOptions) -> Path:
     """Capture fixed fixtures and gate evidence for the current Git SHA."""
-    output_root = ensure_output_root(repository, options.output_root)
-    branch_status = _run_git(repository, "status", "--short", "--branch")
-    branch_line = branch_status.splitlines()[0] if branch_status else ""
-    branch = branch_line.removeprefix("## ").split("...", maxsplit=1)[0]
-    if not branch:
-        raise CaptureError("Git branch is unavailable")
-    bot_sha = _validate_sha(_run_git(repository, "rev-parse", "HEAD"))
-    worktree_clean = _validate_worktree(
-        branch_status, options.allow_explained_paths
-    )
-    focused_log = _read_text(options.focused_log, label="focused log")
-    full_gate_log = _read_text(options.full_gate_log, label="full gate log")
+    start = checkout(repository, options.allow_explained_paths)
+    branch, bot_sha = start.branch, start.sha
+    for log in (options.focused_log, options.full_gate_log):
+        if (
+            log.absolute().parent.parent
+            != options.output_root.absolute() / bot_sha
+        ):
+            raise CaptureError("gate logs must share the output SHA directory")
+    focused_log = load_gate(options.focused_log, bot_sha)
+    full_gate_log = load_gate(options.full_gate_log, bot_sha)
     focused_exit = parse_gate_log(focused_log, expected_sha=bot_sha)
     full_exit = parse_gate_log(full_gate_log, expected_sha=bot_sha)
-    matrix_value = _read_json(options.python_matrix, label="Python matrix")
-    matrix = parse_python_matrix(matrix_value)
+    matrix_value = load_ci(options.python_matrix, bot_sha)
+    matrix = validate_ci(matrix_value, sha=bot_sha, branch=branch)
     evidence = AcceptanceEvidence(
-        bot_sha=bot_sha,
-        branch=branch,
-        worktree_clean=worktree_clean,
-        hashes=ContractHashes(
-            fixture_sha256=_hash_contracts(repository, A2UI_FIXTURES),
-            http_body_sha256=_hash_contracts(repository, HTTP_GOLDENS),
-        ),
+        source=start,
+        ci_execution_id=options.python_matrix.parent.name,
+        hashes=_contract_hashes(repository),
         gates=GateEvidence(
             focused_exit_code=focused_exit,
             full_gate_exit_code=full_exit,
@@ -417,15 +585,16 @@ def capture_evidence(repository: Path, options: CaptureOptions) -> Path:
         ),
         generated_at=datetime.now(UTC).isoformat(),
     )
+    if checkout(repository, options.allow_explained_paths) != start:
+        raise CaptureError("checkout changed during capture")
     return write_artifact(
         repository,
-        output_root,
+        options.output_root,
         evidence,
         ArtifactInputs(
             focused_log=focused_log,
             full_gate_log=full_gate_log,
-            python_matrix=matrix,
-            worktree_text=branch_status,
+            python_matrix=matrix_value,
         ),
     )
 
@@ -435,10 +604,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Capture current-SHA sanitized Bot contract evidence."
     )
-    parser.add_argument("--focused-log", type=Path, required=True)
-    parser.add_argument("--full-gate-log", type=Path, required=True)
-    parser.add_argument("--python-matrix", type=Path, required=True)
-    parser.add_argument("--output-root", type=Path, required=True)
+    parser.add_argument("--verify-packet", type=Path)
+    parser.add_argument("--focused-log", type=Path)
+    parser.add_argument("--full-gate-log", type=Path)
+    parser.add_argument("--python-matrix", type=Path)
+    parser.add_argument("--output-root", type=Path)
     parser.add_argument(
         "--allow-explained-path",
         action="append",
@@ -450,16 +620,31 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run evidence capture and return a safe CLI status."""
-    args = build_parser().parse_args(argv)
-    options = CaptureOptions(
-        focused_log=args.focused_log,
-        full_gate_log=args.full_gate_log,
-        python_matrix=args.python_matrix,
-        output_root=args.output_root,
-        allow_explained_paths=tuple(args.allow_explained_path),
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    inputs = (
+        args.focused_log,
+        args.full_gate_log,
+        args.python_matrix,
+        args.output_root,
     )
     try:
-        destination = capture_evidence(_ROOT, options)
+        if args.verify_packet:
+            if any(inputs) or args.allow_explained_path:
+                parser.error("--verify-packet must be used alone")
+            destination = args.verify_packet
+            verify_packet(
+                destination,
+                sha=_run_git(_ROOT, "rev-parse", "HEAD"),
+                branch=_run_git(_ROOT, "symbolic-ref", "--short", "HEAD"),
+            )
+        else:
+            if not all(inputs):
+                parser.error(
+                    "capture requires both logs, CI file and output root"
+                )
+            options = CaptureOptions(*inputs, tuple(args.allow_explained_path))
+            destination = capture_evidence(_ROOT, options)
     except CaptureError as exc:
         print(f"contract evidence rejected: {exc}", file=sys.stderr)
         return 2
