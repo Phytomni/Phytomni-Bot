@@ -30,9 +30,10 @@ Out of scope:
 ## Current-SHA contract acceptance
 
 Use the [Bot contract acceptance runbook](bot-contract-acceptance-runbook.md)
-for the exact focused test packet, full-gate and Python-matrix evidence,
-fixture hashes, and twelve deployment smokes. A green local Bot packet means
-`Bot Ready`; it does not mean `Accepted`. See
+for the focused tests, full-gate and Python-matrix evidence, and fixture
+hashes. Record deployment results by ID in the
+[staging smoke checklist](bot-contract-acceptance-runbook.md#staging-smoke-packet).
+A green local Bot packet means `Bot Ready`; it does not mean `Accepted`. See
 [Bot Ready versus Accepted](bot-ready-versus-accepted.md).
 Web/Go forwarding, staging, live backend, and production evidence remain
 `External Pending` until the owner returns a redacted artifact for the
@@ -1392,11 +1393,13 @@ and 128 combined references, with 256 hard ceilings; the current query is
 catalog's scientific formats are generated from the same longest-suffix
 registry used by parser and inventory validation.
 
-Use a non-conversation `Idempotency-Key` on every first request. The same key
-and fingerprint replays the durable run without re-resolving input or
-resubmitting a child. A different identity tuple under the same key returns
-`409 research_idempotency_conflict`; missing/malformed identity returns
-`400 research_idempotency_key_required` before a run exists. A valid accepted
+Outside a conversation, send an `Idempotency-Key` of 1–255 visible ASCII
+characters. On both native and Expert submissions, a missing or empty key
+returns `400`; a malformed nonempty key returns `422`. Both return
+`research_idempotency_key_required` without creating a run or starting work.
+Replaying the same key and fingerprint returns the durable run without
+re-resolving input or resubmitting a child. A different identity tuple under
+the same key returns `409 research_idempotency_conflict`. A valid accepted
 request returns `202` with a sanitized `run_id`; poll the owner-scoped run
 resource for the four public stages (`input_resolution`, `planning`,
 `execution`, `report_assembly`) and terminal `succeeded`, `failed`, or

@@ -17,18 +17,31 @@ from importlib import metadata
 from pathlib import Path
 
 from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 
 
 def package_snapshot(
-    requirements: list[str], installed: dict[str, str]
+    requirements: list[str],
+    installed: dict[str, str],
+    *,
+    python: str | None = None,
 ) -> dict[str, dict[str, str]]:
     """Capture resolved package identities; never copy raw install records."""
-    direct = set()
+    direct: dict[str, list[SpecifierSet]] = {}
+    target = (
+        None
+        if python is None
+        else {
+            "python_full_version": python,
+            "python_version": ".".join(python.split(".")[:2]),
+        }
+    )
     for requirement in requirements:
         parsed = Requirement(requirement)
-        if parsed.marker is None or parsed.marker.evaluate():
-            direct.add(canonicalize_name(parsed.name))
+        if parsed.marker is None or parsed.marker.evaluate(target):
+            key = canonicalize_name(parsed.name)
+            direct.setdefault(key, []).append(parsed.specifier)
     result: dict[str, dict[str, str]] = {"direct": {}, "transitive": {}}
     for name, version in sorted(installed.items()):
         if not re.fullmatch(r"[\w.-]+", name) or not re.fullmatch(
@@ -36,9 +49,14 @@ def package_snapshot(
         ):
             raise ValueError("invalid installed package metadata")
         key = canonicalize_name(name)
+        if any(
+            not spec.contains(version, installed=True)
+            for spec in direct.get(key, [])
+        ):
+            raise ValueError("installed version violates direct requirement")
         group = "direct" if key in direct else "transitive"
         result[group][key] = version
-    if direct != result["direct"].keys():
+    if direct.keys() != result["direct"].keys():
         raise ValueError("missing direct runtime requirement")
     return result
 
@@ -75,6 +93,8 @@ def check_versions(version: str) -> None:
             module.__file__
         ).resolve().is_relative_to(prefix):
             raise ValueError("imported source outside the install")
+        if not Path(module.__file__).with_name("py.typed").is_file():
+            raise ValueError("missing type marker")
     api = importlib.import_module("mcp_server_phytomni.api.app")
     check_graphs(Path(server.__path__[0]) / "graphs/manifests")
     card = importlib.import_module("mcp_server_phytomni.api.a2a.card")
@@ -106,6 +126,7 @@ def main() -> None:
         json.dumps(
             {
                 "python": platform.python_version(),
+                "version": dist.version,
                 "cli": sorted(project["scripts"]),
                 "dependencies": package_snapshot(
                     project["dependencies"], installed
@@ -115,6 +136,7 @@ def main() -> None:
                     "imports": "passed",
                     "cli": "passed",
                     "versions": "passed",
+                    "resources": "passed",
                 },
             }
         )

@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 from scripts.capture_contract_evidence import A2UI_FIXTURES, HTTP_GOLDENS
+from scripts.run_contract_gate import FOCUSED_FILES
 from tests.support.markdown import parse_bold_records
 
 from mcp_server_phytomni.runtime.stage_trace import DataStage
@@ -74,33 +75,6 @@ EXPECTED_BRIDGES = {
     "legacy A2A Expert optional selection",
     "MCP stdio legacy response",
 }
-FOCUSED_FILES = (
-    "tests/unit/test_lifecycle_contract.py",
-    "tests/server/test_lifecycle_invariants_http.py",
-    "tests/server/test_agent_capabilities.py",
-    "tests/server/test_a2ui_actions_http.py",
-    "tests/server/test_a2ui_review_http.py",
-    "tests/server/test_a2ui_contract_fixtures.py",
-    "tests/server/test_a2ui_limits.py",
-    "tests/server/test_api_chat_streaming.py",
-    "tests/server/test_api_runs_status.py",
-    "tests/server/test_api_runs_list.py",
-    "tests/server/test_locale_http.py",
-    "tests/agents/test_locale_propagation.py",
-    "tests/unit/test_csv_upload_validation.py",
-    "tests/server/test_attachment_validation_http.py",
-    "tests/unit/test_artifact_roles.py",
-    "tests/unit/test_terminal_report.py",
-    "tests/server/test_scientific_execution_projection.py",
-    "tests/agents/test_expert_router.py",
-    "tests/server/test_query_route.py",
-    "tests/server/test_expert_contract_http.py",
-    "tests/unit/test_stage_trace.py",
-    "tests/server/test_data_agent_native_http.py",
-    "tests/agents/test_chat_a2ui_graph.py",
-    "tests/unit/test_contract_evidence_docs.py",
-    "tests/unit/scripts/test_capture_contract_evidence.py",
-)
 STAGING_SMOKES = (
     "Exact DataAgent cDNA question",
     "Review pause, classic resume, and A2UI action",
@@ -108,6 +82,7 @@ STAGING_SMOKES = (
     "Expert attachment whitelist",
     "Forced ungranted tool rejected before upload/dispatch",
     "Strict router outside allowlist returns 502 and zero dispatch",
+    "Strict decline degrades to chat only when allowed",
     "Instant makes no /v1/query/route call",
     "Literal @Agent in Instant has no routing side effect",
     "Remote partial acceptance",
@@ -261,9 +236,26 @@ def test_acceptance_runbook_locks_current_sha_packet() -> None:
         assert f"`{status}`" in text
     for path in FOCUSED_FILES + A2UI_FIXTURES + HTTP_GOLDENS:
         assert path in text
-    for smoke in STAGING_SMOKES:
-        assert smoke in text
     assert "Bot Ready != Accepted" in text
+    section = text.split("## Staging smoke packet", 1)[1].split("## ", 1)[0]
+    items = [line for line in section.splitlines() if line.startswith("1. ")]
+    assert len(items) == len(STAGING_SMOKES)
+    for index, smoke in enumerate(STAGING_SMOKES):
+        assert f"`S{index + 1:02}`" in items[index]
+        assert smoke in items[index]
+    assert f"{len(items)} smokes" in section
+    assert "make ci-evidence" in text
+    assert "-m scripts.capture_contract_evidence" in text
+    assert "--verify-packet" in text
+    assert "checksums.sha256" in text
+
+
+def test_operator_guides_link_to_the_same_staging_checklist() -> None:
+    """Use the canonical list of smoke IDs for both operator entry points."""
+    target = f"{ACCEPTANCE_RUNBOOK.name}#staging-smoke-packet"
+    for name in ("http-api-runbook.md", "release-acceptance.md"):
+        guide = ACCEPTANCE_RUNBOOK.with_name(name)
+        assert f"]({target})" in guide.read_text(encoding="utf-8"), name
 
 
 def test_analyst_terminal_golden_pins_local_report_projection() -> None:

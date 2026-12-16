@@ -46,9 +46,19 @@ _SERVER_CLI = {
 }
 _ALL_CLI = _CLIENT + tuple(_SERVER_CLI.values())
 _RELEASE = (
+    "tests/unit/scripts/test_release_check.py",
+    "tests/unit/scripts/test_release_scope.py",
     "tests/unit/test_version_contract.py",
     "tests/unit/scripts/test_release_gate.py",
     "tests/unit/scripts/test_wheel_contents.py",
+)
+_EVIDENCE = (
+    "tests/unit/scripts/test_run_contract_gate.py",
+    "tests/unit/scripts/test_release_check.py",
+    "tests/unit/test_contract_evidence_docs.py",
+    "tests/unit/scripts/test_capture_contract_evidence.py",
+    "tests/unit/scripts/test_ci_evidence.py",
+    "tests/unit/scripts/test_collect_ci_evidence.py",
 )
 _CAPABILITIES = ("tests/server/test_agent_capabilities.py",)
 _OWNERSHIP = ("tests/server/test_delegated_ownership.py",)
@@ -127,7 +137,18 @@ _RULES = {
     "scripts/check_ci_config.py": _CONFIG,
     ".github/workflows/e2e-nightly.yml": _CONFIG,
     ".github/workflows/*.yml": ("tests/unit/test_github_actions.py",),
-    ".github/workflows/lint.yml": ("tests/unit/test_pytest_layers.py",),
+    ".github/workflows/lint.yml": _EVIDENCE
+    + ("tests/unit/test_pytest_layers.py",),
+    ".github/workflows/secret-scan.yml": _EVIDENCE,
+    "scripts/ci_evidence.py": _EVIDENCE,
+    "scripts/collect_ci_evidence.py": _EVIDENCE,
+    "scripts/evidence_packet.py": _EVIDENCE,
+    "scripts/capture_contract_evidence.py": _EVIDENCE + _RELEASE,
+    "scripts/run_contract_gate.py": _EVIDENCE,
+    "tests/support/ci_evidence.py": _EVIDENCE,
+    "docs/ops/bot-contract-acceptance-runbook.md": _EVIDENCE,
+    "docs/ops/http-api-runbook.md": _REPLAY + _OWNERSHIP,
+    "docs/ops/upgrading.md": _REPLAY + _OWNERSHIP,
     "src/mcp_client_phytomni/client.py": _CONFIG,
     "src/mcp_client_phytomni/*.py": _CLIENT,
     **{
@@ -140,10 +161,15 @@ _RULES = {
     + ("tests/unit/test_dependency_contract.py",),
     f"{_SERVER}/version.py": _RELEASE,
     "scripts/release_gate.py": _RELEASE,
+    "scripts/release_check.py": _RELEASE + _EVIDENCE,
+    "scripts/release_scope.py": _RELEASE,
+    "tests/support/release.py": _RELEASE,
+    "docs/guides/releasing.md": _RELEASE,
+    "docs/ops/release-acceptance.md": _RELEASE,
     "scripts/wheel_smoke.py": _RELEASE,
     "scripts/wheel_contents.py": _RELEASE,
     "scripts/scoped_gate.sh": _PUSH,
-    "Makefile": _PUSH + _RELEASE,
+    "Makefile": _PUSH + _RELEASE + _EVIDENCE,
     ".githooks/pre-push": _PUSH,
     "scripts/gate_snapshot.py": _PUSH,
     "scripts/push_gate.py": _PUSH,

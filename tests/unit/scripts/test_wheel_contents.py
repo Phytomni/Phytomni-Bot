@@ -17,6 +17,10 @@ pytestmark = pytest.mark.unit
 ROOT = Path(__file__).resolve().parents[3]
 NAME = "mcp_server_phytomni"
 VERSION = "1.2.3"
+SCRIPTS = {"Tool": "sample.cli:main", "other": "sample.api:serve"}
+ENTRIES = (
+    b"[console_scripts]\nother=sample.api:serve\nTool = sample.cli:main\n"
+)
 
 
 def _wheel(folder: Path, files: dict[str, bytes]) -> Path:
@@ -37,7 +41,7 @@ def _contents() -> dict[str, bytes]:
         f"{NAME}/config/.prompts.yaml": b"example: 1",
         f"{dist}/METADATA": f"Name: {NAME}\nVersion: {VERSION}\n".encode(),
         f"{dist}/WHEEL": b"Generator: hatchling 1.29.0\n",
-        f"{dist}/entry_points.txt": b"",
+        f"{dist}/entry_points.txt": ENTRIES,
         f"{dist}/RECORD": b"",
         f"{dist}/licenses/LICENSE": b"license",
     }
@@ -77,10 +81,9 @@ def test_extra_member_rejected(
     """No new importable code, local state or path escapes."""
     path = f"{NAME}/config/.prompts.yaml"
     contents[f"{NAME}/config/{extra}"] = b"dummy"
+    wheel = _wheel(tmp_path, contents)
     with pytest.raises(ValueError, match="contents"):
-        inspect_wheel(
-            _wheel(tmp_path, contents), VERSION, {path: contents[path]}
-        )
+        inspect_wheel(wheel, VERSION, {path: contents[path]}, SCRIPTS)
 
 
 def test_wheel_checks_bytes_and_metadata(
@@ -90,18 +93,48 @@ def test_wheel_checks_bytes_and_metadata(
     path = f"{NAME}/config/.prompts.yaml"
     expected = {path: contents[path]}
     wheel = _wheel(tmp_path, contents)
-    assert inspect_wheel(wheel, VERSION, expected) == "hatchling 1.29.0"
+    builder = inspect_wheel(wheel, VERSION, expected, SCRIPTS)
+    assert builder == "hatchling 1.29.0"
     with pytest.raises(ValueError, match="version"):
-        inspect_wheel(wheel, "1.2.4", expected)
+        inspect_wheel(wheel, "1.2.4", expected, SCRIPTS)
     with pytest.raises(ValueError, match="content"):
-        inspect_wheel(wheel, VERSION, {path: b"stale"})
+        inspect_wheel(wheel, VERSION, {path: b"stale"}, SCRIPTS)
     with pytest.raises(ValueError, match="contents"):
-        inspect_wheel(wheel, VERSION, {**expected, "missing": b""})
+        inspect_wheel(wheel, VERSION, {**expected, "missing": b""}, SCRIPTS)
     contents[f"{NAME}-{VERSION}.dist-info/METADATA"] = (
         f"Name: {NAME}\nVersion: 9.9.9\n".encode()
     )
     with pytest.raises(ValueError, match="metadata"):
-        inspect_wheel(_wheel(tmp_path, contents), VERSION, expected)
+        inspect_wheel(_wheel(tmp_path, contents), VERSION, expected, SCRIPTS)
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        b"",
+        ENTRIES.replace(b"console_scripts", b"gui_scripts"),
+        b"[console_scripts]\nTool = sample.cli:main\n",
+        ENTRIES + b"extra = sample.cli:main\n",
+        ENTRIES.replace(b"Tool", b"tool"),
+        ENTRIES.replace(b"cli:main", b"cli:other"),
+        ENTRIES + b"Tool = sample.cli:main\n",
+        ENTRIES + b"[console_scripts]\n",
+        ENTRIES + b"not an entry\n",
+        ENTRIES.replace(b"Tool =", b"Tool :"),
+        ENTRIES.replace(b"[console_scripts]", b"[console_scripts]junk"),
+        b"[DEFAULT]\nother=sample.api:serve\n"
+        b"[console_scripts]\nTool = sample.cli:main\n",
+    ],
+)
+def test_wheel_rejects_invalid_console_scripts(
+    tmp_path: Path, contents: dict[str, bytes], entries: bytes
+) -> None:
+    """Require unique, case-sensitive commands with the declared targets."""
+    path = f"{NAME}/config/.prompts.yaml"
+    contents[f"{NAME}-{VERSION}.dist-info/entry_points.txt"] = entries
+    wheel = _wheel(tmp_path, contents)
+    with pytest.raises(ValueError, match="console scripts"):
+        inspect_wheel(wheel, VERSION, {path: contents[path]}, SCRIPTS)
 
 
 def test_missing_one_graph_is_not_a_complete_release(

@@ -1,7 +1,7 @@
 # Copyright (c) Biotechnology Research Institute,
 # Chinese Academy of Agricultural Sciences. 2024-2026. All rights reserved.
 # Author: xieshang (xieshang0608@gmail.com)
-"""Load only committed gate modules before either publication entry point."""
+"""Load only committed gate modules for hook checks and publication."""
 
 from __future__ import annotations
 

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import configparser
 import re
 import subprocess
 from email.parser import BytesParser
@@ -83,7 +84,39 @@ def prepare_sources(root: Path, dest: Path) -> dict[str, bytes]:
     return files
 
 
-def inspect_wheel(wheel: Path, version: str, sources: dict[str, bytes]) -> str:
+class _EntryPoints(configparser.ConfigParser):
+    """Parse case-sensitive entry names and require whole section headers."""
+
+    SECTCRE = re.compile(r"\[(?P<header>\w+(?:\.\w+)*)\]$")
+
+    def optionxform(self, optionstr: str) -> str:
+        """Preserve command spelling for comparison with project.scripts."""
+        return optionstr
+
+
+def _check_scripts(text: str, scripts: dict[str, str]) -> None:
+    """Reject invalid, duplicate or inherited console entries."""
+    entries = _EntryPoints(
+        delimiters=("=",), comment_prefixes=("#",), interpolation=None
+    )
+    try:
+        entries.read_string(text)
+    except configparser.Error:
+        raise ValueError("invalid wheel console scripts") from None
+    if (
+        entries.defaults()
+        or "console_scripts" not in entries
+        or dict(entries["console_scripts"]) != scripts
+    ):
+        raise ValueError("wheel console scripts differ from the project")
+
+
+def inspect_wheel(
+    wheel: Path,
+    version: str,
+    sources: dict[str, bytes],
+    scripts: dict[str, str],
+) -> str:
     """Check exact membership, source bytes and metadata before install."""
     stem = f"{NAME}-{version}"
     if wheel.name != f"{stem}-py3-none-any.whl":
@@ -112,6 +145,9 @@ def inspect_wheel(wheel: Path, version: str, sources: dict[str, bytes]) -> str:
         for item in metadata:
             if scan_text("wheel", item, archive.read(item).decode()):
                 raise ValueError("sensitive wheel metadata")
+        _check_scripts(
+            archive.read(f"{dist}/entry_points.txt").decode(), scripts
+        )
         parser = BytesParser()
         info = parser.parsebytes(archive.read(f"{dist}/METADATA"))
         if info.get_all("Name") != [NAME] or info.get_all("Version") != [

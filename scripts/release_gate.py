@@ -19,6 +19,7 @@ import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from scripts.capture_contract_evidence import (
     SUPPORTED_PYTHON,
@@ -26,47 +27,67 @@ from scripts.capture_contract_evidence import (
     ensure_output_root,
     validate_public_json,
 )
+from scripts.ci_evidence import REPOSITORY
+from scripts.evidence_packet import hash_lines
 from scripts.gate_snapshot import build_environment
 from scripts.wheel_contents import NAME, inspect_wheel, prepare_sources
+
+
+def git(root: Path, *args: str) -> str:
+    """Query only local objects, including during an offline decision."""
+    return subprocess.check_output(
+        ["git", "--no-replace-objects", *args],
+        cwd=root,
+        text=True,
+        stderr=subprocess.PIPE,
+        env=dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0"),
+    ).strip()
 
 
 def check_candidate(root: Path, version: str) -> str:
     """Require explicit inputs matching clean HEAD and any local tag."""
 
-    def git(*args: str) -> str:
-        return subprocess.check_output(
-            ["git", *args], cwd=root, text=True
-        ).strip()
-
     if not os.environ.get("RELEASE_OUT"):
         raise ValueError("set RELEASE_OUT to a new external directory")
-    sha = git("rev-parse", "--verify", "HEAD")
+    sha = git(root, "rev-parse", "--verify", "HEAD")
     if sha != os.environ.get("RELEASE_SHA"):
         raise ValueError("RELEASE_SHA must match full HEAD")
+    check_version(root, version, sha)
+    check_clean(root)
+    return sha
+
+
+def check_version(root: Path, version: str, sha: str) -> None:
+    """Validate the approved package and intended local tag."""
     if version != os.environ.get("RELEASE_VERSION"):
         raise ValueError("RELEASE_VERSION must match the package")
     tag = f"v{version}"
     if os.environ.get("RELEASE_TAG") != tag:
         raise ValueError("RELEASE_TAG must match the approved version")
     if (
-        git("tag", "--list", tag)
-        and git("rev-parse", f"refs/tags/{tag}^{{commit}}") != sha
+        git(root, "tag", "--list", tag)
+        and git(root, "rev-parse", f"refs/tags/{tag}^{{commit}}") != sha
     ):
         raise ValueError("existing RELEASE_TAG belongs to another commit")
-    if git("status", "--porcelain", "--untracked-files=all"):
-        raise ValueError("release-check needs a clean checkout")
+
+
+def check_clean(root: Path) -> None:
+    """Exclude both visible and hidden edits."""
+    if git(root, "status", "--porcelain", "--untracked-files=all"):
+        raise ValueError("release-prepare needs a clean checkout")
     if any(
         not entry.startswith("H ")
-        for entry in git("ls-files", "-v", "-z").split("\0")
+        for entry in git(root, "ls-files", "-v", "-z").split("\0")
         if entry
     ):
         raise ValueError("clean checkout cannot have hidden index entries")
-    return sha
 
 
 def output_path(root: Path, value: str) -> Path:
     """Never overwrite an earlier evidence packet or store it in the repo."""
     output = ensure_output_root(root, Path(value))
+    if output != Path(value).expanduser().absolute():
+        raise CaptureError("linked or ambiguous release directory")
     if output.exists():
         raise FileExistsError("RELEASE_OUT already exists")
     return output
@@ -109,7 +130,11 @@ def _uv(cwd: Path, *args: str) -> None:
 
 
 def verify_install(
-    wheel: Path, project: dict[str, Any], interpreter: str
+    wheel: Path,
+    project: dict[str, Any],
+    interpreter: str,
+    *,
+    extras: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Run the smoke test from outside the checkout with no user settings."""
     print(f"==> fresh Python {interpreter} install", flush=True)
@@ -117,7 +142,15 @@ def verify_install(
         folder = Path(temp)
         _uv(folder, "venv", "--python", interpreter, "env")
         python = folder / "env/bin/python"
-        _uv(folder, "pip", "install", "--python", str(python), str(wheel))
+        _uv(
+            folder,
+            "pip",
+            "install",
+            "--python",
+            str(python),
+            str(wheel),
+            *extras,
+        )
         _uv(folder, "pip", "check", "--python", str(python))
         result = subprocess.check_output(
             [
@@ -134,25 +167,60 @@ def verify_install(
         return json.loads(result)
 
 
-def _matrix(wheel: Path, project: dict[str, Any]) -> dict[str, Any]:
+def development_snapshot(
+    wheel: Path, project: dict[str, Any]
+) -> dict[str, Any]:
+    """Probe a separate installation including both verification extras."""
+    requirements = project["optional-dependencies"]
+    extras = (*requirements["dev"], *requirements["demo"])
+    extended = dict(
+        project, dependencies=project["dependencies"] + list(extras)
+    )
+    return verify_install(wheel, extended, SUPPORTED_PYTHON[0], extras=extras)
+
+
+def _matrix(
+    wheel: Path, project: dict[str, Any], digest: str
+) -> dict[str, Any]:
     """Reject partial or unsuccessful smoke reports before archiving."""
     records = {}
     for py in SUPPORTED_PYTHON:
+        if _digest(wheel) != digest:
+            raise ValueError("wheel changed before installation")
         record = verify_install(wheel, project, py)
-        packages = record.get("dependencies", {})
-        if (
-            not record.get("python", "").startswith(f"{py}.")
-            or record.get("cli") != sorted(project["scripts"])
-            or record.get("checks")
-            != dict.fromkeys(
-                ("pip_check", "imports", "cli", "versions"), "passed"
-            )
-            or not packages.get("direct")
-            or not isinstance(packages.get("transitive"), dict)
-        ):
-            raise ValueError(f"incomplete Python {py} smoke result")
+        if _digest(wheel) != digest:
+            raise ValueError("wheel changed during installation")
+        record["wheel_sha256"] = digest
+        check_install(record, project, py, digest)
         records[py] = record
     return records
+
+
+def check_install(
+    record: dict[str, Any], project: dict[str, Any], py: str, digest: str
+) -> None:
+    """Check the same smoke fields at preparation and at decision time."""
+    if (
+        not re.fullmatch(re.escape(py) + r"\.\d+", record.get("python", ""))
+        or record.get("wheel_sha256") != digest
+        or record.get("version") != project["version"]
+        or record.get("cli") != sorted(project["scripts"])
+        or record.get("checks")
+        != dict.fromkeys(
+            ("pip_check", "imports", "cli", "versions", "resources"), "passed"
+        )
+    ):
+        raise ValueError(f"incomplete Python {py} smoke result")
+    packages = record.get("dependencies", {})
+    if not packages.get("direct") or set(packages) != {"direct", "transitive"}:
+        raise ValueError("missing dependency snapshot")
+    for group in packages.values():
+        if not isinstance(group, dict) or any(
+            not re.fullmatch(r"[\w.-]+", name)
+            or not re.fullmatch(r"[\w.+!-]+", version)
+            for name, version in group.items()
+        ):
+            raise ValueError("invalid dependency record")
 
 
 def _digest(wheel: Path) -> str:
@@ -178,42 +246,83 @@ def verify_blobs(root: Path, source: Path, sha: str, names: list[str]) -> None:
         raise ValueError("build inputs do not match committed bytes")
 
 
-def _build(
-    root: Path, folder: Path, version: str, sha: str | None
-) -> tuple[Path, str]:
-    """Build from reviewed sources and identify the actual builder."""
-    source = folder / "source"
+def verified_sources(
+    root: Path, source: Path, sha: str | None
+) -> dict[str, bytes]:
+    """Select the same allowlisted, commit-verified bytes for both gates."""
     sources = prepare_sources(root, source)
     if sha:
         names = ["README.md", "LICENSE", "pyproject.toml"]
         names.extend(f"src/{name}" for name in sources)
         verify_blobs(root, source, sha, names)
-    _uv(source, "build", "--wheel", "--out-dir", str(folder))
+    return sources
+
+
+def _build(
+    root: Path, folder: Path, project: dict[str, Any], sha: str | None
+) -> tuple[Path, str]:
+    """Build from reviewed sources and identify the actual builder."""
+    source = folder / "source"
+    sources = verified_sources(root, source, sha)
+    _uv(
+        source,
+        "build",
+        "--python",
+        sys.executable,
+        "--wheel",
+        "--out-dir",
+        str(folder),
+    )
     wheel = single_wheel(folder)
-    return wheel, inspect_wheel(wheel, version, sources)
+    return wheel, inspect_wheel(
+        wheel, project["version"], sources, project["scripts"]
+    )
+
+
+def _archive(output: Path, wheel: Path, report: dict[str, Any]) -> None:
+    """Write the completion marker only after checking the copied wheel."""
+    output.mkdir(mode=0o700)
+    target = output / wheel.name
+    with wheel.open("rb") as source, target.open("xb") as dest:
+        shutil.copyfileobj(source, dest)
+    if _digest(target) != report["sha256"]:
+        raise ValueError("archived wheel digest mismatch")
+    record = json.dumps(report, indent=2, sort_keys=True) + "\n"
+    with (output / "dependencies.json").open("x", encoding="utf-8") as stream:
+        stream.write(record)
+    hashes = {
+        wheel.name: report["sha256"],
+        "dependencies.json": hashlib.sha256(record.encode()).hexdigest(),
+    }
+    with (output / "checksums.sha256").open("x", encoding="utf-8") as stream:
+        stream.write(hash_lines(hashes))
 
 
 def main(mode: str) -> None:
     """Do not write evidence until every check succeeds on the same bytes."""
-    if mode not in ("release-check", "wheel-check"):
+    if mode not in ("release-prepare", "wheel-check"):
         raise ValueError("unknown release gate")
     root = Path.cwd()
     project = project_metadata(root)
     version = project["version"]
-    formal = mode == "release-check"
+    formal = mode == "release-prepare"
     sha = check_candidate(root, version) if formal else None
     dest = os.environ.get("RELEASE_OUT")
     output = output_path(root, dest) if dest else None
     with tempfile.TemporaryDirectory(prefix="phytomni-wheel-") as temp:
-        wheel, generator = _build(root, Path(temp), version, sha)
+        wheel, generator = _build(root, Path(temp), project, sha)
+        built = datetime.now(UTC).isoformat()
         digest = _digest(wheel)
-        installs = _matrix(wheel, project)
-        report = {
+        report: dict[str, Any] = {
+            "repository": REPOSITORY,
+            "execution_id": uuid4().hex,
+            "build_python": platform.python_version(),
+            "size": wheel.stat().st_size,
             "mode": mode,
             "candidate_sha": sha,
             "version": version,
             "tag": f"v{version}" if formal else None,
-            "verified_utc": datetime.now(UTC).isoformat(),
+            "built_utc": built,
             "os": platform.system(),
             "architecture": platform.machine(),
             "uv": subprocess.check_output(
@@ -222,22 +331,22 @@ def main(mode: str) -> None:
             "builder": generator,
             "wheel": wheel.name,
             "sha256": digest,
-            "runtime": installs,
+            "runtime": _matrix(wheel, project, digest),
             "contents": "passed",
             "result": "passed",
         }
-        validate_public_json(report)
         if formal:
+            development = development_snapshot(wheel, project)
+            development["wheel_sha256"] = digest
+            check_install(development, project, SUPPORTED_PYTHON[0], digest)
+            report["development"] = development
             check_candidate(root, version)
+        report["verified_utc"] = datetime.now(UTC).isoformat()
+        validate_public_json(report)
         if _digest(wheel) != digest:
             raise ValueError("wheel changed during verification")
         if output:
-            output.mkdir(mode=0o700)
-            shutil.copyfile(wheel, output / wheel.name)
-            (output / "dependencies.json").write_text(
-                json.dumps(report, indent=2, sort_keys=True) + "\n",
-                encoding="utf-8",
-            )
+            _archive(output, wheel, report)
         print(f"{mode} passed: {wheel.name} sha256={digest}")
 
 

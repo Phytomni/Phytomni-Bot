@@ -32,7 +32,8 @@ paired consumer or staging evidence remains `External Pending`.
 
 ## Evidence boundary
 
-The packet is immutable by Bot commit SHA and must contain only redacted,
+Each capture gets a new directory under the full Bot commit SHA. Never
+overwrite a prior execution. The packet must contain only redacted,
 synthetic contract evidence. Do not put API keys, bearer tokens, local home
 paths, SQL, provider payloads, or live research results into tracked fixtures
 or public evidence. The capture script writes outside the repository and
@@ -53,21 +54,37 @@ The following boundaries remain explicit:
 
 ## Current-SHA prerequisites
 
-Run from the repository root on `release/0.1.4` (or record the actual branch
-in the packet). Before freezing the SHA:
+Run from the repository root on the candidate branch. Before freezing the SHA:
 
 ```bash
 git status --short --branch
 git rev-parse HEAD
 ```
 
-The worktree must be clean except for paths explicitly documented with
-`--allow-explained-path` when capturing evidence. Do not reuse a focused log,
-full-gate log, or CI matrix from another SHA.
+Use a clean checkout and an installed development environment. Set
+`EVIDENCE_OUT` to one private directory outside the checkout. Use that
+root for the local executions, CI collection and contract capture.
+An explicitly named difference (`--allow-explained-path` on the runner
+and collector) is for diagnostics only. [Release verification](../guides/releasing.md#decide-offline)
+requires both executions and the capture to be clean. Restoring the
+checkout later does not make an earlier dirty execution eligible.
 
 ## Focused packet
 
-The following command is the exact Bot-local acceptance packet:
+Run the [fixed gate runner](../../scripts/run_contract_gate.py) from the
+candidate checkout. It uses the existing environment without syncing
+and clears inherited Make flags and pytest options for the child process.
+Review private command output on stderr, check the exit status and stop
+on failure. Only the path to the sealed, sanitized record goes to stdout.
+
+```bash
+FOCUSED_LOG="$(
+  python3 -B -m scripts.run_contract_gate focused --output-root "$EVIDENCE_OUT"
+)" || exit 1
+```
+
+The runner executes the following selection. Running pytest directly is
+useful for diagnosis but does not produce a release receipt.
 
 ```bash
 uv run pytest \
@@ -94,21 +111,28 @@ uv run pytest \
   tests/unit/test_stage_trace.py \
   tests/server/test_data_agent_native_http.py \
   tests/agents/test_chat_a2ui_graph.py \
+  tests/server/test_research_delegation.py \
+  tests/unit/scripts/test_ci_evidence.py \
+  tests/unit/scripts/test_collect_ci_evidence.py \
   tests/unit/test_contract_evidence_docs.py \
   tests/unit/scripts/test_capture_contract_evidence.py -q
 ```
 
-Write `bot_sha=<40 lowercase hexadecimal characters>` before the test
-output and exactly one `exit_code=<integer>` after it. The capture script
-requires `exit_code=0` and verifies that the log SHA equals `HEAD`.
+Keep each original `<sha>/gate-<id>/gate.log` and its `checksums.sha256`,
+including failed attempts. Each gate gets its own ID. The runner checks
+the branch, HEAD, Git tree and working state before and after execution.
+It records the gate, identity, cleanliness, output digest and actual exit
+code. A change between checks invalidates the run. Do not hand-write
+markers, reuse old logs or substitute the receipts inside a contract packet.
 
 ## Full local gate and Python matrix
 
-After the focused packet passes, run the full local gate against the same
-SHA:
+After the focused packet passes, run `make full` through the same runner:
 
 ```bash
-UV_CACHE_DIR=/tmp/phytomni-uv-cache ./scripts/validate_local.sh
+FULL_GATE_LOG="$(
+  python3 -B -m scripts.run_contract_gate full --output-root "$EVIDENCE_OUT"
+)" || exit 1
 ```
 
 The supported-version matrix must have real `success` rows for Python 3.12,
@@ -118,22 +142,84 @@ rows as `External Pending`; do not synthesize matrix evidence or reuse an old
 run. Recheck known version-specific failures on the final SHA rather than
 carrying forward an earlier verdict.
 
-Generate the packet only after the focused log, full-gate log, and matrix
-JSON are available:
+After an authorized push, use an authenticated GitHub CLI with Actions
+read access. The collector reads results; it does not start workflows.
 
 ```bash
 FINAL_SHA="$(git rev-parse HEAD)"
-uv run python scripts/capture_contract_evidence.py \
-  --focused-log "/tmp/focused-${FINAL_SHA}.log" \
-  --full-gate-log "/tmp/full-gate-${FINAL_SHA}.log" \
-  --python-matrix "/tmp/python-matrix-${FINAL_SHA}.json" \
-  --output-root /tmp/phytomni-bot-contract-evidence
+make ci-evidence RELEASE_SHA="$FINAL_SHA" EVIDENCE_OUT="$EVIDENCE_OUT"
 ```
 
-The expected packet is
-`/tmp/phytomni-bot-contract-evidence/<bot_sha>/`. Inspect
-`acceptance.json`, both logs, the two hash manifests, `python-matrix.json`,
-and `worktree.txt` before recording a status.
+Require one push run per workflow in Phytomni/Phytomni-Bot on this branch
+and SHA. For Lint, require pytest, mypy, pyright and pylint on each supported
+Python and all 13 other jobs. Require the separate secret scan as well.
+Only a complete [workflow attempt](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt)
+per workflow counts. Do not combine reruns, paste success summaries or
+reuse results after a new attempt. A rejected collection records
+`rejected.json` when possible; a partial directory is never evidence.
+
+Use the rejection record for diagnosis only. For each expected workflow
+path, it records verified workflow and run IDs, the attempt number,
+whether the run completed successfully (`run_success`) and the names
+and IDs of unsuccessful jobs. A null workflow means the run
+could not be verified. A null `failed_jobs` means the inventory could
+not be verified; an empty list means no job failed, not that the workflow
+passed. Never archive raw GitHub responses or logs with this record.
+
+On success set `CI_FILE` to the printed path
+`<output>/<sha>/ci-<execution>/github-ci.json`. Keep its checksum list.
+
+```bash
+python3 -B -m scripts.capture_contract_evidence \
+  --focused-log "$FOCUSED_LOG" \
+  --full-gate-log "$FULL_GATE_LOG" \
+  --python-matrix "$CI_FILE" \
+  --output-root "$EVIDENCE_OUT"
+```
+
+Inspect `<output>/<sha>/contract-<execution>/`: `acceptance.json`, both
+sanitized gate receipts, the two fixture manifests, `python-matrix.json`
+(the full validated CI record) and `worktree.txt`. Check `checksums.sha256`,
+written last. Checksums detect changes, not the identity of the producer.
+Archive the trusted inputs independently. A missing or inconsistent packet
+cannot support Bot Ready.
+
+Set `PACKET` to the printed contract directory. From the same candidate
+checkout, recheck the branch, HEAD, both job inventories, receipts and
+all 27 tracked fixture digests offline:
+
+```bash
+python3 -B -m scripts.capture_contract_evidence --verify-packet "$PACKET"
+```
+
+Verification rebuilds the expected capture from the two original gate
+records. Keep those directories beside the contract packet. Compare the
+digests with the controlled archive. Offline verification cannot determine
+whether GitHub has started a newer attempt.
+
+## Pre-tag CI recheck
+
+After a [passing offline decision](../guides/releasing.md#decide-offline),
+the release owner must read GitHub again immediately before tagging.
+Use authorized read access, the same clean branch and candidate SHA, and
+the original evidence root. Point `DECISION` at the reviewed decision
+file, not a copy. Check its digest against the controlled archive.
+
+```bash
+export RELEASE_SHA EVIDENCE_OUT
+DECISION='<absolute-path-to-reviewed-decision.json>'
+python3 -B -m scripts.collect_ci_evidence --recheck "$DECISION" || exit 1
+```
+
+The recheck compares the repository, branch, SHA, workflow paths and IDs,
+run IDs, attempts, job identities and results with the exact CI record
+bound to the decision. A new attempt, even a successful one, invalidates
+the old conclusion. If anything changes, is missing or cannot be queried,
+stop and review fresh evidence. Never use a previous recheck instead.
+
+Archive the new `<output>/<sha>/ci-<execution>/recheck.json` and checksums
+with the reviewed decision. This record does not replace `github-ci.json`
+or authorize a release. Repeat the recheck after a delay or retry.
 
 ## Contract assets
 
@@ -175,38 +261,38 @@ local-path, SQL, provider-payload, and private-result markers.
 
 ## Staging smoke packet
 
-These twelve smokes require deployment-owner evidence. They are listed here
-so a later Web/Go/staging packet can report the same names without changing
-the acceptance vocabulary:
+These 13 smokes require deployment-owner evidence. Use the IDs below in
+the [external review results](release-acceptance.md#offline-review-packet).
+Keep each ID with its named check when comparing Web, Go and staging results.
 
-1. **Exact DataAgent cDNA question**: submit the frozen business question and
+1. `S01` **Exact DataAgent cDNA question**: submit the frozen business question and
    capture the stage trace and terminal result.
-1. **Review pause, classic resume, and A2UI action**: exercise both resume
+1. `S02` **Review pause, classic resume, and A2UI action**: exercise both resume
    paths and verify first-uplink-wins behavior.
-1. **Expert autonomous and forced**: compare autonomous selection with an
+1. `S03` **Expert autonomous and forced**: compare autonomous selection with an
    explicitly forced, granted route. Forced pins and one-tool allowlists
    must not call the routing model.
-1. **Expert attachment whitelist**: verify an allowed attachment reaches the
+1. `S04` **Expert attachment whitelist**: verify an allowed attachment reaches the
    selected route and an unsupported one is rejected.
-1. **Forced ungranted tool rejected before upload/dispatch**: verify the
+1. `S05` **Forced ungranted tool rejected before upload/dispatch**: verify the
    admission failure has no upload or downstream dispatch side effect.
-1. **Strict router outside allowlist returns 502 and zero dispatch**: verify
+1. `S06` **Strict router outside allowlist returns 502 and zero dispatch**: verify
    the contract error and the absence of an upstream call.
-1. **Strict decline degrades to chat only when allowed**: verify a model
+1. `S07` **Strict decline degrades to chat only when allowed**: verify a model
    decline (no tool call) dispatches ChatAgent with the injected `user_query`
    when `allowed_tools` includes `ChatAgent`, and returns 502 with zero
    dispatch when it does not.
-1. **Instant makes no /v1/query/route call**: verify direct Instant execution
+1. `S08` **Instant makes no /v1/query/route call**: verify direct Instant execution
    does not invoke the compatibility router.
-1. **Literal @Agent in Instant has no routing side effect**: verify ordinary
+1. `S09` **Literal @Agent in Instant has no routing side effect**: verify ordinary
    message text does not become a routing command.
-1. **Remote partial acceptance**: verify accepted child tasks and rejected
+1. `S10` **Remote partial acceptance**: verify accepted child tasks and rejected
    child tasks remain distinguishable in the response.
-1. **Registry-degraded accepted-task response**: verify a successful remote
+1. `S11` **Registry-degraded accepted-task response**: verify a successful remote
    task with failed local bookkeeping carries `degraded_tracking`.
-1. **Final reports for Analyst, Research, Design, Network, and DeepGenome**:
+1. `S12` **Final reports for Analyst, Research, Design, Network, and DeepGenome**:
    verify each report state, artifact role, and bounded projection.
-1. **Request-to-run-to-task-to-stage correlation**: verify the identifiers
+1. `S13` **Request-to-run-to-task-to-stage correlation**: verify the identifiers
    can be joined without substituting a child task ID for the umbrella run.
 
 Until these smokes return redacted artifacts for the same contract hashes,
