@@ -449,6 +449,9 @@ _BASE_PROJECT = """
 [project]
 requires-python = ">=3.12"
 dependencies = ["a>=1", "b"]
+[project.scripts]
+sample = "client.old:main"
+other = "client.other:main"
 [project.optional-dependencies]
 dev = ["lint"]
 demo = ["pdf"]
@@ -473,6 +476,11 @@ def _build_repo(repo: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         'case "$1" in\n'
         'venv|pip) test "$UV_PROJECT_ENVIRONMENT" = "$PWD/.venv"\n'
         "test ! -L .venv ;; esac\n"
+        'if [ "$1" = venv ]; then\n'
+        "  mkdir -p .venv/bin\n"
+        '  printf "#!/bin/sh\\nexit 0\\n" > .venv/bin/python\n'
+        "  chmod +x .venv/bin/python\n"
+        "fi\n"
         'case "$*" in *"--group broken"*) exit 18 ;; esac\n'
         'if [ "$2" = check ] && [ -e "$0.fail" ]; then exit 17; fi\n',
         encoding="utf-8",
@@ -497,16 +505,28 @@ def _build_repo(repo: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 @pytest.mark.parametrize(
     ("old", "new", "impact"),
     [
-        ("a>=1", "a>=2", "full"),
+        ("a>=1", "a>=2", "build"),
         ("lint", "lint>=2", "full"),
         ("pdf", "pdf>=2", "full"),
         (">=3.12", ">=3.13", "build"),
         ("hatchling.build", "other.build", "build"),
         ("hatchling", "other", "build"),
-        ('"client", ', "", "wheel"),
-        ("version.py", "other.py", "wheel"),
-        ("private", "internal", "wheel"),
-        ("[project]", '[project]\ndynamic = ["version"]', "wheel"),
+        ('"client", ', "", "build"),
+        ("version.py", "other.py", "build"),
+        ("private", "internal", "build"),
+        ("[project]", '[project]\ndynamic = ["version"]', "build"),
+        ("client.old:main", "client.new:main", "build"),
+        ('sample = "client.old:main"', "", "build"),
+        ("[project.scripts]", '[project.scripts]\nnew="pkg:cli"', "build"),
+        ("sample =", "replacement =", "build"),
+        ("[project]", '[project]\nname = "different"', "build"),
+        ("[project]", '[project]\nversion = "1"', "build"),
+        ("[project]", '[project]\nkeywords = ["client"]', "build"),
+        (
+            'sample = "client.old:main"\nother = "client.other:main"',
+            'other = "client.other:main"\nsample = "client.old:main"',
+            "scoped",
+        ),
         ('"a>=1", "b"', '"b",\n  "a>=1",', "scoped"),
         ("[project]", "# edited\n[project]", "scoped"),
     ],
@@ -526,9 +546,55 @@ def test_dependency_impact_uses_staged_toml(
     assert ("uv pip install " in output) == full
     assert ("uv pip check " in output) == full
     assert ("checked-full" in output) == full
-    assert ("checked-wheel-check" in output) == (impact in {"wheel", "build"})
+    assert ("checked-wheel-check" in output) == (impact == "build")
     assert project.read_text(encoding="utf-8") == "not valid toml"
     assert not (build_repo / ".venv").exists()
+
+
+@pytest.mark.parametrize("target", ["scoped", "precommit"])
+@pytest.mark.parametrize(
+    ("name", "build"),
+    [
+        ("README.md", True),
+        ("LICENSE", True),
+        ("NOTES.md", False),
+        ("docs/README.md", False),
+    ],
+)
+def test_staged_package_metadata(
+    build_repo: Path, target: str, name: str, build: bool
+) -> None:
+    """Only packaged root files upgrade a staged documentation edit."""
+    path = build_repo / name
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("original\n", encoding="utf-8")
+    _git(build_repo, "add", name)
+    _git(build_repo, "commit", "-qm", "🧪 Tests: Seed metadata\n\n- Add text.")
+    path.write_text("changed\n", encoding="utf-8")
+    _git(build_repo, "add", name)
+    path.write_text("original\n", encoding="utf-8")
+
+    result = _make(build_repo, target)
+
+    assert result.returncode == 0, result
+    assert ("checked-full" in result.stdout) == build
+    assert ("checked-wheel-check" in result.stdout) == build
+
+
+@pytest.mark.parametrize("target", ["scoped", "precommit", "prepush"])
+@pytest.mark.parametrize("resource", ["py.typed", "version.py", "added.py"])
+def test_packaged_inputs_require_full_and_wheel_checks(
+    build_repo: Path, target: str, resource: str
+) -> None:
+    """Packaged files can change without a pyproject edit."""
+    package = build_repo / "src/mcp_server_phytomni"
+    package.mkdir(parents=True)
+    (package / resource).touch()
+    _git(build_repo, "add", f"src/mcp_server_phytomni/{resource}")
+    result = _make(build_repo, target)
+    assert result.returncode == 0, result
+    assert "checked-full" in result.stdout
+    assert "checked-wheel-check" in result.stdout
 
 
 @pytest.mark.parametrize("target", ["scoped", "precommit", "prepush"])
