@@ -50,10 +50,12 @@ Do not overwrite local settings or commit real secrets.
 
 ## The Local Gate
 
-Install repository hooks with `./scripts/install_git_hooks.sh`. Use
-`make push` to check the active hooks before publishing. The
+Install repository hooks with `./scripts/install_git_hooks.sh`. Run
+`make hooks-check` to verify them without publishing. `make push` repeats
+the check before contacting the remote. The
 [pre-push gate](docs/guides/development.md#git-hooks) runs once per
-distinct outgoing commit tip in a disposable checkout. To run the
+distinct outgoing commit tip in a disposable checkout with a fresh
+Python environment. Prepare the offline dependency cache first. To run the
 full checks on your working tree without pushing:
 
 ```bash
