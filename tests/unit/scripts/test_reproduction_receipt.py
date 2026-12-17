@@ -9,6 +9,10 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import os
+import socket
+import subprocess
+import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, cast
@@ -622,3 +626,67 @@ def test_cli_failures_and_install_report_validation(tmp_path: Path) -> None:
     names = {e["name"]: e for e in receipt["entries"]}
     assert names["install_check"]["failure_stage"] == "install_check"
     assert names["hosted_target"]["failure_stage"] == "config"
+
+
+def test_standalone_cli_runs_without_server_env() -> None:
+    """Both direct script and -m hosted CLI work with stripped env."""
+    clean_env = {
+        k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR") if k in os.environ
+    }
+    direct = subprocess.run(
+        [
+            sys.executable,
+            str(_ROOT / "scripts" / "reproduce_candidate.py"),
+            "--scope",
+            "offline",
+            "--output",
+            "-",
+        ],
+        cwd=_ROOT,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert direct.returncode == 0, direct.stderr
+    direct_receipt = json.loads(direct.stdout)
+    assert direct_receipt["scope"] == "offline"
+    assert direct_receipt["passed"] is True
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+
+    hosted = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "scripts.reproduce_candidate",
+            "--scope",
+            "hosted",
+            "--agents",
+            "chat_agent",
+            "--base-url",
+            f"http://127.0.0.1:{closed_port}",
+            "--per-entry-timeout",
+            "1.0",
+            "--output",
+            "-",
+        ],
+        cwd=_ROOT,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert hosted.returncode == 1, hosted.stderr
+    assert "ValidationError" not in hosted.stderr
+    assert "ModuleNotFoundError" not in hosted.stderr
+    hosted_receipt = json.loads(hosted.stdout)
+    assert hosted_receipt["scope"] == "hosted"
+    assert hosted_receipt["passed"] is False
+    by_name = {e["name"]: e for e in hosted_receipt["entries"]}
+    assert by_name["install_check"]["status"] == "passed"
+    assert by_name["chat_agent"]["failure_stage"] == "submission"

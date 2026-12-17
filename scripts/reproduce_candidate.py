@@ -20,32 +20,23 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from functools import lru_cache
 from importlib import import_module, metadata
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
-from scripts import release_check, release_gate, wheel_smoke
-from scripts.capture_contract_evidence import (
-    CaptureError,
-    validate_public_json,
-)
-from scripts.release_scope import RuleError
+if TYPE_CHECKING:
+    from scripts import release_check
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 ScopeName = Literal["offline", "hosted", "pinned-model"]
 
 SCHEMA_VERSION = 1
 VALID_SCOPES: tuple[ScopeName, ...] = ("offline", "hosted", "pinned-model")
 DEFAULT_PER_ENTRY_TIMEOUT = 300.0
 DEFAULT_POLL_INTERVAL = 1.0
-DEFAULT_AGENT_ENTRIES: tuple[str, ...] = (
-    "data_agent",
-    "knowledge_agent",
-    "deep_genome_agent",
-    "chat_agent",
-    "review_agent",
-)
 _SHA256_RE = re.compile(r"^(?:sha256:)?(?P<hex>[0-9a-f]{64})$")
 _HEX_40_RE = re.compile(r"^[0-9a-f]{40}$")
 _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -56,16 +47,45 @@ _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"/home/[^\s\"']+"), "<redacted-path>"),
     (re.compile(r"\bSELECT\s+", re.I), "<redacted-sql> "),
 )
-_INSTALL_ERRORS = (
-    ValueError,
-    OSError,
-    KeyError,
-    TypeError,
-    RuleError,
-    CaptureError,
-    metadata.PackageNotFoundError,
-    subprocess.CalledProcessError,
-)
+
+
+@dataclass(frozen=True, slots=True)
+class _ScriptDeps:
+    release_check: Any
+    release_gate: Any
+    wheel_smoke: Any
+    capture_error: type[Exception]
+    validate_public_json: Callable[[Any], None]
+    rule_error: type[Exception]
+
+
+@lru_cache(maxsize=1)
+def _script_deps() -> _ScriptDeps:
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    cap = import_module("scripts.capture_contract_evidence")
+    return _ScriptDeps(
+        import_module("scripts.release_check"),
+        import_module("scripts.release_gate"),
+        import_module("scripts.wheel_smoke"),
+        cap.CaptureError,
+        cap.validate_public_json,
+        import_module("scripts.release_scope").RuleError,
+    )
+
+
+def _install_errors() -> tuple[type[BaseException], ...]:
+    d = _script_deps()
+    return (
+        ValueError,
+        OSError,
+        KeyError,
+        TypeError,
+        d.rule_error,
+        d.capture_error,
+        metadata.PackageNotFoundError,
+        subprocess.CalledProcessError,
+    )
 
 
 class ReproductionError(RuntimeError):
@@ -91,35 +111,21 @@ class AgentEntrySpec:
     mode: str = "standard"
 
 
+_RAW_AGENT_SPECS = (
+    ("data_agent", "data", "data_agent.json", "tabular"),
+    ("knowledge_agent", "knowledge", "knowledge_agent.json", "standard"),
+    ("deep_genome_agent", "deep_genome", "deep_genome_agent.json", "standard"),
+    ("chat_agent", "chat", "chat_agent.json", "standard"),
+    ("review_agent", "review", "review_agent.json", "review"),
+    ("analyst_agent", "analyst", "analyst_agent.json", "remote"),
+    ("network_agent", "network", "gene_network_agent.json", "remote"),
+    ("design_agent", "design", "digital_design_agent.json", "remote"),
+    ("research_agent", "research", "in_silico_research_agent.json", "remote"),
+)
 _AGENT_SPECS: dict[str, AgentEntrySpec] = {
-    s.name: s
-    for s in (
-        AgentEntrySpec("data_agent", "data", "data_agent.json", "tabular"),
-        AgentEntrySpec("knowledge_agent", "knowledge", "knowledge_agent.json"),
-        AgentEntrySpec(
-            "deep_genome_agent", "deep_genome", "deep_genome_agent.json"
-        ),
-        AgentEntrySpec("chat_agent", "chat", "chat_agent.json"),
-        AgentEntrySpec(
-            "review_agent", "review", "review_agent.json", "review"
-        ),
-        AgentEntrySpec(
-            "analyst_agent", "analyst", "analyst_agent.json", "remote"
-        ),
-        AgentEntrySpec(
-            "network_agent", "network", "gene_network_agent.json", "remote"
-        ),
-        AgentEntrySpec(
-            "design_agent", "design", "digital_design_agent.json", "remote"
-        ),
-        AgentEntrySpec(
-            "research_agent",
-            "research",
-            "in_silico_research_agent.json",
-            "remote",
-        ),
-    )
+    row[0]: AgentEntrySpec(*row) for row in _RAW_AGENT_SPECS
 }
+DEFAULT_AGENT_ENTRIES: tuple[str, ...] = tuple(_AGENT_SPECS)[:5]
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,19 +247,35 @@ def _load_e2e_helpers() -> _E2eHelpers:
     )
     for k in outbound.split():
         os.environ.setdefault(f"OUTBOUND_{k}_CONCURRENCY", "0")
-    for k, v in (
-        ("OUTBOUND_POOL_WAIT_WARN_SECONDS", "1"),
-        ("TOKEN_URL", "https://example.invalid/iam/v3/auth/tokens"),
-        ("CSS_URL", "http://example.invalid/css"),
-        ("CSS_USERNAME", "repro-css-user"),
-        ("CSS_GENERAL_KB_ID", "repro-css-general-kb-id"),
-        ("DATABASE_URL", "https://example.invalid/database"),
-        ("ANALYSIS_URL", "https://example.invalid/analysis"),
-        ("WORKSPACE_ID", "repro-workspace-id"),
-        ("SUBJECT_ID", "repro-subject-id"),
-        ("OBS_SERVER", "https://example.invalid/obs"),
-    ):
-        os.environ.setdefault(k, v)
+    placeholders = (
+        "DOMAIN_NAME USER_NAME USER_PASSWORD CSS_PASSWORD ACCESS_KEY_ID "
+        "SECRET_ACCESS_KEY MODEL_ID API_KEY CODER_MODEL CODER_API_KEY "
+        "EMBED_MODEL EMBED_API_KEY CSS_USERNAME CSS_GENERAL_KB_ID "
+        "WORKSPACE_ID SUBJECT_ID CSS_DATA_KB_ID CSS_TOOL_KB_ID "
+        "CSS_PROTOCOL_KB_ID"
+    )
+    for k in placeholders.split():
+        os.environ.setdefault(k, f"repro-example-{k.lower()}")
+    url_paths = (
+        "BASE_URL=llm CODER_URL=coder EMBED_URL=embed DATABASE_URL=database "
+        "ANALYSIS_URL=analysis TOKEN_URL=iam/v3/auth/tokens OBS_SERVER=obs"
+    )
+    for pair in url_paths.split():
+        k, path = pair.split("=", 1)
+        os.environ.setdefault(k, f"https://example.invalid/{path}")
+    app_id = (
+        '{"small":"00000000-0000-0000-0000-000000000001",'
+        '"medium":"00000000-0000-0000-0000-000000000002",'
+        '"large":"00000000-0000-0000-0000-000000000003"}'
+    )
+    dsn = (
+        "postgresql://example:example@db.invalid:8000/example?sslmode=require"
+    )
+    os.environ.setdefault("CSS_URL", "http://example.invalid/css")
+    os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
+    os.environ.setdefault("OUTBOUND_POOL_WAIT_WARN_SECONDS", "1")
+    os.environ.setdefault("GAUSS_DSN", dsn)
+    os.environ.setdefault("APP_ID", app_id)
     return _E2eHelpers(
         import_module("e2e.helpers.polling"),
         import_module("e2e.helpers.assertions"),
@@ -287,7 +309,7 @@ def _sanitize_text(value: str, secrets: Sequence[str] = ()) -> str:
 def _validate_sanitized_receipt(
     receipt: Mapping[str, Any], secrets: Sequence[str] = ()
 ) -> None:
-    validate_public_json(receipt)
+    _script_deps().validate_public_json(receipt)
     serialized = json.dumps(receipt, sort_keys=True, ensure_ascii=False)
     if any(s and len(s) >= 4 and s in serialized for s in secrets):
         raise ReproductionError("receipt contains forbidden secret")
@@ -325,7 +347,8 @@ def _resolve_data_digest(data_dir: Path) -> str:
 
 
 def _verify_live_environment_install(root: Path) -> dict[str, str]:
-    proj = release_gate.project_metadata(root)
+    deps_mod = _script_deps()
+    proj = deps_mod.release_gate.project_metadata(root)
     dist = metadata.distribution(proj["name"])
     inst = {
         i.name: i.version
@@ -333,27 +356,29 @@ def _verify_live_environment_install(root: Path) -> dict[str, str]:
         if i.name != dist.name
     }
     py = platform.python_version()
-    dig = hashlib.sha256(
-        f"{proj['name']}:{proj['version']}:{py}".encode()
-    ).hexdigest()
-    checks = dict.fromkeys(
-        ("pip_check", "imports", "cli", "versions", "resources"), "passed"
-    )
-    deps = wheel_smoke.package_snapshot(proj["dependencies"], inst, python=py)
+    raw = f"{proj['name']}:{proj['version']}:{py}".encode()
+    dig = hashlib.sha256(raw).hexdigest()
     rec = {
         "python": py,
         "wheel_sha256": dig,
         "version": dist.version,
         "cli": sorted(proj["scripts"]),
-        "dependencies": deps,
-        "checks": checks,
+        "dependencies": deps_mod.wheel_smoke.package_snapshot(
+            proj["dependencies"], inst, python=py
+        ),
+        "checks": dict.fromkeys(
+            ("pip_check", "imports", "cli", "versions", "resources"), "passed"
+        ),
     }
-    release_gate.check_install(rec, proj, ".".join(py.split(".")[:2]), dig)
+    deps_mod.release_gate.check_install(
+        rec, proj, ".".join(py.split(".")[:2]), dig
+    )
     return {"install_snapshot": _sha256_json(rec)}
 
 
 def _verify_install_report(root: Path, report_path: Path) -> dict[str, str]:
-    proj = release_gate.project_metadata(root)
+    gate = _script_deps().release_gate
+    proj = gate.project_metadata(root)
     payload = json.loads(report_path.read_text(encoding="utf-8"))
     if not isinstance(payload, Mapping):
         raise ValueError("install report must be a JSON object")
@@ -363,10 +388,10 @@ def _verify_install_report(root: Path, report_path: Path) -> dict[str, str]:
         for py, rec in runtime.items():
             if not isinstance(rec, Mapping):
                 raise ValueError("invalid runtime install record")
-            release_gate.check_install(dict(rec), proj, str(py), dig)
+            gate.check_install(dict(rec), proj, str(py), dig)
     else:
         py_m = ".".join(str(payload.get("python", "")).split(".")[:2])
-        release_gate.check_install(
+        gate.check_install(
             dict(payload), proj, py_m, str(payload.get("wheel_sha256", ""))
         )
     return {"install_report": _sha256_prefixed(report_path.read_bytes())}
@@ -383,16 +408,17 @@ def _run_install_check(
         if install_probe is not None:
             digests = dict(install_probe(ctx.root, ctx.config))
         elif paths.evidence_bundle is not None:
-            candidate = release_check.Candidate(
+            loaded = _script_deps().release_check.Candidate(
                 ctx.root, paths.evidence_bundle
             )
-            candidate.installations()
-            digests = {"wheel": "sha256:" + candidate.manifest["sha256"]}
+            loaded.installations()
+            candidate = loaded
+            digests = {"wheel": "sha256:" + loaded.manifest["sha256"]}
         elif paths.install_report is not None:
             digests = _verify_install_report(ctx.root, paths.install_report)
         else:
             digests = _verify_live_environment_install(ctx.root)
-    except _INSTALL_ERRORS as exc:
+    except _install_errors() as exc:
         return (
             ctx.fail("install_check", started, "install_check", exc),
             candidate,
@@ -405,18 +431,13 @@ def _run_release_live_check(
 ) -> dict[str, Any] | None:
     if candidate is None:
         return None
-    started = ctx.clock()
+    started, stage = ctx.clock(), "release_live_check"
     try:
         candidate.live()
-    except _INSTALL_ERRORS as exc:
-        return ctx.fail(
-            "release_live_check", started, "release_live_check", exc
-        )
-    return ctx.ok(
-        "release_live_check",
-        started,
-        {"review": _sha256_json(candidate.review["live"])},
-    )
+    except _install_errors() as exc:
+        return ctx.fail(stage, started, stage, exc)
+    rev = {"review": _sha256_json(candidate.review["live"])}
+    return ctx.ok(stage, started, rev)
 
 
 def _verify_pinned_model_file(
@@ -433,10 +454,9 @@ def _verify_pinned_model_file(
     payload = json.loads(raw.decode("utf-8"))
     if not isinstance(payload, Mapping):
         raise ValueError("pinned-model evidence must be a JSON object")
-    validate_public_json(payload)
-    ver = str(
-        payload.get("model_version") or payload.get("build_version") or ""
-    ).strip()
+    _script_deps().validate_public_json(payload)
+    raw_ver = payload.get("model_version") or payload.get("build_version")
+    ver = str(raw_ver or "").strip()
     if not ver or ver in {"unknown", "unverified"}:
         raise ValueError("pinned-model evidence lacks model_version")
     digests = {"evidence": _sha256_prefixed(raw)}
@@ -447,23 +467,21 @@ def _verify_pinned_model_file(
         val = payload.get(key)
         if val is None:
             continue
-        if not isinstance(val, str) or not (
-            match := _SHA256_RE.fullmatch(val.strip().lower())
-        ):
+        raw_s = val.strip().lower() if isinstance(val, str) else ""
+        if (m := _SHA256_RE.fullmatch(raw_s)) is None:
             raise ValueError(f"{key} must be a valid SHA-256 digest")
-        digests[out_key] = "sha256:" + match.group("hex")
+        digests[out_key] = "sha256:" + m.group("hex")
     if len(digests) == 1:
         raise ValueError("pinned-model evidence lacks SHA-256 digest")
     if expected_version and expected_version != ver:
         raise ValueError("pinned-model version mismatches requested version")
-    if any(
-        o not in {"", "unknown", "unverified", ver} for o in observed_versions
-    ):
+    bad = {"", "unknown", "unverified", ver}
+    if any(o not in bad for o in observed_versions):
         raise ValueError("observed model version differs from pinned")
-    profile = str(
+    prof = str(
         payload.get("model_profile") or payload.get("service_alias") or ""
     ).strip()
-    return PinnedModelEvidence(ver, profile or "unknown", digests)
+    return PinnedModelEvidence(ver, prof or "unknown", digests)
 
 
 def _extract_model_version(
@@ -556,9 +574,7 @@ def _verify_agent_payload(
         raise _StageError("content_assertion", "missing run result object")
     formatted = outcome.result.get("formatted")
     if not isinstance(formatted, Mapping):
-        raise _StageError(
-            "content_assertion", "missing formatted result object"
-        )
+        raise _StageError("content_assertion", "missing formatted object")
     answer = formatted.get("answer")
     if not isinstance(answer, str) or not answer.strip():
         raise _StageError("content_assertion", "empty formatted answer")
@@ -689,17 +705,14 @@ async def _execute_agent_http(
                 headers=headers,
             )
             if submit.status_code not in (200, 202):
-                raise _StageError(
-                    "submission", f"submit returned HTTP {submit.status_code}"
-                )
+                msg = f"submit returned HTTP {submit.status_code}"
+                raise _StageError("submission", msg)
             stage = "polling"
             return await _poll_or_resume_run(
                 client, ctx, spec, submit, headers
             )
     except (ctx.helpers.polling.TaskPollingTimeoutError, TimeoutError) as exc:
-        raise _StageError(
-            "timeout", "entry exceeded per-entry timeout"
-        ) from exc
+        raise _StageError("timeout", "entry exceeded timeout") from exc
     except (httpx.HTTPError, AssertionError, ValueError, OSError) as exc:
         raise _StageError(stage, str(exc)) from exc
 
@@ -724,9 +737,8 @@ async def _run_agent_entry(
                 True,
             )
         if outcome.status != "succeeded":
-            raise _StageError(
-                "terminal_status", f"non-succeeded status: {outcome.status}"
-            )
+            msg = f"non-succeeded status: {outcome.status}"
+            raise _StageError("terminal_status", msg)
         digests = _verify_agent_payload(spec, outcome, ctx.helpers)
     except _StageError as exc:
         return ctx.fail(spec.name, started, exc.stage, exc.detail), None, False
@@ -736,22 +748,17 @@ async def _run_agent_entry(
 def _run_pinned_model_entry(
     ctx: _RunContext, observed_versions: Sequence[str]
 ) -> tuple[dict[str, Any], PinnedModelEvidence | None]:
-    started = ctx.clock()
-    tgt = ctx.config.target
+    started, tgt = ctx.clock(), ctx.config.target
+    stage = "pinned_model_evidence"
     try:
         ev = _verify_pinned_model_file(
             tgt.pinned_model_evidence,
             expected_version=tgt.model_version,
             observed_versions=observed_versions,
         )
-    except (ValueError, OSError, CaptureError, json.JSONDecodeError) as exc:
-        return (
-            ctx.fail(
-                "pinned_model_evidence", started, "pinned_model_evidence", exc
-            ),
-            None,
-        )
-    return ctx.ok("pinned_model_evidence", started, ev.digests), ev
+    except _install_errors() as exc:
+        return ctx.fail(stage, started, stage, exc), None
+    return ctx.ok(stage, started, ev.digests), ev
 
 
 async def _run_hosted_entries(
@@ -801,15 +808,12 @@ def _assemble_receipt(
     )
     tgt = ctx.config.target
     profile = (
-        (pinned_evidence.model_profile if pinned_evidence else None)
-        or tgt.model_profile
-        or "unknown"
-    )
+        pinned_evidence.model_profile if pinned_evidence else None
+    ) or tgt.model_profile
     version = (
         (pinned_evidence.model_version if pinned_evidence else None)
         or (observed_versions[0] if observed_versions else None)
         or tgt.model_version
-        or "unknown"
     )
     reasons: list[str] = []
     if ctx.config.scope == "offline":
@@ -822,9 +826,10 @@ def _assemble_receipt(
         )
     if non_strict_running:
         reasons.append("non-strict mode: long job accepted while running")
-    skip_reason = "; ".join(reasons) or None
     try:
-        sha = release_gate.git(ctx.root, "rev-parse", "--verify", "HEAD")
+        sha = _script_deps().release_gate.git(
+            ctx.root, "rev-parse", "--verify", "HEAD"
+        )
     except (OSError, subprocess.CalledProcessError):
         sha = "unknown"
     receipt: dict[str, Any] = {
@@ -834,11 +839,13 @@ def _assemble_receipt(
         "passed": passed,
         "commit_sha": sha if _HEX_40_RE.fullmatch(sha) else "unknown",
         "deps_digest": _resolve_deps_digest(ctx.root),
-        "model_profile": _sanitize_text(profile, ctx.secrets) or "unknown",
-        "model_version": _sanitize_text(version, ctx.secrets) or "unknown",
+        "model_profile": _sanitize_text(profile or "unknown", ctx.secrets)
+        or "unknown",
+        "model_version": _sanitize_text(version or "unknown", ctx.secrets)
+        or "unknown",
         "data_digest": _resolve_data_digest(ctx.data_dir),
         "pinned_model_verified": pin_ok,
-        "skip_reason": skip_reason,
+        "skip_reason": "; ".join(reasons) or None,
         "entries": entries,
     }
     _validate_sanitized_receipt(receipt, ctx.secrets)
@@ -850,12 +857,10 @@ def _build_run_context(
 ) -> _RunContext:
     if config.scope not in VALID_SCOPES:
         raise ValueError(f"unsupported scope: {config.scope}")
-    if (
-        not math.isfinite(config.per_entry_timeout)
-        or config.per_entry_timeout <= 0
-    ):
+    t = config.per_entry_timeout
+    if not math.isfinite(t) or t <= 0:
         raise ValueError("per-entry timeout must be finite and > 0")
-    root = (config.paths.root or Path.cwd()).resolve()
+    root = (config.paths.root or REPO_ROOT).resolve()
     data_dir = (config.paths.data_dir or (root / "demo_data")).resolve()
     secrets = tuple(
         x for x in (config.target.api_token, config.target.base_url) if x
@@ -937,13 +942,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--agents", type=_parse_agents, default=DEFAULT_AGENT_ENTRIES
     )
     for f in ("--base-url", "--model-profile", "--model-version"):
-        p.add_argument(f, default=None)
-    pflags = (
-        "--pinned-model-evidence --output --evidence-bundle "
-        "--install-report --data-dir"
-    )
-    for f in pflags.split():
-        p.add_argument(f, type=Path, default=None)
+        p.add_argument(f)
+    for f in ("--pinned-model-evidence", "--output", "--evidence-bundle"):
+        p.add_argument(f, type=Path)
+    for f in ("--install-report", "--data-dir"):
+        p.add_argument(f, type=Path)
     return p
 
 
@@ -953,23 +956,22 @@ def main(
     environ: Mapping[str, str] | None = None,
 ) -> int:
     """Run candidate reproduction and emit a sanitized JSON receipt."""
-    args, env = (
-        _build_parser().parse_args(argv),
-        os.environ if environ is None else environ,
-    )
-    bundle = args.evidence_bundle or (
-        Path(env["RELEASE_EVIDENCE"]) if env.get("RELEASE_EVIDENCE") else None
-    )
+    args = _build_parser().parse_args(argv)
+    env = os.environ if environ is None else environ
+    raw_b = env.get("RELEASE_EVIDENCE")
+    bundle = args.evidence_bundle or (Path(raw_b) if raw_b else None)
     token = env.get("PHYTOMNI_API_TOKEN") or env.get("OPENAI_API_KEY")
+    paths = ReproPaths(
+        None, args.data_dir, bundle, args.install_report, args.output
+    )
     config = ReproConfig(
-        scope=args.scope,
-        strict=args.strict,
-        per_entry_timeout=args.per_entry_timeout,
-        agents=args.agents,
-        paths=ReproPaths(
-            None, args.data_dir, bundle, args.install_report, args.output
-        ),
-        target=ReproTarget(
+        args.scope,
+        args.strict,
+        args.per_entry_timeout,
+        DEFAULT_POLL_INTERVAL,
+        args.agents,
+        paths,
+        ReproTarget(
             args.base_url,
             token,
             args.model_profile,
@@ -983,11 +985,11 @@ def main(
         print(f"reproduce_candidate: {exc}", file=sys.stderr)
         return 2
     rendered = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
-    if config.paths.output is None or str(config.paths.output) == "-":
+    if paths.output is None or str(paths.output) == "-":
         sys.stdout.write(rendered)
     else:
-        config.paths.output.parent.mkdir(parents=True, exist_ok=True)
-        config.paths.output.write_text(rendered, encoding="utf-8")
+        paths.output.parent.mkdir(parents=True, exist_ok=True)
+        paths.output.write_text(rendered, encoding="utf-8")
     return 0 if receipt["passed"] else 1
 
 
