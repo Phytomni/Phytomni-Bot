@@ -12,10 +12,12 @@ without going through the DeepResearchAgent class instance.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from json import loads
 from typing import Any
 
 from ...graphs.chat_adapters import build_chat_kwargs_for
+from ...mcp.formatting.cited import validate_claim_evidence_bindings
 from ...runtime.locale import SupportedLocale
 
 CITATION_PATTERN = (
@@ -77,6 +79,28 @@ def _normalize_citation_id(raw_id: str) -> str:
     return raw_id
 
 
+def _copy_doc_with_number(
+    source_doc: dict[str, Any] | None, current_ref_number: int
+) -> dict[str, Any]:
+    if source_doc is None:
+        return {
+            "doc_id": current_ref_number,
+            "title": "Unknown Document",
+            "content": "Content missing due to invalid reference.",
+        }
+    doc_copy = source_doc.copy()
+    stable_id = source_doc.get("source_doc_id") or source_doc.get("doc_id")
+    if isinstance(stable_id, str) and stable_id.strip():
+        doc_copy.setdefault("source_doc_id", stable_id.strip())
+    elif (
+        isinstance(source_doc.get("file_id"), str)
+        and source_doc["file_id"].strip()
+    ):
+        doc_copy.setdefault("source_doc_id", source_doc["file_id"].strip())
+    doc_copy["doc_id"] = current_ref_number
+    return doc_copy
+
+
 def _renumber_citations(
     summary_text: str, doc_list: list[dict[str, Any]]
 ) -> tuple[str, list[dict[str, Any]]]:
@@ -97,18 +121,11 @@ def _renumber_citations(
         if norm_tag in tag_to_number:
             continue
         tag_to_number[norm_tag] = current_ref_number
-        if norm_id in final_doc_lookup:
-            doc_copy = final_doc_lookup[norm_id].copy()
-            doc_copy["doc_id"] = current_ref_number
-            ordered_doc_list.append(doc_copy)
-        else:
-            ordered_doc_list.append(
-                {
-                    "doc_id": current_ref_number,
-                    "title": "Unknown Document",
-                    "content": "Content missing due to invalid reference.",
-                }
+        ordered_doc_list.append(
+            _copy_doc_with_number(
+                final_doc_lookup.get(norm_id), current_ref_number
             )
+        )
         current_ref_number += 1
 
     def replace_with_number(match: re.Match[str]) -> str:
@@ -133,3 +150,20 @@ def _renumber_citations(
         formatted_text,
     )
     return formatted_text, ordered_doc_list
+
+
+def renumber_citations_with_evidence(
+    summary_text: str,
+    doc_list: list[dict[str, Any]],
+    claim_evidence: Sequence[Mapping[str, Any]] = (),
+) -> tuple[str, list[dict[str, Any]], tuple[dict[str, Any], ...]]:
+    """Renumber citations while preserving stable claim-evidence bindings."""
+    formatted_text, ordered_doc_list = _renumber_citations(
+        summary_text, doc_list
+    )
+    if not claim_evidence:
+        return formatted_text, ordered_doc_list, ()
+    rebound = validate_claim_evidence_bindings(
+        claim_evidence, ordered_doc_list
+    )
+    return formatted_text, ordered_doc_list, rebound

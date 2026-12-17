@@ -16,13 +16,20 @@ inheritance, sharing the ``self.review_config`` /
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from ...common.prompts import get_prompt
 from ...common.responses import message_content, parse_json_list_fragment
 from ...graphs.chat_adapters import build_chat_input
+from ...mcp.formatting.cited import (
+    build_claim_evidence_artifact_descriptor,
+    extract_deterministic_claim_evidence,
+    validate_claim_evidence_bindings,
+    verify_claim_evidence_post_hoc,
+)
 from ...mcp.progress_events import emit_progress
-from .helpers import _renumber_citations, build_review_chat_kwargs
+from .helpers import build_review_chat_kwargs, renumber_citations_with_evidence
 from .manuscript import scrub_review_manuscript
 from .planning import MIN_REVIEW_DIMENSIONS
 
@@ -136,13 +143,41 @@ class ReviewSummaryMixin:
         emit_progress("generating", 0, detail="composing summary")
         content = message_content(state.get("chat_response") or "")
         raw = (content or "No summary generated").replace("`", "")
+        scrubbed = scrub_review_manuscript(
+            raw,
+            thesis=str(state.get("thesis") or ""),
+            in_scope=str(state.get("in_scope") or ""),
+            out_of_scope=str(state.get("out_of_scope") or ""),
+        )
+        verify_enabled = bool(
+            getattr(self.review_config, "CLAIM_EVIDENCE_VERIFY_ENABLED", False)
+        )
+        if not verify_enabled:
+            return {"summary_content": scrubbed}
+        docs = [
+            *(state.get("all_raw_doc_list") or ()),
+            *(state.get("add_doc_list") or ()),
+        ]
+        max_claims = int(
+            getattr(self.review_config, "CLAIM_EVIDENCE_MAX_CLAIMS", 16)
+        )
+        max_calls = int(
+            getattr(self.review_config, "CLAIM_EVIDENCE_MAX_VERIFY_CALLS", 8)
+        )
+        claims = await verify_claim_evidence_post_hoc(
+            answer_text=scrubbed,
+            doc_list=docs,
+            verifier_chat=lambda prompt: self._chat(
+                prompt, response_format_override={"type": "json_object"}
+            ),
+            verify_enabled=True,
+            verify_limits=(max_claims, max_calls),
+        )
+        if not claims:
+            return {"summary_content": scrubbed}
         return {
-            "summary_content": scrub_review_manuscript(
-                raw,
-                thesis=str(state.get("thesis") or ""),
-                in_scope=str(state.get("in_scope") or ""),
-                out_of_scope=str(state.get("out_of_scope") or ""),
-            )
+            "summary_content": scrubbed,
+            "final_response": {"claim_evidence": list(claims)},
         }
 
     async def follow_up_prep_node(
@@ -170,9 +205,18 @@ class ReviewSummaryMixin:
             ``chat_payload``, and ``"follow_up_post_node"`` under
             ``pending_post``.
         """
-        formatted_text, ordered_doc_list = _renumber_citations(
-            state["summary_content"],
-            [*state["all_raw_doc_list"], *state["add_doc_list"]],
+        staged_final = state.get("final_response")
+        staged_claims = (
+            staged_final.get("claim_evidence")
+            if isinstance(staged_final, Mapping)
+            else None
+        ) or ()
+        formatted_text, ordered_doc_list, rebound_claims = (
+            renumber_citations_with_evidence(
+                state["summary_content"],
+                [*state["all_raw_doc_list"], *state["add_doc_list"]],
+                staged_claims,
+            )
         )
         chat_kwargs = build_review_chat_kwargs(
             self.review_config,
@@ -191,12 +235,15 @@ class ReviewSummaryMixin:
             ),
             chat_kwargs,
         )
-        return {
+        delta: dict[str, Any] = {
             "summary_content": formatted_text,
             "ordered_doc_list": ordered_doc_list,
             "chat_payload": chat_payload,
             "pending_post": "follow_up_post_node",
         }
+        if rebound_claims:
+            delta["final_response"] = {"claim_evidence": list(rebound_claims)}
+        return delta
 
     async def follow_up_post_node(
         self: Any, state: DeepResearchState
@@ -226,16 +273,34 @@ class ReviewSummaryMixin:
         follow_up_list = parse_json_list_fragment(follow_up_content)
         formatted_text = state["summary_content"]
         ordered_doc_list = state.get("ordered_doc_list") or []
-        final_response = {
-            "choices": [
-                {
-                    "message": {
-                        "content": formatted_text,
-                        "doc_list": ordered_doc_list,
-                        "total": 10000,
-                        "follow_up_questions": follow_up_list,
-                    }
-                }
-            ]
+        staged_final = state.get("final_response")
+        staged_claims = (
+            staged_final.get("claim_evidence")
+            if isinstance(staged_final, Mapping)
+            else None
+        )
+        claims = (
+            validate_claim_evidence_bindings(staged_claims, ordered_doc_list)
+            if isinstance(staged_claims, Sequence)
+            and not isinstance(staged_claims, (str, bytes))
+            and staged_claims
+            else extract_deterministic_claim_evidence(
+                formatted_text, ordered_doc_list
+            )
+        )
+        message_payload: dict[str, Any] = {
+            "content": formatted_text,
+            "doc_list": ordered_doc_list,
+            "total": 10000,
+            "follow_up_questions": follow_up_list,
         }
+        final_response: dict[str, Any] = {
+            "choices": [{"message": message_payload}]
+        }
+        if claims:
+            message_payload["claim_evidence"] = list(claims)
+            descriptor, _payload = build_claim_evidence_artifact_descriptor(
+                claims
+            )
+            final_response["execution"] = {"artifacts": [descriptor]}
         return {"final_response": final_response}

@@ -19,7 +19,13 @@ from typing import Any
 
 import pytest
 
-from mcp_server_phytomni.mcp.app import _stream_graph_agent
+from mcp_server_phytomni.mcp.app import (
+    _stream_graph_agent,
+    _tracked_stream_carrier,
+)
+from mcp_server_phytomni.mcp.result_formatting import (
+    build_tool_result_envelope,
+)
 from mcp_server_phytomni.mcp.stream_lifecycle import (
     StreamLifecycleState,
     project_stream_failures,
@@ -427,3 +433,159 @@ async def test_graph_stream_propagates_runtime_failure() -> None:
     evidence = repr(projected)
     for forbidden in FORBIDDEN_STREAM_CONTENT:
         assert forbidden not in evidence
+
+
+async def test_terminal_events_preserve_dual_id_table_and_citations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AG-UI terminal projection matches blocking output for dual-ID lists."""
+
+    async def _no_enrich(_tool_name: str, _raw: Any) -> None:
+        """Skip bibliographic enrichment in the offline test."""
+
+    monkeypatch.setattr(
+        "mcp_server_phytomni.mcp.app._maybe_enrich_cited", _no_enrich
+    )
+    answer_markdown = (
+        "OsSYN1 (Os01g0100100) regulates cell division [1], and "
+        "OsSYN2 (Os02g0100200) modulates internode growth [2].\n\n"
+        "| Symbol | RAP-DB ID | RGAP/MSU ID | Mapping Status |\n"
+        "| --- | --- | --- | --- |\n"
+        "| OsSYN1 | Os01g0100100 | LOC_Os01g01010 | matched |\n"
+        "| OsSYN2 | Os02g0100200 | LOC_Os02g01020 | matched |\n"
+    )
+    doc_list = [
+        {"file_id": "doc-rice-syn-1", "title": "Paper 1 OsREFONLY99"},
+        {"file_id": "doc-rice-syn-2", "title": "Paper 2"},
+        {"file_id": "doc-rice-uncited", "title": "Paper 3 Os09g0999900"},
+    ]
+    final_response = {
+        "choices": [
+            {
+                "message": {
+                    "content": answer_markdown,
+                    "doc_list": doc_list,
+                    "follow_up_questions": ["next question?"],
+                }
+            }
+        ]
+    }
+    raw_stream = _stream_graph_agent(
+        FakeStreamApp(
+            [
+                ((), "updates", {"retrieve_node": {}}),
+                ((), "updates", {"generate_post_node": {}}),
+                (
+                    (),
+                    "values",
+                    {"final_response": {}, "main_response": final_response},
+                ),
+            ]
+        ),
+        {},
+        "KnowledgeAgent",
+        "KnowledgeAgent",
+        run_id="run-dual-id",
+        dialogue_id="dlg-dual-id",
+    )
+    carrier = _tracked_stream_carrier(raw_stream)
+    events = [event async for event in carrier.body_iterator]
+
+    blocking = build_tool_result_envelope("KnowledgeAgent", final_response)
+    terminal_result = carrier.runtime_terminal_result()
+    assert terminal_result["formatted"]["answer"] == blocking.formatted.answer
+    assert terminal_result["formatted"]["answer"].count("| RAP-DB ID |") == 1
+    assert [
+        ref["file_id"] for ref in terminal_result["formatted"]["references"]
+    ] == ["doc-rice-syn-1", "doc-rice-syn-2"]
+    assert terminal_result["formatted"]["follow_up_questions"] == [
+        "next question?"
+    ]
+    assert [
+        e.data["delta"] for e in events if e.type == "TextMessageContent"
+    ] == [blocking.formatted.answer]
+
+
+async def test_stream_emits_redacted_claim_evidence_matching_blocking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AG-UI phyto.claim_evidence and stream carrier match blocking output."""
+
+    async def _no_enrich(_tool_name: str, _raw: Any) -> None:
+        """Skip bibliographic enrichment in the offline test."""
+
+    monkeypatch.setattr(
+        "mcp_server_phytomni.mcp.app._maybe_enrich_cited", _no_enrich
+    )
+    doc_list = [
+        {
+            "file_id": "doc-rice-001",
+            "doc_id": "doc-rice-001",
+            "title": "Rice Growth Pathways",
+            "doc_version": "v2025.04",
+            "section": "results",
+            "content": "Overexpression of OsSYN1 increased internode length.",
+        }
+    ]
+    final_response = {
+        "choices": [
+            {
+                "message": {
+                    "content": "OsSYN1 promotes elongation [1].",
+                    "doc_list": doc_list,
+                    "claim_evidence": [
+                        {
+                            "claim_id": "claim-001",
+                            "claim_text": "OsSYN1 promotes elongation.",
+                            "evidence": [
+                                {
+                                    "doc_id": "doc-rice-001",
+                                    "doc_version": "v2025.04",
+                                    "locator": "section:results#p1",
+                                    "snippet": (
+                                        "Overexpression of OsSYN1 increased "
+                                        "internode length."
+                                    ),
+                                    "relation": "supports",
+                                    "verification_origin": "auto_suggested",
+                                    "api_key": "sk-must-be-stripped",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            }
+        ]
+    }
+    raw_stream = _stream_graph_agent(
+        FakeStreamApp(
+            [
+                ((), "updates", {"retrieve_node": {}}),
+                ((), "updates", {"generate_post_node": {}}),
+                ((), "values", {"final_response": final_response}),
+            ]
+        ),
+        {},
+        "KnowledgeAgent",
+        "KnowledgeAgent",
+        run_id="run-claim-stream",
+        dialogue_id="dlg-claim-stream",
+    )
+    carrier = _tracked_stream_carrier(raw_stream)
+    events = [event async for event in carrier.body_iterator]
+
+    blocking = build_tool_result_envelope("KnowledgeAgent", final_response)
+    claim_events = [
+        ev.data["value"]["claims"]
+        for ev in events
+        if ev.type == "Custom" and ev.data["name"] == "phyto.claim_evidence"
+    ]
+    expected_claims = [dict(c) for c in blocking.formatted.claim_evidence]
+    assert claim_events == [expected_claims]
+    assert "sk-must-be-stripped" not in repr(events)
+
+    terminal_result = carrier.runtime_terminal_result()
+    assert terminal_result["formatted"]["claim_evidence"] == expected_claims
+    assert terminal_result["execution"]["artifacts"][0]["role"] == (
+        "claim_evidence"
+    )

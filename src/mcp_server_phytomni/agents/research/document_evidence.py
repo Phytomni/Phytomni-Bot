@@ -18,6 +18,27 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from ...mcp.formatting.cited import (
+    extract_deterministic_claim_evidence,
+    verify_claim_evidence_post_hoc,
+)
+from ...mcp.formatting.models import (
+    VALID_CLAIM_RELATIONS,
+    VALID_VERIFICATION_ORIGINS,
+    ClaimEvidenceRelation,
+    ClaimVerificationOrigin,
+    ClaimVersionSource,
+    build_claim_evidence_artifact_descriptor,
+    clean_document_title,
+    compute_content_hash_version,
+    document_has_segment,
+    extract_document_segments,
+    extract_document_text,
+    resolve_document_version,
+    resolve_stable_doc_id,
+    select_best_segment,
+    validate_claim_evidence_bindings,
+)
 from ...runtime.resumable_uploads import (
     MAX_UPLOAD_BYTES,
     MAX_UPLOAD_TOTAL_BYTES,
@@ -44,9 +65,26 @@ __all__ = [
     "ManagedDocumentPayload",
     "ResearchEvidenceRequest",
     "ResearchEvidenceUnit",
-    "extract_research_evidence",
+    "ClaimEvidenceRelation",
     "evidence_persistence_metadata",
+    "ClaimVerificationOrigin",
+    "ClaimVersionSource",
+    "extract_research_evidence",
+    "VALID_CLAIM_RELATIONS",
+    "VALID_VERIFICATION_ORIGINS",
     "research_evidence_coverage_digest",
+    "build_claim_evidence_artifact_descriptor",
+    "clean_document_title",
+    "compute_content_hash_version",
+    "resolve_document_version",
+    "document_has_segment",
+    "resolve_stable_doc_id",
+    "extract_deterministic_claim_evidence",
+    "select_best_segment",
+    "extract_document_segments",
+    "validate_claim_evidence_bindings",
+    "extract_document_text",
+    "verify_claim_evidence_post_hoc",
 ]
 
 _SAFE_EXTRACTION_MESSAGE = "Research document evidence could not be extracted."

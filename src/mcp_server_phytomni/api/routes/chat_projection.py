@@ -13,6 +13,7 @@ from typing import Any
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 
+from ...mcp.formatting.models import formatted_result_to_dict
 from ...runtime.execution_reservation_v2 import (
     SQLiteExecutionReservationRepository,
 )
@@ -50,7 +51,7 @@ def formatted_with_metadata(
     resolve_meta: dict[str, Any],
 ) -> dict[str, Any]:
     """Project one tool envelope and merge resolver metadata."""
-    formatted_dict = asdict(envelope.formatted)
+    formatted_dict = formatted_result_to_dict(envelope.formatted)
     if not resolve_meta:
         return formatted_dict
     existing_meta = formatted_dict.get("metadata")

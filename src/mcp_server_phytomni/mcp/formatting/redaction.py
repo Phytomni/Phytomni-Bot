@@ -7,9 +7,10 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import fields, is_dataclass
-from typing import Any
+from typing import Any, Literal
 
 from ...agents.shared.citation_metadata import CITATION_STATUS_KEY
 
@@ -49,6 +50,205 @@ _PRIVATE_RESEARCH_KEYS: frozenset[str] = frozenset(
         "execution_fingerprint",
     )
 )
+_CLAIM_EVIDENCE_BINDING_KEYS: tuple[str, ...] = (
+    "doc_id",
+    "doc_title",
+    "doc_version",
+    "version_source",
+    "locator",
+    "snippet",
+    "relation",
+    "verification_origin",
+)
+ClaimEvidenceRelation = Literal[
+    "supports", "contradicts", "related_only", "unsupported"
+]
+ClaimVerificationOrigin = Literal["auto_suggested", "human_verified"]
+_CLAIM_RELATIONS_MAP: dict[str, ClaimEvidenceRelation] = {
+    "supports": "supports",
+    "contradicts": "contradicts",
+    "related_only": "related_only",
+    "unsupported": "unsupported",
+}
+_ORIGIN_MAP: dict[str, ClaimVerificationOrigin] = {
+    "auto_suggested": "auto_suggested",
+    "human_verified": "human_verified",
+}
+_VALID_VERSION_SOURCES: frozenset[str] = frozenset(
+    {"upstream", "content_hash"}
+)
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+_RESTRICTED_TEXT_RE = re.compile(
+    r"(?:"
+    r"\bBearer\s+[A-Za-z0-9._-]{6,}"
+    r"|\b(?:postgresql|postgres|mysql|redis|mongodb)://\S+"
+    r"|\b(?:api[_-]?key|secret[_-]?token|password|credential)\s*[:=]\s*\S+"
+    r"|/obs/[^\s]*private[^\s]*"
+    r")",
+    re.IGNORECASE,
+)
+_MAX_PUBLIC_SNIPPET_CHARS = 500
+_MAX_PUBLIC_CLAIM_TEXT_CHARS = 1000
+
+
+def _sanitize_public_claim_str(
+    value: Any, *, max_chars: int = _MAX_PUBLIC_SNIPPET_CHARS
+) -> str | None:
+    """Return a control-stripped public string or None when restricted."""
+    if not isinstance(value, str):
+        return None
+    cleaned = _CONTROL_CHARS_RE.sub(" ", value).strip()
+    if not cleaned:
+        return None
+    if _RESTRICTED_TEXT_RE.search(cleaned):
+        return None
+    if len(cleaned) > max_chars:
+        return cleaned[: max_chars - 3].rstrip() + "..."
+    return cleaned
+
+
+def _binding_is_restricted(binding: Mapping[str, Any]) -> bool:
+    """Return True when a binding carries explicit restriction flags."""
+    if (
+        binding.get("restricted") is True
+        or binding.get("is_restricted") is True
+        or binding.get("private") is True
+    ):
+        return True
+    for field_name in ("visibility", "access_level"):
+        raw_val = binding.get(field_name)
+        if isinstance(raw_val, str) and raw_val.strip().lower() in {
+            "restricted",
+            "private",
+            "confidential",
+        }:
+            return True
+    return False
+
+
+def coerce_claim_relation(
+    raw_relation: Any,
+    *,
+    default: ClaimEvidenceRelation = "unsupported",
+) -> ClaimEvidenceRelation:
+    """Return a validated claim relation literal or ``default``."""
+    if isinstance(raw_relation, str):
+        return _CLAIM_RELATIONS_MAP.get(raw_relation, default)
+    return default
+
+
+def coerce_verification_origin(
+    raw_origin: Any,
+) -> ClaimVerificationOrigin:
+    """Return a validated verification origin literal."""
+    if isinstance(raw_origin, str):
+        return _ORIGIN_MAP.get(raw_origin, "auto_suggested")
+    return "auto_suggested"
+
+
+def unsupported_claim_binding(
+    origin: ClaimVerificationOrigin = "auto_suggested",
+) -> dict[str, Any]:
+    """Return an authoritative unsupported claim-evidence binding."""
+    return {
+        "doc_id": None,
+        "doc_title": None,
+        "doc_version": None,
+        "version_source": None,
+        "locator": None,
+        "snippet": None,
+        "relation": "unsupported",
+        "verification_origin": origin,
+    }
+
+
+def _redact_claim_binding(binding: Mapping[str, Any]) -> dict[str, Any]:
+    """Project one claim-evidence binding onto its safe public fields."""
+    relation = coerce_claim_relation(binding.get("relation"))
+    origin = coerce_verification_origin(binding.get("verification_origin"))
+    doc_id = _sanitize_public_claim_str(binding.get("doc_id"), max_chars=256)
+    if relation == "unsupported" and doc_id is None:
+        return unsupported_claim_binding(origin)
+    doc_version = _sanitize_public_claim_str(
+        binding.get("doc_version"), max_chars=256
+    )
+    raw_source = binding.get("version_source")
+    version_source = (
+        raw_source
+        if doc_version is not None
+        and isinstance(raw_source, str)
+        and raw_source in _VALID_VERSION_SOURCES
+        else None
+    )
+    if version_source is None:
+        doc_version = None
+    snippet = (
+        None
+        if _binding_is_restricted(binding)
+        else _sanitize_public_claim_str(
+            binding.get("snippet"), max_chars=_MAX_PUBLIC_SNIPPET_CHARS
+        )
+    )
+    clean: dict[str, Any] = {
+        "doc_id": doc_id,
+        "doc_title": _sanitize_public_claim_str(
+            binding.get("doc_title"), max_chars=512
+        ),
+        "doc_version": doc_version,
+        "version_source": version_source,
+        "locator": _sanitize_public_claim_str(
+            binding.get("locator"), max_chars=256
+        ),
+        "snippet": snippet,
+        "relation": relation,
+        "verification_origin": origin,
+    }
+    return {key: clean[key] for key in _CLAIM_EVIDENCE_BINDING_KEYS}
+
+
+def redact_claim_evidence(
+    claim_evidence: Any,
+) -> tuple[dict[str, Any], ...]:
+    """Strip private/restricted fields and secrets from claim_evidence."""
+    if not isinstance(claim_evidence, Sequence) or isinstance(
+        claim_evidence, (str, bytes)
+    ):
+        return ()
+    redacted_claims: list[dict[str, Any]] = []
+    for index, raw_claim in enumerate(claim_evidence, start=1):
+        if not isinstance(raw_claim, Mapping):
+            continue
+        claim_text = _sanitize_public_claim_str(
+            raw_claim.get("claim_text"),
+            max_chars=_MAX_PUBLIC_CLAIM_TEXT_CHARS,
+        )
+        if claim_text is None:
+            continue
+        claim_id = (
+            _sanitize_public_claim_str(
+                raw_claim.get("claim_id"), max_chars=128
+            )
+            or f"claim-{index:03d}"
+        )
+        raw_bindings = raw_claim.get("evidence")
+        bindings = (
+            [
+                _redact_claim_binding(item)
+                for item in raw_bindings
+                if isinstance(item, Mapping)
+            ]
+            if isinstance(raw_bindings, Sequence)
+            and not isinstance(raw_bindings, (str, bytes))
+            else []
+        )
+        redacted_claims.append(
+            {
+                "claim_id": claim_id,
+                "claim_text": claim_text,
+                "evidence": bindings,
+            }
+        )
+    return tuple(redacted_claims)
 
 
 def _is_sensitive_key(key: Any) -> bool:
@@ -112,17 +312,23 @@ def strip_agent_result(result: dict) -> dict:
 
 def _strip_private_result_fields(value: Any) -> Any:
     if isinstance(value, Mapping):
-        return {
-            key: _strip_private_result_fields(item)
-            for key, item in value.items()
-            if key
-            not in {
+        stripped: dict[str, Any] = {}
+        for key, item in value.items():
+            if key in {
                 "raw",
                 "delivery_internal",
                 "inventory_ref",
                 *_PRIVATE_RESEARCH_KEYS,
-            }
-        }
+            }:
+                continue
+            if key == "claim_evidence":
+                redacted = redact_claim_evidence(item)
+                stripped[key] = (
+                    redacted if isinstance(item, tuple) else list(redacted)
+                )
+            else:
+                stripped[key] = _strip_private_result_fields(item)
+        return stripped
     if isinstance(value, list):
         return [_strip_private_result_fields(item) for item in value]
     if isinstance(value, tuple):
@@ -220,9 +426,15 @@ def _strip_choice(choice: dict, normalized_answer: str | None) -> dict:
 
 
 __all__ = [
+    "ClaimEvidenceRelation",
+    "ClaimVerificationOrigin",
+    "coerce_claim_relation",
+    "coerce_verification_origin",
     "is_sensitive_key",
+    "redact_claim_evidence",
     "resolve_debug",
     "sanitize_raw",
     "strip_agent_result",
     "strip_chat_completion",
+    "unsupported_claim_binding",
 ]

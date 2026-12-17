@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 from collections.abc import AsyncIterator, Callable, Mapping
 from copy import deepcopy
@@ -16,6 +17,7 @@ from typing import Any
 
 import httpx
 import pytest
+from tests.support.execution_v2_api import execution_v2_headers
 from tests.support.resolver_fakes import post_native_run
 from tests.support.sqlite import closed_sqlite_connection
 
@@ -206,9 +208,10 @@ def _install_handler(
 class _TerminalStreamApp:
     """Yield one terminal graph state through the public streaming seam."""
 
-    def __init__(self) -> None:
+    def __init__(self, payload: Mapping[str, Any] | None = None) -> None:
         """Initialize stream configuration capture."""
         self._config: Mapping[str, Any] | None = None
+        self._payload = payload
 
     def thread_id(self) -> str | None:
         """Return the public stream's configured graph thread identifier."""
@@ -233,7 +236,13 @@ class _TerminalStreamApp:
         yield (
             (),
             "values",
-            {"final_response": _canned_result()},
+            {
+                "final_response": (
+                    self._payload
+                    if self._payload is not None
+                    else _canned_result()
+                )
+            },
         )
 
 
@@ -466,3 +475,111 @@ async def test_cited_metadata_failures_degrade_blocking_and_stream(
     assert dict(envelope.formatted.references[0]) == expected_reference
     assert stream_reference == expected_reference
     assert stream_metadata == {"citation_metadata_degraded": True}
+
+
+def _canned_claim_payload() -> dict[str, Any]:
+    return {
+        "choices": [
+            {
+                "message": {
+                    "content": "OsSYN1 promotes elongation [1].",
+                    "doc_list": [
+                        {
+                            "file_id": "f1",
+                            "doc_id": "doc-rice-001",
+                            "title": "Retrieval title.PDF",
+                            "doc_version": "v2025.04",
+                            "section": "results",
+                            "content": (
+                                "Overexpression of OsSYN1 increased internode "
+                                "length."
+                            ),
+                        }
+                    ],
+                }
+            }
+        ]
+    }
+
+
+async def test_claim_evidence_parity_across_blocking_v2_http_and_stream(
+    surface_context: _SurfaceTestContext,
+) -> None:
+    """Blocking, V2 HTTP artifact, and AG-UI stream match identically."""
+    _install_record(surface_context.citation_db_path)
+    _install_bounded_lookup(
+        surface_context.monkeypatch, surface_context.citation_db_path
+    )
+    _forbid_non_sqlite_calls(surface_context.monkeypatch)
+    canned = _canned_claim_payload()
+
+    async def handler(_arguments: Any) -> dict[str, Any]:
+        return deepcopy(canned)
+
+    surface_context.monkeypatch.setitem(
+        server.TOOL_HANDLERS, "KnowledgeAgent", handler
+    )
+    envelope = await mcp_app.invoke_tool_enveloped(
+        "KnowledgeAgent", {"user_query": "OsSYN1", "obs_file_list": []}
+    )
+    formatted_claims = [dict(c) for c in envelope.formatted.claim_evidence]
+    assert formatted_claims
+    execution_id = "turn-claim-surface-v2"
+    native_resp = await surface_context.api_client.post(
+        "/v1/agents/knowledge/runs",
+        headers={
+            "Authorization": f"Bearer {surface_context.issued_api_key}",
+            "X-Phyto-Execution-Id": execution_id,
+        },
+        json={"arguments": {"user_query": "OsSYN1", "obs_file_list": []}},
+    )
+    assert native_resp.status_code == 200
+    target_id = [
+        a["id"]
+        for a in native_resp.json()["result"]["execution"]["artifacts"]
+        if a["role"] == "claim_evidence"
+    ][0]
+    content_resp = await surface_context.api_client.get(
+        f"/v2/executions/{execution_id}/targets/artifact/{target_id}/content",
+        headers=execution_v2_headers(surface_context.monkeypatch, owner="u1"),
+    )
+    assert content_resp.status_code == 200
+    assert json.loads(content_resp.text)["claims"] == formatted_claims
+
+    def stream_target(
+        *_args: Any, **_kwargs: Any
+    ) -> tuple[Any, dict[str, Any]]:
+        return _TerminalStreamApp(deepcopy(canned)), {}
+
+    surface_context.monkeypatch.setattr(
+        mcp_app, "knowledge_stream_target", stream_target
+    )
+    stream_events = [
+        ev
+        async for ev in mcp_app.invoke_tool_streamed(
+            "KnowledgeAgent",
+            {"user_query": "OsSYN1", "obs_file_list": []},
+            run_id="claim-stream-on",
+            dialogue_id="claim-dlg-on",
+        )
+    ]
+    assert [
+        ev.data["value"]["claims"]
+        for ev in stream_events
+        if ev.type == "Custom" and ev.data["name"] == "phyto.claim_evidence"
+    ] == [formatted_claims]
+
+    opt_out_events = [
+        ev
+        async for ev in mcp_app.invoke_tool_streamed(
+            "KnowledgeAgent",
+            {"user_query": "OsSYN1", "obs_file_list": []},
+            run_id="claim-stream-off",
+            dialogue_id="claim-dlg-off",
+            include_claim_evidence=False,
+        )
+    ]
+    assert not any(
+        ev.type == "Custom" and ev.data["name"] == "phyto.claim_evidence"
+        for ev in opt_out_events
+    )

@@ -5,6 +5,7 @@
 """Citation and submit-error contracts for MCP result formatting."""
 
 import pytest
+from tests.support.contract_fixtures import load_contract_json
 
 from mcp_server_phytomni.agents.shared.citation_metadata import (
     CITATION_STATUS_KEY,
@@ -103,6 +104,8 @@ def test_format_cited_message_binds_superscripts_into_references() -> None:
 
     assert result.answer == "Claim <sup>1</sup>."
     assert result.references[0]["file_id"] == "p1"
+    empty: dict[str, object] = {"choices": [{"message": {"content": None}}]}
+    assert format_tool_result("KnowledgeAgent", empty).answer == ""
 
 
 def test_deep_genome_cited_payload_uses_shared_citation_formatter() -> None:
@@ -982,3 +985,16 @@ def test_in_silico_result_rejects_empty_task_ids() -> None:
     assert result.metadata["status"] == "FAILED"
     assert result.metadata["log_status"] == "sync_failed"
     assert result.metadata["error"] == "download failed"
+
+
+def test_format_cited_message_preserves_dual_id_table_and_refs() -> None:
+    """Dual-ID Markdown tables stay intact alongside normalized citations."""
+    c = load_contract_json("rice-gene-ids", "knowledge_cited_list.json")
+    d = [{"file_id": x["doc_id"]} for x in c["references"]]
+    d.append({"file_id": "uncited", "title": "Uncited Os09g0999900"})
+    raw = _doc_payload(c["answer_markdown"], d)
+    r = format_tool_result("KnowledgeAgent", raw)
+    assert r.answer.count("| RAP-DB ID |") == 1 and "<sup>1</sup>" in r.answer
+    assert "<sup>2</sup>" in r.answer and "Os09g0999900" not in r.answer
+    ids = [x["file_id"] for x in r.references]
+    assert ids == ["doc-rice-syn-1", "doc-rice-syn-2"]

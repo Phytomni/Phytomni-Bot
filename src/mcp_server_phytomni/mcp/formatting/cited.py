@@ -7,8 +7,9 @@
 from __future__ import annotations
 
 import html
+import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,6 +21,7 @@ from ...agents.shared.citation_metadata import (
     canonical_doi_urls,
     normalize_doi,
 )
+from ...common.responses import message_content, parse_json_object_fragment
 from ...config import CitationConfig
 from ..universal_failures import project_universal_failure_metadata
 from ._shared import (
@@ -28,7 +30,33 @@ from ._shared import (
     mapping_sequence,
     phytomni_state,
 )
-from .models import FormattedToolResult
+from .models import (
+    VALID_CLAIM_RELATIONS,
+    VALID_VERIFICATION_ORIGINS,
+    ClaimEvidenceRelation,
+    ClaimVerificationOrigin,
+    ClaimVersionSource,
+    FormattedToolResult,
+    bound_snippet,
+    build_claim_evidence_artifact_descriptor,
+    clean_document_title,
+    clean_retrieval_title,
+    compute_content_hash_version,
+    dedupe_claim_bindings,
+    document_has_segment,
+    extract_document_segments,
+    extract_document_text,
+    resolve_document_version,
+    resolve_stable_doc_id,
+    select_best_segment,
+    validate_claim_evidence_bindings,
+)
+from .redaction import (
+    coerce_claim_relation,
+    coerce_verification_origin,
+    redact_claim_evidence,
+    unsupported_claim_binding,
+)
 
 _CITATION_ITEM_PATTERN = r"(?:[A-Za-z]+[:\s]*)?\d+"
 _CITATION_TOKEN_PATTERN = (
@@ -55,22 +83,6 @@ _ANNOTATION_MARKER_PATTERN = re.compile(
     r"[ \t]*\[annotation(?:\s+data)?(?::[^\]]*)?\]",
     re.IGNORECASE,
 )
-_RETRIEVAL_FILE_SUFFIXES = (
-    ".pdf",
-    ".doc",
-    ".docx",
-    ".ppt",
-    ".pptx",
-    ".xls",
-    ".xlsx",
-    ".rtf",
-    ".txt",
-    ".md",
-    ".html",
-    ".htm",
-    ".msg",
-    ".eml",
-)
 _AUTHOR_SUFFIXES = frozenset(("Jr", "Sr", "II", "III", "IV"))
 _MARKDOWN_CONTROL_PATTERN = re.compile(r"([\\`*_\[\]{}()#+!|])")
 _DISPLAY_CONTROL_PATTERN = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
@@ -83,6 +95,7 @@ class _CitationNormalization:
     answer: str
     references: tuple[Mapping[str, Any], ...]
     metadata_degraded: bool
+    claim_evidence: tuple[Mapping[str, Any], ...] = ()
 
 
 def format_message_result(
@@ -113,7 +126,8 @@ def format_cited_message_result(
     """
     del arguments
     message = first_message(content)
-    answer = str(message.get("content", ""))
+    raw_content = message.get("content")
+    answer = "" if raw_content is None else str(raw_content)
     state = phytomni_state(content)
     metadata: dict[str, Any] = (
         project_universal_failure_metadata(state)
@@ -121,13 +135,24 @@ def format_cited_message_result(
         else {}
     )
     doc_list = tuple(mapping_sequence(message.get("doc_list")))
+    raw_claims = tuple(mapping_sequence(message.get("claim_evidence")))
     if not doc_list:
+        claim_evidence = (
+            redact_claim_evidence(
+                validate_claim_evidence_bindings(raw_claims, ())
+            )
+            if raw_claims
+            else ()
+        )
         return FormattedToolResult(
             answer=_ANNOTATION_MARKER_PATTERN.sub("", answer),
             follow_up_questions=follow_up_questions(message),
             metadata=metadata,
+            claim_evidence=claim_evidence,
         )
-    normalized = _normalize_citations_detailed(answer, doc_list)
+    normalized = _normalize_citations_detailed(
+        answer, doc_list, raw_claims=raw_claims
+    )
     if normalized.metadata_degraded:
         metadata["citation_metadata_degraded"] = True
     return FormattedToolResult(
@@ -135,6 +160,7 @@ def format_cited_message_result(
         follow_up_questions=follow_up_questions(message),
         metadata=metadata,
         references=normalized.references,
+        claim_evidence=normalized.claim_evidence,
     )
 
 
@@ -152,44 +178,37 @@ def normalize_citations(
     return normalized.answer, normalized.references
 
 
-def _normalize_citations_detailed(
+def _reconcile_claim_evidence(
     answer: str,
     doc_list: Sequence[Mapping[str, Any]],
-    *,
-    omit_unmatched: bool | None = None,
-) -> _CitationNormalization:
-    """Return normalized citations plus selected metadata status."""
-    if omit_unmatched is None:
-        omit_unmatched = _omit_unmatched_enabled()
-    citation_order = citation_order_for(answer)
-    selected_docs: list[Mapping[str, Any]] = []
-    old_to_new: dict[int, int] = {}
-    seen_keys: dict[str, int] = {}
-    metadata_degraded = False
+    selected_pairs: Sequence[tuple[int, Mapping[str, Any]]],
+    raw_claims: Sequence[Mapping[str, Any]],
+) -> tuple[Mapping[str, Any], ...]:
+    """Rebind, validate, and redact claim evidence after citation norm."""
+    candidates = (
+        raw_claims
+        if raw_claims
+        else extract_deterministic_claim_evidence(answer, doc_list)
+    )
+    if not candidates:
+        return ()
+    allowed_doc_keys: set[tuple[str, str | None]] = set()
+    for old_index, doc in selected_pairs:
+        stable_id = resolve_stable_doc_id(doc, fallback_index=old_index)
+        if stable_id is not None:
+            doc_ver, _ = resolve_document_version(doc)
+            allowed_doc_keys.add((stable_id, doc_ver))
+    validated = validate_claim_evidence_bindings(
+        candidates,
+        doc_list,
+        allowed_doc_keys=allowed_doc_keys,
+    )
+    return redact_claim_evidence(validated)
 
-    for old_index in citation_order:
-        if old_index < 1 or old_index > len(doc_list):
-            continue
-        doc = doc_list[old_index - 1]
-        if (
-            omit_unmatched
-            and doc.get(CITATION_STATUS_KEY) == CITATION_STATUS_MISSING
-        ):
-            continue
-        doc_key = document_key(doc, old_index)
-        if doc_key in seen_keys:
-            old_to_new[old_index] = seen_keys[doc_key]
-            continue
-        if doc.get(CITATION_STATUS_KEY) in {
-            CITATION_STATUS_MISSING,  # switch off only reaches here
-            CITATION_STATUS_LOOKUP_FAILED,
-        }:
-            metadata_degraded = True
-        selected_docs.append(reference_payload(doc))
-        new_ref = len(selected_docs)
-        seen_keys[doc_key] = new_ref
-        old_to_new[old_index] = new_ref
 
+def _rewrite_citation_tokens(
+    answer: str, old_to_new: Mapping[int, int]
+) -> str:
     def replace_citation_or_superscript(match: re.Match[str]) -> str:
         lead = match.group("lead") or ""
         token = match.group(0).removeprefix(lead)
@@ -213,13 +232,58 @@ def _normalize_citations_detailed(
             return f"{lead}<sup>{compacted}</sup>"
         return ""
 
-    rewritten = _CITATION_OR_SUP_PATTERN.sub(
+    return _CITATION_OR_SUP_PATTERN.sub(
         replace_citation_or_superscript, answer
     )
+
+
+def _normalize_citations_detailed(
+    answer: str,
+    doc_list: Sequence[Mapping[str, Any]],
+    *,
+    omit_unmatched: bool | None = None,
+    raw_claims: Sequence[Mapping[str, Any]] = (),
+) -> _CitationNormalization:
+    """Return normalized citations plus selected metadata status."""
+    if omit_unmatched is None:
+        omit_unmatched = _omit_unmatched_enabled()
+    selected_docs: list[Mapping[str, Any]] = []
+    selected_pairs: list[tuple[int, Mapping[str, Any]]] = []
+    old_to_new: dict[int, int] = {}
+    seen_keys: dict[str, int] = {}
+    metadata_degraded = False
+
+    for old_index in citation_order_for(answer):
+        if old_index < 1 or old_index > len(doc_list):
+            continue
+        doc = doc_list[old_index - 1]
+        if (
+            omit_unmatched
+            and doc.get(CITATION_STATUS_KEY) == CITATION_STATUS_MISSING
+        ):
+            continue
+        doc_key = document_key(doc, old_index)
+        if doc_key in seen_keys:
+            old_to_new[old_index] = seen_keys[doc_key]
+            continue
+        if doc.get(CITATION_STATUS_KEY) in {
+            CITATION_STATUS_MISSING,  # switch off only reaches here
+            CITATION_STATUS_LOOKUP_FAILED,
+        }:
+            metadata_degraded = True
+        selected_docs.append(reference_payload(doc))
+        selected_pairs.append((old_index, doc))
+        seen_keys[doc_key] = len(selected_docs)
+        old_to_new[old_index] = len(selected_docs)
+
+    rewritten = _rewrite_citation_tokens(answer, old_to_new)
     return _CitationNormalization(
         answer=_ANNOTATION_MARKER_PATTERN.sub("", rewritten),
         references=tuple(selected_docs),
         metadata_degraded=metadata_degraded,
+        claim_evidence=_reconcile_claim_evidence(
+            answer, doc_list, selected_pairs, raw_claims
+        ),
     )
 
 
@@ -309,7 +373,33 @@ def _citation_run_fragments(start: int, end: int) -> tuple[str, ...]:
 
 def document_key(doc: Mapping[str, Any], index: int) -> str:
     """Return a stable deduplication key for a cited document."""
-    return str(doc.get("file_id") or doc.get("title") or index)
+    identity = (
+        doc.get("file_id")
+        or doc.get("source_doc_id")
+        or (doc.get("doc_id") if isinstance(doc.get("doc_id"), str) else None)
+    )
+    explicit_ver = next(
+        (
+            val.strip()
+            for key in (
+                "doc_version",
+                "version",
+                "document_version",
+                "data_version",
+            )
+            if isinstance((val := doc.get(key)), str) and val.strip()
+        ),
+        None,
+    )
+    if identity:
+        if explicit_ver is not None:
+            return f"{identity}@{explicit_ver}"
+        return str(identity)
+    title = doc.get("title") or index
+    doc_ver, _ = resolve_document_version(doc)
+    if doc_ver is not None:
+        return f"{title}@{doc_ver}"
+    return str(title)
 
 
 def reference_payload(doc: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -325,17 +415,6 @@ def reference_payload(doc: Mapping[str, Any]) -> Mapping[str, Any]:
     if _preferred_doi(doc) is None or _is_title_only_status(doc):
         payload["doi_missing"] = True
     return payload
-
-
-def clean_retrieval_title(value: object) -> str:
-    """Remove only an approved final retrieval file suffix."""
-    title = str(value or "").strip()
-    lowered = title.lower()
-    for suffix in _RETRIEVAL_FILE_SUFFIXES:
-        if lowered.endswith(suffix):
-            cleaned = title[: -len(suffix)].rstrip()
-            return cleaned or title
-    return title
 
 
 def format_authors(value: object) -> str:
@@ -495,11 +574,314 @@ def _sentence(value: str) -> str:
 
 
 __all__ = [
+    "ClaimEvidenceRelation",
+    "ClaimVerificationOrigin",
+    "ClaimVersionSource",
+    "VALID_CLAIM_RELATIONS",
+    "VALID_VERIFICATION_ORIGINS",
+    "build_claim_evidence_artifact_descriptor",
+    "clean_document_title",
     "clean_retrieval_title",
+    "compute_content_hash_version",
+    "document_has_segment",
+    "extract_deterministic_claim_evidence",
+    "extract_document_segments",
+    "extract_document_text",
     "format_authors",
     "format_cited_message_result",
     "format_message_result",
     "format_nature_citation",
     "reference_payload",
     "normalize_citations",
+    "resolve_document_version",
+    "resolve_stable_doc_id",
+    "select_best_segment",
+    "validate_claim_evidence_bindings",
+    "verify_claim_evidence_post_hoc",
 ]
+
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_REF_HEADING_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:references?|bibliography|参考文献)\s*[:：]?\s*$",
+    re.IGNORECASE,
+)
+_DUAL_ID_HEADER_RE = re.compile(r"^\|\s*Symbol\s*\|\s*RAP-DB ID\s*\|", re.I)
+_REVIEW_TAG_RE = re.compile(
+    r"\[(?:add )?document [^\]]+\]|\[[Ss]?\d+-\d{3}\]|\[[sS]?\d{3}\]"
+)
+_NUMERIC_BRACKET_RE = re.compile(
+    r"\[(?:[A-Za-z]+[:\s]*)?(\d+(?:\s*,\s*(?:[A-Za-z]+[:\s]*)?\d+)*)\]"
+)
+_SUP_TAG_RE = re.compile(
+    r"<sup(?:\s[^>]*)?>(\d+(?:\s*[-,]\s*\d+)*)</sup>",
+    re.IGNORECASE,
+)
+_ANY_CITE_RE = re.compile(
+    r"(?:<sup(?:\s[^>]*)?>\d+(?:\s*[-,]\s*\d+)*</sup>"
+    r"|\[(?:add )?document [^\]]+\]"
+    r"|\[[Ss]?\d+-\d{3}\]"
+    r"|\[[sS]?\d{3}\]"
+    r"|\[(?:[A-Za-z]+[:\s]*)?\d+(?:\s*,\s*(?:[A-Za-z]+[:\s]*)?\d+)*\])",
+    re.IGNORECASE,
+)
+_SENTENCE_SPLIT_RE = re.compile(
+    r"(?<=[.!?。！？])\s+(?=[A-Z0-9\u4e00-\u9fff])"
+)
+
+
+def _strip_answer_scaffolding(answer_text: str) -> str:
+    body = _THINK_BLOCK_RE.sub("", answer_text)
+    lines: list[str] = []
+    for line in body.splitlines():
+        if _REF_HEADING_RE.match(line) or _DUAL_ID_HEADER_RE.match(line):
+            break
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
+def _normalize_review_tag(raw_id: str) -> str:
+    stripped = raw_id.strip()
+    if re.fullmatch(r"[Ss]\d+-\d{3}", stripped):
+        return f"add document {stripped.upper()}"
+    if re.fullmatch(r"[Ss]\d{3}", stripped):
+        return f"document {stripped[1:]}"
+    if re.fullmatch(r"\d{3}", stripped):
+        return f"document {stripped}"
+    return stripped
+
+
+def _expand_compact_nums(inner: str) -> list[int]:
+    nums: list[int] = []
+    for part in inner.split(","):
+        piece = part.strip()
+        if "-" in piece:
+            ends = [end.strip() for end in piece.split("-", 1)]
+            if len(ends) == 2 and ends[0].isdigit() and ends[1].isdigit():
+                lo, hi = int(ends[0]), int(ends[1])
+                nums.extend(range(min(lo, hi), max(lo, hi) + 1))
+        elif piece.isdigit():
+            nums.append(int(piece))
+    return nums
+
+
+def _cited_docs_for_sentence(
+    sentence: str,
+    doc_list: Sequence[Mapping[str, Any]],
+) -> list[tuple[int | None, Mapping[str, Any] | None]]:
+    by_tag = {
+        str(doc.get("source_doc_id") or doc.get("doc_id") or ""): (idx, doc)
+        for idx, doc in enumerate(doc_list, start=1)
+        if isinstance(doc.get("doc_id"), str) or doc.get("source_doc_id")
+    }
+    by_int = {
+        doc["doc_id"]: (idx, doc)
+        for idx, doc in enumerate(doc_list, start=1)
+        if isinstance(doc.get("doc_id"), int)
+    }
+    resolved: list[tuple[int | None, Mapping[str, Any] | None]] = []
+    for match in _ANY_CITE_RE.finditer(sentence):
+        token = match.group(0)
+        if _REVIEW_TAG_RE.fullmatch(token):
+            norm = _normalize_review_tag(token.strip("[]"))
+            if norm in by_tag:
+                resolved.append(by_tag[norm])
+            elif (num_m := re.search(r"(\d+)$", norm)) is not None:
+                num = int(num_m.group(1))
+                resolved.append(_doc_by_number(num, doc_list, by_int))
+            else:
+                resolved.append((None, None))
+        elif (sup_m := _SUP_TAG_RE.fullmatch(token)) is not None:
+            for num in _expand_compact_nums(sup_m.group(1)):
+                resolved.append(_doc_by_number(num, doc_list, by_int))
+        elif (num_m := _NUMERIC_BRACKET_RE.fullmatch(token)) is not None:
+            for raw_n in re.findall(r"\d+", num_m.group(1)):
+                resolved.append(_doc_by_number(int(raw_n), doc_list, by_int))
+    return resolved
+
+
+def _doc_by_number(
+    num: int,
+    doc_list: Sequence[Mapping[str, Any]],
+    by_int: Mapping[int, tuple[int, Mapping[str, Any]]],
+) -> tuple[int | None, Mapping[str, Any] | None]:
+    if num in by_int:
+        return by_int[num]
+    if 1 <= num <= len(doc_list):
+        return num, doc_list[num - 1]
+    return None, None
+
+
+def _binding_for_doc(
+    doc: Mapping[str, Any] | None,
+    idx: int | None,
+    claim_text: str,
+) -> dict[str, Any]:
+    if doc is None:
+        return unsupported_claim_binding("auto_suggested")
+    doc_id = resolve_stable_doc_id(doc, fallback_index=idx)
+    doc_ver, ver_src = resolve_document_version(doc)
+    locator, snippet = select_best_segment(doc, claim_text)
+    relation = coerce_claim_relation(doc.get("relation"), default="supports")
+    origin = coerce_verification_origin(doc.get("verification_origin"))
+    if relation == "unsupported":
+        return unsupported_claim_binding(origin)
+    return {
+        "doc_id": doc_id,
+        "doc_title": clean_document_title(doc),
+        "doc_version": doc_ver,
+        "version_source": ver_src,
+        "locator": locator,
+        "snippet": snippet,
+        "relation": relation,
+        "verification_origin": origin,
+    }
+
+
+def extract_deterministic_claim_evidence(
+    answer_text: str,
+    doc_list: Sequence[Mapping[str, Any]],
+    *,
+    max_claims: int = 16,
+) -> tuple[dict[str, Any], ...]:
+    """Deterministically bind cited sentences to doc versions/locators."""
+    cleaned = _strip_answer_scaffolding(answer_text)
+    if not cleaned:
+        return ()
+    sentences = [
+        part.strip()
+        for para in cleaned.splitlines()
+        for part in _SENTENCE_SPLIT_RE.split(para)
+        if part.strip()
+    ]
+    claims: list[dict[str, Any]] = []
+    for sentence in sentences:
+        if len(claims) >= max_claims:
+            break
+        if not _ANY_CITE_RE.search(sentence):
+            continue
+        cited = _cited_docs_for_sentence(sentence, doc_list)
+        if not cited:
+            continue
+        claim_text = " ".join(_ANY_CITE_RE.sub("", sentence).split()).strip()
+        claim_text = re.sub(r"\s+([.,;!?。！？])", r"\1", claim_text)
+        if len(claim_text) < 3:
+            continue
+        bindings = dedupe_claim_bindings(
+            [_binding_for_doc(doc, idx, claim_text) for idx, doc in cited]
+        )
+        claims.append(
+            {
+                "claim_id": f"claim-{len(claims) + 1:03d}",
+                "claim_text": claim_text,
+                "evidence": bindings,
+            }
+        )
+    return tuple(claims)
+
+
+def _verifier_prompt(
+    answer_text: str,
+    doc_list: Sequence[Mapping[str, Any]],
+    *,
+    max_claims: int,
+) -> str:
+    doc_entries: list[dict[str, Any]] = []
+    for idx, doc in enumerate(doc_list, start=1):
+        doc_id = resolve_stable_doc_id(doc, fallback_index=idx)
+        doc_ver, _src = resolve_document_version(doc)
+        segments = [
+            {"locator": loc, "snippet": bound_snippet(txt) or ""}
+            for loc, txt in extract_document_segments(doc)[:8]
+        ]
+        doc_entries.append(
+            {
+                "doc_id": doc_id,
+                "doc_title": clean_document_title(doc),
+                "doc_version": doc_ver,
+                "segments": segments,
+            }
+        )
+    return (
+        "Extract up to "
+        f"{max_claims} factual claims from the answer below and classify each "
+        "claim against the candidate document segments.\n"
+        'Return strict JSON: {"claims": [{"claim_text": str, "bindings": '
+        '[{"doc_id": str|null, "doc_version": str|null, "locator": str|null, '
+        '"snippet": str|null, "relation": '
+        '"supports|contradicts|related_only|unsupported"}]}]}.\n'
+        "Never mark contradicts, related_only, or unsupported as supports.\n\n"
+        f"Answer:\n{_strip_answer_scaffolding(answer_text)}\n\n"
+        f"Documents JSON:\n{json.dumps(doc_entries, ensure_ascii=False)}"
+    )
+
+
+def _parse_verifier_claims(
+    response: Any, max_claims: int
+) -> list[dict[str, Any]]:
+    if isinstance(response, Mapping) and "claims" in response:
+        parsed: dict[str, Any] = dict(response)
+    else:
+        raw_text = (
+            response
+            if isinstance(response, str)
+            else message_content(response or "")
+        )
+        parsed = parse_json_object_fragment(raw_text)
+    raw_claims = parsed.get("claims")
+    if not isinstance(raw_claims, list):
+        return []
+    normalized: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_claims[:max_claims], start=1):
+        if not isinstance(item, Mapping):
+            continue
+        raw_bindings = item.get("bindings", item.get("evidence", ()))
+        normalized.append(
+            {
+                "claim_id": f"claim-{idx:03d}",
+                "claim_text": item.get("claim_text", ""),
+                "evidence": (
+                    list(raw_bindings)
+                    if isinstance(raw_bindings, Sequence)
+                    and not isinstance(raw_bindings, (str, bytes))
+                    else []
+                ),
+            }
+        )
+    return normalized
+
+
+async def verify_claim_evidence_post_hoc(
+    *,
+    answer_text: str,
+    doc_list: Sequence[Mapping[str, Any]],
+    verifier_chat: Callable[[str], Awaitable[Any]] | None,
+    verify_enabled: bool = False,
+    verify_limits: tuple[int, int] = (16, 8),
+) -> tuple[dict[str, Any], ...]:
+    """Run opt-in post-hoc verification or deterministic citation binding."""
+    max_claims, max_calls = verify_limits
+    if not verify_enabled or verifier_chat is None or max_calls < 1:
+        return extract_deterministic_claim_evidence(
+            answer_text, doc_list, max_claims=max_claims
+        )
+    if not _strip_answer_scaffolding(answer_text):
+        return ()
+    prompt = _verifier_prompt(answer_text, doc_list, max_claims=max_claims)
+    try:
+        response = await verifier_chat(prompt)
+    except (RuntimeError, ValueError, TypeError, LookupError, OSError):
+        return extract_deterministic_claim_evidence(
+            answer_text, doc_list, max_claims=max_claims
+        )
+    normalized = _parse_verifier_claims(response, max_claims)
+    validated = (
+        validate_claim_evidence_bindings(normalized, doc_list)
+        if normalized
+        else ()
+    )
+    if validated:
+        return validated
+    return extract_deterministic_claim_evidence(
+        answer_text, doc_list, max_claims=max_claims
+    )

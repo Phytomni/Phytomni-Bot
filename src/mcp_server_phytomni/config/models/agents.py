@@ -88,6 +88,9 @@ class KnowledgeConfig(ChatConfig):
     CSS_EXTRA_KB_IDS: list[str] | None = None
     CSS_SCORE_THRESHOLD: float | None = None
     CSS_RERANK_BATCH_SIZE: int = Field(default=128, ge=1)
+    CLAIM_EVIDENCE_VERIFY_ENABLED: bool = False
+    CLAIM_EVIDENCE_MAX_CLAIMS: int = Field(default=16, ge=1)
+    CLAIM_EVIDENCE_MAX_VERIFY_CALLS: int = Field(default=8, ge=1)
 
 
 class DataConfig(KnowledgeConfig):

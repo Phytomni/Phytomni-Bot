@@ -14,6 +14,7 @@ from typing import Any, NotRequired, TypedDict, Unpack
 
 from fastapi import HTTPException
 
+from ..mcp.formatting.models import formatted_result_to_dict
 from ..mcp.result_formatting import strip_agent_result
 from ..runtime.execution_entrypoint_v2 import invoke_public_agent
 from ..runtime.execution_instrumentation_v2 import current_execution_boundary
@@ -190,7 +191,7 @@ def format_agent_run_result(
     debug: bool,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build raw and default-projected result blocks from one envelope."""
-    formatted_dict = asdict(envelope.formatted)
+    formatted_dict = formatted_result_to_dict(envelope.formatted)
     if resolve_meta:
         existing_meta = formatted_dict.get("metadata") or {}
         if not isinstance(existing_meta, dict):

@@ -13,15 +13,9 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from json import dumps
-from typing import (
-    Any,
-    NotRequired,
-    TypedDict,
-    Unpack,
-    cast,
-)
+from typing import Any, NotRequired, TypedDict, Unpack, cast
 
 from mcp.server import Server
 from mcp.server.lowlevel.server import request_ctx
@@ -68,6 +62,11 @@ from ..runtime.task_manager import resolve_tasks_db_path
 from ..storage.path_policy import IdFactory
 from . import handlers as _handlers
 from . import schemas as _schemas
+from .formatting.models import (
+    formatted_result_to_dict,
+    replace_claim_evidence_artifact,
+    with_claim_evidence_artifact,
+)
 from .handler_support import (
     chat_call_kwargs,
     load_chat_runtime,
@@ -153,6 +152,9 @@ class _StreamCarrier:
 
     body_iterator: AsyncIterator[AguiEvent]
     answer: str = ""
+    references: list[Mapping[str, Any]] = field(default_factory=list)
+    follow_up_questions: list[str] = field(default_factory=list)
+    claim_evidence: list[Mapping[str, Any]] = field(default_factory=list)
     terminal_status: str | None = None
 
     def runtime_terminal_ready(self) -> bool:
@@ -165,11 +167,52 @@ class _StreamCarrier:
 
     def runtime_terminal_result(self) -> dict[str, Any]:
         """Build the transport-neutral terminal result from streamed data."""
-        return {
-            "formatted": {"answer": self.answer},
+        formatted: dict[str, Any] = {"answer": self.answer}
+        if self.references:
+            formatted["references"] = [dict(ref) for ref in self.references]
+        if self.follow_up_questions:
+            formatted["follow_up_questions"] = list(self.follow_up_questions)
+        if self.claim_evidence:
+            formatted["claim_evidence"] = [
+                dict(item) for item in self.claim_evidence
+            ]
+        result: dict[str, Any] = {
+            "formatted": formatted,
             "stream": True,
             "partial": self.terminal_status != "succeeded",
         }
+        if self.claim_evidence:
+            result["execution"] = replace_claim_evidence_artifact(
+                None, self.claim_evidence
+            )
+        return result
+
+
+def _mapping_list_from(value: Any, key: str) -> list[Mapping[str, Any]]:
+    if not isinstance(value, Mapping):
+        return []
+    items = value.get(key)
+    if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+        return []
+    return [dict(item) for item in items if isinstance(item, Mapping)]
+
+
+def _record_stream_custom_event(
+    carrier: _StreamCarrier, event: AguiEvent
+) -> None:
+    """Capture terminal reference, evidence, and follow-up payloads."""
+    name = event.data.get("name")
+    value = event.data.get("value")
+    if name == "phyto.references":
+        carrier.references = _mapping_list_from(value, "doc_list")
+    elif name == "phyto.claim_evidence":
+        carrier.claim_evidence = _mapping_list_from(value, "claims")
+    elif (
+        name == "phyto.follow_up"
+        and isinstance(value, Sequence)
+        and not isinstance(value, (str, bytes))
+    ):
+        carrier.follow_up_questions = [str(item) for item in value]
 
 
 def _tracked_stream_carrier(
@@ -184,6 +227,8 @@ def _tracked_stream_carrier(
                 content = event.data.get("delta", event.data.get("content"))
                 if isinstance(content, str):
                     carrier.answer += content
+            elif event.type == "Custom":
+                _record_stream_custom_event(carrier, event)
             elif event.type == "RunError":
                 carrier.terminal_status = "failed"
             elif event.type == "RunFinished":
@@ -258,15 +303,27 @@ def validate_tool_arguments(name: Any, arguments: dict[str, Any]) -> Any:
         ) from exc
 
 
-def _validate_tool_invocation_options(
-    options: Mapping[str, object],
-) -> None:
-    unexpected = set(options).difference(_TOOL_INVOCATION_OPTION_NAMES)
-    if unexpected:
-        name = min(unexpected)
-        raise TypeError(
-            "invoke_tool_raw() got an unexpected keyword argument " f"'{name}'"
+def _validate_tool_invocation_options(options: Mapping[str, object]) -> None:
+    if unexpected := set(options).difference(_TOOL_INVOCATION_OPTION_NAMES):
+        msg = f"unexpected keyword argument '{min(unexpected)}'"
+        raise TypeError(f"invoke_tool_raw() got an {msg}")
+
+
+def _public_result_for_tool(
+    tool_name: str,
+    value: Any,
+    *,
+    arguments: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Project formatted output and inline claim-evidence artifacts for V2."""
+    formatted = format_tool_result(tool_name, value, arguments=arguments)
+    result: dict[str, Any] = {"formatted": formatted_result_to_dict(formatted)}
+    if formatted.claim_evidence:
+        raw_exec = value.get("execution") if isinstance(value, Mapping) else {}
+        result["execution"] = replace_claim_evidence_artifact(
+            raw_exec, formatted.claim_evidence
         )
+    return {"result": result}
 
 
 def _runtime_tool_arguments(
@@ -363,17 +420,11 @@ async def invoke_tool_raw(
                 if spec.lifecycle == "asynchronous"
                 else None
             ),
-            public_result_mapper=lambda value: {
-                "result": {
-                    "formatted": asdict(
-                        format_tool_result(
-                            tool_name,
-                            value,
-                            arguments=arguments,
-                        )
-                    )
-                }
-            },
+            public_result_mapper=lambda value: _public_result_for_tool(
+                tool_name,
+                value,
+                arguments=arguments,
+            ),
             fingerprint_version=options.get("fingerprint_version", 1),
             fingerprint=options.get("fingerprint"),
         )
@@ -403,10 +454,10 @@ async def invoke_tool_enveloped(
 ) -> ToolResultEnvelope:
     """Return raw and formatted results for one validated invocation."""
     raw = await invoke_tool_raw(name, arguments, **options)
-    await _maybe_enrich_cited(_tool_name(name), raw)
-    return build_tool_result_envelope(
-        _tool_name(name), raw, arguments=arguments
-    )
+    tool_name = _tool_name(name)
+    await _maybe_enrich_cited(tool_name, raw)
+    envelope = build_tool_result_envelope(tool_name, raw, arguments=arguments)
+    return with_claim_evidence_artifact(envelope)
 
 
 async def _maybe_enrich_cited(tool_name: str, raw: Any) -> None:
@@ -442,6 +493,7 @@ def prepare_tool_stream(
     *,
     run_id: str,
     dialogue_id: str | None,
+    include_claim_evidence: bool = True,
     **private: Unpack[_PrivateStreamKwargs],
 ) -> AsyncIterator[AguiEvent]:
     """Validate a tool and eagerly prepare its raw AG-UI iterator."""
@@ -467,17 +519,24 @@ def prepare_tool_stream(
         PhytomniAgents.REVIEW_AGENT.value,
         PhytomniAgents.BRIEF_GENE_AGENT.value,
     }:
+        private_state = private.get("private_agent_state")
+        emit_evidence = include_claim_evidence and bool(
+            private_state.get("include_claim_evidence", True)
+            if isinstance(private_state, Mapping)
+            else True
+        )
         app, initial_state = _build_graph_stream_target(
             tool_name,
             args,
             conversation_messages=private.get("conversation_messages", ()),
-            private_agent_state=private.get("private_agent_state"),
+            private_agent_state=private_state,
         )
         return _stream_graph_agent(
             app,
             initial_state,
             tool_name,
             tool_name,
+            include_claim_evidence=emit_evidence,
             run_id=run_id,
             dialogue_id=dialogue_id,
         )
@@ -490,6 +549,7 @@ def invoke_tool_streamed(
     *,
     run_id: str,
     dialogue_id: str | None,
+    include_claim_evidence: bool = True,
 ) -> AsyncIterator[AguiEvent]:
     """Return an eagerly prepared, lifecycle-projected AG-UI stream."""
     raw_events = prepare_tool_stream(
@@ -497,6 +557,7 @@ def invoke_tool_streamed(
         arguments,
         run_id=run_id,
         dialogue_id=dialogue_id,
+        include_claim_evidence=include_claim_evidence,
     )
     tool_name = _tool_name(name)
     spec = _PUBLIC_AGENT_BY_TOOL.get(tool_name)
@@ -598,12 +659,22 @@ def _build_graph_stream_target(
 
 
 async def _terminal_graph_events(
-    tool_name: str, final_state: Mapping[str, Any] | None
+    tool_name: str,
+    final_state: Mapping[str, Any] | None,
+    *,
+    include_claim_evidence: bool = True,
 ) -> AsyncIterator[AguiEvent]:
     """Project a final graph state into terminal AG-UI frames."""
     if final_state is None:
         return
-    merged = merge_intermediate_state(dict(final_state))
+    state_copy = dict(final_state)
+    if (
+        not state_copy.get("final_response")
+        and isinstance(state_copy.get("main_response"), Mapping)
+        and state_copy["main_response"]
+    ):
+        state_copy["final_response"] = state_copy["main_response"]
+    merged = merge_intermediate_state(state_copy)
     await _maybe_enrich_cited(tool_name, merged)
     envelope = build_tool_result_envelope(tool_name, merged)
     formatted = envelope.formatted
@@ -617,10 +688,34 @@ async def _terminal_graph_events(
             "phyto.references",
             {"doc_list": [dict(ref) for ref in formatted.references]},
         )
+    if include_claim_evidence and formatted.claim_evidence:
+        yield custom(
+            "phyto.claim_evidence",
+            {"claims": [dict(item) for item in formatted.claim_evidence]},
+        )
     if formatted.metadata.get("citation_metadata_degraded") is True:
         yield custom("phyto.metadata", {"citation_metadata_degraded": True})
     if formatted.follow_up_questions:
         yield custom("phyto.follow_up", list(formatted.follow_up_questions))
+
+
+def _emit_phase_step(
+    agent_name: str, chunk: Mapping[str, Any], seen_phases: set[str]
+) -> list[AguiEvent]:
+    events: list[AguiEvent] = []
+    for node_name in chunk:
+        phase = phase_for(agent_name, node_name)
+        if phase and phase not in seen_phases:
+            seen_phases.add(phase)
+            intent = event_intent(
+                "phase.started",
+                status="running",
+                payload={"phase": phase, "label_key": f"phase.{phase}"},
+            )
+            emit_execution_event(intent)
+            set_todos(todo_snapshot_for_phase(agent_name, phase))
+            events.append(step_started(phase))
+    return events
 
 
 async def _stream_graph_agent(
@@ -628,6 +723,8 @@ async def _stream_graph_agent(
     initial_state: Mapping[str, Any],
     agent_name: str,
     tool_name: str,
+    *,
+    include_claim_evidence: bool = True,
     **run_meta: Unpack[_StreamRunMeta],
 ) -> AsyncIterator[AguiEvent]:
     """Drive a graph and emit progress, phase, and terminal events."""
@@ -647,32 +744,23 @@ async def _stream_graph_agent(
     try:
         async for ns, mode, chunk in iterate_owned(graph_events):
             if mode == "custom":
-                if isinstance(chunk, Mapping) and chunk.get("kind") == (
-                    PROGRESS_KIND
+                if (
+                    isinstance(chunk, Mapping)
+                    and chunk.get("kind") == PROGRESS_KIND
                 ):
                     yield custom("phyto.progress", dict(chunk))
             elif mode == "updates" and ns == ():
-                for node_name in chunk:
-                    phase = phase_for(agent_name, node_name)
-                    if phase and phase not in seen_phases:
-                        seen_phases.add(phase)
-                        emit_execution_event(
-                            event_intent(
-                                "phase.started",
-                                status="running",
-                                payload={
-                                    "phase": phase,
-                                    "label_key": f"phase.{phase}",
-                                },
-                            )
-                        )
-                        set_todos(todo_snapshot_for_phase(agent_name, phase))
-                        yield step_started(phase)
+                for step_event in _emit_phase_step(
+                    agent_name, chunk, seen_phases
+                ):
+                    yield step_event
             elif mode == "values" and ns == ():
                 final_state = chunk
     finally:
         await _close_async_iterator(graph_events)
-    async for event in _terminal_graph_events(tool_name, final_state):
+    async for event in _terminal_graph_events(
+        tool_name, final_state, include_claim_evidence=include_claim_evidence
+    ):
         yield event
     if declared_todos:
         set_todos(todo_snapshot_for_phase(agent_name, None, completed=True))
@@ -731,6 +819,16 @@ async def _astream_progress_ticks(
             sink.append(chunk)
 
 
+def _envelope_payload(envelope: ToolResultEnvelope) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "formatted": formatted_result_to_dict(envelope.formatted),
+        "execution": asdict(envelope.execution),
+    }
+    if resolve_debug(None):
+        payload["raw"] = envelope.raw
+    return payload
+
+
 async def _stdio_terminal_payload(
     tool_name: str, final_state: Mapping[str, Any] | None
 ) -> list[TextContent]:
@@ -745,13 +843,7 @@ async def _stdio_terminal_payload(
     merged = merge_intermediate_state(dict(final_state))
     await _maybe_enrich_cited(tool_name, merged)
     envelope = build_tool_result_envelope(tool_name, merged)
-    payload: dict[str, Any] = {
-        "formatted": asdict(envelope.formatted),
-        "execution": asdict(envelope.execution),
-    }
-    if resolve_debug(None):
-        payload["raw"] = envelope.raw
-    return _text_response(payload)
+    return _text_response(_envelope_payload(envelope))
 
 
 async def _drive_stdio_progress(
@@ -859,13 +951,7 @@ async def dispatch_tool(
             run_id=run_id,
         )
     envelope = await invoke_tool_enveloped(name, arguments)
-    payload: dict[str, Any] = {
-        "formatted": asdict(envelope.formatted),
-        "execution": asdict(envelope.execution),
-    }
-    if resolve_debug(None):
-        payload["raw"] = envelope.raw
-    return _text_response(payload)
+    return _text_response(_envelope_payload(envelope))
 
 
 async def serve() -> None:
