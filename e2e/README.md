@@ -206,12 +206,11 @@ read timeout, default 3600).
 
 ### Result archive delivery e2e
 
-The terminal archive suite submits Analyst, Research, Network, and Design over
-their native HTTP routes, then verifies the authenticated Bot-side ZIP contains
-`summary.md` plus at least one admitted scientific result. The retry suite boots
-the guarded `helpers/fault_injected_api.py` module, exhausts exactly three
-automatic publication attempts, and proves manual retry reuses the same child
-tasks and inventory digest:
+The default nightly archive suite exercises the real `phytomni-api` HTTP
+process, `RunRegistry` reconciliation, real OBS manifest/artifact listing,
+Zip64 archive publication, authenticated Bot-side ZIP fetch, and the 3x
+publication-failure manual-retry state machine for Analyst, Research, Network,
+and Design using real synthetic OBS output directories (completes in < 2 min):
 
 ```bash
 PHYTOMNI_RUN_INTEGRATION=1 PHYTOMNI_ALLOW_NETWORK=1 \
@@ -219,9 +218,28 @@ PHYTOMNI_RUN_INTEGRATION=1 PHYTOMNI_ALLOW_NETWORK=1 \
     e2e/test_result_delivery_retry_e2e.py -v
 ```
 
-The fault-injected module refuses to start unless integration is explicitly
-enabled, the failure count is exactly three, and its task database resolves
-below `/tmp`.
+The guarded harness (`helpers/delivery_e2e_api.py` /
+`helpers/delivery_e2e_server.py`) refuses to start unless integration and
+synthetic delivery are explicitly enabled, the failure count is `0` or `3`,
+and its task database resolves below `/tmp`. It short-circuits remote HPC
+status polling strictly for synthetic `e2e-delivery-child-*` IDs while keeping
+report assembly, OBS publishing, and retry transitions real.
+
+To additionally submit the 1h-48h live-HPC terminal acceptance runs (including
+V2 managed-attachment uploads for Research), set
+`PHYTOMNI_E2E_RUN_LONG_TERMINAL_DELIVERY=1` alongside an extended poll budget:
+
+```bash
+PHYTOMNI_RUN_INTEGRATION=1 PHYTOMNI_ALLOW_NETWORK=1 \
+PHYTOMNI_E2E_RUN_LONG_TERMINAL_DELIVERY=1 \
+PHYTOMNI_E2E_POLL_TIMEOUT_SECONDS=7200 \
+    uv run pytest e2e/test_remote_run_terminal_payload_e2e.py \
+    e2e/test_result_delivery_retry_e2e.py -v
+```
+
+The live-HPC retry module (`helpers/fault_injected_api.py`) still refuses to
+start unless integration is explicitly enabled, the failure count is exactly
+three, and its task database resolves below `/tmp`.
 
 ### Research input-resolution acceptance
 

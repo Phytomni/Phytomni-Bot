@@ -30,6 +30,7 @@ import sys
 import time
 from collections.abc import AsyncGenerator, Generator, Mapping
 from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
 from typing import NamedTuple
 
 import httpx
@@ -256,6 +257,7 @@ def boot_phytomni_api(
     *,
     app_module: str = _DEFAULT_APP_MODULE,
     environment: Mapping[str, str] | None = None,
+    tasks_db_path: str | None = None,
 ) -> Generator[ApiServer, None, None]:
     """Boot the HTTP API subprocess and yield its connection details.
 
@@ -269,13 +271,18 @@ def boot_phytomni_api(
         app_module: Importable module launched in the API subprocess.
         environment: Test-only environment additions applied before the
             helper pins its host, port, key store, and task database.
+        tasks_db_path: Optional explicit SQLite path for ``PHYTOMNI_TASKS_DB``.
 
     Yields:
         Connection details for the running API process.
     """
     store_dir = tmp_path_factory.mktemp("api")
     keys_db = str((store_dir / "api_keys.sqlite").resolve())
-    runs_db = str((store_dir / "api_runs.sqlite").resolve())
+    runs_db = (
+        str(Path(tasks_db_path).resolve())
+        if tasks_db_path is not None
+        else str((store_dir / "api_runs.sqlite").resolve())
+    )
     user_id = "phytomni-api-e2e"
     created = ApiKeyStore(keys_db).create(user_id=user_id, name="api-http-e2e")
     upload_key = ApiKeyStore(keys_db).create(

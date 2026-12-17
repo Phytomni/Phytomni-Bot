@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import io
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -113,3 +114,37 @@ def test_format_sanitized_log_tail_redacts_tokens_and_bounds_lines() -> None:
     assert fake_provider_token not in rendered
     assert "demo-pass" not in rendered
     assert "[REDACTED]" in rendered
+
+
+def test_boot_accepts_explicit_tasks_db_path(
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Caller-supplied tasks_db_path is wired into PHYTOMNI_TASKS_DB."""
+    captured: dict[str, str] = {}
+    process = _FakeProcess()
+
+    def fake_key_store(_path: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            create=lambda **_kwargs: SimpleNamespace(api_key="test-key")
+        )
+
+    def fake_popen(
+        _cmd: list[str], *, env: dict[str, str], **_kwargs: object
+    ) -> _FakeProcess:
+        captured.update(env)
+        return process
+
+    monkeypatch.setattr(api_server, "ApiKeyStore", fake_key_store)
+    monkeypatch.setattr(api_server, "_free_port", lambda: 43124)
+    monkeypatch.setattr(api_server, "_await_healthy", lambda *_args: None)
+    monkeypatch.setattr(api_server.subprocess, "Popen", fake_popen)
+
+    custom_db = (tmp_path / "custom_runs.sqlite").resolve()
+    with api_server.boot_phytomni_api(
+        tmp_path_factory, tasks_db_path=str(custom_db)
+    ):
+        pass
+
+    assert captured["PHYTOMNI_TASKS_DB"] == str(custom_db)
