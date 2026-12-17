@@ -94,13 +94,15 @@ schedule/manual only: it runs on the nightly schedule or `workflow_dispatch`,
 does not run on push or pull request, and does not read a local `.env` file.
 Operations owns Environment provisioning and the first `workflow_dispatch`.
 
-In `e2e-live`, configure all 41 required fields as Environment Secrets:
+In `e2e-live`, configure the 29 deployment and operator fields as Environment
+Secrets and the 12 pure-numeric outbound-pool fields as Environment Variables
+(`vars.*`):
 
-- Deployment: `TOKEN_URL`, `CSS_URL`, `CSS_USERNAME`,
+- Deployment (Environment Secrets): `TOKEN_URL`, `CSS_URL`, `CSS_USERNAME`,
   `CSS_GENERAL_KB_ID`, `DATABASE_URL`, `ANALYSIS_URL`, `WORKSPACE_ID`,
   `SUBJECT_ID`, `OBS_SERVER`, `CSS_DATA_KB_ID`, `CSS_TOOL_KB_ID`, `APP_ID`,
   `CSS_PROTOCOL_KB_ID`.
-- Outbound: `OUTBOUND_LLM_CONCURRENCY`,
+- Outbound (Environment Variables, `vars.*`): `OUTBOUND_LLM_CONCURRENCY`,
   `OUTBOUND_CSS_SEARCH_CONCURRENCY`, `OUTBOUND_CSS_RERANK_CONCURRENCY`,
   `OUTBOUND_NL2SQL_CONCURRENCY`, `OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY`,
   `OUTBOUND_ANALYSIS_STATUS_CONCURRENCY`, `OUTBOUND_IAM_CONCURRENCY`,
@@ -109,7 +111,7 @@ In `e2e-live`, configure all 41 required fields as Environment Secrets:
   `OUTBOUND_POOL_WAIT_WARN_SECONDS`.
 
 Configure the 16 operator fields below as Environment Secrets alongside the
-deployment and outbound fields above:
+deployment fields above:
 `DOMAIN_NAME`, `USER_NAME`, `USER_PASSWORD`, `CSS_PASSWORD`,
 `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `BASE_URL`, `MODEL_ID`, `API_KEY`,
 `GAUSS_DSN`, `CODER_URL`, `CODER_MODEL`, `CODER_API_KEY`, `EMBED_URL`,
@@ -127,9 +129,9 @@ The first checkpoint is the exact value-safe message
 required configuration is present and shaped correctly; it is not live
 business acceptance. Classify failures separately:
 
-- Configuration failure: missing or invalid Environment Secrets,
-  including invalid JSON or outbound values; the live suite was not accepted
-  as ready.
+- Configuration failure: missing or invalid Environment Secrets or
+  Environment Variables, including invalid JSON or outbound values; the live
+  suite was not accepted as ready.
 - E2E process startup failure: dependency installation, test collection,
   runner startup, or service health startup failed before business execution.
 - Provider/authorization/timeout failure: a provider, credential, network, or
@@ -148,8 +150,9 @@ Recovery and acceptance handoff:
 
 1. Provision or verify `e2e-live` on selected branch `main`, with dedicated
    non-production resources and confirmed cleanup/isolation controls.
-1. Enter all 41 required fields as Environment Secrets (and optional
-   `CSS_TLS_VERIFY` when targeting a self-signed CSS endpoint).
+1. Enter the 29 deployment and operator fields as Environment Secrets (plus
+   optional `CSS_TLS_VERIFY` when targeting a self-signed CSS endpoint) and
+   the 12 outbound-pool fields as Environment Variables.
 1. Dispatch from `main` and verify the exact checkpoint
    `Required CI configuration present: 41 names`.
 1. Verify that the live E2E step actually ran rather than was skipped.

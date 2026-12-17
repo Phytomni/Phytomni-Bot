@@ -12,13 +12,14 @@ name: E2E nightly
 # Required Environment Secrets (set under the protected e2e-live Environment):
 #   DOMAIN_NAME, USER_NAME, USER_PASSWORD, CSS_PASSWORD, ACCESS_KEY_ID,
 #   SECRET_ACCESS_KEY, BASE_URL, MODEL_ID, API_KEY, GAUSS_DSN, CODER_URL,
-#   CODER_MODEL, CODER_API_KEY, EMBED_URL, EMBED_MODEL, EMBED_API_KEY
-# The Environment Secrets also contain the thirteen deployment endpoint and
-# twelve outbound-pool fields listed in
-# src/mcp_server_phytomni/config/required_env.py. These mirror the operator
-# configuration contract so operators can copy names one-to-one. The workflow
-# does NOT attempt to read .env files; every value flows through env: so
-# Environment Secrets receive GitHub's secret masking in logs.
+#   CODER_MODEL, CODER_API_KEY, EMBED_URL, EMBED_MODEL, EMBED_API_KEY,
+#   plus the thirteen deployment endpoint fields in
+#   src/mcp_server_phytomni/config/required_env.py.
+# Required Environment Variables (vars.* under e2e-live):
+#   The twelve pure-numeric outbound-pool concurrency and wait-warning knobs
+#   in REQUIRED_OUTBOUND_FIELDS so numeric pool tuning stays auditable without
+#   secret write-only opacity. The workflow does NOT read .env files; every
+#   value flows through env: so Environment Secrets receive GitHub masking.
 "on":
   schedule:
     - cron: "0 3 * * *"
@@ -93,18 +94,18 @@ jobs:
           APP_ID: ${{ secrets.APP_ID }}
           CSS_PROTOCOL_KB_ID: ${{ secrets.CSS_PROTOCOL_KB_ID }}
           # yamllint disable rule:line-length
-          OUTBOUND_LLM_CONCURRENCY: ${{ secrets.OUTBOUND_LLM_CONCURRENCY }}
-          OUTBOUND_CSS_SEARCH_CONCURRENCY: ${{ secrets.OUTBOUND_CSS_SEARCH_CONCURRENCY }}
-          OUTBOUND_CSS_RERANK_CONCURRENCY: ${{ secrets.OUTBOUND_CSS_RERANK_CONCURRENCY }}
-          OUTBOUND_NL2SQL_CONCURRENCY: ${{ secrets.OUTBOUND_NL2SQL_CONCURRENCY }}
-          OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY: ${{ secrets.OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY }}
-          OUTBOUND_ANALYSIS_STATUS_CONCURRENCY: ${{ secrets.OUTBOUND_ANALYSIS_STATUS_CONCURRENCY }}
-          OUTBOUND_IAM_CONCURRENCY: ${{ secrets.OUTBOUND_IAM_CONCURRENCY }}
-          OUTBOUND_BI_CONCURRENCY: ${{ secrets.OUTBOUND_BI_CONCURRENCY }}
-          OUTBOUND_OBS_CONCURRENCY: ${{ secrets.OUTBOUND_OBS_CONCURRENCY }}
-          OUTBOUND_RELAY_CONTROL_CONCURRENCY: ${{ secrets.OUTBOUND_RELAY_CONTROL_CONCURRENCY }}
-          OUTBOUND_INTEROP_CONCURRENCY: ${{ secrets.OUTBOUND_INTEROP_CONCURRENCY }}
-          OUTBOUND_POOL_WAIT_WARN_SECONDS: ${{ secrets.OUTBOUND_POOL_WAIT_WARN_SECONDS }}
+          OUTBOUND_LLM_CONCURRENCY: ${{ vars.OUTBOUND_LLM_CONCURRENCY }}
+          OUTBOUND_CSS_SEARCH_CONCURRENCY: ${{ vars.OUTBOUND_CSS_SEARCH_CONCURRENCY }}
+          OUTBOUND_CSS_RERANK_CONCURRENCY: ${{ vars.OUTBOUND_CSS_RERANK_CONCURRENCY }}
+          OUTBOUND_NL2SQL_CONCURRENCY: ${{ vars.OUTBOUND_NL2SQL_CONCURRENCY }}
+          OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY: ${{ vars.OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY }}
+          OUTBOUND_ANALYSIS_STATUS_CONCURRENCY: ${{ vars.OUTBOUND_ANALYSIS_STATUS_CONCURRENCY }}
+          OUTBOUND_IAM_CONCURRENCY: ${{ vars.OUTBOUND_IAM_CONCURRENCY }}
+          OUTBOUND_BI_CONCURRENCY: ${{ vars.OUTBOUND_BI_CONCURRENCY }}
+          OUTBOUND_OBS_CONCURRENCY: ${{ vars.OUTBOUND_OBS_CONCURRENCY }}
+          OUTBOUND_RELAY_CONTROL_CONCURRENCY: ${{ vars.OUTBOUND_RELAY_CONTROL_CONCURRENCY }}
+          OUTBOUND_INTEROP_CONCURRENCY: ${{ vars.OUTBOUND_INTEROP_CONCURRENCY }}
+          OUTBOUND_POOL_WAIT_WARN_SECONDS: ${{ vars.OUTBOUND_POOL_WAIT_WARN_SECONDS }}
           # yamllint enable rule:line-length
           DOMAIN_NAME: ${{ secrets.DOMAIN_NAME }}
           USER_NAME: ${{ secrets.USER_NAME }}
@@ -160,18 +161,18 @@ jobs:
           APP_ID: ${{ secrets.APP_ID }}
           CSS_PROTOCOL_KB_ID: ${{ secrets.CSS_PROTOCOL_KB_ID }}
           # yamllint disable rule:line-length
-          OUTBOUND_LLM_CONCURRENCY: ${{ secrets.OUTBOUND_LLM_CONCURRENCY }}
-          OUTBOUND_CSS_SEARCH_CONCURRENCY: ${{ secrets.OUTBOUND_CSS_SEARCH_CONCURRENCY }}
-          OUTBOUND_CSS_RERANK_CONCURRENCY: ${{ secrets.OUTBOUND_CSS_RERANK_CONCURRENCY }}
-          OUTBOUND_NL2SQL_CONCURRENCY: ${{ secrets.OUTBOUND_NL2SQL_CONCURRENCY }}
-          OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY: ${{ secrets.OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY }}
-          OUTBOUND_ANALYSIS_STATUS_CONCURRENCY: ${{ secrets.OUTBOUND_ANALYSIS_STATUS_CONCURRENCY }}
-          OUTBOUND_IAM_CONCURRENCY: ${{ secrets.OUTBOUND_IAM_CONCURRENCY }}
-          OUTBOUND_BI_CONCURRENCY: ${{ secrets.OUTBOUND_BI_CONCURRENCY }}
-          OUTBOUND_OBS_CONCURRENCY: ${{ secrets.OUTBOUND_OBS_CONCURRENCY }}
-          OUTBOUND_RELAY_CONTROL_CONCURRENCY: ${{ secrets.OUTBOUND_RELAY_CONTROL_CONCURRENCY }}
-          OUTBOUND_INTEROP_CONCURRENCY: ${{ secrets.OUTBOUND_INTEROP_CONCURRENCY }}
-          OUTBOUND_POOL_WAIT_WARN_SECONDS: ${{ secrets.OUTBOUND_POOL_WAIT_WARN_SECONDS }}
+          OUTBOUND_LLM_CONCURRENCY: ${{ vars.OUTBOUND_LLM_CONCURRENCY }}
+          OUTBOUND_CSS_SEARCH_CONCURRENCY: ${{ vars.OUTBOUND_CSS_SEARCH_CONCURRENCY }}
+          OUTBOUND_CSS_RERANK_CONCURRENCY: ${{ vars.OUTBOUND_CSS_RERANK_CONCURRENCY }}
+          OUTBOUND_NL2SQL_CONCURRENCY: ${{ vars.OUTBOUND_NL2SQL_CONCURRENCY }}
+          OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY: ${{ vars.OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY }}
+          OUTBOUND_ANALYSIS_STATUS_CONCURRENCY: ${{ vars.OUTBOUND_ANALYSIS_STATUS_CONCURRENCY }}
+          OUTBOUND_IAM_CONCURRENCY: ${{ vars.OUTBOUND_IAM_CONCURRENCY }}
+          OUTBOUND_BI_CONCURRENCY: ${{ vars.OUTBOUND_BI_CONCURRENCY }}
+          OUTBOUND_OBS_CONCURRENCY: ${{ vars.OUTBOUND_OBS_CONCURRENCY }}
+          OUTBOUND_RELAY_CONTROL_CONCURRENCY: ${{ vars.OUTBOUND_RELAY_CONTROL_CONCURRENCY }}
+          OUTBOUND_INTEROP_CONCURRENCY: ${{ vars.OUTBOUND_INTEROP_CONCURRENCY }}
+          OUTBOUND_POOL_WAIT_WARN_SECONDS: ${{ vars.OUTBOUND_POOL_WAIT_WARN_SECONDS }}
           # Optional CSS TLS override (defaults to strict verification).
           CSS_TLS_VERIFY: ${{ secrets.CSS_TLS_VERIFY || 'true' }}
           # yamllint enable rule:line-length

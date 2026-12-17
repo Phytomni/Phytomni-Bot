@@ -1000,24 +1000,26 @@ The nightly/manual workflow uses the protected `e2e-live` Environment on
 selected branch `main`; it does not read local `.env`. Operations owns
 provisioning dedicated non-production resources with cleanup and isolation
 confirmed.
-Environment Secrets contain all 41 required names listed below. Names and
-categories are the provisioning contract, not values:
+Environment Secrets contain the 29 deployment and operator fields below, while
+Environment Variables (`vars.*`) contain the 12 pure-numeric outbound-pool
+fields so concurrency tuning stays auditable without weakening secret masking.
+Names and categories are the provisioning contract, not values:
 
-- Deployment: `TOKEN_URL`, `CSS_URL`, `CSS_USERNAME`,
+- Deployment (Environment Secrets): `TOKEN_URL`, `CSS_URL`, `CSS_USERNAME`,
   `CSS_GENERAL_KB_ID`, `DATABASE_URL`, `ANALYSIS_URL`, `WORKSPACE_ID`,
   `SUBJECT_ID`, `OBS_SERVER`, `CSS_DATA_KB_ID`, `CSS_TOOL_KB_ID`, `APP_ID`,
   `CSS_PROTOCOL_KB_ID`.
-- Outbound: `OUTBOUND_LLM_CONCURRENCY`,
+- Outbound (Environment Variables, `vars.*`): `OUTBOUND_LLM_CONCURRENCY`,
   `OUTBOUND_CSS_SEARCH_CONCURRENCY`, `OUTBOUND_CSS_RERANK_CONCURRENCY`,
   `OUTBOUND_NL2SQL_CONCURRENCY`, `OUTBOUND_ANALYSIS_CONTROL_CONCURRENCY`,
   `OUTBOUND_ANALYSIS_STATUS_CONCURRENCY`, `OUTBOUND_IAM_CONCURRENCY`,
   `OUTBOUND_BI_CONCURRENCY`, `OUTBOUND_OBS_CONCURRENCY`,
   `OUTBOUND_RELAY_CONTROL_CONCURRENCY`, `OUTBOUND_INTEROP_CONCURRENCY`,
   `OUTBOUND_POOL_WAIT_WARN_SECONDS`.
-- Operator Secrets: `DOMAIN_NAME`, `USER_NAME`, `USER_PASSWORD`,
-  `CSS_PASSWORD`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `BASE_URL`, `MODEL_ID`,
-  `API_KEY`, `GAUSS_DSN`, `CODER_URL`, `CODER_MODEL`, `CODER_API_KEY`,
-  `EMBED_URL`, `EMBED_MODEL`, `EMBED_API_KEY`.
+- Operator Secrets (Environment Secrets): `DOMAIN_NAME`, `USER_NAME`,
+  `USER_PASSWORD`, `CSS_PASSWORD`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`,
+  `BASE_URL`, `MODEL_ID`, `API_KEY`, `GAUSS_DSN`, `CODER_URL`, `CODER_MODEL`,
+  `CODER_API_KEY`, `EMBED_URL`, `EMBED_MODEL`, `EMBED_API_KEY`.
 
 Structured values are JSON strings using placeholders only:
 `APP_ID={"small": "<uuid>", "medium": "<uuid>", "large": "<uuid>"}`.
