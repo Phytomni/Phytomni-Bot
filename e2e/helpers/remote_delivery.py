@@ -95,7 +95,11 @@ def _resolve_demo_file(demo_data_dir: Path, raw_ref: str, label: str) -> Path:
     """Resolve and validate one local demo file referenced by a payload."""
     rel = _demo_relative_path(raw_ref)
     assert rel, f"cannot map Research {label} path: {raw_ref!r}"
-    local_path = (demo_data_dir / rel).resolve()
+    base_dir = demo_data_dir.resolve()
+    local_path = (base_dir / rel).resolve()
+    assert local_path.is_relative_to(
+        base_dir
+    ), f"Research {label} path escaped demo root: {raw_ref!r}"
     assert local_path.is_file(), f"missing demo {label}: {local_path}"
     return local_path
 
@@ -127,6 +131,10 @@ async def upload_managed_attachment(
         f"server logs:\n{format_sanitized_log_tail(server)}"
     )
     session = created.json()
+    part_size = int(session.get("part_size_bytes", len(data)))
+    assert (
+        len(data) <= part_size
+    ), f"demo attachment exceeds single-part limit ({len(data)} > {part_size})"
     asset_id = str(session["asset_id"])
     capability = str(session["capability"])
     cap_headers = {"Authorization": f"Bearer {capability}"}

@@ -86,11 +86,7 @@ def format_retrieved_doc_fragment(
         str: Formatted fragment with title, body, and markers.
     """
     header = f"[{label} {index + 1} begin] {doc['title']}"
-    content_field = (
-        doc.get("big_content")
-        if "big_content" in doc
-        else doc.get("content", "")
-    )
+    content_field = doc.get("big_content") or doc.get("content") or ""
     body = (
         f"{doc['subtitle']}\n{content_field}"
         if doc.get("subtitle")

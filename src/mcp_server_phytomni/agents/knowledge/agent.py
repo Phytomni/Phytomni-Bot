@@ -299,7 +299,7 @@ class KnowledgeAgent:
             "limit": limit,
             "config": self.knowledge_config,
         }
-        if limit is not None:
+        if limit is not None and role in ("data", "protocol"):
             retrieve_options["top_n"] = limit
         retrieve_response = await retrieve(**retrieve_options)
 

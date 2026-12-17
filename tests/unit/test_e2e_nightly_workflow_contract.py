@@ -66,9 +66,14 @@ def test_validation_and_live_steps_share_the_required_context_mappings() -> (
             for name in REQUIRED_OUTBOUND_FIELDS
         },
     }
+    outbound_set = frozenset(REQUIRED_OUTBOUND_FIELDS)
     for env in (validation_env, live_env):
         assert {name: env[name] for name in REQUIRED_FIELDS} == expected
-        assert all("vars." not in str(env[name]) for name in secret_fields)
+        assert all(
+            "vars." not in str(value)
+            for name, value in env.items()
+            if name not in outbound_set
+        )
         assert all(
             "secrets." not in str(env[name])
             for name in REQUIRED_OUTBOUND_FIELDS

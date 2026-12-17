@@ -115,7 +115,10 @@ def build_fail_n_registry_factory(
 
 def _install_synthetic_child_reconciler(db_path: str) -> None:
     """Short-circuit remote HPC status probes only for synthetic child IDs."""
-    original_reconcile = run_registry_module.reconcile_task
+    current = run_registry_module.reconcile_task
+    original_reconcile = getattr(
+        current, "_synthetic_delivery_original", current
+    )
 
     async def _reconcile_task_or_synthetic(task_id: str) -> dict[str, Any]:
         if task_id.startswith(SYNTHETIC_CHILD_PREFIX):
@@ -135,6 +138,11 @@ def _install_synthetic_child_reconciler(db_path: str) -> None:
         return await original_reconcile(task_id)
 
     setattr(
+        _reconcile_task_or_synthetic,
+        "_synthetic_delivery_original",
+        original_reconcile,
+    )
+    setattr(
         run_registry_module,
         "reconcile_task",
         _reconcile_task_or_synthetic,
@@ -147,7 +155,7 @@ def build_delivery_e2e_app(
     """Build the guarded ASGI app using real OBS publishing and RunRegistry."""
     env = os.environ if environ is None else environ
     fail_count = validate_delivery_e2e_environment(env)
-    resolved_db = str(Path(env["PHYTOMNI_TASKS_DB"]).expanduser().resolve())
+    resolved_db = validate_tmp_tasks_db(env, "delivery e2e")
     scratch_root = Path(resolved_db).parent
     setattr(
         terminal_artifacts_module,

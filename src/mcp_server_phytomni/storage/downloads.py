@@ -13,6 +13,7 @@ Functions: download_upload_context, download_obs_file,
 import asyncio
 import logging
 import math
+import threading
 import time
 from collections.abc import Mapping
 from concurrent.futures import Executor, ThreadPoolExecutor
@@ -533,19 +534,28 @@ async def download_list_convert(
                 obs_file, context, active_executor
             )
 
+    tasks = [
+        asyncio.create_task(_bounded_item(obs_file))
+        for obs_file in obs_file_list
+    ]
     aborted = False
     try:
-        return list(
-            await asyncio.gather(
-                *(_bounded_item(obs_file) for obs_file in obs_file_list)
-            )
-        )
+        return list(await asyncio.gather(*tasks))
     except BaseException:
         aborted = True
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         raise
     finally:
         if should_shutdown:
             active_executor.shutdown(wait=not aborted, cancel_futures=aborted)
+
+
+def _cleanup_temp_path(file_path: str) -> None:
+    """Best-effort delete one unstarted SDK temp file without blocking."""
+    Path(file_path).unlink(missing_ok=True)
 
 
 async def _download_and_convert(
@@ -557,20 +567,25 @@ async def _download_and_convert(
     source_file = await _resolve_obs_file(obs_file, context)
     loop = asyncio.get_running_loop()
     extension = Path(source_file.file_path).suffix.lower() or "none"
+    started = threading.Event()
+
+    def _run_convert() -> str:
+        started.set()
+        return convert_single_file(source_file.file_path, source_file.cleanup)
+
     try:
         return await asyncio.wait_for(
-            loop.run_in_executor(
-                executor,
-                convert_single_file,
-                source_file.file_path,
-                source_file.cleanup,
-            ),
+            loop.run_in_executor(executor, _run_convert),
             timeout=context.convert_timeout_seconds,
         )
-    except TimeoutError:
-        logger.warning(
-            "Document conversion timed out extension=%s timeout_seconds=%.1f",
-            extension,
-            context.convert_timeout_seconds,
-        )
+    except BaseException as exc:
+        if isinstance(exc, TimeoutError):
+            logger.warning(
+                "Document conversion timed out "
+                "extension=%s timeout_seconds=%.1f",
+                extension,
+                context.convert_timeout_seconds,
+            )
+        if source_file.cleanup and not started.is_set():
+            _cleanup_temp_path(source_file.file_path)
         raise

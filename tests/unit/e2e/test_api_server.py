@@ -116,6 +116,52 @@ def test_format_sanitized_log_tail_redacts_tokens_and_bounds_lines() -> None:
     assert "[REDACTED]" in rendered
 
 
+def test_format_sanitized_log_tail_redacts_basic_dsn_json_and_compound() -> (
+    None
+):
+    """Sanitizer redacts Basic auth, DSN creds, quoted JSON, and OBS keys."""
+    basic_val = "dXNlcg==" + "cGFzcw=="
+    dsn_pass = "db_" + "secret_pass_99"
+    json_key = "raw_json_" + "secret_val"
+    dict_pass = "raw_dict_" + "pass_val"
+    obs_ak = "OBS_AK_" + "DEMO1234"
+    obs_sk = "OBS_SK_" + "DEMO5678"
+    auth_hdr = "MII_" + "auth_tok_demo"
+    subj_hdr = "MII_" + "subj_tok_demo"
+
+    tail = BoundedLogTail(20)
+    tail.record(f"Authorization: Basic {basic_val}")
+    tail.record(f"dsn=postgresql://user:{dsn_pass}@10.0.0.1:8000/db")
+    tail.record(f'{{"api_key": "{json_key}", "X-Auth-Token": "{auth_hdr}"}}')
+    tail.record(f"{{'password': '{dict_pass}', 'X-Api-Key': '{json_key}'}}")
+    tail.record(f"SECRET_ACCESS_KEY={obs_sk} ACCESS_KEY_ID={obs_ak}")
+    tail.record(f"X-Subject-Token: {subj_hdr}")
+
+    server = api_server.ApiServer(
+        base_url="http://127.0.0.1:1",
+        api_key="ptm_" + "u",
+        user_id="u1",
+        service_token="svc-" + "t",
+        upload_api_key="ptm_" + "up",
+        log_tail=tail,
+    )
+    rendered = api_server.format_sanitized_log_tail(server, max_lines=20)
+    for sensitive in (
+        basic_val,
+        dsn_pass,
+        json_key,
+        dict_pass,
+        obs_ak,
+        obs_sk,
+        auth_hdr,
+        subj_hdr,
+    ):
+        assert (
+            sensitive not in rendered
+        ), f"leaked {sensitive!r} in:\n{rendered}"
+    assert "postgresql://user:[REDACTED]@10.0.0.1:8000/db" in rendered
+
+
 def test_boot_accepts_explicit_tasks_db_path(
     tmp_path: Path,
     tmp_path_factory: pytest.TempPathFactory,

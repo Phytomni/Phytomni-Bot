@@ -74,10 +74,10 @@ async def test_retrieve_node_maps_protocol_error_to_unavailable(
         )
 
 
-async def test_retrieve_node_forwards_top_n_matching_explicit_limit(
+async def test_retrieve_node_forwards_top_n_only_for_catalog_roles(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Explicit retrieval_limit also sets top_n so larger limits are kept."""
+    """Data/protocol limits forward top_n; general/tool preserve TOP_N."""
     calls: list[dict[str, Any]] = []
 
     async def fake_retrieve(**kwargs: Any) -> Any:
@@ -87,25 +87,27 @@ async def test_retrieve_node_forwards_top_n_matching_explicit_limit(
     monkeypatch.setattr(knowledge_mod, "retrieve", fake_retrieve)
     agent = _build_agent()
 
-    await agent.retrieve_node(
-        cast(
-            KnowledgeState,
-            {
-                "user_query": "q",
-                "retrieval_role": "data",
-                "retrieval_limit": 32,
-                "upload_context": "",
-            },
+    for role in ("data", "protocol", "general", "tool"):
+        await agent.retrieve_node(
+            cast(
+                KnowledgeState,
+                {
+                    "user_query": "q",
+                    "retrieval_role": role,
+                    "retrieval_limit": 32,
+                    "upload_context": "",
+                },
+            )
         )
-    )
     await agent.retrieve_node(
         cast(KnowledgeState, {"user_query": "q", "upload_context": ""})
     )
 
-    assert calls[0]["limit"] == 32
-    assert calls[0]["top_n"] == 32
-    assert calls[1]["limit"] is None
-    assert "top_n" not in calls[1]
+    assert calls[0]["limit"] == 32 and calls[0]["top_n"] == 32
+    assert calls[1]["limit"] == 32 and calls[1]["top_n"] == 32
+    assert calls[2]["limit"] == 32 and "top_n" not in calls[2]
+    assert calls[3]["limit"] == 32 and "top_n" not in calls[3]
+    assert calls[4]["limit"] is None and "top_n" not in calls[4]
 
 
 async def test_generate_prep_node_uses_upload_context_prompt(
