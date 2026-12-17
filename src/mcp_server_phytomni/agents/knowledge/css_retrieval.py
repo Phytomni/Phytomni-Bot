@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from httpx import ConnectError, HTTPStatusError, RequestError, TimeoutException
 from mcp.shared.exceptions import McpError
@@ -37,6 +38,9 @@ from ...config.settings import get_sensitive_config
 from ...func_cache import LONG_TTL_SECONDS, func_cache
 from ...runtime.outbound import OutboundPoolName
 from .retrieval_result import (
+    ExternalRerankEffective,
+    ExternalRerankPolicy,
+    InternalRerankEffective,
     RetrievalFailure,
     RetrievalProtocolError,
     RetrievalResult,
@@ -51,7 +55,8 @@ logger = logging.getLogger(__name__)
 
 KNOWLEDGE_CONFIG = KnowledgeConfig()
 
-_CACHE_KEY_VERSION = 2
+_CACHE_KEY_VERSION = 3
+_EXTERNAL_RERANK_POLICIES = frozenset({"auto", "on", "off"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +91,7 @@ class CssBehaviorConfig:
     system_prompt: str | None = None
     top_n: int = 32
     score_threshold: float | None = None
+    external_rerank_policy: ExternalRerankPolicy = "auto"
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +102,7 @@ class CssEndpointConfig:
     css_username: str = ""
     rerank_url: str = ""
     rerank_model: str = DEFAULT_CSS_RERANK_MODEL
+    rerank_version: str | None = None
     rerank_batch_size: int = 128
 
 
@@ -130,6 +137,27 @@ class _CssRetrievalCacheKey:
     signature: tuple[Any, ...]
 
 
+def _normalize_external_rerank_policy(value: Any) -> ExternalRerankPolicy:
+    """Validate and normalize ``external_rerank_policy``."""
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in _EXTERNAL_RERANK_POLICIES:
+            return cast(ExternalRerankPolicy, normalized)
+    raise ValueError(
+        "external_rerank_policy must be one of 'auto', 'on', or 'off'"
+    )
+
+
+def _normalize_rerank_version(value: Any) -> str | None:
+    """Normalize optional external rerank model version metadata."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped or None
+    raise ValueError("rerank_version must be a string or None")
+
+
 def resolve_css_retrieve_options(
     config: KnowledgeConfig | None = None,
     **overrides: Any,
@@ -150,6 +178,15 @@ def resolve_css_retrieve_options(
         kb_id = None
     raw_extra = overrides.get("extra_kb_ids", cfg.CSS_EXTRA_KB_IDS)
     raw_doc_ids = overrides.get("doc_id_list", cfg.CSS_DOC_ID_LIST)
+    default_policy = getattr(cfg, "CSS_EXTERNAL_RERANK_POLICY", "auto")
+    external_rerank_policy = _normalize_external_rerank_policy(
+        _pick("external_rerank_policy", default_policy)
+    )
+    rerank_version = _normalize_rerank_version(
+        overrides.get(
+            "rerank_version", getattr(cfg, "CSS_RERANK_VERSION", None)
+        )
+    )
 
     return CssRetrieveOptions(
         corpus=CssCorpusConfig(
@@ -179,12 +216,14 @@ def resolve_css_retrieve_options(
             score_threshold=overrides.get(
                 "score_threshold", cfg.CSS_SCORE_THRESHOLD
             ),
+            external_rerank_policy=external_rerank_policy,
         ),
         endpoints=CssEndpointConfig(
             css_url=_pick("css_url", cfg.CSS_URL),
             css_username=_pick("css_username", cfg.CSS_USERNAME),
             rerank_url=_pick("rerank_url", cfg.CSS_RERANK_URL),
             rerank_model=_pick("rerank_model", cfg.CSS_RERANK_MODEL),
+            rerank_version=rerank_version,
             rerank_batch_size=_pick(
                 "rerank_batch_size", cfg.CSS_RERANK_BATCH_SIZE
             ),
@@ -242,9 +281,11 @@ def _make_cache_key(
         options.behavior.system_prompt,
         options.behavior.top_n,
         options.behavior.score_threshold,
+        options.behavior.external_rerank_policy,
         "" if is_relay else options.endpoints.css_url,
         "" if is_relay else options.endpoints.rerank_url,
         options.endpoints.rerank_model,
+        options.endpoints.rerank_version,
         options.endpoints.rerank_batch_size,
     )
     return _CssRetrievalCacheKey(
@@ -302,6 +343,10 @@ def _build_relay_search_payload(
             if len(resolved_kb_ids) == 1
             else list(resolved_kb_ids)
         )
+    if options.behavior.external_rerank_policy != "auto":
+        payload["external_rerank_policy"] = (
+            options.behavior.external_rerank_policy
+        )
     return payload
 
 
@@ -344,6 +389,46 @@ def _score_and_finalize(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _RerankExecution:
+    """Finalized documents plus external rerank provenance metadata."""
+
+    docs: list[dict[str, Any]]
+    failures: list[RetrievalFailure]
+    external_rerank_effective: ExternalRerankEffective
+    rerank_degraded_reason: str | None
+    external_rerank_calls: int
+
+
+def _extract_internal_rerank_effective(
+    payloads: Sequence[Mapping[str, Any]],
+    *,
+    requested: bool,
+) -> InternalRerankEffective:
+    """Derive observable internal CSS rerank state from search payloads."""
+    if not requested:
+        return "disabled"
+    if not payloads:
+        return "unknown"
+    saw_enabled = True
+    for item in payloads:
+        explicit = item.get("internal_rerank_effective")
+        if explicit in ("enabled", "disabled", "unknown"):
+            if explicit == "disabled":
+                return "disabled"
+            if explicit != "enabled":
+                saw_enabled = False
+            continue
+        applied = item.get(
+            "rerank_applied", item.get("internal_rerank_enabled")
+        )
+        if applied is False:
+            return "disabled"
+        if applied is not True:
+            saw_enabled = False
+    return "enabled" if saw_enabled else "unknown"
+
+
 async def _apply_optional_rerank(
     normalized_query: str,
     docs: list[dict[str, Any]],
@@ -351,21 +436,59 @@ async def _apply_optional_rerank(
     *,
     is_relay: bool,
     relay_rerank_available: bool,
-) -> tuple[list[dict[str, Any]], list[RetrievalFailure]]:
-    """Run external Route-2 reranking when configured; degrade cleanly."""
-    rerank_active = (
+) -> _RerankExecution:
+    """Run external Route-2 reranking by policy; separate availability."""
+    policy = options.behavior.external_rerank_policy
+    external_available = (
         relay_rerank_available
         if is_relay
         else bool(options.endpoints.rerank_url.strip())
     )
-    if not rerank_active or not docs:
-        return (
-            finalize_css_documents(
+    if policy == "off":
+        return _RerankExecution(
+            docs=finalize_css_documents(
                 docs,
                 top_n=options.behavior.top_n,
                 score_threshold=options.behavior.score_threshold,
             ),
-            [],
+            failures=[],
+            external_rerank_effective="disabled",
+            rerank_degraded_reason=None,
+            external_rerank_calls=0,
+        )
+    if not docs:
+        return _RerankExecution(
+            docs=[],
+            failures=[],
+            external_rerank_effective="skipped_empty",
+            rerank_degraded_reason=None,
+            external_rerank_calls=0,
+        )
+    if not external_available:
+        fallback_docs = finalize_css_documents(
+            docs,
+            top_n=options.behavior.top_n,
+            score_threshold=options.behavior.score_threshold,
+        )
+        if policy == "on":
+            failure: RetrievalFailure = {
+                "source": "css_rerank",
+                "kind": "upstream",
+                "retryable": False,
+            }
+            return _RerankExecution(
+                docs=fallback_docs,
+                failures=[failure],
+                external_rerank_effective="unmet_unavailable",
+                rerank_degraded_reason="external_rerank_service_unavailable",
+                external_rerank_calls=0,
+            )
+        return _RerankExecution(
+            docs=fallback_docs,
+            failures=[],
+            external_rerank_effective="degraded_off",
+            rerank_degraded_reason="external_rerank_service_unavailable",
+            external_rerank_calls=0,
         )
 
     rerank_retry = JsonPostRetry(
@@ -374,8 +497,11 @@ async def _apply_optional_rerank(
         retriable_codes=options.transport.retriable_codes,
         message="CSS external rerank request failed",
     )
+    rerank_calls = 0
 
     async def score_batch(q: str, batch: list[str]) -> Any:
+        nonlocal rerank_calls
+        rerank_calls += 1
         if is_relay:
             return await _relay_css_rerank_batch(q, batch, options=options)
         return await direct_css_rerank_batch(
@@ -393,7 +519,13 @@ async def _apply_optional_rerank(
             batch_size=options.endpoints.rerank_batch_size,
             score_batch=score_batch,
         )
-        return _score_and_finalize(docs, scores, options), []
+        return _RerankExecution(
+            docs=_score_and_finalize(docs, scores, options),
+            failures=[],
+            external_rerank_effective="enabled",
+            rerank_degraded_reason=None,
+            external_rerank_calls=rerank_calls,
+        )
     except (
         McpError,
         CssProtocolError,
@@ -402,17 +534,24 @@ async def _apply_optional_rerank(
         ValueError,
     ) as exc:
         failure = _classify_exception(exc, source="css_rerank")
+        effective: ExternalRerankEffective = (
+            "unmet_unavailable" if policy == "on" else "degraded_off"
+        )
         logger.warning(
-            "CSS external rerank degraded cleanly (%s); keeping CSS rank",
+            "CSS external rerank %s (%s); keeping CSS rank",
+            effective,
             failure["kind"],
         )
-        return (
-            finalize_css_documents(
+        return _RerankExecution(
+            docs=finalize_css_documents(
                 docs,
                 top_n=options.behavior.top_n,
                 score_threshold=options.behavior.score_threshold,
             ),
-            [failure],
+            failures=[failure],
+            external_rerank_effective=effective,
+            rerank_degraded_reason=f"external_rerank_failed:{failure['kind']}",
+            external_rerank_calls=rerank_calls,
         )
 
 
@@ -420,7 +559,7 @@ async def _search_direct_css_kbs(
     normalized_query: str,
     kb_ids: tuple[str, ...],
     options: CssRetrieveOptions,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], list[Mapping[str, Any]]]:
     """Query one or more CSS knowledge bases with scalar ``kb_id`` requests."""
     password = get_sensitive_config().CSS_PASSWORD.get_secret_value()
     retry = JsonPostRetry(
@@ -430,6 +569,7 @@ async def _search_direct_css_kbs(
         message="CSS knowledge-base search request failed",
     )
     docs: list[dict[str, Any]] = []
+    raw_payloads: list[Mapping[str, Any]] = []
     seen_chunks: set[tuple[str, str]] = set()
     for single_kb_id in kb_ids:
         payload = await direct_css_search(
@@ -439,12 +579,14 @@ async def _search_direct_css_kbs(
             password=password,
             retry=retry,
         )
+        if isinstance(payload, Mapping):
+            raw_payloads.append(payload)
         for doc in parse_css_search_response(payload):
             dedup_key = (str(doc.get("doc_id", "")), str(doc["chunk_id"]))
             if dedup_key not in seen_chunks:
                 seen_chunks.add(dedup_key)
                 docs.append(doc)
-    return docs
+    return docs, raw_payloads
 
 
 async def _perform_css_search(
@@ -453,7 +595,7 @@ async def _perform_css_search(
     *,
     is_relay: bool,
     resolved_kb_ids: tuple[str, ...] | None,
-) -> tuple[list[dict[str, Any]], bool]:
+) -> tuple[list[dict[str, Any]], bool, InternalRerankEffective]:
     """Execute primary CSS search call and validate returned chunks."""
     try:
         if is_relay:
@@ -472,13 +614,25 @@ async def _perform_css_search(
                 isinstance(payload, dict)
                 and payload.get("external_rerank_available") is True
             )
-            return parse_css_search_response(payload), relay_rerank_available
+            internal_effective = _extract_internal_rerank_effective(
+                [payload] if isinstance(payload, Mapping) else [],
+                requested=options.query.rerank_enable,
+            )
+            return (
+                parse_css_search_response(payload),
+                relay_rerank_available,
+                internal_effective,
+            )
         if not resolved_kb_ids:
             raise ValueError("Missing CSS knowledge base identifier")
-        docs = await _search_direct_css_kbs(
+        docs, raw_payloads = await _search_direct_css_kbs(
             normalized_query, resolved_kb_ids, options
         )
-        return docs, False
+        internal_effective = _extract_internal_rerank_effective(
+            raw_payloads,
+            requested=options.query.rerank_enable,
+        )
+        return docs, False, internal_effective
     except (
         McpError,
         CssProtocolError,
@@ -497,24 +651,48 @@ async def _execute_css_retrieval(
     resolved_kb_ids: tuple[str, ...] | None,
 ) -> RetrievalResult:
     """Execute search plus optional external rerank for direct/relay mode."""
-    docs, relay_rerank_available = await _perform_css_search(
-        normalized_query,
-        options,
-        is_relay=is_relay,
-        resolved_kb_ids=resolved_kb_ids,
+    docs, relay_rerank_available, internal_effective = (
+        await _perform_css_search(
+            normalized_query,
+            options,
+            is_relay=is_relay,
+            resolved_kb_ids=resolved_kb_ids,
+        )
     )
-    if not docs:
-        return empty_retrieval_result()
 
-    finalized, failures = await _apply_optional_rerank(
+    def _provenance(
+        external_eff: ExternalRerankEffective,
+        reason: str | None,
+        calls: int,
+        result_docs: Sequence[Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        return {
+            "internal_rerank_policy": options.query.rerank_enable,
+            "internal_rerank_effective": internal_effective,
+            "external_rerank_policy": options.behavior.external_rerank_policy,
+            "external_rerank_effective": external_eff,
+            "rerank_degraded_reason": reason,
+            "external_rerank_calls": calls,
+            "doc_order": tuple(str(doc["chunk_id"]) for doc in result_docs),
+        }
+
+    if not docs:
+        empty_eff: ExternalRerankEffective = (
+            "disabled"
+            if options.behavior.external_rerank_policy == "off"
+            else "skipped_empty"
+        )
+        return empty_retrieval_result(**_provenance(empty_eff, None, 0, []))
+
+    rerank_exec = await _apply_optional_rerank(
         normalized_query,
         docs,
         options,
         is_relay=is_relay,
         relay_rerank_available=relay_rerank_available,
     )
-    if not finalized:
-        if failures:
+    if not rerank_exec.docs:
+        if rerank_exec.failures:
             fallback_docs = finalize_css_documents(
                 docs,
                 top_n=options.behavior.top_n,
@@ -525,18 +703,37 @@ async def _execute_css_retrieval(
                     "doc_list": fallback_docs,
                     "total": len(fallback_docs),
                     "outcome": "partial",
-                    "failures": failures,
+                    "failures": rerank_exec.failures,
+                    **_provenance(
+                        rerank_exec.external_rerank_effective,
+                        rerank_exec.rerank_degraded_reason,
+                        rerank_exec.external_rerank_calls,
+                        fallback_docs,
+                    ),
                 }
             )
-        return empty_retrieval_result()
+        return empty_retrieval_result(
+            **_provenance(
+                rerank_exec.external_rerank_effective,
+                rerank_exec.rerank_degraded_reason,
+                rerank_exec.external_rerank_calls,
+                [],
+            )
+        )
 
-    outcome = "partial" if failures else "complete"
+    outcome = "partial" if rerank_exec.failures else "complete"
     return require_retrieval_result(
         {
-            "doc_list": finalized,
-            "total": len(finalized),
+            "doc_list": rerank_exec.docs,
+            "total": len(rerank_exec.docs),
             "outcome": outcome,
-            "failures": failures,
+            "failures": rerank_exec.failures,
+            **_provenance(
+                rerank_exec.external_rerank_effective,
+                rerank_exec.rerank_degraded_reason,
+                rerank_exec.external_rerank_calls,
+                rerank_exec.docs,
+            ),
         }
     )
 

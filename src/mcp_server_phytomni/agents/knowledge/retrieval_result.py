@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict, cast
 
 from httpx import ConnectError, HTTPStatusError, RequestError, TimeoutException
 from mcp.shared.exceptions import McpError
@@ -18,6 +18,15 @@ RetrievalOutcome = Literal["complete", "no_match", "partial"]
 RetrievalFailureKind = Literal[
     "timeout", "transport", "upstream", "protocol", "auth", "unknown"
 ]
+InternalRerankEffective = Literal["enabled", "disabled", "unknown"]
+ExternalRerankEffective = Literal[
+    "enabled",
+    "disabled",
+    "degraded_off",
+    "unmet_unavailable",
+    "skipped_empty",
+]
+ExternalRerankPolicy = Literal["auto", "on", "off"]
 
 
 class RetrievalFailure(TypedDict):
@@ -35,6 +44,13 @@ class RetrievalResult(TypedDict):
     total: int
     outcome: RetrievalOutcome
     failures: list[RetrievalFailure]
+    internal_rerank_policy: NotRequired[bool]
+    internal_rerank_effective: NotRequired[InternalRerankEffective]
+    external_rerank_policy: NotRequired[ExternalRerankPolicy]
+    external_rerank_effective: NotRequired[ExternalRerankEffective]
+    rerank_degraded_reason: NotRequired[str | None]
+    external_rerank_calls: NotRequired[int]
+    doc_order: NotRequired[tuple[str, ...]]
 
 
 class RetrievalProtocolError(ValueError):
@@ -46,6 +62,28 @@ _INVALID_RETRIEVAL_RESPONSE = "Invalid retrieval response"
 _RETRIEVAL_OUTCOMES = frozenset({"complete", "no_match", "partial"})
 _FAILURE_KINDS = frozenset(
     {"timeout", "transport", "upstream", "protocol", "auth", "unknown"}
+)
+_INTERNAL_RERANK_EFFECTIVE = frozenset({"enabled", "disabled", "unknown"})
+_EXTERNAL_RERANK_EFFECTIVE = frozenset(
+    {
+        "enabled",
+        "disabled",
+        "degraded_off",
+        "unmet_unavailable",
+        "skipped_empty",
+    }
+)
+_EXTERNAL_RERANK_POLICIES = frozenset({"auto", "on", "off"})
+_PROVENANCE_KEYS = frozenset(
+    {
+        "internal_rerank_policy",
+        "internal_rerank_effective",
+        "external_rerank_policy",
+        "external_rerank_effective",
+        "rerank_degraded_reason",
+        "external_rerank_calls",
+        "doc_order",
+    }
 )
 
 
@@ -146,6 +184,100 @@ def _require_retrieval_failures(value: Any) -> list[RetrievalFailure]:
     return failures
 
 
+def _require_doc_order(value: Any) -> tuple[str, ...]:
+    """Validate and normalize ``doc_order`` into a tuple of chunk IDs."""
+    if not isinstance(value, (tuple, list)):
+        raise RetrievalProtocolError(_INVALID_RETRIEVAL_RESPONSE)
+    order: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise RetrievalProtocolError(_INVALID_RETRIEVAL_RESPONSE)
+        order.append(item)
+    return tuple(order)
+
+
+def _require_optional_enum(
+    payload: Mapping[str, Any],
+    key: str,
+    allowed: frozenset[str],
+) -> Any:
+    """Validate one optional string literal field when present."""
+    if key not in payload:
+        return None
+    value = payload[key]
+    if value not in allowed:
+        raise RetrievalProtocolError(_INVALID_RETRIEVAL_RESPONSE)
+    return value
+
+
+def _attach_rerank_policy_fields(
+    payload: Mapping[str, Any],
+    result: RetrievalResult,
+) -> None:
+    """Validate and attach optional internal/external rerank policy flags."""
+    if "internal_rerank_policy" in payload:
+        internal_policy = payload["internal_rerank_policy"]
+        if not isinstance(internal_policy, bool):
+            raise RetrievalProtocolError(_INVALID_RETRIEVAL_RESPONSE)
+        result["internal_rerank_policy"] = internal_policy
+
+    internal_eff = _require_optional_enum(
+        payload, "internal_rerank_effective", _INTERNAL_RERANK_EFFECTIVE
+    )
+    if internal_eff is not None:
+        result["internal_rerank_effective"] = cast(
+            InternalRerankEffective, internal_eff
+        )
+
+    external_policy = _require_optional_enum(
+        payload, "external_rerank_policy", _EXTERNAL_RERANK_POLICIES
+    )
+    if external_policy is not None:
+        result["external_rerank_policy"] = cast(
+            ExternalRerankPolicy, external_policy
+        )
+
+    external_eff = _require_optional_enum(
+        payload, "external_rerank_effective", _EXTERNAL_RERANK_EFFECTIVE
+    )
+    if external_eff is not None:
+        if (
+            external_eff == "unmet_unavailable"
+            and result["outcome"] == "complete"
+        ):
+            raise RetrievalProtocolError(_INVALID_RETRIEVAL_RESPONSE)
+        result["external_rerank_effective"] = cast(
+            ExternalRerankEffective, external_eff
+        )
+
+
+def _attach_optional_provenance(
+    payload: Mapping[str, Any],
+    result: RetrievalResult,
+) -> RetrievalResult:
+    """Validate and copy optional rerank provenance keys onto ``result``."""
+    _attach_rerank_policy_fields(payload, result)
+
+    if "rerank_degraded_reason" in payload:
+        reason = payload["rerank_degraded_reason"]
+        if reason is not None and (
+            not isinstance(reason, str) or not reason.strip()
+        ):
+            raise RetrievalProtocolError(_INVALID_RETRIEVAL_RESPONSE)
+        result["rerank_degraded_reason"] = reason
+
+    if "external_rerank_calls" in payload:
+        calls = payload["external_rerank_calls"]
+        if not isinstance(calls, int) or isinstance(calls, bool) or calls < 0:
+            raise RetrievalProtocolError(_INVALID_RETRIEVAL_RESPONSE)
+        result["external_rerank_calls"] = calls
+
+    if "doc_order" in payload:
+        result["doc_order"] = _require_doc_order(payload["doc_order"])
+
+    return result
+
+
 def require_retrieval_result(payload: Any) -> RetrievalResult:
     """Validate one internal retrieval result and detach its mutable fields."""
     if not isinstance(payload, Mapping):
@@ -179,12 +311,13 @@ def require_retrieval_result(payload: Any) -> RetrievalResult:
     if outcome == "partial" and not detached_failures:
         raise RetrievalProtocolError(_INVALID_RETRIEVAL_RESPONSE)
 
-    return {
+    result: RetrievalResult = {
         "doc_list": docs,
         "total": total,
         "outcome": outcome,
         "failures": detached_failures,
     }
+    return _attach_optional_provenance(payload, result)
 
 
 def retrieval_unavailable_error() -> McpError:
@@ -194,14 +327,25 @@ def retrieval_unavailable_error() -> McpError:
     )
 
 
-def empty_retrieval_result() -> RetrievalResult:
+def empty_retrieval_result(
+    **provenance: Any,
+) -> RetrievalResult:
     """Return the canonical typed zero-match retrieval result."""
-    return {
+    base: dict[str, Any] = {
         "doc_list": [],
         "total": 0,
         "outcome": "no_match",
         "failures": [],
     }
+    if not provenance:
+        return cast(RetrievalResult, base)
+    unknown = set(provenance) - _PROVENANCE_KEYS
+    if unknown:
+        raise TypeError(
+            f"Unexpected provenance fields: {', '.join(sorted(unknown))}"
+        )
+    base.update(provenance)
+    return require_retrieval_result(base)
 
 
 def cacheable_retrieval_result(result: Any) -> bool:
@@ -214,6 +358,9 @@ def cacheable_retrieval_result(result: Any) -> bool:
 
 
 __all__ = [
+    "ExternalRerankEffective",
+    "ExternalRerankPolicy",
+    "InternalRerankEffective",
     "RETRIEVAL_UNAVAILABLE_MESSAGE",
     "RetrievalFailure",
     "RetrievalFailureKind",

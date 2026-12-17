@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse, Response
@@ -50,6 +50,7 @@ class _RelayCssSearchRequest(CssSearchRequestBase):
     kb_id: str | list[str] | None = None
     role: CssRole = "general"
     extra_kb_ids: list[str] | None = None
+    external_rerank_policy: Literal["auto", "on", "off"] | None = None
 
     @field_validator("kb_id", mode="before")
     @classmethod
@@ -144,6 +145,61 @@ async def _parse_relay_json[ModelT: BaseModel](
     return config, started, payload
 
 
+def _single_response_rerank_state(
+    resp: Mapping[str, Any],
+) -> Literal["enabled", "disabled", "unknown"]:
+    """Inspect one upstream CSS payload for internal rerank confirmation."""
+    explicit = resp.get("internal_rerank_effective")
+    if explicit in ("enabled", "disabled", "unknown"):
+        return explicit
+    applied = resp.get("rerank_applied", resp.get("internal_rerank_enabled"))
+    if applied is True:
+        return "enabled"
+    if applied is False:
+        return "disabled"
+    return "unknown"
+
+
+def _derive_internal_rerank_effective(
+    responses: Sequence[Mapping[str, Any]],
+    *,
+    requested: bool,
+) -> Literal["enabled", "disabled", "unknown"]:
+    """Derive observable internal CSS rerank state from upstream payloads."""
+    if not requested:
+        return "disabled"
+    states = [_single_response_rerank_state(resp) for resp in responses]
+    if "disabled" in states:
+        return "disabled"
+    if states and all(state == "enabled" for state in states):
+        return "enabled"
+    return "unknown"
+
+
+def _merge_css_responses(
+    responses: Sequence[dict[str, Any]],
+    *,
+    internal_effective: Literal["enabled", "disabled", "unknown"],
+) -> dict[str, Any]:
+    """Merge per-KB CSS search payloads with observed internal rerank state."""
+    if len(responses) == 1:
+        merged = dict(responses[0])
+        merged["internal_rerank_effective"] = internal_effective
+        return merged
+    merged_hits: list[Any] = []
+    total_num = 0
+    for resp in responses:
+        merged_hits.extend(resp["result_list"])
+        raw_total = resp.get("total_num")
+        if isinstance(raw_total, int) and not isinstance(raw_total, bool):
+            total_num += raw_total
+    return {
+        "total_num": total_num or len(merged_hits),
+        "result_list": merged_hits,
+        "internal_rerank_effective": internal_effective,
+    }
+
+
 async def _run_upstream_css_search(
     platform: DeepGenomeConfig,
     payload: _RelayCssSearchRequest,
@@ -157,7 +213,9 @@ async def _run_upstream_css_search(
         retriable_codes=tuple(platform.RETRIABLE_CODES),
         message="CSS knowledge-base search request failed",
     )
-    base_fields = payload.model_dump(exclude={"role", "extra_kb_ids", "kb_id"})
+    base_fields = payload.model_dump(
+        exclude={"role", "extra_kb_ids", "kb_id", "external_rerank_policy"}
+    )
     responses: list[dict[str, Any]] = []
     for single_kb_id in kb_ids:
         css_request = CssSearchRequest(kb_id=single_kb_id, **base_fields)
@@ -170,19 +228,12 @@ async def _run_upstream_css_search(
         )
         parse_css_search_response(upstream_payload)
         responses.append(dict(upstream_payload))
-    if len(responses) == 1:
-        return responses[0]
-    merged_hits: list[Any] = []
-    total_num = 0
-    for resp in responses:
-        merged_hits.extend(resp["result_list"])
-        raw_total = resp.get("total_num")
-        if isinstance(raw_total, int) and not isinstance(raw_total, bool):
-            total_num += raw_total
-    return {
-        "total_num": total_num or len(merged_hits),
-        "result_list": merged_hits,
-    }
+    return _merge_css_responses(
+        responses,
+        internal_effective=_derive_internal_rerank_effective(
+            responses, requested=payload.rerank_enable
+        ),
+    )
 
 
 def _css_search_handler() -> RouteHandler:
@@ -209,11 +260,17 @@ def _css_search_handler() -> RouteHandler:
                 status_code=400, detail="invalid css search request"
             ) from exc
 
+        external_available = bool(platform.CSS_RERANK_URL.strip())
         meta = {
             "role": payload.role,
             "kb_count": len(kb_ids),
             "limit": payload.limit,
             "query_len": len(payload.query),
+            "rerank_enable": payload.rerank_enable,
+            "external_rerank_policy": (
+                payload.external_rerank_policy or "auto"
+            ),
+            "external_rerank_available": external_available,
         }
         try:
             response_payload = await _run_upstream_css_search(
@@ -230,9 +287,7 @@ def _css_search_handler() -> RouteHandler:
                 status_code=502, detail="upstream css search failed"
             ) from exc
 
-        response_payload["external_rerank_available"] = bool(
-            platform.CSS_RERANK_URL.strip()
-        )
+        response_payload["external_rerank_available"] = external_available
         _record_audit(
             config,
             principal,

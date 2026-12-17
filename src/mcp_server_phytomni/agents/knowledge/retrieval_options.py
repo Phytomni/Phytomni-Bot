@@ -35,6 +35,8 @@ _OPTION_ALIASES: dict[str, str] = {
     "css_query_type": "query_type",
     "rerank_enable": "rerank_enable",
     "css_rerank_enable": "rerank_enable",
+    "external_rerank_policy": "external_rerank_policy",
+    "css_external_rerank_policy": "external_rerank_policy",
     "profile": "profile",
     "css_profile": "profile",
     "llm_summary": "llm_summary",
@@ -52,6 +54,8 @@ _OPTION_ALIASES: dict[str, str] = {
     "css_rerank_url": "rerank_url",
     "rerank_model": "rerank_model",
     "css_rerank_model": "rerank_model",
+    "rerank_version": "rerank_version",
+    "css_rerank_version": "rerank_version",
     "rerank_batch_size": "rerank_batch_size",
     "css_rerank_batch_size": "rerank_batch_size",
     "timeout": "timeout",
@@ -71,8 +75,8 @@ def normalize_retrieve_overrides(
         target = _OPTION_ALIASES.get(key)
         if target is None:
             continue
-        # Explicit short key (e.g. limit) overrides alias page_size.
-        if key == "limit" or target not in normalized:
+        # Explicit short key (e.g. limit) overrides prefixed aliases.
+        if key == target or target not in normalized:
             normalized[target] = value
     return normalized
 
