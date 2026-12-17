@@ -50,15 +50,29 @@ def test_nightly_job_uses_the_protected_e2e_environment() -> None:
 def test_validation_and_live_steps_share_the_required_context_mappings() -> (
     None
 ):
-    """Both runtime steps expose the same 41 fields in the right context."""
+    """Both runtime steps map secrets vs outbound vars cleanly."""
     steps = _steps()
     validation_env = steps["Validate required CI configuration"]["env"]
     live_env = steps["Run live e2e suite"]["env"]
 
-    expected = {name: f"${{{{ secrets.{name} }}}}" for name in REQUIRED_FIELDS}
+    secret_fields = (
+        *REQUIRED_DEPLOYMENT_FIELDS,
+        *REQUIRED_OPERATOR_SECRET_FIELDS,
+    )
+    expected = {
+        **{name: f"${{{{ secrets.{name} }}}}" for name in secret_fields},
+        **{
+            name: f"${{{{ vars.{name} }}}}"
+            for name in REQUIRED_OUTBOUND_FIELDS
+        },
+    }
     for env in (validation_env, live_env):
         assert {name: env[name] for name in REQUIRED_FIELDS} == expected
-        assert all("vars." not in str(value) for value in env.values())
+        assert all("vars." not in str(env[name]) for name in secret_fields)
+        assert all(
+            "secrets." not in str(env[name])
+            for name in REQUIRED_OUTBOUND_FIELDS
+        )
 
 
 def test_live_step_forwards_optional_css_tls_verify_with_safe_default() -> (

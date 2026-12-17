@@ -41,7 +41,7 @@ def test_nightly_declares_current_runtime_inputs() -> None:
     for name in REQUIRED_DEPLOYMENT_FIELDS:
         assert f"{name}: ${{{{ secrets.{name} }}}}" in text
     for name in REQUIRED_OUTBOUND_FIELDS:
-        assert f"{name}: ${{{{ secrets.{name} }}}}" in text
+        assert f"{name}: ${{{{ vars.{name} }}}}" in text
     for name in REQUIRED_OPERATOR_SECRET_FIELDS:
         assert f"{name}: ${{{{ secrets.{name} }}}}" in text
     assert "python scripts/check_ci_config.py" in text
