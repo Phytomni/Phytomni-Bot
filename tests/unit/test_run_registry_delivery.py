@@ -10,6 +10,7 @@ import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
 from tests.support.execution_tasks import protein_promoter_children
@@ -184,10 +185,10 @@ def test_ready_delivery_exposes_only_opaque_archive_reference() -> None:
     ],
 )
 def test_archive_descriptor_rejects_invalid_runtime_values(
-    changes: dict,
+    changes: dict[str, Any],
 ) -> None:
     """Runtime validation rejects malformed public descriptors uniformly."""
-    baseline = {
+    baseline: dict[str, Any] = {
         "role": "result_archive",
         "name": "analyst-results.zip",
         "media_type": "application/zip",
@@ -228,7 +229,9 @@ def test_archive_descriptor_rejects_invalid_runtime_values(
         {"status": "failed", "error_code": None},
     ],
 )
-def test_delivery_rejects_invalid_runtime_values(changes: dict) -> None:
+def test_delivery_rejects_invalid_runtime_values(
+    changes: dict[str, Any],
+) -> None:
     """Delivery invariants reject types, states, and inconsistent payloads."""
     baseline = empty_execution_projection(result_archive_required=True)[
         "execution"
