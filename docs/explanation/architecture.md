@@ -273,8 +273,12 @@ Current cache scope:
 
 - Chat LLM completions through the stable keyword adapter
   `agents/chat/service.py:run_phyto_chat_cached`; the decorated cache
-  primitive is `_run_chat_completion_cached` and keys only on the semantic
-  message list and response format.
+  primitive is `_run_chat_completion_cached` and keys on versioned semantic
+  inputs (`messages`, `response_format`, `locale`), effective `model`,
+  optional `deployment_version`, and generation parameters (`temperature`,
+  `top_p`, `frequency_penalty`, `presence_penalty`, `n`, `max_tokens`,
+  `reasoning_effort`), while excluding transport fields (`user`, `timeout`,
+  `stream`) and credentials, and supporting explicit `bypass_cache=True`.
 - Knowledge retrieval across
   `agents/knowledge/css_retrieval.py:_retrieve_css_cached`.
 - NL2SQL at `agents/data/nl2sql.py:_execute_nl2sql_cached`.

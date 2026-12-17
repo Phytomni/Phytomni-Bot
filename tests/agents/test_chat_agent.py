@@ -456,11 +456,11 @@ async def test_phyto_chat_with_follow_attaches_follow_up_questions(
 async def test_run_phyto_chat_cached_dedupes_identical_sampling(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Verify the cache keys only on messages and response_format.
+    """Verify transport-only params hit cache while generation knobs miss.
 
-    Rotating infra params or sampling knobs (model, temperature, and the
-    rest) reuses the first cached payload; only changing messages or
-    response_format triggers a fresh completion.
+    Rotating transport-only parameters (user, timeout, stream) reuses the
+    cached payload; changing generation settings (such as temperature) or
+    prompt messages triggers a fresh completion.
 
     Args:
         monkeypatch: Pytest monkeypatch fixture used to replace AsyncOpenAI.
@@ -526,9 +526,8 @@ async def test_run_phyto_chat_cached_dedupes_identical_sampling(
     assert first == second
     assert calls["create"] == 1
 
-    # temperature, model, and the other sampling knobs are no longer in
-    # the cache key, so flipping temperature hits the first call's cached
-    # payload instead of triggering a fresh completion.
+    # Flipping temperature changes the versioned generation key and must
+    # trigger a fresh completion rather than reusing the cached answer.
     third = await chat_agents.run_phyto_chat_cached(
         **cast(
             chat_agents.ChatCacheCall,
@@ -536,11 +535,10 @@ async def test_run_phyto_chat_cached_dedupes_identical_sampling(
         )
     )
 
-    assert third == first
-    assert calls["create"] == 1
+    assert third != first
+    assert calls["create"] == 2
 
-    # messages and response_format are the only key fields, so changing
-    # the prompt misses the cache and triggers a fresh completion.
+    # Changing the prompt misses the cache and triggers another completion.
     fourth = await chat_agents.run_phyto_chat_cached(
         **cast(
             chat_agents.ChatCacheCall,
@@ -551,8 +549,8 @@ async def test_run_phyto_chat_cached_dedupes_identical_sampling(
         )
     )
 
-    assert fourth != first
-    assert calls["create"] == 2
+    assert fourth not in (first, third)
+    assert calls["create"] == 3
 
 
 async def test_run_phyto_chat_cached_does_not_cache_failures(

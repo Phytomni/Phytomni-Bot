@@ -14,7 +14,7 @@ import inspect
 import logging
 from collections.abc import AsyncIterator, Iterable
 from functools import lru_cache
-from typing import Any, NamedTuple, NotRequired, TypedDict, Unpack
+from typing import Any, Final, NamedTuple, NotRequired, TypedDict, Unpack
 
 from httpx import ConnectError, HTTPStatusError, TimeoutException
 from mcp.shared.exceptions import McpError
@@ -76,18 +76,18 @@ CHAT_CONFIG = ChatConfig()
 MAX_OPEN_STREAM_RETRIES = 1
 
 
-class _ChatCacheKey(NamedTuple):
-    """Semantic fields that identify one cached chat completion."""
+_CHAT_CACHE_KEY_VERSION: Final[int] = 2
 
+
+class _ChatCacheKey(NamedTuple):
+    """Versioned semantic and generation fields for one cached completion."""
+
+    cache_key_version: int
     messages: list[dict[str, str]]
     response_format: dict[str, Any]
     locale: SupportedLocale
-
-
-class _ChatCacheRequest(NamedTuple):
-    """Provider and transport settings for one cache miss."""
-
     model: str
+    deployment_version: str | None
     temperature: float
     top_p: float
     frequency_penalty: float
@@ -95,6 +95,11 @@ class _ChatCacheRequest(NamedTuple):
     n: int
     max_tokens: int | None
     reasoning_effort: str | None
+
+
+class _ChatCacheRequest(NamedTuple):
+    """Transport-only settings excluded from chat cache identity."""
+
     user: str
     timeout: float
     stream: bool
@@ -119,6 +124,8 @@ class ChatCacheCall(TypedDict):
     stream: bool
     locale: NotRequired[SupportedLocale]
     relay_timeout_profile: NotRequired[str | None]
+    deployment_version: NotRequired[str | None]
+    bypass_cache: NotRequired[bool]
 
 
 async def phyto_chat_with_follow(
@@ -496,6 +503,34 @@ def _relay_timeout_headers(profile: str | None) -> dict[str, str] | None:
     return {RELAY_TIMEOUT_PROFILE_HEADER: profile}
 
 
+def _build_chat_cache_inputs(
+    call: ChatCacheCall,
+) -> tuple[_ChatCacheKey, _ChatCacheRequest]:
+    """Build versioned cache key and transport request from one input."""
+    cache_key = _ChatCacheKey(
+        cache_key_version=_CHAT_CACHE_KEY_VERSION,
+        messages=call["messages"],
+        response_format=call["response_format"],
+        locale=call.get("locale") or current_effective_locale(),
+        model=call["model"],
+        deployment_version=call.get("deployment_version"),
+        temperature=call["temperature"],
+        top_p=call["top_p"],
+        frequency_penalty=call["frequency_penalty"],
+        presence_penalty=call["presence_penalty"],
+        n=call["n"],
+        max_tokens=call["max_tokens"],
+        reasoning_effort=call["reasoning_effort"],
+    )
+    request = _ChatCacheRequest(
+        user=call["user"],
+        timeout=call["timeout"],
+        stream=call["stream"],
+        relay_timeout_profile=call.get("relay_timeout_profile"),
+    )
+    return cache_key, request
+
+
 @func_cache(
     key_params=["cache_key"],
     ttl=LONG_TTL_SECONDS,
@@ -507,10 +542,11 @@ async def _run_chat_completion_cached(
 ) -> dict[str, Any]:
     """Issue one LLM completion and cache the normalized dict.
 
-    ``cache_key`` contains the two historical semantic fields used by the
-    cache (messages and response format). The remaining settings are carried
-    in ``request`` so rotating credentials, endpoints, or transport flags
-    cannot change cache identity.
+    ``cache_key`` carries the versioned semantic inputs, effective model,
+    optional deployment version, and generation parameters so changing any
+    model or sampling setting isolates the cache entry. Transport-only fields
+    (user, timeout, stream flag, and relay timeout profile) stay in
+    ``request`` and never enter the semantic cache key.
 
     HTTP and transport failures propagate as exceptions. Structurally invalid
     normal values are rejected after normalization, while the cache admission
@@ -519,21 +555,24 @@ async def _run_chat_completion_cached(
     runtime = current_outbound_runtime()
     params: dict[str, Any] = {
         "messages": cache_key.messages,
-        "model": request.model,
-        "frequency_penalty": request.frequency_penalty,
-        "n": request.n,
-        "presence_penalty": request.presence_penalty,
+        "model": cache_key.model,
+        "frequency_penalty": cache_key.frequency_penalty,
+        "n": cache_key.n,
+        "presence_penalty": cache_key.presence_penalty,
         "response_format": cache_key.response_format,
         "stream": request.stream,
-        "temperature": request.temperature,
-        "top_p": request.top_p,
+        "temperature": cache_key.temperature,
+        "top_p": cache_key.top_p,
         "user": request.user,
         "timeout": request.timeout,
     }
-    if request.max_tokens is not None:
-        params["max_tokens"] = request.max_tokens
-    if "reasoner" in request.model and request.reasoning_effort is not None:
-        params["reasoning_effort"] = request.reasoning_effort
+    if cache_key.max_tokens is not None:
+        params["max_tokens"] = cache_key.max_tokens
+    if (
+        "reasoner" in cache_key.model
+        and cache_key.reasoning_effort is not None
+    ):
+        params["reasoning_effort"] = cache_key.reasoning_effort
     if extra_headers := _relay_timeout_headers(request.relay_timeout_profile):
         params["extra_headers"] = extra_headers
     async with runtime.pools.lease(OutboundPoolName.LLM):
@@ -554,30 +593,22 @@ async def run_phyto_chat_cached(
     """Call the typed chat cache seam with its stable keyword surface.
 
     The adapter keeps existing callers readable while the decorated cache
-    primitive receives explicit semantic and infrastructure records. That
-    separation makes the cache policy visible in types instead of relying on
-    a long positional signature and a linter waiver.
+    primitive receives explicit semantic and transport records derived from
+    the same normalized inputs. Setting ``bypass_cache=True`` runs the
+    underlying completion directly without reading or writing cache entries.
     """
     reject_chat_provider_overrides(call)
-    cache_key = _ChatCacheKey(
-        messages=call["messages"],
-        response_format=call["response_format"],
-        locale=call.get("locale") or current_effective_locale(),
-    )
-    request = _ChatCacheRequest(
-        model=call["model"],
-        temperature=call["temperature"],
-        top_p=call["top_p"],
-        frequency_penalty=call["frequency_penalty"],
-        presence_penalty=call["presence_penalty"],
-        n=call["n"],
-        max_tokens=call["max_tokens"],
-        reasoning_effort=call["reasoning_effort"],
-        user=call["user"],
-        timeout=call["timeout"],
-        stream=call["stream"],
-        relay_timeout_profile=call.get("relay_timeout_profile"),
-    )
+    cache_key, request = _build_chat_cache_inputs(call)
+    if call.get("bypass_cache"):
+        uncached = getattr(
+            _run_chat_completion_cached,
+            "__wrapped__",
+            _run_chat_completion_cached,
+        )
+        return await uncached(
+            cache_key=cache_key,
+            request=request,
+        )
     return await _run_chat_completion_cached(
         cache_key=cache_key,
         request=request,
