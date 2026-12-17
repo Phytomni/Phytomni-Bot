@@ -780,3 +780,92 @@ def test_segment_and_version_resolution_edge_cases() -> None:
         ),
     )
     assert with_claim_evidence_artifact(existing_env) is existing_env
+
+
+def test_redact_claim_evidence_strips_sk_tokens_and_obs_uris() -> None:
+    """OpenAI-style sk-* tokens and obs:// URIs never leak in claim fields."""
+    redacted = redact_claim_evidence(
+        [
+            {
+                "claim_id": "claim-001",
+                "claim_text": "Public gene summary.",
+                "evidence": [
+                    {
+                        "doc_id": "doc-secret-1",
+                        "doc_title": "obs://private-bucket/secret-data",
+                        "doc_version": "v1",
+                        "version_source": "upstream",
+                        "locator": "section:results#p1",
+                        "snippet": (
+                            f"token {'sk'}-{'proj-1234567890abcdef'} leaked"
+                        ),
+                        "relation": "supports",
+                        "verification_origin": "auto_suggested",
+                    },
+                    {
+                        "doc_id": "doc-secret-2",
+                        "doc_title": "Safe Title",
+                        "doc_version": "v1",
+                        "version_source": "upstream",
+                        "locator": "obs://private-bucket/secret-data",
+                        "snippet": "path obs://private-bucket/secret-data",
+                        "relation": "supports",
+                        "verification_origin": "auto_suggested",
+                    },
+                ],
+            }
+        ]
+    )
+    ev0, ev1 = redacted[0]["evidence"]
+    assert ev0["doc_title"] is None
+    assert ev0["snippet"] is None
+    assert ev1["locator"] is None
+    assert ev1["snippet"] is None
+
+
+def test_same_file_id_different_content_without_explicit_version() -> None:
+    """Shared file_id with distinct content hashes stays separated."""
+    doc_a = {
+        "file_id": "file-shared",
+        "title": "Shared Report",
+        "section": "results",
+        "content": "OsSYN1 increased grain yield under drought.",
+    }
+    doc_b = {
+        "file_id": "file-shared",
+        "title": "Shared Report",
+        "section": "discussion",
+        "content": "OsSYN1 repressed root growth under salinity.",
+    }
+    res = format_cited_message_result(
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            "Drought boosts yield [1]. Salinity hurts [2]."
+                        ),
+                        "doc_list": [doc_a, doc_b],
+                    }
+                }
+            ]
+        }
+    )
+    assert res.answer == (
+        "Drought boosts yield <sup>1</sup>. Salinity hurts <sup>2</sup>."
+    )
+    assert len(res.references) == 2
+    assert len(res.claim_evidence) == 2
+    bind_a = res.claim_evidence[0]["evidence"][0]
+    bind_b = res.claim_evidence[1]["evidence"][0]
+    assert bind_a["doc_id"] == "file-shared"
+    assert bind_b["doc_id"] == "file-shared"
+    assert bind_a["doc_version"] == compute_content_hash_version(
+        doc_a["content"]
+    )
+    assert bind_b["doc_version"] == compute_content_hash_version(
+        doc_b["content"]
+    )
+    assert bind_a["doc_version"] != bind_b["doc_version"]
+    assert bind_a["relation"] == "supports"
+    assert bind_b["relation"] == "supports"

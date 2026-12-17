@@ -378,28 +378,11 @@ def document_key(doc: Mapping[str, Any], index: int) -> str:
         or doc.get("source_doc_id")
         or (doc.get("doc_id") if isinstance(doc.get("doc_id"), str) else None)
     )
-    explicit_ver = next(
-        (
-            val.strip()
-            for key in (
-                "doc_version",
-                "version",
-                "document_version",
-                "data_version",
-            )
-            if isinstance((val := doc.get(key)), str) and val.strip()
-        ),
-        None,
-    )
-    if identity:
-        if explicit_ver is not None:
-            return f"{identity}@{explicit_ver}"
-        return str(identity)
-    title = doc.get("title") or index
     doc_ver, _ = resolve_document_version(doc)
+    base = identity if identity else (doc.get("title") or index)
     if doc_ver is not None:
-        return f"{title}@{doc_ver}"
-    return str(title)
+        return f"{base}@{doc_ver}"
+    return str(base)
 
 
 def reference_payload(doc: Mapping[str, Any]) -> Mapping[str, Any]:

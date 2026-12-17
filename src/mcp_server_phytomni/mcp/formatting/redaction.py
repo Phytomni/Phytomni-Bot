@@ -81,8 +81,11 @@ _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
 _RESTRICTED_TEXT_RE = re.compile(
     r"(?:"
     r"\bBearer\s+[A-Za-z0-9._-]{6,}"
+    r"|\bsk-[A-Za-z0-9_-]{8,}"
+    r"|\bobs://[^\s\"'`]+"
     r"|\b(?:postgresql|postgres|mysql|redis|mongodb)://\S+"
-    r"|\b(?:api[_-]?key|secret[_-]?token|password|credential)\s*[:=]\s*\S+"
+    r"|\b(?:api[_-]?key|secret[_-]?token|access[_-]?token|"
+    r"auth[_-]?token|token|password|credential)\s*[:=]\s*\S+"
     r"|/obs/[^\s]*private[^\s]*"
     r")",
     re.IGNORECASE,
