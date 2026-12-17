@@ -10,12 +10,14 @@ listing, request-id lookup, and the no-secret-leak response contract.
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 import httpx
 import pytest
 
 from mcp_server_phytomni.api.relay.audit import (
+    RelayAuditQuery,
     RelayAuditRecord,
     RelayAuditStore,
 )
@@ -166,3 +168,110 @@ async def test_get_by_request_id_returns_match(
     assert request_body is not None
     assert request_body == '{"prompt":"hello","api_key":"[REDACTED]"}'
     assert "ptm-secret" not in request_body
+
+
+async def test_legacy_audit_db_remains_readable_and_exports_provenance(
+    api_client: httpx.AsyncClient,
+    service_token: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pre-existing 12-column audit DBs migrate cleanly and stay readable."""
+    db = tmp_path / "legacy_audit.sqlite"
+    with sqlite3.connect(db) as conn:
+        conn.row_factory = sqlite3.Row
+        legacy_cols = (
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, "
+            "user_id TEXT NOT NULL, key_prefix TEXT NOT NULL, "
+            "service TEXT NOT NULL, operation TEXT, status_code INTEGER, "
+            "duration_ms INTEGER, request_body TEXT, response_body TEXT, "
+            "error_type TEXT, created_at TEXT NOT NULL"
+        )
+        conn.execute(f"CREATE TABLE relay_audit ({legacy_cols})")
+        conn.execute(
+            "INSERT INTO relay_audit ("
+            "request_id, user_id, key_prefix, service, operation, "
+            "status_code, duration_ms, request_body, response_body, "
+            "error_type, created_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "legacy-req-1",
+                "legacy-user",
+                "ptm_legacy",
+                "llm",
+                None,
+                200,
+                15,
+                '{"prompt":"legacy prompt"}',
+                '{"ok":true}',
+                None,
+                "2026-01-01T00:00:00+00:00",
+            ),
+        )
+        legacy_row = conn.execute("SELECT * FROM relay_audit").fetchone()
+    parsed_legacy = RelayAuditRecord.from_row(legacy_row)
+    assert parsed_legacy.request_id == "legacy-req-1"
+    assert parsed_legacy.call_id is None
+    assert parsed_legacy.configured_model is None
+    assert parsed_legacy.deployment_verified_version is None
+
+    monkeypatch.setenv("PHYTOMNI_RELAY_AUDIT_DB_PATH", str(db))
+    store = RelayAuditStore(str(db))
+    store.record(
+        RelayAuditRecord(
+            request_id="new-req-2",
+            user_id="alice",
+            key_prefix="ptm_alice01",
+            service="llm",
+            status_code=200,
+            call_id="call-new-002",
+            configured_model="model-a",
+            relay_bound_model="model-b",
+            upstream_reported_model="model-c",
+            deployment_verified_version="deploy-2026.12.01",
+            missing_evidence_reason=None,
+        )
+    )
+    # Unsafe URL/key tokens are neutralized on write.
+    store.record(
+        RelayAuditRecord(
+            request_id="sanitized-req-3",
+            user_id="alice",
+            key_prefix="ptm_alice01",
+            service="llm",
+            status_code=200,
+            call_id="call-san-003",
+            configured_model="https://internal.local/v1",
+            relay_bound_model="sk-secret-value",
+            upstream_reported_model="unknown",
+            deployment_verified_version="unverified",
+            missing_evidence_reason="deployment_manifest_unavailable",
+        )
+    )
+
+    by_call = store.query(RelayAuditQuery(call_id="call-new-002"))
+    assert len(by_call) == 1
+    assert by_call[0].upstream_reported_model == "model-c"
+
+    san_rows = store.get_by_call_id("call-san-003")
+    assert len(san_rows) == 1
+    assert san_rows[0].configured_model is None
+    assert san_rows[0].relay_bound_model is None
+
+    response = await api_client.get(
+        "/v1/relay/audit",
+        headers={"Authorization": f"Bearer {service_token}"},
+    )
+    assert response.status_code == 200
+    by_req = {r["request_id"]: r for r in response.json()["data"]}
+    assert set(by_req) == {"legacy-req-1", "new-req-2", "sanitized-req-3"}
+    assert by_req["legacy-req-1"]["call_id"] is None
+    assert by_req["legacy-req-1"]["upstream_reported_model"] is None
+    assert by_req["new-req-2"]["call_id"] == "call-new-002"
+    assert by_req["new-req-2"]["configured_model"] == "model-a"
+    assert by_req["new-req-2"]["relay_bound_model"] == "model-b"
+    assert by_req["new-req-2"]["upstream_reported_model"] == "model-c"
+    assert (
+        by_req["new-req-2"]["deployment_verified_version"]
+        == "deploy-2026.12.01"
+    )

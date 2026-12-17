@@ -24,6 +24,25 @@ DOWNLOAD_PATH = PARENT_PATH / ".out"
 TEMP_PATH = PARENT_PATH / ".temp"
 
 
+def normalize_optional_path(value: str | None) -> str | None:
+    """Strip whitespace from an optional path setting or return None."""
+    if value is None:
+        return None
+    return value.strip() or None
+
+
+DeploymentManifestPathField = Annotated[
+    str | None,
+    Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "DEPLOYMENT_MANIFEST_PATH",
+            "PHYTOMNI_DEPLOYMENT_MANIFEST_PATH",
+        ),
+    ),
+]
+
+
 def _require_non_empty_endpoint(value, info: ValidationInfo):
     """Reject an empty deployment field with an env-name-aware message."""
     if relay_mode_enabled():
@@ -207,6 +226,7 @@ class ServerConfig(OutboundConfig):
             "RELAY_USER_ID", "PHYTOMNI_RELAY_USER_ID"
         ),
     )
+    DEPLOYMENT_MANIFEST_PATH: DeploymentManifestPathField = None
 
     _validate_server_endpoints = field_validator(
         *SERVER_REQUIRED_ENDPOINT_FIELDS,
@@ -237,14 +257,11 @@ class ServerConfig(OutboundConfig):
             raise ValueError("CSS_RERANK_MODEL must not be empty")
         return normalized
 
-    @field_validator("CSS_CA_BUNDLE", mode="after")
+    @field_validator("CSS_CA_BUNDLE", "DEPLOYMENT_MANIFEST_PATH", mode="after")
     @classmethod
-    def _normalize_css_ca_bundle(cls, value: str | None) -> str | None:
-        """Strip whitespace from CSS_CA_BUNDLE or treat blank as None."""
-        if value is None:
-            return None
-        normalized = value.strip()
-        return normalized or None
+    def _normalize_optional_paths(cls, value: str | None) -> str | None:
+        """Strip whitespace from optional path settings or treat as None."""
+        return normalize_optional_path(value)
 
     @field_validator("RELAY_BASE_URL", mode="after")
     @classmethod
@@ -266,9 +283,11 @@ __all__ = [
     "PRE_PREPARED_DATA_PATH",
     "PRE_PREPARED_REGION_PATH",
     "PROMPT_PATH",
+    "DeploymentManifestPathField",
     "ServerConfig",
     "TEMP_PATH",
     "_MAX_CONTEXT_CHARS",
     "_MAX_TOKENS",
     "_require_non_empty_endpoint",
+    "normalize_optional_path",
 ]

@@ -29,6 +29,7 @@ from collections.abc import (
 )
 from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass
+from typing import NotRequired, TypedDict, Unpack
 from urllib.parse import parse_qsl, urlencode
 
 import httpx
@@ -46,11 +47,16 @@ from ...config.defaults import (
     ReviewConfig,
 )
 from ...config.relay_mode import RELAY_TIMEOUT_PROFILE_HEADER
+from ...runtime.call_ledger import (
+    OUTBOUND_CALL_ID_HEADER,
+    extract_reported_model,
+)
 from ...runtime.outbound import (
     OutboundHttpProfile,
     OutboundPoolName,
     current_outbound_runtime,
 )
+from ...runtime.outbound.lifecycle import resolve_deployment_manifest_summary
 from ...runtime.request_context import current_request_id
 from ..auth import ApiPrincipal
 from .audit import RelayAuditRecord, RelayAuditStore
@@ -67,11 +73,13 @@ __all__ = [
     "validate_relay_path_segment",
     "build_relay_query",
     "RelayFinishReason",
+    "RelayForwardOptions",
     "TeeOutcome",
     "tee_and_stream",
     "RelayErrorMode",
     "RelayInjectionStrategy",
     "RelayUpstream",
+    "parse_outbound_call_id",
     "forward_relay_request",
 ]
 
@@ -95,8 +103,6 @@ class RelayErrorMode(enum.Enum):
 
 _REDACTION = b"***redacted***"
 
-# RFC 7230 hop-by-hop headers: meaningful only for a single transport
-# hop, so they must never be relayed to or from the upstream.
 _HOP_BY_HOP: frozenset[str] = frozenset(
     {
         "connection",
@@ -110,9 +116,6 @@ _HOP_BY_HOP: frozenset[str] = frozenset(
     }
 )
 
-# Dropped from the outbound request: caller credentials never reach the
-# upstream, Host is re-derived by httpx from the upstream URL, and a
-# stale/lying Content-Length is recomputed from the body httpx sends.
 _REQUEST_DROP: frozenset[str] = (
     CREDENTIAL_HEADERS
     | _HOP_BY_HOP
@@ -121,19 +124,14 @@ _REQUEST_DROP: frozenset[str] = (
             "host",
             "content-length",
             RELAY_TIMEOUT_PROFILE_HEADER.lower(),
+            OUTBOUND_CALL_ID_HEADER.lower(),
         }
     )
 )
 
-# Returned to the client: an ALLOWLIST, not a denylist, so an upstream
-# or front proxy that reflects the injected operator credential into an
-# unforeseen response header cannot leak it. Content-Type is required so
-# the caller's OpenAI SDK parses the body.
+_SAFE_CALL_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_MODEL_SCAN_CAP = 16_384
 _RESPONSE_ALLOW: frozenset[str] = frozenset({"content-type"})
-
-# Per-key count of relay forwards currently in flight (per worker, like
-# the rate limiter). A dict literal so the count is mutated in place
-# without a global statement, by _acquire_key_slot and its release.
 _INFLIGHT: dict[str, int] = {}
 
 _LLM_AGENT_TIMEOUT_CONFIGS: Mapping[str, type[ChatConfig]] = {
@@ -184,6 +182,107 @@ def filter_response_headers(upstream: Mapping[str, str]) -> dict[str, str]:
         for key, value in upstream.items()
         if key.lower() in _RESPONSE_ALLOW
     }
+
+
+def parse_outbound_call_id(value: str | None) -> str | None:
+    """Validate an inbound ``X-Phytomni-Call-Id`` header safely."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if _SAFE_CALL_ID.fullmatch(cleaned) is None:
+        return None
+    return cleaned
+
+
+def _call_id_headers(call_id: str | None) -> dict[str, str] | None:
+    """Build single-header mapping for echoing ``X-Phytomni-Call-Id``."""
+    if call_id is None:
+        return None
+    return {OUTBOUND_CALL_ID_HEADER: call_id}
+
+
+def _merge_response_headers(
+    upstream_headers: Mapping[str, str],
+    call_id: str | None,
+) -> dict[str, str]:
+    """Combine allowlisted upstream headers with explicit call correlation."""
+    headers = filter_response_headers(upstream_headers)
+    if call_id is not None:
+        headers[OUTBOUND_CALL_ID_HEADER] = call_id
+    return headers
+
+
+def _parse_model_from_json_text(text: str) -> str:
+    """Parse ``model`` (or ``error.model``) from a JSON object string."""
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return "unknown"
+    if not isinstance(parsed, Mapping):
+        return "unknown"
+    model = extract_reported_model(parsed)
+    if model == "unknown" and isinstance(parsed.get("error"), Mapping):
+        model = extract_reported_model(parsed["error"])
+    return model
+
+
+def _extract_reported_model_from_bytes(raw: bytes) -> str:
+    """Extract upstream ``model`` from buffered JSON or SSE bytes."""
+    text = raw.decode("utf-8", errors="ignore").strip() if raw else ""
+    if not text:
+        return "unknown"
+    model = _parse_model_from_json_text(text)
+    if model != "unknown":
+        return model
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("data:") and (
+            candidate := stripped[5:].strip()
+        ) not in {"", "[DONE]"}:
+            found = _parse_model_from_json_text(candidate)
+            if found != "unknown":
+                return found
+    return "unknown"
+
+
+class _StreamModelExtractor:
+    """Incremental bounded extractor for streamed upstream ``model``."""
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self._pending = ""
+        self.reported_model = "unknown"
+
+    def feed(self, chunk: bytes) -> None:
+        """Scan one streamed byte chunk until a model name is observed."""
+        remaining = _MODEL_SCAN_CAP - len(self._buf)
+        if self.reported_model != "unknown" or not chunk or remaining <= 0:
+            return
+        piece = chunk[:remaining]
+        self._buf.extend(piece)
+        self._pending += piece.decode("utf-8", errors="ignore")
+        while "\n" in self._pending and self.reported_model == "unknown":
+            line, self._pending = self._pending.split("\n", 1)
+            self._inspect_line(line)
+
+    def finalize(self) -> str:
+        """Finalize un-newlined chunks and return observed model."""
+        if self.reported_model == "unknown" and self._pending:
+            self._inspect_line(self._pending)
+        if self.reported_model == "unknown" and self._buf:
+            self.reported_model = _extract_reported_model_from_bytes(
+                bytes(self._buf)
+            )
+        return self.reported_model
+
+    def _inspect_line(self, raw_line: str) -> None:
+        line = raw_line.strip()
+        if line.startswith("data:"):
+            line = line[5:].strip()
+        if line.startswith("{"):
+            model = _parse_model_from_json_text(line)
+            if model != "unknown":
+                self.reported_model = model
 
 
 def scrub_secrets(body: bytes, secrets: Iterable[str]) -> bytes:
@@ -289,6 +388,7 @@ class TeeOutcome:
     truncated: bool
     total_bytes: int
     error_type: str | None = None
+    reported_model: str = "unknown"
 
 
 class _RelayStreamPoolError(RuntimeError):
@@ -396,6 +496,7 @@ async def tee_and_stream(
     reason = RelayFinishReason.COMPLETE
     error_type: str | None = None
     started = time.monotonic()
+    extractor = _StreamModelExtractor()
     try:
         while True:
             timeout = None
@@ -414,6 +515,7 @@ async def tee_and_stream(
                 error_type = "deadline_exceeded"
                 break
             total += len(chunk)
+            extractor.feed(chunk)
             if len(copy) < audit_cap:
                 copy.extend(chunk[: audit_cap - len(copy)])
             yield chunk
@@ -431,27 +533,25 @@ async def tee_and_stream(
                 truncated=total > len(copy),
                 total_bytes=total,
                 error_type=error_type,
+                reported_model=extractor.finalize(),
             )
         )
 
 
+class RelayForwardOptions(TypedDict):
+    """Optional model and deployment provenance passed into forwarding."""
+
+    configured_model: NotRequired[str | None]
+    relay_bound_model: NotRequired[str | None]
+    deployment_verified_version: NotRequired[str | None]
+    missing_evidence_reason: NotRequired[str | None]
+    service_alias: NotRequired[str | None]
+    policy_version: NotRequired[str | None]
+
+
 @dataclass(frozen=True)
 class RelayUpstream:
-    """A resolved upstream target and its error shaping for one route.
-
-    Attributes:
-        url: Upstream URL resolved from server config (never client
-            supplied, query included).
-        error_mode: TRANSPARENT (pass status/body through) or ENVELOPE
-            (map an upstream error to the unified envelope).
-        service: Relay service name recorded in the audit row.
-        inject_headers: Strategy minting the operator auth header(s).
-        operation: Optional sub-operation label for the audit row.
-        pool: Final logical service pool for this upstream attempt.
-        trust_env: When False the upstream call ignores the host proxy /
-            cert env — needed for a bare-IP upstream the host's HTTP(S)_PROXY
-            cannot reach. True keeps the trusted profile.
-    """
+    """A resolved upstream target and its error shaping for one route."""
 
     url: str
     error_mode: RelayErrorMode
@@ -464,11 +564,13 @@ class RelayUpstream:
 
 @dataclass(frozen=True)
 class _RelayForwardPlan:
-    """Resolved body, upstream, and server-owned timeout for one forward."""
+    """Resolved body, upstream, timeout, cap, and call ID for one forward."""
 
     body: bytes
     upstream: RelayUpstream
     timeout_seconds: float
+    response_audit_cap: int
+    call_id: str | None = None
 
 
 def _relay_timeout_seconds(
@@ -510,9 +612,8 @@ def _relay_timeout_seconds(
 async def _buffered_relay_response(
     upstream: httpx.Response,
     *,
-    error_mode: RelayErrorMode,
+    plan: _RelayForwardPlan,
     secrets: list[str],
-    cap: int,
     record: Callable[..., None],
 ) -> Response:
     """Buffer, audit, and shape a non-streamed relay response.
@@ -523,28 +624,37 @@ async def _buffered_relay_response(
     """
     raw = await upstream.aread()
     status = upstream.status_code
-    audit_body = sanitize_audit_body(raw, cap)
-    record(status_code=status, response_body=audit_body, error_type=None)
-    if error_mode is RelayErrorMode.TRANSPARENT:
+    record(
+        status_code=status,
+        response_body=sanitize_audit_body(raw, plan.response_audit_cap),
+        error_type=None,
+        upstream_reported_model=_extract_reported_model_from_bytes(raw),
+    )
+    if plan.upstream.error_mode is RelayErrorMode.TRANSPARENT:
         return Response(
             content=scrub_secrets(raw, secrets),
             status_code=status,
-            headers=filter_response_headers(upstream.headers),
+            headers=_merge_response_headers(upstream.headers, plan.call_id),
         )
     if 200 <= status < 300:
         return Response(
             content=raw,
             status_code=status,
+            headers=_call_id_headers(plan.call_id),
             media_type=upstream.headers.get("content-type"),
         )
-    raise HTTPException(status_code=status, detail="relay upstream error")
+    raise HTTPException(
+        status_code=status,
+        detail="relay upstream error",
+        headers=_call_id_headers(plan.call_id),
+    )
 
 
 def _streaming_relay_response(
     stack: AsyncExitStack,
     upstream: httpx.Response,
     *,
-    cap: int,
+    plan: _RelayForwardPlan,
     record: Callable[..., None],
     deadline: float | None = None,
 ) -> StreamingResponse:
@@ -561,7 +671,7 @@ def _streaming_relay_response(
     async def _on_complete(outcome: TeeOutcome) -> None:
         nonlocal terminal_outcome
         terminal_outcome = outcome
-        body_text = sanitize_audit_body(outcome.body, cap)
+        body_text = sanitize_audit_body(outcome.body, plan.response_audit_cap)
         if outcome.truncated:
             dropped = outcome.total_bytes - len(outcome.body)
             body_text = (
@@ -578,6 +688,7 @@ def _streaming_relay_response(
             status_code=status,
             response_body=body_text,
             error_type=error_type,
+            upstream_reported_model=outcome.reported_model,
         )
 
     async def _close_stack(stream_error: BaseException | None) -> None:
@@ -609,7 +720,7 @@ def _streaming_relay_response(
             async with aclosing(
                 tee_and_stream(
                     upstream.aiter_bytes(),
-                    audit_cap=cap,
+                    audit_cap=plan.response_audit_cap,
                     on_complete=_on_complete,
                     deadline=deadline,
                 )
@@ -641,27 +752,23 @@ def _streaming_relay_response(
             close_unstarted=_close_unstarted,
         ),
         status_code=status,
-        headers=filter_response_headers(upstream.headers),
+        headers=_merge_response_headers(upstream.headers, plan.call_id),
     )
 
 
 def _acquire_key_slot(
-    key_prefix: str, limit: int, stack: AsyncExitStack
+    key_prefix: str,
+    limit: int,
+    stack: AsyncExitStack,
+    *,
+    call_id: str | None = None,
 ) -> None:
-    """Reserve a per-key in-flight relay slot or reject at capacity.
-
-    asyncio is single-threaded, so the check-then-increment is atomic.
-    The release is registered on ``stack`` so the slot is held until the
-    forward (including any streamed body) finishes, bounding how many
-    shared-pool connections one key can hold open. A ``limit`` <= 0
-    disables the cap.
-
-    Raises:
-        HTTPException: 503 when the key already holds ``limit`` forwards.
-    """
+    """Reserve a per-key in-flight relay slot or reject at capacity."""
     if 0 < limit <= _INFLIGHT.get(key_prefix, 0):
         raise HTTPException(
-            status_code=503, detail="relay concurrency limit exceeded"
+            status_code=503,
+            detail="relay concurrency limit exceeded",
+            headers=_call_id_headers(call_id),
         )
     _INFLIGHT[key_prefix] = _INFLIGHT.get(key_prefix, 0) + 1
 
@@ -682,34 +789,25 @@ async def _open_relay_upstream(
     stack: AsyncExitStack,
     record: Callable[..., None],
 ) -> tuple[httpx.Response, list[str]]:
-    """Mint the operator credential and open the upstream stream.
-
-    Strips the caller credential, injects the operator one on the
-    per-request call, and sends with the upstream registered for cleanup
-    on ``stack``. A mint or transport failure fails closed with a 502 and
-    is audited; on success the open response and the injected secret
-    values (for non-2xx body scrubbing) are returned.
-
-    Raises:
-        HTTPException: 502 when the credential mint or the upstream
-            connection fails.
-    """
+    """Mint the operator credential and open the upstream stream."""
     try:
         injected = await plan.upstream.inject_headers()
     except Exception as exc:  # fail closed on any credential-mint failure
         await stack.aclose()
         record(
-            status_code=None, response_body=None, error_type=type(exc).__name__
+            status_code=None,
+            response_body=None,
+            error_type=type(exc).__name__,
+            upstream_reported_model="unknown",
         )
         raise HTTPException(
-            status_code=502, detail="relay upstream unavailable"
+            status_code=502,
+            detail="relay upstream unavailable",
+            headers=_call_id_headers(plan.call_id),
         ) from exc
 
     forward_headers = {**prepare_forward_headers(request.headers), **injected}
-    timeout = httpx.Timeout(
-        plan.timeout_seconds,
-        connect=plan.timeout_seconds,
-    )
+    timeout = httpx.Timeout(plan.timeout_seconds, connect=plan.timeout_seconds)
     http_runtime = current_outbound_runtime().http
     profile = (
         OutboundHttpProfile.TRUSTED
@@ -731,12 +829,40 @@ async def _open_relay_upstream(
     except (httpx.HTTPError, OSError) as exc:
         await stack.aclose()
         record(
-            status_code=None, response_body=None, error_type=type(exc).__name__
+            status_code=None,
+            response_body=None,
+            error_type=type(exc).__name__,
+            upstream_reported_model="unknown",
         )
         raise HTTPException(
-            status_code=502, detail="relay upstream unavailable"
+            status_code=502,
+            detail="relay upstream unavailable",
+            headers=_call_id_headers(plan.call_id),
         ) from exc
     return upstream_resp, list(injected.values())
+
+
+def _resolve_audit_provenance(
+    upstream: RelayUpstream,
+    config: ApiConfig,
+    options: RelayForwardOptions,
+) -> RelayForwardOptions:
+    """Merge explicit route provenance with deployment manifest evidence."""
+    resolved = options.copy()
+    if resolved.get("deployment_verified_version") is None and (
+        options.get("configured_model") is not None
+        or upstream.service in {"llm", "coder", "embed"}
+    ):
+        alias = resolved.get("service_alias") or upstream.service
+        summary = resolve_deployment_manifest_summary(
+            getattr(config, "DEPLOYMENT_MANIFEST_PATH", None),
+            service_alias=alias,
+        )
+        resolved["deployment_verified_version"] = (
+            summary.deployment_verified_version
+        )
+        resolved["missing_evidence_reason"] = summary.missing_evidence_reason
+    return resolved
 
 
 async def forward_relay_request(
@@ -746,37 +872,18 @@ async def forward_relay_request(
     upstream: RelayUpstream,
     principal: ApiPrincipal,
     audit_store: RelayAuditStore,
+    **options: Unpack[RelayForwardOptions],
 ) -> Response:
     """Forward a relayed request upstream with injected operator creds.
 
-    Strips the caller credential, injects the operator one on the
-    per-request call, reads the upstream status BEFORE building the
-    streamed response (so an upstream error is never masked as a 200),
-    and audits every call best-effort. A 2xx TRANSPARENT response is
-    streamed through a tee; every other case is buffered and shaped per
-    the route's error mode. A credential-mint or transport failure fails
-    closed with a 502 (the unified envelope) and is audited.
-
-    Args:
-        request: The inbound caller request (method and headers used).
-        body: The already-read, size-gated inbound request body.
-        upstream: The resolved upstream target and error shaping.
-        principal: The authenticated caller (audited by id + key prefix).
-        audit_store: The relay audit store (written best-effort).
-
-    Returns:
-        The response to return to the caller.
-
-    Raises:
-        HTTPException: 502 on a mint/transport failure, or the upstream
-            status for an ENVELOPE-mode upstream error.
+    Reads the upstream status before streaming, strips caller credentials
+    and internal correlation headers, echoes ``X-Phytomni-Call-Id`` when
+    present, and persists sanitized audit rows best-effort.
     """
     started = time.monotonic()
     request_id = current_request_id() or ""
     config = ApiConfig()
-    request_body = sanitize_audit_body(
-        body, config.RELAY_REQUEST_AUDIT_MAX_BYTES
-    )
+    provenance = _resolve_audit_provenance(upstream, config, options)
     plan = _RelayForwardPlan(
         body=body,
         upstream=upstream,
@@ -786,6 +893,10 @@ async def forward_relay_request(
             upstream=upstream,
             config=config,
         ),
+        response_audit_cap=config.RELAY_RESPONSE_AUDIT_MAX_BYTES,
+        call_id=parse_outbound_call_id(
+            request.headers.get(OUTBOUND_CALL_ID_HEADER)
+        ),
     )
 
     def record(
@@ -793,7 +904,13 @@ async def forward_relay_request(
         status_code: int | None,
         response_body: str | None,
         error_type: str | None,
+        upstream_reported_model: str | None = None,
     ) -> None:
+        is_llm = (
+            provenance.get("configured_model") is not None
+            or provenance.get("deployment_verified_version") is not None
+            or upstream.service in {"llm", "coder", "embed"}
+        )
         entry = RelayAuditRecord(
             request_id=request_id,
             user_id=principal.user_id,
@@ -802,9 +919,21 @@ async def forward_relay_request(
             operation=upstream.operation,
             status_code=status_code,
             duration_ms=int((time.monotonic() - started) * 1000),
-            request_body=request_body,
+            request_body=sanitize_audit_body(
+                body, config.RELAY_REQUEST_AUDIT_MAX_BYTES
+            ),
             response_body=response_body,
             error_type=error_type,
+            call_id=plan.call_id,
+            configured_model=provenance.get("configured_model"),
+            relay_bound_model=provenance.get("relay_bound_model"),
+            upstream_reported_model=(
+                (upstream_reported_model or "unknown") if is_llm else None
+            ),
+            deployment_verified_version=provenance.get(
+                "deployment_verified_version"
+            ),
+            missing_evidence_reason=provenance.get("missing_evidence_reason"),
         )
         try:
             audit_store.record(entry)
@@ -815,7 +944,10 @@ async def forward_relay_request(
 
     stack = AsyncExitStack()
     _acquire_key_slot(
-        principal.key_prefix, config.RELAY_MAX_CONCURRENT_PER_KEY, stack
+        principal.key_prefix,
+        config.RELAY_MAX_CONCURRENT_PER_KEY,
+        stack,
+        call_id=plan.call_id,
     )
     upstream_resp, secrets = await _open_relay_upstream(
         request=request,
@@ -823,15 +955,13 @@ async def forward_relay_request(
         stack=stack,
         record=record,
     )
-    cap = config.RELAY_RESPONSE_AUDIT_MAX_BYTES
-
     if upstream.error_mode is RelayErrorMode.TRANSPARENT and (
         200 <= upstream_resp.status_code < 300
     ):
         return _streaming_relay_response(
             stack,
             upstream_resp,
-            cap=cap,
+            plan=plan,
             record=record,
             deadline=plan.timeout_seconds,
         )
@@ -839,9 +969,8 @@ async def forward_relay_request(
     try:
         return await _buffered_relay_response(
             upstream_resp,
-            error_mode=upstream.error_mode,
+            plan=plan,
             secrets=secrets,
-            cap=cap,
             record=record,
         )
     finally:

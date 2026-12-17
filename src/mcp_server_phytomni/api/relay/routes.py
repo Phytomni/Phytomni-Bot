@@ -32,6 +32,7 @@ from ...common.relay_client import is_opaque_relay_text
 from ...config.defaults import ApiConfig, DeepGenomeConfig
 from ...config.settings import get_sensitive_config
 from ...runtime.outbound import OutboundPoolName
+from ...runtime.outbound.lifecycle import resolve_deployment_manifest_summary
 from ...runtime.request_context import current_request_id
 from ..auth import ApiPrincipal, relay_scope_satisfied
 from .audit import RelayAuditRecord, get_audit_store
@@ -219,7 +220,12 @@ def _openai_relay_handler(
         sensitive = get_sensitive_config()
         base = getattr(sensitive, spec.url_field).rstrip("/")
         key = getattr(sensitive, spec.key_field).get_secret_value()
-        body = _bind_operator_model(body, getattr(sensitive, spec.model_field))
+        relay_bound_model = getattr(sensitive, spec.model_field)
+        body, configured_model = _bind_operator_model(body, relay_bound_model)
+        deployment = resolve_deployment_manifest_summary(
+            getattr(config, "DEPLOYMENT_MANIFEST_PATH", None),
+            service_alias=spec.name,
+        )
 
         async def _inject() -> dict[str, str]:
             return {"Authorization": f"Bearer {key}"}
@@ -236,13 +242,21 @@ def _openai_relay_handler(
             ),
             principal=principal,
             audit_store=get_audit_store(config.RELAY_AUDIT_DB_PATH),
+            configured_model=configured_model,
+            relay_bound_model=relay_bound_model,
+            deployment_verified_version=(
+                deployment.deployment_verified_version
+            ),
+            missing_evidence_reason=deployment.missing_evidence_reason,
+            service_alias=deployment.service_alias,
+            policy_version=deployment.build_version,
         )
 
     return _handler
 
 
-def _bind_operator_model(body: bytes, model: str) -> bytes:
-    """Replace an untrusted relay model with the operator-owned model."""
+def _bind_operator_model(body: bytes, model: str) -> tuple[bytes, str]:
+    """Capture requested model and bind the operator-owned model."""
     try:
         payload = json.loads(body)
     except (UnicodeDecodeError, ValueError):
@@ -253,10 +267,17 @@ def _bind_operator_model(body: bytes, model: str) -> bytes:
         raise HTTPException(
             status_code=400, detail="invalid OpenAI relay request"
         )
+    raw_configured = payload.get("model")
+    configured_model = (
+        raw_configured.strip()[:128]
+        if isinstance(raw_configured, str) and raw_configured.strip()
+        else "unknown"
+    )
     payload["model"] = model
-    return json.dumps(
+    encoded = json.dumps(
         payload, ensure_ascii=False, separators=(",", ":")
     ).encode("utf-8")
+    return encoded, configured_model
 
 
 def _platform_relay_handler(

@@ -24,6 +24,7 @@ from pydantic import (
 
 from ...runtime.resumable_uploads import MAX_UPLOAD_BYTES, PART_SIZE_BYTES
 from ..api_limits import ApiLimitsConfig
+from .base import DeploymentManifestPathField, normalize_optional_path
 
 _API_CACHE_DIR = Path(".cache") / "phytomni"
 
@@ -391,6 +392,15 @@ class ApiConfig(ApiLimitsConfig):
             "PHYTOMNI_RELAY_MAX_CONCURRENT_PER_KEY",
         ),
     )
+    DEPLOYMENT_MANIFEST_PATH: DeploymentManifestPathField = None
+
+    @field_validator("DEPLOYMENT_MANIFEST_PATH", mode="after")
+    @classmethod
+    def _normalize_deployment_manifest_path(
+        cls, value: str | None
+    ) -> str | None:
+        """Strip whitespace from DEPLOYMENT_MANIFEST_PATH or return None."""
+        return normalize_optional_path(value)
 
 
 def _is_safe_http_url(value: str) -> bool:

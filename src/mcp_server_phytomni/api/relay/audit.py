@@ -23,6 +23,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from ...runtime.outbound.lifecycle import sanitize_provenance_token
 from ...runtime.sqlite import sqlite_connection
 from .audit_filter import redact_body_text
 
@@ -34,9 +35,28 @@ __all__ = [
 ]
 
 
+_PROVENANCE_COLUMNS: tuple[str, ...] = (
+    "call_id",
+    "configured_model",
+    "relay_bound_model",
+    "upstream_reported_model",
+    "deployment_verified_version",
+    "missing_evidence_reason",
+)
+
+
 def _now_iso() -> str:
     """Return the current UTC timestamp as an ISO-8601 string."""
     return datetime.now(UTC).isoformat()
+
+
+def _optional_row_str(row: sqlite3.Row, column: str) -> str | None:
+    """Read an optional text column from a possibly-legacy SQLite row."""
+    columns = row.keys()
+    if column not in columns:
+        return None
+    value = row[column]
+    return sanitize_provenance_token(str(value) if value is not None else None)
 
 
 class RelayAuditRecord(BaseModel):
@@ -58,6 +78,14 @@ class RelayAuditRecord(BaseModel):
         response_body: Redacted response body, capped by the forwarding path.
         error_type: Exception type name when forwarding failed.
         created_at: ISO-8601 creation timestamp (None before insert).
+        call_id: Outbound correlation id from ``X-Phytomni-Call-Id``.
+        configured_model: Client-requested model before relay binding.
+        relay_bound_model: Server-selected model sent upstream.
+        upstream_reported_model: Model reported by upstream, or ``unknown``.
+        deployment_verified_version: Verified manifest version or
+            ``unverified``.
+        missing_evidence_reason: Explicit reason when deployment evidence is
+            unavailable.
     """
 
     id: int | None = None
@@ -72,6 +100,12 @@ class RelayAuditRecord(BaseModel):
     response_body: str | None = None
     error_type: str | None = None
     created_at: str | None = None
+    call_id: str | None = None
+    configured_model: str | None = None
+    relay_bound_model: str | None = None
+    upstream_reported_model: str | None = None
+    deployment_verified_version: str | None = None
+    missing_evidence_reason: str | None = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> RelayAuditRecord:
@@ -96,6 +130,18 @@ class RelayAuditRecord(BaseModel):
             response_body=redact_body_text(row["response_body"]),
             error_type=row["error_type"],
             created_at=row["created_at"],
+            call_id=_optional_row_str(row, "call_id"),
+            configured_model=_optional_row_str(row, "configured_model"),
+            relay_bound_model=_optional_row_str(row, "relay_bound_model"),
+            upstream_reported_model=_optional_row_str(
+                row, "upstream_reported_model"
+            ),
+            deployment_verified_version=_optional_row_str(
+                row, "deployment_verified_version"
+            ),
+            missing_evidence_reason=_optional_row_str(
+                row, "missing_evidence_reason"
+            ),
         )
 
 
@@ -107,6 +153,7 @@ class RelayAuditQuery(BaseModel):
         key_prefix: Filter to a single key prefix.
         service: Filter to a single relay service.
         status_code: Filter to a single upstream status code.
+        call_id: Filter to a single outbound call id.
         created_after: Inclusive ISO-8601 lower time bound.
         created_before: Inclusive ISO-8601 upper time bound.
         limit: Maximum rows to return.
@@ -117,6 +164,7 @@ class RelayAuditQuery(BaseModel):
     key_prefix: str | None = None
     service: str | None = None
     status_code: int | None = None
+    call_id: str | None = None
     created_after: str | None = None
     created_before: str | None = None
     limit: int = 100
@@ -156,9 +204,27 @@ class RelayAuditStore:
                     request_body TEXT,
                     response_body TEXT,
                     error_type TEXT,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    call_id TEXT,
+                    configured_model TEXT,
+                    relay_bound_model TEXT,
+                    upstream_reported_model TEXT,
+                    deployment_verified_version TEXT,
+                    missing_evidence_reason TEXT
                 )
                 """)
+            existing_cols = {
+                row["name"]
+                for row in conn.execute(
+                    "PRAGMA table_info(relay_audit)"
+                ).fetchall()
+            }
+            for column_name in _PROVENANCE_COLUMNS:
+                if column_name not in existing_cols:
+                    conn.execute(
+                        "ALTER TABLE relay_audit "
+                        f"ADD COLUMN {column_name} TEXT"
+                    )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_relay_audit_created "
                 "ON relay_audit(created_at)"
@@ -178,6 +244,10 @@ class RelayAuditStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_relay_audit_service "
                 "ON relay_audit(service, created_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_relay_audit_call_id "
+                "ON relay_audit(call_id)"
             )
 
     @contextmanager
@@ -210,8 +280,10 @@ class RelayAuditStore:
                 INSERT INTO relay_audit (
                     request_id, user_id, key_prefix, service, operation,
                     status_code, duration_ms, request_body, response_body,
-                    error_type, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    error_type, created_at, call_id, configured_model,
+                    relay_bound_model, upstream_reported_model,
+                    deployment_verified_version, missing_evidence_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     entry.request_id,
@@ -225,6 +297,14 @@ class RelayAuditStore:
                     response_body,
                     entry.error_type,
                     created_at,
+                    sanitize_provenance_token(entry.call_id),
+                    sanitize_provenance_token(entry.configured_model),
+                    sanitize_provenance_token(entry.relay_bound_model),
+                    sanitize_provenance_token(entry.upstream_reported_model),
+                    sanitize_provenance_token(
+                        entry.deployment_verified_version
+                    ),
+                    sanitize_provenance_token(entry.missing_evidence_reason),
                 ),
             )
         return int(cursor.lastrowid or 0)
@@ -256,6 +336,9 @@ class RelayAuditStore:
         if criteria.status_code is not None:
             clauses.append("status_code = ?")
             params.append(criteria.status_code)
+        if criteria.call_id is not None:
+            clauses.append("call_id = ?")
+            params.append(criteria.call_id)
         if criteria.created_after is not None:
             clauses.append("created_at >= ?")
             params.append(criteria.created_after)
@@ -285,6 +368,23 @@ class RelayAuditStore:
                 "SELECT * FROM relay_audit WHERE request_id = ? "
                 "ORDER BY id DESC",
                 (request_id,),
+            ).fetchall()
+        return [RelayAuditRecord.from_row(row) for row in rows]
+
+    def get_by_call_id(self, call_id: str) -> list[RelayAuditRecord]:
+        """Return all audit records sharing an outbound call id, newest first.
+
+        Args:
+            call_id: The ``X-Phytomni-Call-Id`` value to look up.
+
+        Returns:
+            Matching records ordered by descending row id.
+        """
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM relay_audit WHERE call_id = ? "
+                "ORDER BY id DESC",
+                (call_id,),
             ).fetchall()
         return [RelayAuditRecord.from_row(row) for row in rows]
 
