@@ -179,3 +179,24 @@ def test_format_retrieved_doc_context_uses_big_content_without_subtitle():
         "[document 1 begin] Scenario\nfull schema body [document 1 end]"
     )
     assert total_length == len(context)
+
+
+@pytest.mark.parametrize("big_content", [None, ""])
+def test_format_retrieved_doc_context_falls_back_when_big_content_empty(
+    big_content: str | None,
+) -> None:
+    """None or empty big_content falls back cleanly to content."""
+    context, _ = format_retrieved_doc_context(
+        [
+            {
+                "title": "Scenario",
+                "big_content": big_content,
+                "content": "fallback body",
+            }
+        ],
+        max_tokens=200,
+    )
+
+    assert context == (
+        "[document 1 begin] Scenario\nfallback body [document 1 end]"
+    )

@@ -28,7 +28,7 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import AsyncGenerator, Generator, Mapping
+from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import NamedTuple
@@ -53,10 +53,24 @@ _PROCESS = LoopbackProcessConfig(
     termination_timeout_seconds=30,
 )
 _CREDENTIAL_PATTERNS = (
-    re.compile(r"(?i)(authorization\s*:\s*bearer\s+)\S+"),
-    re.compile(r"(?i)(bearer\s+)\S+"),
-    re.compile(r"(?i)(x-service-token\s*:\s*)\S+"),
-    re.compile(r"(?i)((?:api_key|password|secret|token)\s*[=:]\s*)\S+"),
+    re.compile(
+        r"""(?i)(["']?authorization["']?\s*:\s*["']?(?:bearer|basic)\s+)"""
+        r"""[^\s"',}]+"""
+    ),
+    re.compile(r"(?i)(bearer\s+)[^\s\"',}]+"),
+    re.compile(
+        r"""(?i)(["']?x-(?:service-token|api-key|auth-token|subject-token)"""
+        r"""["']?\s*:\s*["']?)[^\s"',}]+"""
+    ),
+    re.compile(
+        r"""(?i)(["']?[A-Za-z0-9_-]*"""
+        r"""(?:api[_-]?key|password|passwd|secret|token|access[_-]?key)"""
+        r"""[A-Za-z0-9_-]*["']?\s*[=:]\s*["']?)[^\s"',}]+"""
+    ),
+)
+_DSN_CREDENTIAL_PATTERN = re.compile(
+    r"([a-z][a-z0-9+.-]*://[^/\s:@]+:)[^@\s/]+(@)",
+    re.IGNORECASE,
 )
 _TOKEN_PREFIX_PATTERN = re.compile(
     r"\b(?:ptm|sk)-[A-Za-z0-9_-]{6,}|\bptm_[A-Za-z0-9_-]{4,}"
@@ -159,9 +173,26 @@ def _read_timeout_seconds() -> float:
     return float(raw) if raw else _READ_TIMEOUT_DEFAULT
 
 
+def _redact_lines(
+    lines: Sequence[str], *, literals: tuple[str, ...] = ()
+) -> str:
+    """Redact known secrets and credential-shaped tokens from log lines."""
+    sanitized: list[str] = []
+    for raw_line in lines:
+        line = raw_line
+        for secret in literals:
+            line = line.replace(secret, "[REDACTED]")
+        line = _DSN_CREDENTIAL_PATTERN.sub(r"\1[REDACTED]\2", line)
+        for pattern in _CREDENTIAL_PATTERNS:
+            line = pattern.sub(r"\1[REDACTED]", line)
+        line = _TOKEN_PREFIX_PATTERN.sub("[REDACTED]", line)
+        sanitized.append(line)
+    return "\n".join(sanitized)
+
+
 def _log_tail(logs: BoundedLogTail) -> str:
-    """Return the captured subprocess log tail as one string."""
-    return "\n".join(logs.snapshot())
+    """Return the captured subprocess log tail with credentials redacted."""
+    return _redact_lines(logs.snapshot())
 
 
 def format_sanitized_log_tail(
@@ -190,16 +221,7 @@ def format_sanitized_log_tail(
         )
         if value
     )
-    sanitized: list[str] = []
-    for raw_line in lines:
-        line = raw_line
-        for secret in literals:
-            line = line.replace(secret, "[REDACTED]")
-        for pattern in _CREDENTIAL_PATTERNS:
-            line = pattern.sub(r"\1[REDACTED]", line)
-        line = _TOKEN_PREFIX_PATTERN.sub("[REDACTED]", line)
-        sanitized.append(line)
-    return "\n".join(sanitized)
+    return _redact_lines(lines, literals=literals)
 
 
 def _await_healthy(

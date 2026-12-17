@@ -176,7 +176,7 @@ jobs:
           # Optional CSS TLS override (defaults to strict verification).
           CSS_TLS_VERIFY: ${{ secrets.CSS_TLS_VERIFY || 'true' }}
           # yamllint enable rule:line-length
-          # All required fields are protected Environment secrets;
+          # Required operator credentials (protected Environment Secrets);
           # the preflight above checks that none are missing or blank.
           DOMAIN_NAME: ${{ secrets.DOMAIN_NAME }}
           USER_NAME: ${{ secrets.USER_NAME }}

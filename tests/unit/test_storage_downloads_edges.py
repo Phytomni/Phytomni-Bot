@@ -6,6 +6,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -298,3 +301,57 @@ async def test_download_list_convert_shuts_down_owned_executor(
     )
     assert texts == ["markdown"]
     assert created[0].shutdown_wait is True
+
+
+async def test_download_list_convert_cancels_siblings_and_cleans_unstarted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Timeout cancels sibling tasks and deletes unstarted cleanup files."""
+    loop = asyncio.get_running_loop()
+    release_worker = threading.Event()
+    started_first = asyncio.Event()
+    first_file = tmp_path / "first.pdf"
+    second_file = tmp_path / "second.pdf"
+    first_file.write_text("first", encoding="utf-8")
+    second_file.write_text("second", encoding="utf-8")
+
+    async def fake_resolve(obs_file: str, _context: Any) -> Any:
+        path = first_file if obs_file == "obs://first.pdf" else second_file
+        if obs_file == "obs://second.pdf":
+            await started_first.wait()
+        return downloads_module.ResolvedObsFile(
+            file_path=str(path), cleanup=True
+        )
+
+    def fake_convert(file_path: str, cleanup: bool = False) -> str:
+        try:
+            if file_path == str(first_file):
+                loop.call_soon_threadsafe(started_first.set)
+                release_worker.wait(timeout=5.0)
+            return f"md:{file_path}"
+        finally:
+            if cleanup:
+                Path(file_path).unlink(missing_ok=True)
+
+    monkeypatch.setattr(downloads_module, "_resolve_obs_file", fake_resolve)
+    monkeypatch.setattr(downloads_module, "convert_single_file", fake_convert)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            with pytest.raises(TimeoutError):
+                await download_list_convert(
+                    ["obs://first.pdf", "obs://second.pdf"],
+                    str(tmp_path),
+                    executor=pool,
+                    max_concurrency=2,
+                    max_workers=1,
+                    convert_timeout_seconds=0.05,
+                )
+            # Queued second file never entered worker, so caller cleaned it.
+            assert not second_file.exists()
+            # Running first file is still owned by worker until it exits.
+            assert first_file.exists()
+        finally:
+            release_worker.set()
+    assert not first_file.exists()
