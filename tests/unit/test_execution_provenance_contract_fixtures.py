@@ -6,50 +6,29 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-from typing import Any
-
 import pytest
+from tests.support.contract_fixtures import (
+    PUBLIC_CONTRACT_FORBIDDEN_MARKERS,
+    contract_v1_dir,
+    load_contract_json,
+    load_contract_jsonl,
+)
 
 pytestmark = pytest.mark.unit
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-_FIXTURE_ROOT = (
-    _REPO_ROOT / "docs" / "contracts" / "execution-provenance-export" / "v1"
-)
-_FORBIDDEN_STRINGS = (
+_FAMILY = "execution-provenance-export"
+_PROVENANCE_FORBIDDEN = (
     "https://",
     "http://",
     "sk-",
     "Bearer ",
-    "BOT-",
-    "WEB-",
-    "MAN-",
-    "RC-",
-    "docs/handoffs",
+    *PUBLIC_CONTRACT_FORBIDDEN_MARKERS,
 )
-
-
-def _load_json(filename: str) -> dict[str, Any]:
-    """Load one UTF-8 JSON fixture under execution-provenance-export v1."""
-    raw = (_FIXTURE_ROOT / filename).read_text(encoding="utf-8")
-    loaded = json.loads(raw)
-    assert isinstance(loaded, dict)
-    return loaded
-
-
-def _load_jsonl(filename: str) -> list[dict[str, Any]]:
-    """Load non-empty UTF-8 JSONL records under execution-provenance-export."""
-    raw = (_FIXTURE_ROOT / filename).read_text(encoding="utf-8")
-    records = [json.loads(line) for line in raw.splitlines() if line.strip()]
-    assert all(isinstance(rec, dict) for rec in records)
-    return records
 
 
 def test_cutoff_export_jsonl_separates_compute_delivery_and_rejected() -> None:
     """Check cutoff JSONL separates compute, delivery, unknown, and rejects."""
-    lines = _load_jsonl("run_delivery_cutoff_export.jsonl")
+    lines = load_contract_jsonl(_FAMILY, "run_delivery_cutoff_export.jsonl")
     accepted = [rec for rec in lines if rec["admission_state"] == "accepted"]
     rejected = [rec for rec in lines if rec["admission_state"] == "rejected"]
 
@@ -86,7 +65,7 @@ def test_cutoff_export_jsonl_separates_compute_delivery_and_rejected() -> None:
 
 def test_effective_config_separates_models_and_two_layer_rerank() -> None:
     """Verify A->B->C model provenance and internal/external rerank fields."""
-    payload = _load_json("effective_config_and_rerank.json")
+    payload = load_contract_json(_FAMILY, "effective_config_and_rerank.json")
     assert payload["schema_version"] == 1
     records = payload["records"]
 
@@ -122,11 +101,12 @@ def test_effective_config_separates_models_and_two_layer_rerank() -> None:
 
 def test_provenance_contract_has_no_secrets_urls_or_internal_markers() -> None:
     """Ensure provenance fixtures exclude URLs, secrets, and handoff tags."""
+    root = contract_v1_dir(_FAMILY)
     for name in (
         "README.md",
         "run_delivery_cutoff_export.jsonl",
         "effective_config_and_rerank.json",
     ):
-        text = (_FIXTURE_ROOT / name).read_text(encoding="utf-8")
-        for forbidden in _FORBIDDEN_STRINGS:
+        text = (root / name).read_text(encoding="utf-8")
+        for forbidden in _PROVENANCE_FORBIDDEN:
             assert forbidden not in text, f"{forbidden!r} leaked into {name}"

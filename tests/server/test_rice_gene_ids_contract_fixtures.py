@@ -6,11 +6,11 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-from typing import Any
-
 import pytest
+from tests.support.contract_fixtures import (
+    assert_public_contract_readme_safe,
+    load_contract_json,
+)
 
 from mcp_server_phytomni.runtime.execution_runtime_contracts import (
     TransportNeutralTabular,
@@ -18,27 +18,17 @@ from mcp_server_phytomni.runtime.execution_runtime_contracts import (
 
 pytestmark = pytest.mark.server
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-_FIXTURE_ROOT = _REPO_ROOT / "docs" / "contracts" / "rice-gene-ids" / "v1"
-_FORBIDDEN_PUBLIC_MARKERS = ("BOT-", "WEB-", "MAN-", "RC-", "docs/handoffs")
+_FAMILY = "rice-gene-ids"
 _VALID_MAPPING_STATUSES = frozenset(
     {"matched", "ambiguous", "unmapped", "service_error"}
 )
-
-
-def _load_json(filename: str) -> dict[str, Any]:
-    """Load one UTF-8 JSON fixture under the rice-gene-ids v1 directory."""
-    raw = (_FIXTURE_ROOT / filename).read_text(encoding="utf-8")
-    loaded = json.loads(raw)
-    assert isinstance(loaded, dict)
-    return loaded
 
 
 def test_rice_gene_ids_contract_display_table_passes_v2_scalar_validator() -> (
     None
 ):
     """Ensure the display table is V2-scalar while artifact keeps arrays."""
-    payload = _load_json("data_table_and_artifact.json")
+    payload = load_contract_json(_FAMILY, "data_table_and_artifact.json")
     tabular = TransportNeutralTabular(
         headers=tuple(payload["tabular"]["headers"]),
         rows=tuple(tuple(row) for row in payload["tabular"]["rows"]),
@@ -79,7 +69,7 @@ def test_rice_gene_ids_contract_display_table_passes_v2_scalar_validator() -> (
 
 def test_rice_gene_ids_knowledge_keeps_citations_and_omits_ref_only() -> None:
     """Keep citation indices intact and omit citation-only gene mentions."""
-    payload = _load_json("knowledge_cited_list.json")
+    payload = load_contract_json(_FAMILY, "knowledge_cited_list.json")
 
     assert payload["schema_version"] == 1
     assert "[1]" in payload["answer_markdown"]
@@ -95,8 +85,7 @@ def test_rice_gene_ids_knowledge_keeps_citations_and_omits_ref_only() -> None:
 
 def test_rice_gene_ids_contract_readme_is_public_safe() -> None:
     """Keep internal handoff markers out of public contract documentation."""
-    text = (_FIXTURE_ROOT / "README.md").read_text(encoding="utf-8")
-    assert "data_table_and_artifact.json" in text
-    assert "knowledge_cited_list.json" in text
-    for forbidden in _FORBIDDEN_PUBLIC_MARKERS:
-        assert forbidden not in text
+    assert_public_contract_readme_safe(
+        _FAMILY,
+        ("data_table_and_artifact.json", "knowledge_cited_list.json"),
+    )

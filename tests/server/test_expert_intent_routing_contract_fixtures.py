@@ -6,11 +6,11 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-from typing import Any
-
 import pytest
+from tests.support.contract_fixtures import (
+    assert_public_contract_readme_safe,
+    load_contract_json,
+)
 
 from mcp_server_phytomni.runtime.execution_journal_v2 import (
     ExecutionContextStageV2,
@@ -19,26 +19,14 @@ from mcp_server_phytomni.runtime.execution_journal_v2 import (
 
 pytestmark = pytest.mark.server
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-_FIXTURE_ROOT = (
-    _REPO_ROOT / "docs" / "contracts" / "expert-intent-routing" / "v1"
-)
-_FORBIDDEN_PUBLIC_MARKERS = ("BOT-", "WEB-", "MAN-", "RC-", "docs/handoffs")
-
-
-def _load_json(filename: str) -> dict[str, Any]:
-    """Load one UTF-8 JSON fixture under expert-intent-routing v1."""
-    raw = (_FIXTURE_ROOT / filename).read_text(encoding="utf-8")
-    loaded = json.loads(raw)
-    assert isinstance(loaded, dict)
-    return loaded
+_FAMILY = "expert-intent-routing"
 
 
 def test_expert_intent_routing_cases_validate_against_v2_context_stage() -> (
     None
 ):
     """Validate intent outcomes against ExecutionContextStageV2 and status."""
-    payload = _load_json("intent_outcomes.json")
+    payload = load_contract_json(_FAMILY, "intent_outcomes.json")
     assert payload["schema_version"] == 1
     by_id = {case["case_id"]: case for case in payload["cases"]}
     expected_codes = {
@@ -67,7 +55,7 @@ def test_expert_intent_routing_cases_validate_against_v2_context_stage() -> (
 
 def test_expert_timing_samples_separate_heartbeat_ack_and_delivery() -> None:
     """Verify heartbeat, HTTP 202 acceptance, delivery, and failure metrics."""
-    payload = _load_json("stream_and_timing_samples.json")
+    payload = load_contract_json(_FAMILY, "stream_and_timing_samples.json")
     assert payload["schema_version"] == 1
     by_id = {sample["sample_id"]: sample for sample in payload["samples"]}
 
@@ -92,8 +80,7 @@ def test_expert_timing_samples_separate_heartbeat_ack_and_delivery() -> None:
 
 def test_expert_intent_routing_readme_is_public_safe() -> None:
     """Keep internal handoff markers out of public contract documentation."""
-    text = (_FIXTURE_ROOT / "README.md").read_text(encoding="utf-8")
-    assert "intent_outcomes.json" in text
-    assert "stream_and_timing_samples.json" in text
-    for forbidden in _FORBIDDEN_PUBLIC_MARKERS:
-        assert forbidden not in text
+    assert_public_contract_readme_safe(
+        _FAMILY,
+        ("intent_outcomes.json", "stream_and_timing_samples.json"),
+    )

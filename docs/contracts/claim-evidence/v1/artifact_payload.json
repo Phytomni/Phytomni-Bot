@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "v2_target": {
+    "target_kind": "artifact",
+    "target_id": "artifact-claim-evidence-001",
+    "role": "claim_evidence",
+    "name": "claim_evidence.json",
+    "media_type": "application/json"
+  },
+  "claims": [
+    {
+      "claim_id": "claim-001",
+      "claim_text": "Synthetic gene OsSYN1 promotes cell elongation under drought.",
+      "evidence": [
+        {
+          "doc_id": "doc-rice-001",
+          "doc_title": "Rice Growth Pathways",
+          "doc_version": "v2025.04",
+          "version_source": "upstream",
+          "locator": "section:results#p2",
+          "snippet": "Overexpression of OsSYN1 increased internode length under mild drought.",
+          "relation": "supports",
+          "verification_origin": "auto_suggested"
+        },
+        {
+          "doc_id": "doc-rice-002",
+          "doc_title": "Rice Growth Pathways",
+          "doc_version": "sha256:9f86d081884c",
+          "version_source": "content_hash",
+          "locator": "section:discussion#p4",
+          "snippet": "Under severe salinity, OsSYN1 mutants showed reduced elongation.",
+          "relation": "contradicts",
+          "verification_origin": "human_verified"
+        }
+      ]
+    },
+    {
+      "claim_id": "claim-002",
+      "claim_text": "OsSYN1 expression peaks during early panicle initiation.",
+      "evidence": [
+        {
+          "doc_id": "doc-rice-001",
+          "doc_title": "Rice Growth Pathways",
+          "doc_version": "v2025.04",
+          "version_source": "upstream",
+          "locator": "section:results#p5",
+          "snippet": "Transcript levels reached their maximum at early panicle initiation.",
+          "relation": "supports",
+          "verification_origin": "auto_suggested"
+        },
+        {
+          "doc_id": "doc-rice-003",
+          "doc_title": "Panicle Architecture Overview",
+          "doc_version": "sha256:3c9909afec25",
+          "version_source": "content_hash",
+          "locator": "section:intro#p1",
+          "snippet": "Panicle branching involves multiple hormone pathways.",
+          "relation": "related_only",
+          "verification_origin": "auto_suggested"
+        }
+      ]
+    },
+    {
+      "claim_id": "claim-003",
+      "claim_text": "OsSYN1 directly binds the promoter of OsSYN9 in vivo.",
+      "evidence": [
+        {
+          "doc_id": null,
+          "doc_title": null,
+          "doc_version": null,
+          "version_source": "content_hash",
+          "locator": null,
+          "snippet": null,
+          "relation": "unsupported",
+          "verification_origin": "auto_suggested"
+        }
+      ]
+    }
+  ],
+  "legacy_message_without_claim_evidence": {
+    "schema_version": 1,
+    "answer": "OsSYN1 regulates internode elongation [1].",
+    "references": [
+      {
+        "index": 1,
+        "doc_id": "doc-rice-001",
+        "title": "Rice Growth Pathways"
+      }
+    ]
+  }
+}
