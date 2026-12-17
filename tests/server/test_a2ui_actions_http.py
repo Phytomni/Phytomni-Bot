@@ -657,27 +657,31 @@ def _open_form_surface(surface_id: str) -> dict[str, Any]:
     }
 
 
-def _seed_a2ui_form_run(
-    tasks_db_path: str,
-    *,
-    run_id: str,
-    surface_id: str,
-    user_id: str = "u1",
-) -> str:
-    """Seed a chat run paused on an A2UI form surface."""
-    result = {
-        "interrupt": {
-            "thread_id": run_id,
-            "draft": {"a2ui": _open_form_surface(surface_id)},
-        },
+def _seed_form_result(run_id: str, draft: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "interrupt": {"thread_id": run_id, "draft": draft},
         "status": "input_required",
     }
+
+
+def _seed_a2ui_form_run(
+    tasks_db_path: str, *, run_id: str, surface_id: str, user_id: str = "u1"
+) -> str:
+    """Seed a chat run paused on an A2UI form surface."""
+    res = _seed_form_result(run_id, {"a2ui": _open_form_surface(surface_id)})
     return _seed_runtime_a2ui_run(
-        tasks_db_path,
-        run_id=run_id,
-        user_id=user_id,
-        agent="chat",
-        result=result,
+        tasks_db_path, run_id=run_id, user_id=user_id, agent="chat", result=res
+    )
+
+
+def _seed_review_a2ui_form_run(
+    db: str, *, run_id: str, surface_id: str, user_id: str = "u1"
+) -> str:
+    """Seed a review run paused on an A2UI form surface."""
+    sfc = _open_review_form_surface(surface_id)
+    res = _seed_form_result(run_id, {"draft": "gene", "a2ui": sfc})
+    return _seed_runtime_a2ui_run(
+        db, run_id=run_id, user_id=user_id, agent="review", result=res
     )
 
 
@@ -838,33 +842,29 @@ def _open_review_form_surface(surface_id: str) -> dict[str, Any]:
 def _assert_chain(
     db: str, app: str, end: str, *, mode: str = "chat", **kw: Any
 ) -> None:
-    pre: list[tuple[str, str, str]] = (
-        [("approval", "human_override", "edit")]
-        if mode == "rev1"
-        else [("proposal", "agent_proposal", "propose")]
-    )
-    if mode == "rev2":
-        pre.append(("approval", "human_override", "edit"))
-    got = [
-        (e.stage, e.actor, e.action)
-        for e in list_decision_events(db_path=db, **kw)
-    ]
-    assert got == pre + [
+    p = ("proposal", "agent_proposal", "propose")
+    ed = ("approval", "human_override", "edit")
+    pre = [ed] if mode == "rev1" else ([p, ed] if mode == "rev2" else [p])
+    want = pre + [
         ("approval", "human_override", app),
         ("resume", "explicit_user", app),
         ("execution", "predetermined_rule", end),
     ]
+    got = [
+        (e.stage, e.actor, e.action)
+        for e in list_decision_events(db_path=db, **kw)
+    ]
+    assert got == want
 
 
 def _install_decision_resume_mock(monkeypatch: pytest.MonkeyPatch) -> None:
     async def _fake(_a: Any, tid: str, _p: dict[str, Any]) -> dict[str, Any]:
-        if tid == "run-dec-rej":
-            return {
-                **cancelled_response(_CANCEL_MESSAGE),
-                "a2ui_surface": _open_surface("sfc-dec-rej"),
-            }
         if tid in {"run-dec-fail", "run-v2-fail"}:
             raise RuntimeError("boom")
+        if tid == "run-dec-rej":
+            return cancelled_response(_CANCEL_MESSAGE) | {
+                "a2ui_surface": _open_surface("sfc-dec-rej")
+            }
         if tid in {"run-dec-rev", "run-v2-rev2"}:
             return {"final_response": {"answer": "OK"}, "all_raw_doc_list": []}
         return _accepted_final_state()
@@ -888,8 +888,8 @@ async def _run_v1_decision_cases(
         _seed_a2ui_run(db, run_id=rid, surface_id=sid)
         body = _action_body(run_id=rid, surface_id=sid, accepted=acc)
         url = f"/v1/runs/{rid}/a2ui-actions"
-        r1 = await client.post(url, headers=hdrs, json=body)
-        assert r1.status_code == code
+        r = await client.post(url, headers=hdrs, json=body)
+        assert r.status_code == code
         if rid == "run-dec-ok":
             r2 = await client.post(url, headers=hdrs, json=body)
             assert r2.status_code == 409
@@ -902,11 +902,9 @@ async def _seed_v2_pause_case(db: str, rid: str, is_rev: bool) -> int:
     eid, sfc = f"exec-{rid}", f"sfc-{rid}"
 
     async def _pause() -> tuple[dict[str, object], int]:
-        sfc_obj = (
-            _open_review_form_surface(sfc) if is_rev else _open_surface(sfc)
-        )
+        obj = _open_review_form_surface(sfc) if is_rev else _open_surface(sfc)
         res: dict[str, object] = {
-            "interrupt": {"thread_id": rid, "draft": {"a2ui": sfc_obj}},
+            "interrupt": {"thread_id": rid, "draft": {"a2ui": obj}},
             "status": "input_required",
         }
         RunRegistry(db).update_active_result(rid, owner="u1", result=res)
@@ -948,25 +946,23 @@ async def _run_v2_action_case(
     rid, code, end = case
     eid, is_rev = f"exec-{rid}", rid == "run-v2-rev2"
     exp = await _seed_v2_pause_case(db, rid, is_rev)
+    body = {
+        "action_id": f"op-{rid}",
+        "expected_revision": exp,
+        "surface_id": f"sfc-{rid}",
+        "widget": "form" if is_rev else "confirm",
+        "payload": (
+            {"fields": {"gene_id": "AT1G01010"}}
+            if is_rev
+            else {"accepted": True}
+        ),
+    }
     r = await client.post(
-        f"/v2/executions/{eid}/actions",
-        headers=hdrs,
-        json={
-            "action_id": f"op-{rid}",
-            "expected_revision": exp,
-            "surface_id": f"sfc-{rid}",
-            "widget": "form" if is_rev else "confirm",
-            "payload": (
-                {"fields": {"gene_id": "AT1G01010"}}
-                if is_rev
-                else {"accepted": True}
-            ),
-        },
+        f"/v2/executions/{eid}/actions", headers=hdrs, json=body
     )
     assert r.status_code == code
-    _assert_chain(
-        db, "approve", end, mode="rev2" if is_rev else "chat", execution_id=eid
-    )
+    mode = "rev2" if is_rev else "chat"
+    _assert_chain(db, "approve", end, mode=mode, execution_id=eid)
 
 
 async def test_a2ui_actions_and_v2_resume_record_distinct_decision_events(
@@ -979,16 +975,17 @@ async def test_a2ui_actions_and_v2_resume_record_distinct_decision_events(
     _install_decision_resume_mock(monkeypatch)
     hdrs = {"Authorization": f"Bearer {issued_api_key}"}
     await _run_v1_decision_cases(api_client, tasks_db_path, hdrs)
-    await _seed_v2_pause_case(tasks_db_path, "run-dec-rev", True)
+    rev = "run-dec-rev"
+    _seed_review_a2ui_form_run(
+        tasks_db_path, run_id=rev, surface_id="sfc-dec-rev"
+    )
     r = await api_client.post(
-        "/v1/runs/run-dec-rev/resume",
+        f"/v1/runs/{rev}/resume",
         headers=hdrs,
         json={"approved": True, "edits": "Edited B"},
     )
     assert r.status_code == 200
-    _assert_chain(
-        tasks_db_path, "approve", "execute", mode="rev1", run_id="run-dec-rev"
-    )
+    _assert_chain(tasks_db_path, "approve", "execute", mode="rev1", run_id=rev)
     v2_hdrs = execution_v2_headers(monkeypatch, owner="u1")
     for case in (
         ("run-v2-ok", 202, "execute"),
