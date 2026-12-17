@@ -23,7 +23,8 @@ at `src/mcp_server_phytomni/`.
    contract changes, not routine test repairs.
 1. Report the affected examples, test results and unverified consumers.
 
-For a synchronous native agent, leave `runtime/background_policy.py`,
-chat aliases and streaming unchanged. Check schema rejection as well as
-a successful call. Use synthetic inputs only. This guide grants no
-permission to access credentials, publish or deploy.
+For a synchronous native agent, keep
+`src/mcp_server_phytomni/public_agent_catalog.py` synchronous and leave chat
+aliases and streaming unchanged. Check schema rejection as well as a
+successful call. Use synthetic inputs only. This guide grants no permission
+to access credentials, publish or deploy.
