@@ -59,10 +59,14 @@ class _ScriptDeps:
     rule_error: type[Exception]
 
 
+def _ensure_repo_root_on_path() -> None:
+    if (root := str(REPO_ROOT)) not in sys.path:
+        sys.path.insert(0, root)
+
+
 @lru_cache(maxsize=1)
 def _script_deps() -> _ScriptDeps:
-    if str(REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT))
+    _ensure_repo_root_on_path()
     cap = import_module("scripts.capture_contract_evidence")
     return _ScriptDeps(
         import_module("scripts.release_check"),
@@ -241,6 +245,7 @@ class _RunContext:
 
 
 def _load_e2e_helpers() -> _E2eHelpers:
+    _ensure_repo_root_on_path()
     outbound = (
         "LLM CSS_SEARCH CSS_RERANK NL2SQL ANALYSIS_CONTROL ANALYSIS_STATUS "
         "IAM BI OBS RELAY_CONTROL INTEROP"
@@ -795,7 +800,6 @@ async def _run_hosted_entries(
 def _assemble_receipt(
     ctx: _RunContext,
     entries: list[dict[str, Any]],
-    *,
     observed_versions: Sequence[str],
     pinned_evidence: PinnedModelEvidence | None,
     non_strict_running: bool,
@@ -898,13 +902,7 @@ async def run_reproduction(
     ):
         pin_entry, pinned = _run_pinned_model_entry(ctx, observed)
         entries.append(pin_entry)
-    return _assemble_receipt(
-        ctx,
-        entries,
-        observed_versions=observed,
-        pinned_evidence=pinned,
-        non_strict_running=non_strict,
-    )
+    return _assemble_receipt(ctx, entries, observed, pinned, non_strict)
 
 
 def _positive_float(value: str) -> float:

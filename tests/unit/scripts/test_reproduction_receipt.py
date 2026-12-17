@@ -629,64 +629,59 @@ def test_cli_failures_and_install_report_validation(tmp_path: Path) -> None:
 
 
 def test_standalone_cli_runs_without_server_env() -> None:
-    """Both direct script and -m hosted CLI work with stripped env."""
+    """Direct script and -m invocations work without server env vars."""
     clean_env = {
         k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR") if k in os.environ
     }
-    direct = subprocess.run(
-        [
-            sys.executable,
-            str(_ROOT / "scripts" / "reproduce_candidate.py"),
-            "--scope",
-            "offline",
-            "--output",
-            "-",
-        ],
-        cwd=_ROOT,
-        env=clean_env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-    )
-    assert direct.returncode == 0, direct.stderr
-    direct_receipt = json.loads(direct.stdout)
-    assert direct_receipt["scope"] == "offline"
-    assert direct_receipt["passed"] is True
+    script_path = str(_ROOT / "scripts" / "reproduce_candidate.py")
+
+    def run_cli(entry: list[str], extra: list[str]) -> dict[str, Any]:
+        proc = subprocess.run(
+            [sys.executable, *entry, *extra, "--output", "-"],
+            cwd=_ROOT,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        assert "ValidationError" not in proc.stderr, proc.stderr
+        assert "ModuleNotFoundError" not in proc.stderr, proc.stderr
+        expected_rc = 0 if "--scope" in extra and "offline" in extra else 1
+        assert proc.returncode == expected_rc, proc.stderr
+        return cast(dict[str, Any], json.loads(proc.stdout))
+
+    direct_offline = run_cli([script_path], ["--scope", "offline"])
+    assert direct_offline["scope"] == "offline"
+    assert direct_offline["passed"] is True
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
-        closed_port = sock.getsockname()[1]
+        closed_url = f"http://127.0.0.1:{sock.getsockname()[1]}"
 
-    hosted = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "scripts.reproduce_candidate",
-            "--scope",
-            "hosted",
-            "--agents",
-            "chat_agent",
-            "--base-url",
-            f"http://127.0.0.1:{closed_port}",
-            "--per-entry-timeout",
-            "1.0",
-            "--output",
-            "-",
-        ],
-        cwd=_ROOT,
-        env=clean_env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-    )
-    assert hosted.returncode == 1, hosted.stderr
-    assert "ValidationError" not in hosted.stderr
-    assert "ModuleNotFoundError" not in hosted.stderr
-    hosted_receipt = json.loads(hosted.stdout)
-    assert hosted_receipt["scope"] == "hosted"
-    assert hosted_receipt["passed"] is False
-    by_name = {e["name"]: e for e in hosted_receipt["entries"]}
-    assert by_name["install_check"]["status"] == "passed"
-    assert by_name["chat_agent"]["failure_stage"] == "submission"
+    for entry in ([script_path], ["-m", "scripts.reproduce_candidate"]):
+        for scope in ("hosted", "pinned-model"):
+            receipt = run_cli(
+                entry,
+                [
+                    "--scope",
+                    scope,
+                    "--agents",
+                    "chat_agent",
+                    "--base-url",
+                    closed_url,
+                    "--per-entry-timeout",
+                    "1.0",
+                ],
+            )
+            assert receipt["scope"] == scope
+            assert receipt["passed"] is False
+            assert receipt["pinned_model_verified"] is False
+            by_name = {e["name"]: e for e in receipt["entries"]}
+            assert by_name["install_check"]["status"] == "passed"
+            assert by_name["chat_agent"]["failure_stage"] == "submission"
+            if scope == "pinned-model":
+                assert (
+                    by_name["pinned_model_evidence"]["failure_stage"]
+                    == "pinned_model_evidence"
+                )
