@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 from e2e.helpers import api_server
+from e2e.helpers.loopback_process import BoundedLogTail
 
 pytestmark = pytest.mark.unit
 
@@ -78,3 +79,37 @@ def test_boot_preserves_explicit_testing_mode(
 
     assert captured["PHYTOMNI_TESTING"] == "1"
     assert process.terminated
+
+
+def test_format_sanitized_log_tail_redacts_tokens_and_bounds_lines() -> None:
+    """Diagnostic tail caps line count and redacts credential-shaped tokens."""
+    fake_user_key = "ptm_" + "demo_user_token_value"
+    fake_upload_key = "ptm_" + "demo_upload_token_value"
+    fake_service_token = "e2e-service-" + "demo-value"
+    fake_provider_token = "sk-" + "demo0123456789abcdef"
+
+    tail = BoundedLogTail(20)
+    for idx in range(5):
+        tail.record(f"line-{idx}")
+    tail.record(f"Authorization: Bearer {fake_user_key}")
+    tail.record(f"X-Service-Token: {fake_service_token}")
+    tail.record(f"upstream key={fake_provider_token} password=demo-pass")
+
+    server = api_server.ApiServer(
+        base_url="http://127.0.0.1:1",
+        api_key=fake_user_key,
+        user_id="u1",
+        service_token=fake_service_token,
+        upload_api_key=fake_upload_key,
+        log_tail=tail,
+    )
+    rendered = api_server.format_sanitized_log_tail(server, max_lines=4)
+    lines = rendered.splitlines()
+
+    assert len(lines) == 4
+    assert lines[0] == "line-4"
+    assert fake_user_key not in rendered
+    assert fake_service_token not in rendered
+    assert fake_provider_token not in rendered
+    assert "demo-pass" not in rendered
+    assert "[REDACTED]" in rendered

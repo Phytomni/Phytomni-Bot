@@ -46,8 +46,8 @@ import pytest_asyncio
 
 from .helpers.api_server import (
     ApiServer,
-    auth_header,
     boot_phytomni_api,
+    format_sanitized_log_tail,
     make_async_client,
 )
 from .helpers.assertions import (
@@ -56,9 +56,8 @@ from .helpers.assertions import (
     assert_data_answer,
     assert_knowledge_answer,
     assert_review_answer,
-    markdown_body,
 )
-from .helpers.http_runs import post_agent_run
+from .helpers.http_runs import complete_chat_completion, post_agent_run
 
 pytestmark = pytest.mark.live
 
@@ -138,44 +137,6 @@ def _user_query(demo_data_dir: Path, payload_name: str) -> str:
     return str(json.loads(raw)["user_query"])
 
 
-async def _post_chat_completion(
-    client: httpx.AsyncClient,
-    server: ApiServer,
-    model: str,
-    user_query: str,
-) -> str:
-    """POST one chat completion and return the assistant content.
-
-    Args:
-        client: Bound async HTTP client.
-        server: Running API details (for auth).
-        model: OpenAI-style model id (``phyto-*``).
-        user_query: Single user-message content.
-
-    Returns:
-        The plain markdown body of the assistant message
-        (envelope-unwrapped through ``markdown_body`` for defense in
-        depth against a pre-unwrap server).
-
-    Raises:
-        AssertionError: When the HTTP call returns non-200.
-    """
-    response = await client.post(
-        "/v1/chat/completions",
-        json={
-            "model": model,
-            "messages": [{"role": "user", "content": user_query}],
-        },
-        headers=auth_header(server),
-    )
-    assert response.status_code == 200, (
-        f"chat-completions {model} returned {response.status_code}: "
-        f"{response.text}"
-    )
-    body = response.json()
-    return markdown_body(body["choices"][0]["message"]["content"])
-
-
 def _collect_failure(
     case: tuple[str, str | None, str, Callable[[str], None]],
     result: str | BaseException,
@@ -242,8 +203,12 @@ async def test_concurrent_http_e2e_five_chat_like_agents(
         else:
             query = _user_query(demo_data_dir, payload_name)
             coros.append(
-                _post_chat_completion(
-                    api_client, api_server, model=model_id, user_query=query
+                complete_chat_completion(
+                    api_client,
+                    api_server,
+                    model=model_id,
+                    user_query=query,
+                    allow_review_resume=(model_id == "phyto-review"),
                 )
             )
 
@@ -258,6 +223,8 @@ async def test_concurrent_http_e2e_five_chat_like_agents(
         if pair is not None
     ]
 
-    assert not failures, "\n".join(
-        f"{tool_name}: {detail!r}" for tool_name, detail in failures
+    assert not failures, (
+        "\n".join(f"{tool_name}: {detail!r}" for tool_name, detail in failures)
+        + "\nserver logs:\n"
+        + format_sanitized_log_tail(api_server)
     )

@@ -37,6 +37,7 @@ from .helpers.assertions import (
     markdown_body,
     section_count,
 )
+from .helpers.http_runs import complete_chat_completion
 
 pytestmark = pytest.mark.live
 
@@ -411,26 +412,13 @@ async def test_review_completion(
     """
     query = _read_user_query(demo_data_dir, "review_agent.json")
 
-    resp = await _chat(
-        api_client, api_server, model="phyto-review", query=query
+    completion_text = await complete_chat_completion(
+        api_client,
+        api_server,
+        model="phyto-review",
+        user_query=query,
+        allow_review_resume=True,
     )
-
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    if "choices" in body:
-        completion_text = _completion_text(body)
-    else:
-        assert body.get("status") == "input_required", body
-        thread_id = body.get("run_id") or body["interrupt"]["thread_id"]
-        resumed = await api_client.post(
-            f"/v1/runs/{thread_id}/resume",
-            json={"approved": True, "edits": ""},
-            headers=_auth(api_server),
-        )
-        assert resumed.status_code == 200, resumed.text
-        result = resumed.json().get("result") or {}
-        formatted = result.get("formatted") or {}
-        completion_text = markdown_body(formatted.get("answer", ""))
     sections = section_count(completion_text)
     assert sections >= MIN_REVIEW_SECTIONS, (
         f"phyto-review had only {sections} markdown sections "

@@ -154,8 +154,10 @@ Additional knobs read by the polling path:
 `phytomni-api` and create a per-session key using `helpers/api_server.py`.
 The first checks the cutover routes, including all four chat models.
 The concurrent smoke uses those four models plus a native DataAgent run.
-The dedicated Review check can resume a pause. The concurrent check
-expects a completed chat response; a pause is not a passing answer.
+Both the dedicated Review check and the concurrent HTTP check resume
+`phyto-review`'s `input_required` approval pause via
+`POST /v1/runs/{thread_id}/resume`; non-review models still require an
+immediate completed `choices` response.
 Archive and Research acceptance have separate entry points below.
 Run only with authorization for live requests:
 

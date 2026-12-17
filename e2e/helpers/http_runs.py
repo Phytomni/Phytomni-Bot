@@ -12,7 +12,8 @@ from typing import Any
 
 import httpx
 
-from .api_server import ApiServer, auth_header
+from .api_server import ApiServer, auth_header, format_sanitized_log_tail
+from .assertions import markdown_body
 from .polling import (
     HttpRunTerminal,
     TaskState,
@@ -76,10 +77,10 @@ async def post_agent_run(
         json={"arguments": dict(arguments)},
         headers=headers,
     )
-    assert response.status_code in (
-        200,
-        202,
-    ), f"run submission returned HTTP {response.status_code}"
+    assert response.status_code in (200, 202), (
+        f"run submission returned HTTP {response.status_code}\n"
+        f"server logs:\n{format_sanitized_log_tail(server)}"
+    )
     body = response.json()
     assert isinstance(body, dict), "run submission was not an object"
     if response.status_code == 202:
@@ -93,10 +94,16 @@ async def post_agent_run(
         terminal = await poll_http_run_to_terminal(
             client, run_id, headers=headers
         )
-        assert terminal.status == "succeeded", f"run ended: {terminal.status}"
+        assert terminal.status == "succeeded", (
+            f"run ended: {terminal.status}\n"
+            f"server logs:\n{format_sanitized_log_tail(server)}"
+        )
         result: object = terminal.result
     else:
-        assert body.get("status") == "succeeded", "sync run did not succeed"
+        assert body.get("status") == "succeeded", (
+            "sync run did not succeed\n"
+            f"server logs:\n{format_sanitized_log_tail(server)}"
+        )
         result = body.get("result")
     assert isinstance(result, dict), "missing run result"
     formatted = result.get("formatted")
@@ -104,3 +111,117 @@ async def post_agent_run(
     answer = formatted.get("answer")
     assert isinstance(answer, str) and answer.strip(), "invalid run answer"
     return answer
+
+
+_SAFE_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+
+def _extract_choices_markdown(body: Mapping[str, Any], *, model: str) -> str:
+    """Validate and unwrap ``choices[0].message.content`` as markdown."""
+    choices = body.get("choices")
+    assert (
+        isinstance(choices, list) and choices
+    ), f"chat-completions {model} returned empty choices"
+    message = choices[0].get("message")
+    assert isinstance(
+        message, dict
+    ), f"chat-completions {model} missing message object"
+    content = message.get("content")
+    assert (
+        isinstance(content, str) and content.strip()
+    ), f"chat-completions {model} returned empty content"
+    return markdown_body(content)
+
+
+async def _resume_review_completion(
+    client: httpx.AsyncClient,
+    server: ApiServer,
+    body: Mapping[str, Any],
+    headers: dict[str, str],
+) -> str:
+    """Resume one paused ``phyto-review`` run and return its final answer."""
+    interrupt = body.get("interrupt")
+    interrupt_thread = (
+        interrupt.get("thread_id") if isinstance(interrupt, dict) else None
+    )
+    thread_id = body.get("run_id") or interrupt_thread
+    assert isinstance(thread_id, str) and _SAFE_RUN_ID.fullmatch(
+        thread_id
+    ), f"phyto-review pause returned invalid thread_id: {thread_id!r}"
+    resumed = await client.post(
+        f"/v1/runs/{thread_id}/resume",
+        json={"approved": True, "edits": ""},
+        headers=headers,
+    )
+    assert resumed.status_code == 200, (
+        f"phyto-review resume returned {resumed.status_code}: "
+        f"{resumed.text}\nserver logs:\n"
+        f"{format_sanitized_log_tail(server)}"
+    )
+    resumed_body = resumed.json()
+    assert isinstance(
+        resumed_body, dict
+    ), "phyto-review resume returned non-object payload"
+    status = resumed_body.get("status")
+    assert status in (None, "succeeded"), (
+        f"phyto-review resume ended with status={status!r}\n"
+        f"server logs:\n{format_sanitized_log_tail(server)}"
+    )
+    result = resumed_body.get("result")
+    assert isinstance(result, dict), "phyto-review resume missing result"
+    formatted = result.get("formatted")
+    assert isinstance(
+        formatted, dict
+    ), "phyto-review resume missing formatted payload"
+    answer = formatted.get("answer")
+    assert (
+        isinstance(answer, str) and answer.strip()
+    ), "phyto-review resume returned empty answer"
+    return markdown_body(answer)
+
+
+async def complete_chat_completion(
+    client: httpx.AsyncClient,
+    server: ApiServer,
+    *,
+    model: str,
+    user_query: str,
+    allow_review_resume: bool = False,
+) -> str:
+    """POST ``/v1/chat/completions`` and unwrap the completed markdown body.
+
+    When ``allow_review_resume`` is true and ``model == "phyto-review"``, an
+    ``input_required`` approval interrupt is resumed through
+    ``POST /v1/runs/{thread_id}/resume``. Non-review models always require an
+    immediate ``choices`` payload.
+    """
+    headers = auth_header(server)
+    response = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": model,
+            "messages": [{"role": "user", "content": user_query}],
+        },
+        headers=headers,
+    )
+    assert response.status_code == 200, (
+        f"chat-completions {model} returned {response.status_code}: "
+        f"{response.text}\nserver logs:\n{format_sanitized_log_tail(server)}"
+    )
+    body = response.json()
+    assert isinstance(
+        body, dict
+    ), f"chat-completions {model} returned non-object payload"
+    if "choices" in body:
+        return _extract_choices_markdown(body, model=model)
+    if (
+        allow_review_resume
+        and model == "phyto-review"
+        and body.get("status") == "input_required"
+    ):
+        return await _resume_review_completion(client, server, body, headers)
+    raise AssertionError(
+        f"chat-completions {model} missing choices payload; "
+        f"status={body.get('status')!r}\n"
+        f"server logs:\n{format_sanitized_log_tail(server)}"
+    )
