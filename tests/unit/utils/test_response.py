@@ -160,3 +160,22 @@ def test_format_retrieved_doc_context_preserves_existing_shape():
         "[document 1 begin] Paper\n" "Abstract\nlarge text [document 1 end]"
     )
     assert total_length == 5 + len(context)
+
+
+def test_format_retrieved_doc_context_uses_big_content_without_subtitle():
+    """Verify big_content is preserved even when subtitle is omitted."""
+    context, total_length = format_retrieved_doc_context(
+        [
+            {
+                "title": "Scenario",
+                "big_content": "full schema body",
+                "content": "short snippet",
+            }
+        ],
+        max_tokens=200,
+    )
+
+    assert context == (
+        "[document 1 begin] Scenario\nfull schema body [document 1 end]"
+    )
+    assert total_length == len(context)

@@ -293,12 +293,15 @@ class KnowledgeAgent:
         limit = state.get("retrieval_limit")
         upload_context = state.get("upload_context", "")
 
-        retrieve_response = await retrieve(
-            user_query=retrieval_query,
-            role=role,
-            limit=limit,
-            config=self.knowledge_config,
-        )
+        retrieve_options: dict[str, Any] = {
+            "user_query": retrieval_query,
+            "role": role,
+            "limit": limit,
+            "config": self.knowledge_config,
+        }
+        if limit is not None:
+            retrieve_options["top_n"] = limit
+        retrieve_response = await retrieve(**retrieve_options)
 
         try:
             validated_response = require_retrieval_result(retrieve_response)
