@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "mapping_version": "rice-id-map-2026.01",
+  "tabular": {
+    "headers": [
+      "row_index",
+      "RAP-DB ID",
+      "RGAP/MSU ID",
+      "symbol",
+      "mapping_status",
+      "mapping_version"
+    ],
+    "rows": [
+      [0, "Os01g0100100", "LOC_Os01g01010", "OsSYN1", "matched", "rice-id-map-2026.01"],
+      [1, "Os02g0100200", "LOC_Os02g01020", "OsSYN2", "matched", "rice-id-map-2026.01"],
+      [2, "Os01g0100100", "LOC_Os01g01010", "OsSYN1", "matched", "rice-id-map-2026.01"],
+      [3, "Os03g0999900", "", "OsUNMAPPED", "unmapped", "rice-id-map-2026.01"],
+      [4, "Os04g0100400", "LOC_Os04g01040; LOC_Os04g01045", "OsMULTI", "ambiguous", "rice-id-map-2026.01"]
+    ]
+  },
+  "artifact": {
+    "target_kind": "artifact",
+    "role": "rice_gene_id_mapping",
+    "media_type": "application/json",
+    "mapping_version": "rice-id-map-2026.01",
+    "rows": [
+      {
+        "row_index": 0,
+        "input_id": "Os01g0100100",
+        "rap_db_ids": ["Os01g0100100"],
+        "rgap_msu_ids": ["LOC_Os01g01010"],
+        "mapping_version": "rice-id-map-2026.01",
+        "mapping_status": "matched"
+      },
+      {
+        "row_index": 1,
+        "input_id": "LOC_Os02g01020",
+        "rap_db_ids": ["Os02g0100200"],
+        "rgap_msu_ids": ["LOC_Os02g01020"],
+        "mapping_version": "rice-id-map-2026.01",
+        "mapping_status": "matched"
+      },
+      {
+        "row_index": 2,
+        "input_id": "Os01g0100100",
+        "rap_db_ids": ["Os01g0100100"],
+        "rgap_msu_ids": ["LOC_Os01g01010"],
+        "mapping_version": "rice-id-map-2026.01",
+        "mapping_status": "matched"
+      },
+      {
+        "row_index": 3,
+        "input_id": "Os03g0999900",
+        "rap_db_ids": ["Os03g0999900"],
+        "rgap_msu_ids": [],
+        "mapping_version": "rice-id-map-2026.01",
+        "mapping_status": "unmapped"
+      },
+      {
+        "row_index": 4,
+        "input_id": "Os04g0100400",
+        "rap_db_ids": ["Os04g0100400"],
+        "rgap_msu_ids": ["LOC_Os04g01040", "LOC_Os04g01045"],
+        "mapping_version": "rice-id-map-2026.01",
+        "mapping_status": "ambiguous"
+      }
+    ]
+  },
+  "service_error_fallback": {
+    "mapping_version": null,
+    "mapping_status": "service_error",
+    "preserved_rows": [
+      {"row_index": 0, "input_id": "Os01g0100100", "symbol": "OsSYN1"},
+      {"row_index": 1, "input_id": "LOC_Os02g01020", "symbol": "OsSYN2"}
+    ]
+  }
+}

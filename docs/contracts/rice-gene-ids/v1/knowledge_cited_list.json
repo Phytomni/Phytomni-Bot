@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "mapping_version": "rice-id-map-2026.01",
+  "answer_markdown": "Two synthetic rice genes participate in shoot elongation: OsSYN1 regulates cell division [1], and OsSYN2 modulates internode growth [2].\n\n| Symbol | RAP-DB ID | RGAP/MSU ID | Mapping Status |\n| --- | --- | --- | --- |\n| OsSYN1 | Os01g0100100 | LOC_Os01g01010 | matched |\n| OsSYN2 | Os02g0100200 | LOC_Os02g01020 | matched |\n",
+  "references": [
+    {
+      "index": 1,
+      "doc_id": "doc-rice-syn-1",
+      "title": "Synthetic cell division study mentioning OsREFONLY99 in title"
+    },
+    {
+      "index": 2,
+      "doc_id": "doc-rice-syn-2",
+      "title": "Synthetic internode growth study"
+    }
+  ],
+  "dual_id_rows": [
+    {
+      "row_index": 0,
+      "input_id": "Os01g0100100",
+      "symbol": "OsSYN1",
+      "rap_db_ids": ["Os01g0100100"],
+      "rgap_msu_ids": ["LOC_Os01g01010"],
+      "mapping_status": "matched"
+    },
+    {
+      "row_index": 1,
+      "input_id": "Os02g0100200",
+      "symbol": "OsSYN2",
+      "rap_db_ids": ["Os02g0100200"],
+      "rgap_msu_ids": ["LOC_Os02g01020"],
+      "mapping_status": "matched"
+    }
+  ],
+  "citation_only_excluded_ids": ["Os09g0999900", "OsREFONLY99"]
+}
