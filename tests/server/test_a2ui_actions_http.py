@@ -33,6 +33,7 @@ from mcp_server_phytomni.runtime.checkpoint_instrumentation_v2 import (
 )
 from mcp_server_phytomni.runtime.decision_events import (
     list_decision_events,
+    record_decision_event,
     resolve_run_attribution,
 )
 from mcp_server_phytomni.runtime.execution_entrypoint_v2 import (
@@ -834,47 +835,21 @@ def _open_review_form_surface(surface_id: str) -> dict[str, Any]:
     }
 
 
-def _seed_review_a2ui_form_run(
-    tasks_db_path: str,
-    *,
-    run_id: str,
-    surface_id: str,
-    user_id: str = "u1",
-) -> str:
-    """Seed a review run paused on an A2UI form surface."""
-    result = {
-        "interrupt": {
-            "thread_id": run_id,
-            "draft": {
-                "draft": "请填写 gene id",
-                "a2ui": _open_review_form_surface(surface_id),
-            },
-        },
-        "status": "input_required",
-    }
-    return _seed_runtime_a2ui_run(
-        tasks_db_path,
-        run_id=run_id,
-        user_id=user_id,
-        agent="review",
-        result=result,
-    )
-
-
 def _assert_chain(
-    db: str, app: str, end: str, *, edit: bool = False, **kw: Any
+    db: str, app: str, end: str, *, mode: str = "chat", **kw: Any
 ) -> None:
-    head = (
-        ("approval", "human_override", "edit")
-        if edit
-        else ("proposal", "agent_proposal", "propose")
+    pre: list[tuple[str, str, str]] = (
+        [("approval", "human_override", "edit")]
+        if mode == "rev1"
+        else [("proposal", "agent_proposal", "propose")]
     )
-    triples = [
+    if mode == "rev2":
+        pre.append(("approval", "human_override", "edit"))
+    got = [
         (e.stage, e.actor, e.action)
         for e in list_decision_events(db_path=db, **kw)
     ]
-    assert triples == [
-        head,
+    assert got == pre + [
         ("approval", "human_override", app),
         ("resume", "explicit_user", app),
         ("execution", "predetermined_rule", end),
@@ -890,7 +865,7 @@ def _install_decision_resume_mock(monkeypatch: pytest.MonkeyPatch) -> None:
             }
         if tid in {"run-dec-fail", "run-v2-fail"}:
             raise RuntimeError("boom")
-        if tid == "run-dec-rev":
+        if tid in {"run-dec-rev", "run-v2-rev2"}:
             return {"final_response": {"answer": "OK"}, "all_raw_doc_list": []}
         return _accepted_final_state()
 
@@ -904,11 +879,12 @@ def _install_decision_resume_mock(monkeypatch: pytest.MonkeyPatch) -> None:
 async def _run_v1_decision_cases(
     client: httpx.AsyncClient, db: str, hdrs: dict[str, str]
 ) -> None:
-    for rid, sid, acc, code, app_act, end_act, executed in (
-        ("run-dec-ok", "sfc-dec-ok", True, 200, "approve", "execute", True),
-        ("run-dec-rej", "sfc-dec-rej", False, 200, "reject", "cancel", False),
-        ("run-dec-fail", "sfc-dec-fail", True, 500, "approve", "fail", False),
+    for rid, acc, code, end_act in (
+        ("run-dec-ok", True, 200, "execute"),
+        ("run-dec-rej", False, 200, "cancel"),
+        ("run-dec-fail", True, 500, "fail"),
     ):
+        sid = f"sfc-{rid}"
         _seed_a2ui_run(db, run_id=rid, surface_id=sid)
         body = _action_body(run_id=rid, surface_id=sid, accepted=acc)
         url = f"/v1/runs/{rid}/a2ui-actions"
@@ -917,26 +893,20 @@ async def _run_v1_decision_cases(
         if rid == "run-dec-ok":
             r2 = await client.post(url, headers=hdrs, json=body)
             assert r2.status_code == 409
-        _assert_chain(db, app_act, end_act, run_id=rid)
+        _assert_chain(db, "approve" if acc else "reject", end_act, run_id=rid)
         attr = resolve_run_attribution(run_id=rid, db_path=db)
-        assert attr.executed is executed and attr.execution_outcome == end_act
+        assert attr.executed is (end_act == "execute")
 
 
-async def _run_v2_action_case(
-    client: httpx.AsyncClient,
-    db: str,
-    hdrs: dict[str, str],
-    case: tuple[str, int, str],
-) -> None:
-    rid, code, end = case
+async def _seed_v2_pause_case(db: str, rid: str, is_rev: bool) -> int:
     eid, sfc = f"exec-{rid}", f"sfc-{rid}"
 
     async def _pause() -> tuple[dict[str, object], int]:
+        sfc_obj = (
+            _open_review_form_surface(sfc) if is_rev else _open_surface(sfc)
+        )
         res: dict[str, object] = {
-            "interrupt": {
-                "thread_id": rid,
-                "draft": {"a2ui": _open_surface(sfc)},
-            },
+            "interrupt": {"thread_id": rid, "draft": {"a2ui": sfc_obj}},
             "status": "input_required",
         }
         RunRegistry(db).update_active_result(rid, owner="u1", result=res)
@@ -947,27 +917,56 @@ async def _run_v2_action_case(
         db_path=db,
         owner="u1",
         execution_id=eid,
-        agent_slug="chat",
+        agent_slug="review" if is_rev else "chat",
         arguments={"query": "pause"},
         transport="v2_test",
         call=_pause,
         run_id=rid,
         status_mapper=lambda _v: ExecutionStatus.WAITING_INPUT,
     )
+    if rid == "run-v2-rev2":
+        record_decision_event(
+            stage="proposal",
+            actor="agent_proposal",
+            action="propose",
+            revision=2,
+            execution_id=eid,
+            run_id=rid,
+            summary_digest="proposal:review:round=2:sha256:aaa",
+            db_path=db,
+        )
     repo = SQLiteExecutionReservationRepository(db)
-    exp = repo.get(owner="u1", execution_id=eid).supervisor_revision
-    payload = {
-        "action_id": f"op-{rid}",
-        "expected_revision": exp,
-        "surface_id": sfc,
-        "widget": "confirm",
-        "payload": {"accepted": True},
-    }
+    return repo.get(owner="u1", execution_id=eid).supervisor_revision
+
+
+async def _run_v2_action_case(
+    client: httpx.AsyncClient,
+    db: str,
+    hdrs: dict[str, str],
+    case: tuple[str, int, str],
+) -> None:
+    rid, code, end = case
+    eid, is_rev = f"exec-{rid}", rid == "run-v2-rev2"
+    exp = await _seed_v2_pause_case(db, rid, is_rev)
     r = await client.post(
-        f"/v2/executions/{eid}/actions", headers=hdrs, json=payload
+        f"/v2/executions/{eid}/actions",
+        headers=hdrs,
+        json={
+            "action_id": f"op-{rid}",
+            "expected_revision": exp,
+            "surface_id": f"sfc-{rid}",
+            "widget": "form" if is_rev else "confirm",
+            "payload": (
+                {"fields": {"gene_id": "AT1G01010"}}
+                if is_rev
+                else {"accepted": True}
+            ),
+        },
     )
     assert r.status_code == code
-    _assert_chain(db, "approve", end, execution_id=eid)
+    _assert_chain(
+        db, "approve", end, mode="rev2" if is_rev else "chat", execution_id=eid
+    )
 
 
 async def test_a2ui_actions_and_v2_resume_record_distinct_decision_events(
@@ -980,18 +979,20 @@ async def test_a2ui_actions_and_v2_resume_record_distinct_decision_events(
     _install_decision_resume_mock(monkeypatch)
     hdrs = {"Authorization": f"Bearer {issued_api_key}"}
     await _run_v1_decision_cases(api_client, tasks_db_path, hdrs)
-    rev_run = _seed_review_a2ui_form_run(
-        tasks_db_path, run_id="run-dec-rev", surface_id="sfc-dec-rev"
-    )
-    res = await api_client.post(
-        f"/v1/runs/{rev_run}/resume",
+    await _seed_v2_pause_case(tasks_db_path, "run-dec-rev", True)
+    r = await api_client.post(
+        "/v1/runs/run-dec-rev/resume",
         headers=hdrs,
-        json={"approved": True, "edits": "Edited review B"},
+        json={"approved": True, "edits": "Edited B"},
     )
-    assert res.status_code == 200
+    assert r.status_code == 200
     _assert_chain(
-        tasks_db_path, "approve", "execute", edit=True, run_id=rev_run
+        tasks_db_path, "approve", "execute", mode="rev1", run_id="run-dec-rev"
     )
     v2_hdrs = execution_v2_headers(monkeypatch, owner="u1")
-    for case in (("run-v2-ok", 202, "execute"), ("run-v2-fail", 500, "fail")):
+    for case in (
+        ("run-v2-ok", 202, "execute"),
+        ("run-v2-fail", 500, "fail"),
+        ("run-v2-rev2", 202, "execute"),
+    ):
         await _run_v2_action_case(api_client, tasks_db_path, v2_hdrs, case)

@@ -306,12 +306,13 @@ def _record_v2_action_approval(
             surface={"surface_id": body.surface_id, "widget": body.widget},
             db_path=db_path,
         )
+    rnd = prior.revision if prior is not None and agent_slug == "review" else 1
     events = record_approval_steps(
         body.payload,
         execution_id=execution_id,
         run_id=run_id,
         operation_id=body.action_id,
-        base_revision=1,
+        base_revision=((rnd - 1) * 2) + 1,
         parent_id=prior.decision_id if prior is not None else None,
         prior_digest=proposal_digest_tag(prior),
         evidence_refs=(

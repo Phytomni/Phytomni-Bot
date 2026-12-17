@@ -108,12 +108,14 @@ def _envelope(
 
 
 def _business_context() -> BusinessContext:
-    return BusinessContext(
-        schema_version=1,
-        version=0,
-        last_applied_ledger_cursor=0,
-        last_applied_ledger_version="0" * 64,
-        observed_mode="expert",
+    return BusinessContext.model_validate(
+        {
+            "schema_version": 1,
+            "version": 0,
+            "last_applied_ledger_cursor": 0,
+            "last_applied_ledger_version": "0" * 64,
+            "observed_mode": "expert",
+        }
     )
 
 
