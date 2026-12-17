@@ -100,12 +100,13 @@ class _ProvenanceWorkspace:
         if acc is None:
             acc = _RunAccumulator()
             self.runs.append(acc)
-        if c_exec is not None:
-            acc.meta.setdefault("execution_id", c_exec)
-            self.indices["exec"][c_exec] = acc
-        if c_run is not None:
-            acc.meta.setdefault("run_id", c_run)
-            self.indices["run"][c_run] = acc
+        for idx_k, meta_k, val in (
+            ("exec", "execution_id", c_exec),
+            ("run", "run_id", c_run),
+        ):
+            if val is not None:
+                acc.meta.setdefault(meta_k, val)
+                self.indices[idx_k][val] = acc
         return acc
 
     def find_run(
@@ -113,9 +114,8 @@ class _ProvenanceWorkspace:
     ) -> _RunAccumulator | None:
         """Find an existing run accumulator by execution or run id."""
         c_exec, c_run = _clean(exec_id), _clean(run_id)
-        return self.indices["exec"].get(c_exec or "") or self.indices[
-            "run"
-        ].get(c_run or "")
+        ex = self.indices["exec"].get(c_exec or "")
+        return ex or self.indices["run"].get(c_run or "")
 
 
 def _parse_utc_datetime(value: object) -> datetime | None:
@@ -132,12 +132,14 @@ def _parse_utc_datetime(value: object) -> datetime | None:
 
 def normalize_cutoff_at(cutoff_at: str | None) -> str:
     """Normalize a cutoff timestamp into canonical UTC ``Z`` ISO-8601."""
-    if cutoff_at is None:
-        return datetime.now(UTC).isoformat().replace("+00:00", "Z")
-    parsed = _parse_utc_datetime(cutoff_at)
-    if parsed is None:
+    dt = (
+        datetime.now(UTC)
+        if cutoff_at is None
+        else _parse_utc_datetime(cutoff_at)
+    )
+    if dt is None:
         raise ValueError(f"invalid ISO-8601 cutoff_at: {cutoff_at!r}")
-    return parsed.isoformat().replace("+00:00", "Z")
+    return dt.isoformat().replace("+00:00", "Z")
 
 
 def resolve_git_commit_sha(repo_root: Path | None = None) -> str | None:
@@ -157,19 +159,23 @@ def _open_readonly_sqlite(db_path: str | Path) -> sqlite3.Connection:
     resolved = Path(db_path).expanduser().resolve()
     if not resolved.exists() or not resolved.is_file():
         raise FileNotFoundError(db_path)
-    conn = sqlite3.connect(
-        f"{resolved.as_uri()}?mode=ro", uri=True, timeout=10
-    )
+    uri, conn = resolved.as_uri(), None
+    try:
+        conn = sqlite3.connect(f"{uri}?mode=ro", uri=True, timeout=10)
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+    except sqlite3.OperationalError:
+        if conn is not None:
+            conn.close()
+        conn = sqlite3.connect(
+            f"{uri}?mode=ro&immutable=1", uri=True, timeout=10
+        )
     conn.row_factory = sqlite3.Row
     return conn
 
 
 def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
-    exists = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (table_name,),
-    ).fetchone()
-    if exists is None:
+    q = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?"
+    if conn.execute(q, (table_name,)).fetchone() is None:
         return set()
     rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
     return {str(row[1]) for row in rows}
@@ -615,12 +621,8 @@ def _collect_delivery_events(
 
 
 def _warnings_have_delivery_failure(execution: object) -> bool:
-    warnings = (
-        execution.get("warnings") if isinstance(execution, Mapping) else None
-    )
-    if not isinstance(warnings, Sequence) or isinstance(
-        warnings, (str, bytes)
-    ):
+    raw = execution.get("warnings") if isinstance(execution, Mapping) else None
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
         return False
     return any(
         isinstance(i, Mapping)
@@ -628,7 +630,7 @@ def _warnings_have_delivery_failure(execution: object) -> bool:
             i.get("stage") == "result_delivery"
             or _DLV_ERR_RE.match(str(i.get("code") or ""))
         )
-        for i in warnings
+        for i in raw
     )
 
 

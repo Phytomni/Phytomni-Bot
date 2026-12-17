@@ -84,17 +84,17 @@ def _chat_call(query: str, **overrides: Any) -> chat_service.ChatCacheCall:
     base: dict[str, Any] = {
         "messages": [{"role": "user", "content": query}],
         "model": "model-req-a",
-        "temperature": 0.0,
-        "top_p": 1.0,
-        "frequency_penalty": 0.0,
-        "presence_penalty": 0.0,
+        "stream": False,
+        "timeout": 5.0,
+        "user": "u-ledger",
         "n": 1,
-        "max_tokens": 64,
+        "max_tokens": 128,
+        "temperature": 0.2,
+        "top_p": 0.95,
         "response_format": {"type": "text"},
         "reasoning_effort": None,
-        "user": "u-ledger",
-        "timeout": 5.0,
-        "stream": False,
+        "frequency_penalty": 0.0,
+        "presence_penalty": 0.0,
     }
     base.update(overrides)
     return cast(chat_service.ChatCacheCall, base)

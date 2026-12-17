@@ -126,25 +126,23 @@ def _create_optional_tables(db_path: Path) -> None:
 
 def _pending_delivery_result(digest_hex: str) -> dict[str, object]:
     """Build a valid pending result-delivery payload for RunRegistry."""
+    delivery: dict[str, object] = {
+        "inventory_digest": f"sha256:{digest_hex}",
+        "revision": 1,
+        "status": "pending",
+        "required": True,
+        "schema_version": 1,
+        "archive": None,
+        "error_code": None,
+        "retryable": False,
+    }
+    inv_ref = (
+        f"obs://bucket/delivery/{digest_hex}/.phytomni-result-inventory.json"
+    )
     return {
-        "execution": {
-            "delivery": {
-                "schema_version": 1,
-                "required": True,
-                "status": "pending",
-                "revision": 1,
-                "inventory_digest": f"sha256:{digest_hex}",
-                "archive": None,
-                "error_code": None,
-                "retryable": False,
-            },
-            "warnings": [],
-        },
+        "execution": {"delivery": delivery, "warnings": []},
         "delivery_internal": {
-            "inventory_ref": (
-                f"obs://bucket/delivery/{digest_hex}/"
-                ".phytomni-result-inventory.json"
-            ),
+            "inventory_ref": inv_ref,
             "attempts_claimed": 0,
             "last_error_code": None,
         },
@@ -397,6 +395,44 @@ def test_idempotent_dedup_and_readonly_replay(tmp_path: Path) -> None:
     assert parsed[0]["event_seq"] == 2
     assert parsed[1]["submission_id"] == "sub-rej-same"
     assert parsed[1]["admission_state"] == "rejected"
+
+
+def test_readonly_wal_dir_without_shm_uses_immutable_fallback(
+    tmp_path: Path,
+) -> None:
+    """WAL DBs with -wal and no -shm inside 0o555 dirs export cleanly."""
+    ro_dir = tmp_path / "ro_wal_dir"
+    ro_dir.mkdir()
+    db_path = ro_dir / "tasks.db"
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute(
+            "CREATE TABLE runs (run_id TEXT PRIMARY KEY, status TEXT, "
+            "created_at TEXT, updated_at TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO runs VALUES ('run-wal-ro', 'succeeded', "
+            "'2026-06-01T01:00:00Z', '2026-06-01T01:02:00Z')"
+        )
+        conn.commit()
+    shm_path = ro_dir / "tasks.db-shm"
+    if shm_path.exists():
+        shm_path.unlink()
+    for item in ro_dir.iterdir():
+        os.chmod(item, 0o444)
+    os.chmod(ro_dir, 0o555)
+    try:
+        recs = collect_provenance_records(
+            db_path, cutoff_at="2026-06-01T02:00:00Z", commit_sha="walro"
+        )
+    finally:
+        os.chmod(ro_dir, 0o755)
+        for item in ro_dir.iterdir():
+            os.chmod(item, 0o644)
+    assert len(recs) == 1
+    assert recs[0]["run_id"] == "run-wal-ro"
+    assert recs[0]["compute_status"] == "succeeded"
 
 
 def test_cutoff_states_and_projection_filtering(tmp_path: Path) -> None:

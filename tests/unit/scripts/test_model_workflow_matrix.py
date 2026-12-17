@@ -486,19 +486,19 @@ async def test_external_caller_cannot_bypass_provider_or_profile_guards() -> (
         with pytest.raises(TypeError):
             getattr(chat_service, "_chat_options")({field: "bad"})
         bad_call: dict[str, Any] = {
-            "messages": [{"role": "user", "content": "hi"}],
-            "model": "m",
-            "temperature": 0.2,
-            "top_p": 1.0,
-            "frequency_penalty": 0.0,
-            "presence_penalty": 0.0,
-            "n": 1,
-            "max_tokens": None,
-            "response_format": {"type": "text"},
-            "reasoning_effort": None,
-            "user": "u",
-            "timeout": 1.0,
+            "user": "matrix-caller",
             "stream": False,
+            "timeout": 2.5,
+            "model": "matrix-test-model",
+            "messages": [{"role": "user", "content": "matrix guard"}],
+            "temperature": 0.35,
+            "top_p": 0.85,
+            "frequency_penalty": 0.05,
+            "presence_penalty": 0.15,
+            "n": 1,
+            "max_tokens": 256,
+            "response_format": {"type": "json_object"},
+            "reasoning_effort": "low",
             field: "bad",
         }
         with pytest.raises(TypeError):
