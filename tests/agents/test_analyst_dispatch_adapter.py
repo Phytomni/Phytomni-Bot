@@ -28,7 +28,10 @@ from mcp_server_phytomni.graphs.analyst_dispatch_adapters import (
     map_analyst_output_to_dispatch_state,
     map_send_payload_to_analyst_input,
 )
-from mcp_server_phytomni.runtime.task_dedup import analyst_task_fingerprint
+from mcp_server_phytomni.runtime.task_dedup import (
+    ExperimentContext,
+    analyst_task_fingerprint,
+)
 from mcp_server_phytomni.storage.path_policy import RunIdentity
 
 from ._analyst_fakes import fake_submitting_agent
@@ -555,3 +558,130 @@ async def test_analyst_rejects_an_invalid_flagged_child() -> None:
             },
             RunIdentity.create(user_id="user-child"),
         )
+
+
+def test_experiment_plan_partitions_dispatch_identity() -> None:
+    """Ablation mode partitions identity while defaults stay shared."""
+    dispatch_fp = getattr(ada, "_dispatch_fingerprint")
+    dispatch_id = getattr(ada, "_dispatch_identity")
+
+    req_one = {
+        "prompt_parts": ("goal", "plan-one", {"a": "A"}),
+        "compute_resource": "small",
+    }
+    req_two = {
+        "prompt_parts": ("goal", "plan-two", {"a": "A"}),
+        "compute_resource": "small",
+    }
+
+    assert dispatch_fp(req_one) == dispatch_fp(req_two)
+    assert dispatch_id(req_one) == (False, dispatch_fp(req_one))
+
+    ctx_a = ExperimentContext(
+        workflow_version="wf-1",
+        effective_model="model-a",
+        plan_digest="",
+        replicate_id="rep-1",
+    )
+    fp_plan_one = dispatch_fp({**req_one, "experiment_context": ctx_a})
+    fp_plan_two = dispatch_fp({**req_two, "experiment_context": ctx_a})
+    fp_kwarg = dispatch_fp(req_one, experiment_context=ctx_a)
+
+    assert fp_plan_one == fp_kwarg
+    assert fp_plan_one != fp_plan_two
+    assert fp_plan_one != dispatch_fp(req_one)
+
+    _, id_plan_one = dispatch_id({**req_one, "experiment_context": ctx_a})
+    _, id_plan_two = dispatch_id({**req_two, "experiment_context": ctx_a})
+    assert id_plan_one == fp_plan_one
+    assert id_plan_two == fp_plan_two
+    assert id_plan_one != id_plan_two
+
+    _, id_model_b = dispatch_id(
+        req_one,
+        experiment_context=ExperimentContext(
+            workflow_version="wf-1",
+            effective_model="model-b",
+            plan_digest="",
+            replicate_id="rep-1",
+        ),
+    )
+    _, id_wf_2 = dispatch_id(
+        req_one,
+        experiment_context=ExperimentContext(
+            workflow_version="wf-2",
+            effective_model="model-a",
+            plan_digest="",
+            replicate_id="rep-1",
+        ),
+    )
+    _, id_rep_2 = dispatch_id(
+        req_one,
+        experiment_context=ExperimentContext(
+            workflow_version="wf-1",
+            effective_model="model-a",
+            plan_digest="",
+            replicate_id="rep-2",
+        ),
+    )
+    assert len({id_plan_one, id_model_b, id_wf_2, id_rep_2}) == 4
+
+
+def test_experiment_context_scopes_explicit_and_child_dispatch() -> None:
+    """Explicit doc fingerprints partition in experiment mode; child stays."""
+    dispatch_id = getattr(ada, "_dispatch_identity")
+    req_one = {
+        "prompt_parts": ("goal", "plan-one", {"a": "A"}),
+        "compute_resource": "small",
+    }
+    req_two = {
+        "prompt_parts": ("goal", "plan-two", {"a": "A"}),
+        "compute_resource": "small",
+    }
+    ctx_a = ExperimentContext(
+        workflow_version="wf-1",
+        effective_model="model-a",
+        plan_digest="",
+        replicate_id="rep-1",
+    )
+
+    assert dispatch_id(
+        {
+            **req_one,
+            "dispatch_fingerprint": "doc-fp-1",
+        }
+    ) == (False, "doc-fp-1")
+    _, scoped_doc_1 = dispatch_id(
+        {
+            **req_one,
+            "dispatch_fingerprint": "doc-fp-1",
+            "experiment_context": ctx_a,
+        }
+    )
+    _, scoped_doc_2 = dispatch_id(
+        {
+            **req_two,
+            "dispatch_fingerprint": "doc-fp-1",
+            "experiment_context": ctx_a,
+        }
+    )
+    assert scoped_doc_1 != "doc-fp-1"
+    assert scoped_doc_1 != scoped_doc_2
+    mapped = map_send_payload_to_analyst_input(
+        {
+            **req_one,
+            "dispatch_fingerprint": "doc-fp-1",
+            "experiment_context": ctx_a,
+        }
+    )
+    assert mapped.get("dispatch_fingerprint") == scoped_doc_1
+    assert mapped.get("input_fingerprint") == scoped_doc_1
+
+    assert dispatch_id(
+        {
+            **req_one,
+            "output_dir": "/obs/run/children/part-001",
+            "output_dir_is_result_child": True,
+            "experiment_context": ctx_a,
+        }
+    ) == (True, None)

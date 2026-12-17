@@ -18,6 +18,8 @@ import hashlib
 import json
 import logging
 import sqlite3
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from ..storage.path_policy import IdFactory
@@ -32,10 +34,14 @@ from .sqlite import sqlite_transaction
 from .task_manager import Submission, TaskManager, resolve_tasks_db_path
 
 __all__ = [
+    "ExperimentContext",
     "analyst_task_fingerprint",
+    "coerce_experiment_context",
     "persist_submitted_fingerprint",
     "mint_caller_owned_task_id",
     "record_dispatch_submission",
+    "resolve_experiment_plan_digest",
+    "scope_fingerprint_for_experiment",
     "should_reuse_prior_task",
     "verify_live_status",
 ]
@@ -63,10 +69,138 @@ _LIVE_IN_FLIGHT = frozenset({"RUNNING", "PENDING"})
 _LIVE_DEAD = frozenset({"FAILED", "CANCELLED"})
 
 
+@dataclass(frozen=True, slots=True)
+class ExperimentContext:
+    """Controlled-ablation namespace for analyst task dedup fingerprints.
+
+    Attributes:
+        workflow_version: Pinned workflow or graph profile version.
+        effective_model: Effective model identifier resolved for the run.
+        plan_digest: Digest of the preset plan or plan metadata.
+        replicate_id: Independent replicate identifier for repeated trials.
+    """
+
+    workflow_version: str
+    effective_model: str
+    plan_digest: str = ""
+    replicate_id: str = ""
+
+    def to_payload(self) -> dict[str, str]:
+        """Return a canonical JSON-serializable dictionary."""
+        return {
+            "workflow_version": self.workflow_version,
+            "effective_model": self.effective_model,
+            "plan_digest": self.plan_digest,
+            "replicate_id": self.replicate_id,
+        }
+
+
+def _require_context_str(mapping: Mapping[str, Any], key: str) -> str:
+    """Extract a required string field from an experiment context mapping."""
+    raw = mapping[key]
+    if not isinstance(raw, str):
+        raise ValueError(f"experiment_context.{key} must be a string")
+    return raw
+
+
+def _optional_context_str(mapping: Mapping[str, Any], key: str) -> str:
+    """Extract an optional string field from an experiment context mapping."""
+    raw = mapping.get(key, "")
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError(f"experiment_context.{key} must be a string")
+    return raw
+
+
+def coerce_experiment_context(
+    value: ExperimentContext | Mapping[str, Any] | None,
+) -> ExperimentContext | None:
+    """Normalize an optional experiment context or mapping value.
+
+    Args:
+        value: ``ExperimentContext`` instance, mapping containing
+            ``workflow_version`` / ``effective_model`` and optional
+            ``plan_digest`` / ``replicate_id``, or ``None``.
+
+    Returns:
+        Normalized ``ExperimentContext`` or ``None``.
+
+    Raises:
+        TypeError: When ``value`` is not an ``ExperimentContext``, mapping,
+            or ``None``.
+        KeyError: When a mapping omits ``workflow_version`` or
+            ``effective_model``.
+        ValueError: When any context field is not a string.
+    """
+    if value is None:
+        return None
+    if isinstance(value, ExperimentContext):
+        return value
+    if isinstance(value, Mapping):
+        return ExperimentContext(
+            workflow_version=_require_context_str(value, "workflow_version"),
+            effective_model=_require_context_str(value, "effective_model"),
+            plan_digest=_optional_context_str(value, "plan_digest"),
+            replicate_id=_optional_context_str(value, "replicate_id"),
+        )
+    raise TypeError(
+        "experiment_context must be an ExperimentContext, mapping, or None"
+    )
+
+
+def resolve_experiment_plan_digest(
+    experiment_context: ExperimentContext,
+    plan_meta: object,
+) -> ExperimentContext:
+    """Fold dispatch plan metadata into ``experiment_context.plan_digest``.
+
+    Args:
+        experiment_context: Active experiment context for the submission.
+        plan_meta: Preset plan metadata carried by ``prompt_parts``.
+
+    Returns:
+        ``ExperimentContext`` whose ``plan_digest`` partitions distinct
+        preset plans while staying deterministic across retries.
+    """
+    meta_text = "" if plan_meta is None else str(plan_meta)
+    if experiment_context.plan_digest and not meta_text:
+        return experiment_context
+    if not experiment_context.plan_digest:
+        digest = hashlib.sha256(meta_text.encode("utf-8")).hexdigest()
+    else:
+        encoded = json.dumps(
+            [experiment_context.plan_digest, meta_text],
+            sort_keys=True,
+        ).encode("utf-8")
+        digest = hashlib.sha256(encoded).hexdigest()
+    return replace(experiment_context, plan_digest=digest)
+
+
+def scope_fingerprint_for_experiment(
+    base_fingerprint: str,
+    experiment_context: ExperimentContext | None,
+) -> str:
+    """Partition an explicit base fingerprint by experiment context.
+
+    When ``experiment_context`` is ``None``, ``base_fingerprint`` is
+    returned unchanged to preserve baseline production behavior.
+    """
+    if experiment_context is None:
+        return base_fingerprint
+    canonical = {
+        "base_fingerprint": base_fingerprint,
+        "experiment_context": experiment_context.to_payload(),
+    }
+    encoded = json.dumps(canonical, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def analyst_task_fingerprint(
     goal_description: str,
     data_list: dict[str, str],
     obs_file_list: list[str] | None,
+    experiment_context: ExperimentContext | None = None,
 ) -> str:
     """Return a stable identity digest for one analyst submission.
 
@@ -78,19 +212,29 @@ def analyst_task_fingerprint(
     tier and user id are intentionally excluded so identical questions
     dedupe across tiers and tenants.
 
+    When ``experiment_context`` is supplied, the digest is additionally
+    partitioned by ``workflow_version``, ``effective_model``,
+    ``plan_digest``, and ``replicate_id`` for controlled ablation runs.
+    When ``experiment_context`` is ``None``, the output is byte-for-byte
+    identical to the baseline production hash.
+
     Args:
         goal_description: Research goal or analysis objective.
         data_list: Data files and descriptions for the submission.
         obs_file_list: Optional OBS files attached to the request.
+        experiment_context: Optional ablation/experiment isolation
+            namespace.
 
     Returns:
         Hex digest string; equal inputs MUST yield equal digests.
     """
-    canonical = {
+    canonical: dict[str, Any] = {
         "goal_description": goal_description,
         "data_list": sorted(data_list.items()),
         "obs_file_list": sorted(obs_file_list or []),
     }
+    if experiment_context is not None:
+        canonical["experiment_context"] = experiment_context.to_payload()
     encoded = json.dumps(canonical, sort_keys=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 

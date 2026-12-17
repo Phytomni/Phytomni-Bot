@@ -25,7 +25,10 @@ from mcp_server_phytomni.agents.analyst.agent import retrieve_plan_submit
 from mcp_server_phytomni.agents.deep_genome.coordinator import (
     normalize_submission,
 )
-from mcp_server_phytomni.runtime.task_dedup import analyst_task_fingerprint
+from mcp_server_phytomni.runtime.task_dedup import (
+    ExperimentContext,
+    analyst_task_fingerprint,
+)
 from mcp_server_phytomni.runtime.task_manager import (
     Submission,
     TaskManager,
@@ -335,3 +338,79 @@ async def test_retrieve_plan_submit_resubmits_when_live_probe_dead(
     assert counter["arun"] == 1
     assert result["task_id"] == "fresh-live"
     assert "dedup_hit" not in result
+
+
+async def test_retrieve_plan_submit_isolates_experiment_context(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Experiment context bypasses production reuse while keeping retries."""
+    db = str(tmp_path / "tasks.sqlite")
+    monkeypatch.setenv("PHYTOMNI_TASKS_DB", db)
+    _patch_db_path(monkeypatch, db)
+    _stub_probe(monkeypatch, "SUCCEEDED")
+
+    goal = "Compare drought pathways"
+    data_list = {"/obs/drought.tsv": "counts"}
+    prod_fp = analyst_task_fingerprint(
+        goal_description=goal,
+        data_list=data_list,
+        obs_file_list=None,
+    )
+    _seed_task(
+        db,
+        Submission(
+            task_id="prod-prior",
+            status="succeeded",
+            output_dir="/out/prod",
+            input_fingerprint=prod_fp,
+        ),
+    )
+
+    counter = _patch_submit_agent(
+        monkeypatch,
+        {"task_id": "exp-rep-1", "output_dir": "/out/exp-1"},
+    )
+    ctx_a = ExperimentContext(
+        workflow_version="wf-v1",
+        effective_model="model-a",
+        plan_digest="plan-one",
+        replicate_id="rep-1",
+    )
+    first = await retrieve_plan_submit(
+        goal_description=goal,
+        data_list=data_list,
+        experiment_context=ctx_a,
+    )
+    assert counter["arun"] == 1
+    assert first["task_id"] == "exp-rep-1"
+    assert first["input_fingerprint"] != prod_fp
+
+    forbid = _forbid_submit_agent(monkeypatch)
+    retry = await retrieve_plan_submit(
+        goal_description=goal,
+        data_list=data_list,
+        experiment_context=ctx_a,
+    )
+    assert forbid["build"] == 0
+    assert retry["source_task_id"] == "exp-rep-1"
+    assert retry["output_dir"] == "/out/exp-1"
+
+    counter_b = _patch_submit_agent(
+        monkeypatch,
+        {"task_id": "exp-rep-2", "output_dir": "/out/exp-2"},
+    )
+    ctx_b = ExperimentContext(
+        workflow_version="wf-v1",
+        effective_model="model-b",
+        plan_digest="plan-one",
+        replicate_id="rep-1",
+    )
+    second = await retrieve_plan_submit(
+        goal_description=goal,
+        data_list=data_list,
+        experiment_context=ctx_b,
+    )
+    assert counter_b["arun"] == 1
+    assert second["task_id"] == "exp-rep-2"
+    assert second["input_fingerprint"] != first["input_fingerprint"]

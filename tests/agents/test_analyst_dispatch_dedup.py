@@ -366,3 +366,89 @@ async def test_seam_resubmits_when_live_probe_fails(
     )
 
     assert result["task_id"] == "T-after-probe-fail"
+
+
+async def test_seam_experiment_context_isolates_plans_and_replicates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Experiment context isolates plans/replicates while keeping retries."""
+    db = str(tmp_path / "tasks.sqlite")
+    monkeypatch.setenv("PHYTOMNI_TASKS_DB", db)
+    _patch_context(monkeypatch)
+    _stub_probe(monkeypatch, "SUCCEEDED")
+
+    prod_req = {
+        **_request(),
+        "prompt_parts": ("goal", "plan-one", {"a": "A"}),
+    }
+    prod_res = await ada.submit_analyst_via_subgraph(
+        fake_submitting_agent("T-prod"),
+        object(),
+        object(),
+        prod_req,
+        is_polling=False,
+    )
+    assert prod_res["task_id"] == "T-prod"
+
+    prod_plan_two_req = {
+        **_request(),
+        "prompt_parts": ("goal", "plan-two", {"a": "A"}),
+    }
+    prod_plan_two_res = await ada.submit_analyst_via_subgraph(
+        _no_submit_agent(),
+        object(),
+        object(),
+        prod_plan_two_req,
+        is_polling=False,
+    )
+    assert prod_plan_two_res["source_task_id"] == "T-prod"
+
+    ctx_rep1 = task_dedup.ExperimentContext(
+        workflow_version="wf-1",
+        effective_model="model-a",
+        plan_digest="",
+        replicate_id="rep-1",
+    )
+    exp_plan1_req = {**prod_req, "experiment_context": ctx_rep1}
+    exp_plan1_res = await ada.submit_analyst_via_subgraph(
+        fake_submitting_agent("T-exp-p1"),
+        object(),
+        object(),
+        exp_plan1_req,
+        is_polling=False,
+    )
+    assert exp_plan1_res["task_id"] == "T-exp-p1"
+
+    retry_res = await ada.submit_analyst_via_subgraph(
+        _no_submit_agent(),
+        object(),
+        object(),
+        exp_plan1_req,
+        is_polling=False,
+    )
+    assert retry_res["source_task_id"] == "T-exp-p1"
+
+    exp_plan2_req = {**prod_plan_two_req, "experiment_context": ctx_rep1}
+    exp_plan2_res = await ada.submit_analyst_via_subgraph(
+        fake_submitting_agent("T-exp-p2"),
+        object(),
+        object(),
+        exp_plan2_req,
+        is_polling=False,
+    )
+    assert exp_plan2_res["task_id"] == "T-exp-p2"
+
+    ctx_rep2 = task_dedup.ExperimentContext(
+        workflow_version="wf-1",
+        effective_model="model-a",
+        plan_digest="",
+        replicate_id="rep-2",
+    )
+    exp_rep2_res = await ada.submit_analyst_via_subgraph(
+        fake_submitting_agent("T-exp-rep2"),
+        object(),
+        object(),
+        {**prod_req, "experiment_context": ctx_rep2},
+        is_polling=False,
+    )
+    assert exp_rep2_res["task_id"] == "T-exp-rep2"

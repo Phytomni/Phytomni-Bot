@@ -38,9 +38,13 @@ from ..runtime.langgraph_runner import invoke_graph
 from ..runtime.request_context import current_request_user, current_run_id
 from ..runtime.result_run_layout import result_run_root_from_child
 from ..runtime.task_dedup import (
+    ExperimentContext,
     analyst_task_fingerprint,
+    coerce_experiment_context,
     persist_submitted_fingerprint,
     record_dispatch_submission,
+    resolve_experiment_plan_digest,
+    scope_fingerprint_for_experiment,
     should_reuse_prior_task,
 )
 from ..runtime.task_manager import TaskManager, resolve_tasks_db_path
@@ -137,8 +141,12 @@ def map_send_payload_to_analyst_input(
         analyst_input["obs_file_list"] = list(raw_documents)
     explicit_fingerprint = payload.get("dispatch_fingerprint")
     if explicit_fingerprint is not None:
-        analyst_input["dispatch_fingerprint"] = explicit_fingerprint
-        analyst_input["input_fingerprint"] = explicit_fingerprint
+        scoped_fingerprint = scope_fingerprint_for_experiment(
+            explicit_fingerprint,
+            _dispatch_experiment_context(payload),
+        )
+        analyst_input["dispatch_fingerprint"] = scoped_fingerprint
+        analyst_input["input_fingerprint"] = scoped_fingerprint
     sidecar = payload.get("research_grant_sidecar")
     if sidecar is not None:
         analyst_input["research_grant_sidecar"] = sidecar
@@ -294,31 +302,69 @@ async def submit_analyst_via_subgraph(
     return result
 
 
-def _dispatch_fingerprint(request: Mapping[str, Any]) -> str:
+def _dispatch_experiment_context(
+    request: Mapping[str, Any],
+    *,
+    experiment_context: ExperimentContext | Mapping[str, Any] | None = None,
+    plan_meta: object = None,
+) -> ExperimentContext | None:
+    """Return normalized experiment context for a dispatch request."""
+    raw_context = (
+        experiment_context
+        if experiment_context is not None
+        else request.get("experiment_context")
+    )
+    context = coerce_experiment_context(raw_context)
+    if context is None:
+        return None
+    if plan_meta is None and "prompt_parts" in request:
+        prompt_parts = request["prompt_parts"]
+        if isinstance(prompt_parts, (tuple, list)) and len(prompt_parts) >= 2:
+            plan_meta = prompt_parts[1]
+    return resolve_experiment_plan_digest(context, plan_meta)
+
+
+def _dispatch_fingerprint(
+    request: Mapping[str, Any],
+    *,
+    experiment_context: ExperimentContext | Mapping[str, Any] | None = None,
+) -> str:
     """Return the dedup fingerprint for a dispatch request.
 
     The digest includes the semantic goal and data channels. Document
     context is carried by the explicit Research dispatch fingerprint, so
     the same formula and namespace lets a gene analysis reuse the analyst
-    top-level dedup without dropping document identity.
+    top-level dedup without dropping document identity. When an
+    ``experiment_context`` is active, ``_meta`` from ``prompt_parts``
+    is folded into ``plan_digest`` to isolate ablation runs.
 
     Args:
         request: Dispatch request with a ``prompt_parts`` 3-tuple of
             goal description, preset plan meta string, and data list.
+        experiment_context: Optional ablation/experiment isolation
+            namespace overriding ``request.get("experiment_context")``.
 
     Returns:
         The ``analyst_task_fingerprint`` digest for the request.
     """
     goal_description, _meta, data_list = request["prompt_parts"]
+    resolved_context = _dispatch_experiment_context(
+        request,
+        experiment_context=experiment_context,
+        plan_meta=_meta,
+    )
     return analyst_task_fingerprint(
         goal_description=goal_description,
         data_list=data_list,
         obs_file_list=None,
+        experiment_context=resolved_context,
     )
 
 
 def _dispatch_identity(
     request: Mapping[str, Any],
+    *,
+    experiment_context: ExperimentContext | Mapping[str, Any] | None = None,
 ) -> tuple[bool, str | None]:
     """Return the child-layout flag and any explicit dispatch identity."""
     output_dir_is_result_child = (
@@ -333,10 +379,26 @@ def _dispatch_identity(
     ):
         raise ValueError("dispatch_fingerprint must be a non-blank string")
     if explicit_fingerprint is not None:
-        return output_dir_is_result_child, explicit_fingerprint
+        resolved_context = _dispatch_experiment_context(
+            request,
+            experiment_context=experiment_context,
+        )
+        return (
+            output_dir_is_result_child,
+            scope_fingerprint_for_experiment(
+                explicit_fingerprint,
+                resolved_context,
+            ),
+        )
     if output_dir_is_result_child:
         return output_dir_is_result_child, None
-    return output_dir_is_result_child, _dispatch_fingerprint(request)
+    return (
+        output_dir_is_result_child,
+        _dispatch_fingerprint(
+            request,
+            experiment_context=experiment_context,
+        ),
+    )
 
 
 def _normalize_reused_submission(

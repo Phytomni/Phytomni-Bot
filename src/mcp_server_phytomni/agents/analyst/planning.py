@@ -24,6 +24,7 @@ from ...runtime.result_run_layout import (
 )
 from ...runtime.task_dedup import (
     analyst_task_fingerprint,
+    coerce_experiment_context,
     persist_submitted_fingerprint,
     should_reuse_prior_task,
 )
@@ -124,6 +125,9 @@ async def retrieve_plan_submit(
         goal_description=goal_description,
         data_list=data_list,
         obs_file_list=obs_file_list,
+        experiment_context=coerce_experiment_context(
+            kwargs.get("experiment_context")
+        ),
     )
     prior = TaskManager(resolve_tasks_db_path()).get_task_by_fingerprint(
         fingerprint

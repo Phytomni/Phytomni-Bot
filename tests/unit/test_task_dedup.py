@@ -12,8 +12,10 @@ shared from ``runtime/task_dedup.py`` by both analyst entry points.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from mcp.shared.exceptions import McpError
@@ -29,7 +31,11 @@ from mcp_server_phytomni.runtime.fingerprint_jobs import (
 )
 from mcp_server_phytomni.runtime.sqlite import sqlite_transaction
 from mcp_server_phytomni.runtime.task_dedup import (
+    ExperimentContext,
     analyst_task_fingerprint,
+    coerce_experiment_context,
+    resolve_experiment_plan_digest,
+    scope_fingerprint_for_experiment,
     should_reuse_prior_task,
 )
 from mcp_server_phytomni.runtime.task_manager import Submission, TaskManager
@@ -377,3 +383,159 @@ def test_success_probe_preserves_a_cancelled_caller_row(
     assert row["status"] == "cancelled"
     assert row["analysis_id"] == "A-current"
     assert row["output_dir"] == "/out/current"
+
+
+def test_fingerprint_default_matches_baseline_production_hash() -> None:
+    """Omitting experiment_context MUST produce the exact baseline SHA-256."""
+    goal = "Compare drought response"
+    data_list = {"b.tsv": "second", "a.tsv": "first"}
+    obs_files = ["/obs/z.txt", "/obs/a.txt"]
+    expected_payload = {
+        "goal_description": goal,
+        "data_list": sorted(data_list.items()),
+        "obs_file_list": sorted(obs_files),
+    }
+    expected = hashlib.sha256(
+        json.dumps(expected_payload, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+    assert (
+        analyst_task_fingerprint(
+            goal_description=goal,
+            data_list=data_list,
+            obs_file_list=obs_files,
+        )
+        == expected
+    )
+    assert (
+        analyst_task_fingerprint(
+            goal_description=goal,
+            data_list=data_list,
+            obs_file_list=obs_files,
+            experiment_context=None,
+        )
+        == expected
+    )
+
+
+def test_fingerprint_partitions_experiment_context_dimensions() -> None:
+    """Each ExperimentContext field partitions the digest."""
+    base_ctx = ExperimentContext(
+        workflow_version="wf-v1",
+        effective_model="model-a",
+        plan_digest="plan-1",
+        replicate_id="rep-1",
+    )
+    prod_fp = analyst_task_fingerprint("goal", {"a": "A"}, None)
+    exp_fp = analyst_task_fingerprint(
+        "goal", {"a": "A"}, None, experiment_context=base_ctx
+    )
+    retry_fp = analyst_task_fingerprint(
+        "goal", {"a": "A"}, None, experiment_context=base_ctx
+    )
+
+    assert exp_fp == retry_fp
+    assert exp_fp != prod_fp
+    assert exp_fp != analyst_task_fingerprint(
+        "goal",
+        {"a": "A"},
+        None,
+        experiment_context=ExperimentContext(
+            workflow_version="wf-v2",
+            effective_model="model-a",
+            plan_digest="plan-1",
+            replicate_id="rep-1",
+        ),
+    )
+    assert exp_fp != analyst_task_fingerprint(
+        "goal",
+        {"a": "A"},
+        None,
+        experiment_context=ExperimentContext(
+            workflow_version="wf-v1",
+            effective_model="model-b",
+            plan_digest="plan-1",
+            replicate_id="rep-1",
+        ),
+    )
+    assert exp_fp != analyst_task_fingerprint(
+        "goal",
+        {"a": "A"},
+        None,
+        experiment_context=ExperimentContext(
+            workflow_version="wf-v1",
+            effective_model="model-a",
+            plan_digest="plan-2",
+            replicate_id="rep-1",
+        ),
+    )
+    assert exp_fp != analyst_task_fingerprint(
+        "goal",
+        {"a": "A"},
+        None,
+        experiment_context=ExperimentContext(
+            workflow_version="wf-v1",
+            effective_model="model-a",
+            plan_digest="plan-1",
+            replicate_id="rep-2",
+        ),
+    )
+
+
+def test_coerce_experiment_context_normalizes_and_validates() -> None:
+    """Mappings coerce cleanly and malformed inputs raise loudly."""
+    ctx = ExperimentContext("wf-1", "model-a", "digest-1", "rep-1")
+    assert coerce_experiment_context(None) is None
+    assert coerce_experiment_context(ctx) is ctx
+    assert coerce_experiment_context(
+        {
+            "workflow_version": "wf-1",
+            "effective_model": "model-a",
+            "plan_digest": None,
+            "replicate_id": "rep-1",
+        }
+    ) == ExperimentContext("wf-1", "model-a", "", "rep-1")
+
+    with pytest.raises(TypeError, match="ExperimentContext"):
+        coerce_experiment_context(cast(Any, "bad-type"))
+    with pytest.raises(KeyError):
+        coerce_experiment_context({"workflow_version": "wf-1"})
+    with pytest.raises(ValueError, match="workflow_version"):
+        coerce_experiment_context(
+            {"workflow_version": 123, "effective_model": "model-a"}
+        )
+    with pytest.raises(ValueError, match="replicate_id"):
+        coerce_experiment_context(
+            {
+                "workflow_version": "wf-1",
+                "effective_model": "model-a",
+                "replicate_id": 99,
+            }
+        )
+
+
+def test_resolve_plan_digest_and_scope_explicit_fingerprint() -> None:
+    """Plan metadata folds into plan_digest and scopes base fingerprints."""
+    ctx_empty_plan = ExperimentContext("wf-1", "model-a", "", "rep-1")
+    p1 = resolve_experiment_plan_digest(ctx_empty_plan, "plan-one")
+    p2 = resolve_experiment_plan_digest(ctx_empty_plan, "plan-two")
+    assert p1.plan_digest != p2.plan_digest
+    assert p1 == resolve_experiment_plan_digest(ctx_empty_plan, "plan-one")
+
+    ctx_with_plan = ExperimentContext("wf-1", "model-a", "preset-base", "rep")
+    assert resolve_experiment_plan_digest(ctx_with_plan, "") == ctx_with_plan
+    assert (
+        resolve_experiment_plan_digest(ctx_with_plan, "plan-one").plan_digest
+        != resolve_experiment_plan_digest(
+            ctx_with_plan, "plan-two"
+        ).plan_digest
+    )
+
+    assert (
+        scope_fingerprint_for_experiment("explicit-fp", None) == "explicit-fp"
+    )
+    scoped_one = scope_fingerprint_for_experiment("explicit-fp", p1)
+    scoped_two = scope_fingerprint_for_experiment("explicit-fp", p2)
+    assert scoped_one != "explicit-fp"
+    assert scoped_one != scoped_two
+    assert scoped_one == scope_fingerprint_for_experiment("explicit-fp", p1)
