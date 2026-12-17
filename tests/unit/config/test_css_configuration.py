@@ -199,7 +199,7 @@ def test_agent_retrieval_defaults_bounds_and_override_map() -> None:
     assert knowledge.CSS_SCORE_THRESHOLD is None
     assert knowledge.CSS_RERANK_BATCH_SIZE == 128
 
-    assert DataConfig().DATA_PAGE_SIZE == 3
+    assert DataConfig().DATA_PAGE_SIZE == 32
     assert AnalystConfig().TOOL_PAGE_SIZE == 2
     assert ReviewConfig().TOP_N == 16
     assert BriefGeneConfig().TOP_N == 16

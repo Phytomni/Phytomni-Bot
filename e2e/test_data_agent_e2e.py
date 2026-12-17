@@ -68,4 +68,4 @@ async def test_data_agent_exact_cdna_query_e2e(
         "DataAgent",
         {"user_query": payload["arguments"]["user_query"]},
     )
-    assert response.formatted.answer.strip()
+    assert_data_answer(response.formatted.answer)

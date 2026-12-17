@@ -94,6 +94,6 @@ def format_retrieved_doc_fragment(
     body = (
         f"{doc['subtitle']}\n{content_field}"
         if doc.get("subtitle")
-        else doc.get("content", "")
+        else content_field
     )
     return f"{header}\n{body} [{label} {index + 1} end]"

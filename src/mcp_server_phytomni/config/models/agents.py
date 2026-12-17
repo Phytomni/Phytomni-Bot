@@ -107,7 +107,7 @@ class DataConfig(KnowledgeConfig):
             ),
         ),
     ] = ""
-    DATA_PAGE_SIZE: int = Field(default=3, ge=1)
+    DATA_PAGE_SIZE: int = Field(default=32, ge=1)
 
     _validate_data_kb_id = field_validator(
         *DATA_REQUIRED_ENDPOINT_FIELDS,

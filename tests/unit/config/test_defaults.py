@@ -401,7 +401,7 @@ def test_config_inheritance_keeps_agent_defaults_available():
     assert knowledge_config.TOP_N == 16
     assert knowledge_config.CSS_QUERY_TYPE == "hybrid"
     assert knowledge_config.CSS_RERANK_ENABLE is True
-    assert data_config.DATA_PAGE_SIZE == 3
+    assert data_config.DATA_PAGE_SIZE == 32
     assert data_config.SIMPLIFY_RESPONSE is True
 
 
