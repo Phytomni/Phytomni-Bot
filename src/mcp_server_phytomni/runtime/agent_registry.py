@@ -13,6 +13,12 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from ..agents.shared.profiles import (
+    WorkflowProfile,
+    compute_workflow_signature,
+    extract_workflow_behavior_values,
+    should_filter_behavior_fields,
+)
 from .langgraph_runner import GraphRegistry
 
 _AGENT_REGISTRY: GraphRegistry[Any] = GraphRegistry()
@@ -22,6 +28,9 @@ def get_cached_agent[AgentT](
     name: str,
     factory: Callable[[], AgentT],
     fingerprint_values: Mapping[str, Any] | None = None,
+    *,
+    workflow_profile: WorkflowProfile | str | None = None,
+    behavior_only: bool = False,
 ) -> AgentT:
     """Return a cached agent for an explicit non-secret fingerprint.
 
@@ -29,11 +38,24 @@ def get_cached_agent[AgentT](
         name: Agent name identifier.
         factory: Callable that creates a new agent instance.
         fingerprint_values: Optional config values for cache key.
+        workflow_profile: Optional workflow profile for behavior-only caching.
+        behavior_only: When True, filter ``fingerprint_values`` to
+            behavior-affecting workflow fields only.
 
     Returns:
         AgentT: Cached or newly created agent instance.
     """
-    return _AGENT_REGISTRY.get_or_create(name, factory, fingerprint_values)
+    resolved = fingerprint_values
+    if should_filter_behavior_fields(
+        fingerprint_values,
+        workflow_profile=workflow_profile,
+        behavior_only=behavior_only,
+    ):
+        resolved = extract_workflow_behavior_values(
+            fingerprint_values,
+            workflow_profile=workflow_profile,
+        )
+    return _AGENT_REGISTRY.get_or_create(name, factory, resolved)
 
 
 def clear_agent_registry(name: str | None = None) -> None:
@@ -48,16 +70,49 @@ def clear_agent_registry(name: str | None = None) -> None:
     _AGENT_REGISTRY.clear(name)
 
 
-def agent_fingerprint_values(**values: Any) -> dict[str, Any]:
+def agent_fingerprint_values(
+    *,
+    behavior_only: bool = False,
+    workflow_profile: WorkflowProfile | str | None = None,
+    **values: Any,
+) -> dict[str, Any]:
     """Build registry fingerprint values from configs and plain values.
 
     Args:
+        behavior_only: When True, strip model/deployment-only fields and
+            retain only behavior-affecting workflow fields.
+        workflow_profile: Optional workflow profile included in behavior
+            fingerprints.
         **values: Keyword config values to include in fingerprint.
 
     Returns:
         dict[str, Any]: Processed values with BaseModel objects dumped to dict.
     """
-    return {key: _dump_value(value) for key, value in values.items()}
+    dumped = {key: _dump_value(value) for key, value in values.items()}
+    if should_filter_behavior_fields(
+        dumped,
+        workflow_profile=workflow_profile,
+        behavior_only=behavior_only,
+    ):
+        return extract_workflow_behavior_values(
+            dumped,
+            workflow_profile=workflow_profile,
+        )
+    return dumped
+
+
+def agent_workflow_signature(
+    name: str,
+    fingerprint_values: Mapping[str, Any] | None = None,
+    *,
+    workflow_profile: WorkflowProfile | str | None = None,
+) -> str:
+    """Return a behavior-only workflow signature for ``name``."""
+    return compute_workflow_signature(
+        name,
+        fingerprint_values,
+        workflow_profile=workflow_profile,
+    )
 
 
 def _dump_value(value: Any) -> Any:

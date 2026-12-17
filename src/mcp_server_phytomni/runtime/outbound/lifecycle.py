@@ -8,12 +8,14 @@ from __future__ import annotations
 import asyncio
 import importlib
 import inspect
+import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, Any, Final
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import httpx
 from openai import AsyncOpenAI
@@ -23,6 +25,7 @@ from ...config.relay_mode import relay_mode_enabled
 from ...config.settings import get_sensitive_config
 from ...storage.obs_client import ObsClient
 from ..async_utils import log_task_failure
+from ..call_ledger import OUTBOUND_CALL_ID_HEADER, current_outbound_call_id
 from ..cleanup import aclose_cleanup_runtime
 from .http import (
     BoundAsyncRequestClient,
@@ -81,6 +84,7 @@ class OutboundRuntime:
     obs: ObsClientRuntime | None
     interop: InteropResourceRuntime | None
     _close_state: _OutboundRuntimeCloseState = field(repr=False)
+    deployment: EndpointDeploymentSummary | None = None
 
     @property
     def closing(self) -> bool:
@@ -165,6 +169,156 @@ def _log_shutdown_summary(
     _LOGGER.info("outbound runtime shutdown pools=%s", pools)
 
 
+DEPLOYMENT_MANIFEST_UNAVAILABLE: Final[str] = "deployment_manifest_unavailable"
+UNVERIFIED_DEPLOYMENT_VERSION: Final[str] = "unverified"
+
+
+@dataclass(frozen=True, slots=True)
+class EndpointDeploymentSummary:
+    """Sanitized read-only deployment provenance for one service alias."""
+
+    service_alias: str
+    deployment_verified_version: str = UNVERIFIED_DEPLOYMENT_VERSION
+    build_version: str | None = None
+    deployment_digest: str | None = None
+    missing_evidence_reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class EffectiveEndpointSummary:
+    """Sanitized effective LLM endpoint and deployment summary.
+
+    Exposes transport mode, configuration presence, and verified manifest
+    metadata without revealing credentials or raw upstream URLs.
+    """
+
+    transport_mode: Literal["direct", "relay"]
+    endpoint_configured: bool
+    service_alias: str
+    deployment_verified_version: str = UNVERIFIED_DEPLOYMENT_VERSION
+    build_version: str | None = None
+    deployment_digest: str | None = None
+    missing_evidence_reason: str | None = None
+
+
+def sanitize_provenance_token(value: object) -> str | None:
+    """Return a bounded sanitized manifest/provenance token or None."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if (
+        not cleaned
+        or "://" in cleaned
+        or cleaned.startswith(("sk-", "Bearer "))
+        or any(ch.isspace() for ch in cleaned)
+    ):
+        return None
+    return cleaned[:128]
+
+
+def _read_manifest_services(
+    manifest_path: str | None,
+) -> Mapping[Any, Any] | None:
+    if not manifest_path:
+        return None
+    try:
+        raw = Path(manifest_path).expanduser().read_text(encoding="utf-8")
+        parsed = json.loads(raw)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    services = parsed.get("services")
+    return services if isinstance(services, Mapping) else None
+
+
+def resolve_deployment_manifest_summary(
+    manifest_path: str | None,
+    *,
+    service_alias: str,
+) -> EndpointDeploymentSummary:
+    """Load read-only deployment version evidence for ``service_alias``."""
+    alias = sanitize_provenance_token(service_alias) or "unknown"
+    summary = EndpointDeploymentSummary(
+        service_alias=alias,
+        deployment_verified_version=UNVERIFIED_DEPLOYMENT_VERSION,
+        missing_evidence_reason=DEPLOYMENT_MANIFEST_UNAVAILABLE,
+    )
+    services = _read_manifest_services(manifest_path)
+    entry = services.get(alias) if services is not None else None
+    if isinstance(entry, Mapping):
+        build_version = sanitize_provenance_token(entry.get("build_version"))
+        deployment_digest = sanitize_provenance_token(
+            entry.get("deployment_digest")
+        )
+        verified_version = deployment_digest or build_version
+        if verified_version:
+            summary = EndpointDeploymentSummary(
+                service_alias=alias,
+                deployment_verified_version=verified_version,
+                build_version=build_version,
+                deployment_digest=deployment_digest,
+                missing_evidence_reason=None,
+            )
+    return summary
+
+
+def resolve_openai_endpoint_provenance(
+    config: ServerConfig,
+    *,
+    service_alias: str = "llm",
+) -> EndpointDeploymentSummary:
+    """Resolve endpoint deployment manifest provenance from ``config``."""
+    manifest_path = getattr(config, "DEPLOYMENT_MANIFEST_PATH", None)
+    return resolve_deployment_manifest_summary(
+        manifest_path,
+        service_alias=service_alias,
+    )
+
+
+def resolve_effective_endpoint_summary(
+    config: ServerConfig | None = None,
+    *,
+    service_alias: str = "llm",
+    runtime: OutboundRuntime | None = None,
+) -> EffectiveEndpointSummary:
+    """Return a sanitized effective endpoint and deployment summary."""
+    resolved = config if config is not None else ServerConfig()
+    transport_mode: Literal["direct", "relay"] = (
+        "relay" if relay_mode_enabled() else "direct"
+    )
+    endpoint_configured = False
+    try:
+        api_key, base_url = _openai_endpoint(resolved)
+        endpoint_configured = bool(
+            api_key and (base_url or transport_mode == "direct")
+        )
+    except (RuntimeError, ValueError):
+        endpoint_configured = False
+
+    normalized_alias = sanitize_provenance_token(service_alias) or "unknown"
+    if (
+        runtime is not None
+        and runtime.deployment is not None
+        and runtime.deployment.service_alias == normalized_alias
+    ):
+        deployment = runtime.deployment
+    else:
+        deployment = resolve_openai_endpoint_provenance(
+            resolved,
+            service_alias=normalized_alias,
+        )
+    return EffectiveEndpointSummary(
+        transport_mode=transport_mode,
+        endpoint_configured=endpoint_configured,
+        service_alias=deployment.service_alias,
+        deployment_verified_version=deployment.deployment_verified_version,
+        build_version=deployment.build_version,
+        deployment_digest=deployment.deployment_digest,
+        missing_evidence_reason=deployment.missing_evidence_reason,
+    )
+
+
 def _openai_endpoint(
     config: ServerConfig,
 ) -> tuple[str, str | None]:
@@ -179,6 +333,15 @@ def _openai_endpoint(
         sensitive.API_KEY.get_secret_value(),
         sensitive.BASE_URL or None,
     )
+
+
+async def _inject_relay_call_id(request: httpx.Request) -> None:
+    """Propagate the active outbound call ID header when in relay mode."""
+    if not relay_mode_enabled():
+        return
+    call_id = current_outbound_call_id.get()
+    if call_id and OUTBOUND_CALL_ID_HEADER not in request.headers:
+        request.headers[OUTBOUND_CALL_ID_HEADER] = call_id
 
 
 async def _close_openai_resource(
@@ -208,6 +371,7 @@ async def _build_openai_client(
             max_connections=config.HTTP_MAX_CONNECTIONS,
             max_keepalive_connections=config.HTTP_MAX_KEEPALIVE,
         ),
+        event_hooks={"request": [_inject_relay_call_id]},
     )
     try:
         client = factories.openai(
@@ -290,6 +454,7 @@ async def init_outbound_runtime(
         obs=obs,
         interop=interop,
         _close_state=_OutboundRuntimeCloseState(stack),
+        deployment=resolve_openai_endpoint_provenance(resolved),
     )
     _RUNTIME_STATE["runtime"] = runtime
     _log_startup_summary(pools.snapshots())
@@ -341,10 +506,16 @@ async def aclose_outbound_runtime() -> None:
 
 
 __all__ = [
+    "EffectiveEndpointSummary",
+    "EndpointDeploymentSummary",
     "OutboundResourceFactories",
     "OutboundRuntime",
     "OutboundRuntimeStateError",
     "aclose_outbound_runtime",
     "current_outbound_runtime",
     "init_outbound_runtime",
+    "resolve_deployment_manifest_summary",
+    "resolve_effective_endpoint_summary",
+    "resolve_openai_endpoint_provenance",
+    "sanitize_provenance_token",
 ]

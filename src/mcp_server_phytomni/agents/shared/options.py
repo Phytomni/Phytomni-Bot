@@ -18,6 +18,7 @@ from ...runtime.locale import (
     current_effective_locale,
     locale_instruction,
 )
+from .profiles import EVALUATION_PROFILE_OVERRIDE_FIELDS
 
 __all__ = [
     "SubmitKwargsSpec",
@@ -96,12 +97,21 @@ def reject_chat_provider_overrides(values: Mapping[str, object]) -> None:
         values: Public or internal Chat keyword arguments.
 
     Raises:
-        TypeError: If a caller supplies a provider credential or endpoint.
+        TypeError: If a caller supplies a provider credential, endpoint,
+            or server-owned evaluation profile override.
     """
     obsolete = sorted(_CHAT_PROVIDER_OWNERSHIP_FIELDS.intersection(values))
     if obsolete:
         joined = ", ".join(obsolete)
         raise TypeError(f"Chat provider fields are process-owned: {joined}")
+    profile_fields = sorted(
+        EVALUATION_PROFILE_OVERRIDE_FIELDS.intersection(values)
+    )
+    if profile_fields:
+        joined = ", ".join(profile_fields)
+        raise TypeError(
+            f"Evaluation profile fields are server-owned: {joined}"
+        )
 
 
 def build_chat_kwargs(

@@ -16,6 +16,10 @@ from __future__ import annotations
 from typing import Any, NamedTuple
 
 from ..agents.shared.options import build_chat_kwargs
+from ..agents.shared.profiles import (
+    apply_evaluation_profile_to_chat_kwargs,
+    apply_evaluation_profile_to_retrieve_kwargs,
+)
 from ..config.defaults import (
     AnalystConfig,
     ChatConfig,
@@ -88,7 +92,7 @@ def chat_kwargs(
     kwargs = build_chat_kwargs({}, config, sensitive, locale=locale)
     kwargs["response_format"] = config.RESPONSE_FORMAT
     kwargs["max_tokens"] = config.MAX_TOKENS
-    return kwargs
+    return apply_evaluation_profile_to_chat_kwargs(kwargs)
 
 
 def chat_call_kwargs(
@@ -109,7 +113,7 @@ def chat_call_kwargs(
 
 def retrieve_kwargs(config: KnowledgeConfig) -> dict[str, Any]:
     """Return CSS search and optional rerank kwargs from a handler's config."""
-    return {
+    kwargs = {
         "css_url": config.CSS_URL,
         "css_username": config.CSS_USERNAME,
         "css_general_kb_id": config.CSS_GENERAL_KB_ID,
@@ -133,6 +137,7 @@ def retrieve_kwargs(config: KnowledgeConfig) -> dict[str, Any]:
         "css_score_threshold": config.CSS_SCORE_THRESHOLD,
         "top_n": config.TOP_N,
     }
+    return apply_evaluation_profile_to_retrieve_kwargs(kwargs)
 
 
 def obs_kwargs(
