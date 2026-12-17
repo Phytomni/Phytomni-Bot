@@ -10,12 +10,18 @@ This module exposes `GeneNetworkState`, `GeneNetworkAgents`, and
 them through AnalystAgent, and returns submitted task metadata.
 """
 
+import hashlib
+import json
 import logging
+import math
 import operator
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import (
     Annotated,
     Any,
+    Final,
 )
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -84,6 +90,435 @@ GENE_NETWORK_TEMPLATE_PATHS = {
         "user/gene_network_analysis_meta",
     )
 }
+NETWORK_CANDIDATE_SNAPSHOT_ROLE = "network_candidate_snapshot"
+NETWORK_CANDIDATE_SNAPSHOT_FILENAME = "network_candidate_snapshot.json"
+DEFAULT_TOP20_MAX_ROWS: Final[int] = 20
+_CANONICAL_ID_HEADER_CANDIDATES: Final[tuple[str, ...]] = (
+    "canonical_gene_id",
+    "canonical_id",
+)
+NETWORK_CANDIDATE_SNAPSHOT_INSTRUCTIONS = """### CANDIDATE SNAPSHOT CONTRACT
+
+Persist the complete pre-cutoff candidate table before applying any top-20
+truncation (`scientific_data` in `.phytomni-artifacts.json`). Retain every
+candidate row beyond rank 20 and include `source_row_index`, `raw_rank`,
+`gene_id`, `entity_id`, `score`, `network_evidence`, `data_version`, and
+`source_file_sha256`. When only a truncated top-20 table is available, set
+`coverage` to `"partial"` with an explicit `missing_scope_note` instead of
+fabricating ranks beyond 20.
+"""
+
+
+def append_network_candidate_snapshot_contract(text: str) -> str:
+    """Append the pre-cutoff candidate snapshot contract once to a prompt."""
+    if NETWORK_CANDIDATE_SNAPSHOT_INSTRUCTIONS in text:
+        return text
+    return f"{text.rstrip()}\n\n{NETWORK_CANDIDATE_SNAPSHOT_INSTRUCTIONS}"
+
+
+def build_network_snapshot_artifact_descriptor(
+    snapshot: Mapping[str, Any],
+    *,
+    name: str = NETWORK_CANDIDATE_SNAPSHOT_FILENAME,
+) -> dict[str, Any]:
+    """Build a V2-compatible inline JSON artifact descriptor for a snapshot.
+
+    Args:
+        snapshot: Serialized pre-cutoff network candidate snapshot mapping.
+        name: Bounded filename metadata for the published artifact.
+
+    Returns:
+        Artifact descriptor dictionary carrying ``target_kind``, ``role``,
+        ``name``, ``media_type``, ``size_bytes``, ``download_ref``, and
+        ephemeral ``inline_json`` bytes for V2 runtime target binding.
+    """
+    payload_bytes = json.dumps(
+        dict(snapshot),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    digest = hashlib.sha256(payload_bytes).hexdigest()[:32]
+    target_id = f"artifact-{digest}"
+    return {
+        "id": target_id,
+        "target_kind": "artifact",
+        "role": NETWORK_CANDIDATE_SNAPSHOT_ROLE,
+        "name": name,
+        "media_type": "application/json",
+        "size_bytes": len(payload_bytes),
+        "download_ref": f"inline-artifact:{target_id}",
+        "inline_json": payload_bytes,
+    }
+
+
+def attach_network_snapshot_artifact(
+    payload: Mapping[str, Any],
+    snapshot: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Return a copy of ``payload`` with the snapshot artifact attached.
+
+    Args:
+        payload: Agent or chain result dictionary.
+        snapshot: Pre-cutoff candidate snapshot dictionary.
+
+    Returns:
+        New dictionary with ``execution["artifacts"]`` containing the
+        ``network_candidate_snapshot`` descriptor without duplicating entries.
+    """
+    descriptor = build_network_snapshot_artifact_descriptor(snapshot)
+    existing_execution = payload.get("execution")
+    execution = (
+        dict(existing_execution)
+        if isinstance(existing_execution, Mapping)
+        else {}
+    )
+    raw_artifacts = execution.get("artifacts")
+    artifacts = (
+        [dict(item) for item in raw_artifacts if isinstance(item, Mapping)]
+        if isinstance(raw_artifacts, list)
+        else []
+    )
+    if all(item.get("id") != descriptor["id"] for item in artifacts):
+        artifacts.append(descriptor)
+    execution["artifacts"] = artifacts
+    return {**payload, "execution": execution}
+
+
+def _extract_candidate_snapshot(
+    result: Mapping[str, Any],
+) -> Mapping[str, Any] | None:
+    """Return a pre-cutoff candidate snapshot from graph result slots."""
+    direct = result.get("candidate_snapshot")
+    if isinstance(direct, Mapping):
+        return direct
+    task = result.get("network_task")
+    if isinstance(task, Mapping):
+        nested = task.get("candidate_snapshot")
+        if isinstance(nested, Mapping):
+            return nested
+    state = result.get("phytomni_state")
+    if isinstance(state, Mapping):
+        nested = state.get("candidate_snapshot")
+        if isinstance(nested, Mapping):
+            return nested
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateSnapshotOptions:
+    """Configuration options for pre-cutoff candidate snapshot capture."""
+
+    gene_id_key: str = "gene_id"
+    source_file_sha256: str | None = None
+    data_version: str | None = None
+    full_table: bool | None = None
+    alias_map: Mapping[str, str] | None = None
+    manual_additions: Sequence[Mapping[str, Any]] | None = None
+    max_rows: int = DEFAULT_TOP20_MAX_ROWS
+
+
+@dataclass(frozen=True, slots=True)
+class ManualDecisionContext:
+    """Correlation metadata for manual-addition decision events."""
+
+    execution_id: str | None = None
+    run_id: str | None = None
+    parent_id: str | None = None
+    revision: int = 1
+    snapshot_sha256: str | None = None
+
+
+def canonical_json_bytes(payload: Mapping[str, Any]) -> bytes:
+    """Encode a mapping as canonical UTF-8 JSON bytes."""
+    return json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+def compute_snapshot_sha256(snapshot: Mapping[str, Any]) -> str:
+    """Compute a deterministic SHA-256 digest of snapshot contents."""
+    payload = {k: v for k, v in snapshot.items() if k != "snapshot_sha256"}
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
+def build_manual_candidate_addition(
+    gene_id: str,
+    *,
+    source: str,
+    rationale: str,
+    added_at: str | None = None,
+) -> dict[str, Any]:
+    """Build a manual candidate addition with ``model_raw_rank=None``."""
+    clean_gene = gene_id.strip()
+    clean_source = source.strip()
+    clean_rationale = rationale.strip()
+    if not clean_gene or not clean_source or not clean_rationale:
+        raise ValueError(
+            "manual addition requires non-empty gene_id, source, and rationale"
+        )
+    if added_at is None:
+        timestamp = (
+            datetime.now(UTC)
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+    else:
+        timestamp = added_at.strip()
+        if not timestamp:
+            raise ValueError("added_at must not be blank")
+    return {
+        "gene_id": clean_gene,
+        "source": clean_source,
+        "added_at": timestamp,
+        "rationale": clean_rationale,
+        "model_raw_rank": None,
+    }
+
+
+def add_manual_candidate(
+    snapshot: Mapping[str, Any],
+    *,
+    gene_id: str,
+    source: str,
+    rationale: str,
+    added_at: str | None = None,
+) -> dict[str, Any]:
+    """Return a snapshot copy with a manual addition and updated digest."""
+    entry = build_manual_candidate_addition(
+        gene_id, source=source, rationale=rationale, added_at=added_at
+    )
+    additions = [
+        dict(item)
+        for item in snapshot.get("manual_additions", [])
+        if isinstance(item, Mapping)
+    ]
+    additions.append(entry)
+    events = [
+        dict(item)
+        for item in snapshot.get("filter_events", [])
+        if isinstance(item, Mapping)
+    ]
+    next_seq = max(
+        (
+            int(item["step_seq"])
+            for item in events
+            if isinstance(item.get("step_seq"), int)
+            and not isinstance(item.get("step_seq"), bool)
+        ),
+        default=0,
+    )
+    events.append(
+        {
+            "step_seq": next_seq + 1,
+            "stage": "manual_addition",
+            "action": "add_manual_candidate",
+            "gene_id": entry["gene_id"],
+            "entity_id": entry["gene_id"],
+            "reason": entry["rationale"],
+            "source": entry["source"],
+        }
+    )
+    updated = {
+        **snapshot,
+        "manual_additions": additions,
+        "filter_events": events,
+    }
+    updated["snapshot_sha256"] = compute_snapshot_sha256(updated)
+    return updated
+
+
+def manual_addition_decision_event_record(
+    addition: Mapping[str, Any],
+    *,
+    context: ManualDecisionContext | None = None,
+) -> dict[str, Any]:
+    """Build a pure-dict decision-event record for one manual addition."""
+    ctx = context or ManualDecisionContext()
+    if addition.get("model_raw_rank") is not None:
+        raise ValueError("manual addition must keep model_raw_rank as None")
+    gene_id = str(addition.get("gene_id") or "").strip()
+    source = str(addition.get("source") or "").strip()
+    rationale = str(addition.get("rationale") or "").strip()
+    added_at = str(addition.get("added_at") or "").strip()
+    if not gene_id or not source or not rationale or not added_at:
+        raise ValueError("manual addition record is incomplete")
+    if ctx.revision < 1:
+        raise ValueError("revision must be >= 1")
+    digest = hashlib.sha256(
+        canonical_json_bytes(
+            {
+                "gene_id": gene_id,
+                "source": source,
+                "rationale": rationale,
+                "added_at": added_at,
+            }
+        )
+    ).hexdigest()
+    evidence_ref: dict[str, Any] = {
+        "kind": "network_manual_addition",
+        "gene_id": gene_id,
+        "source": source,
+        "model_raw_rank": None,
+    }
+    if ctx.snapshot_sha256:
+        evidence_ref["snapshot_sha256"] = ctx.snapshot_sha256
+    return {
+        "decision_id": f"dec-{digest[:24]}",
+        "parent_id": ctx.parent_id,
+        "revision": ctx.revision,
+        "execution_id": ctx.execution_id,
+        "run_id": ctx.run_id,
+        "operation_id": "",
+        "stage": "proposal",
+        "actor": "human_override",
+        "action": "edit",
+        "summary_digest": digest,
+        "evidence_refs": [evidence_ref],
+        "created_at": added_at,
+    }
+
+
+def order_filter_events(
+    filter_events: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Sort filter events deterministically by ``step_seq``."""
+    normalized: list[dict[str, Any]] = []
+    for event in filter_events:
+        step_seq = event.get("step_seq")
+        if isinstance(step_seq, bool) or not isinstance(step_seq, int):
+            raise ValueError("every filter event requires an int step_seq")
+        normalized.append(dict(event))
+    return sorted(
+        normalized,
+        key=lambda item: (
+            int(item["step_seq"]),
+            str(item.get("stage") or ""),
+            str(item.get("action") or ""),
+            str(item.get("gene_id") or ""),
+            str(item.get("entity_id") or ""),
+        ),
+    )
+
+
+def _apply_replay_event(
+    event: Mapping[str, Any], state: dict[str, Any]
+) -> None:
+    """Apply one ordered filter event to the replay state."""
+    action = str(event.get("action") or "")
+    gene_id = event.get("gene_id")
+    entity_id = event.get("entity_id")
+    if action == "deduplicate_alias":
+        if (
+            isinstance(entity_id, str)
+            and entity_id
+            and isinstance(gene_id, str)
+            and gene_id
+        ):
+            state["alias_dedup_map"][entity_id] = gene_id
+        return
+    if not isinstance(gene_id, str) or not gene_id:
+        return
+    selected: list[str] = state["selected_gene_ids"]
+    excluded: list[str] = state["excluded_gene_ids"]
+    if action == "select":
+        if gene_id in excluded:
+            excluded.remove(gene_id)
+        if gene_id not in selected:
+            selected.append(gene_id)
+    elif action == "exclude":
+        if gene_id in selected:
+            selected.remove(gene_id)
+        if gene_id not in excluded:
+            excluded.append(gene_id)
+        reason = event.get("reason")
+        state["exclusion_reasons"][gene_id] = (
+            str(reason) if reason is not None else None
+        )
+    elif action == "add_manual_candidate":
+        if gene_id not in state["manual_gene_ids"]:
+            state["manual_gene_ids"].append(gene_id)
+
+
+def replay_filter_events(
+    filter_events: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Replay out-of-order ``filter_events`` sorted by ``step_seq``."""
+    ordered = order_filter_events(filter_events)
+    payload: dict[str, Any] = {
+        "ordered_events": ordered,
+        "selected_gene_ids": [],
+        "excluded_gene_ids": [],
+        "exclusion_reasons": {},
+        "alias_dedup_map": {},
+        "manual_gene_ids": [],
+    }
+    for event in ordered:
+        _apply_replay_event(event, payload)
+    digest = hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+    return {**payload, "replay_sha256": digest}
+
+
+def first_present(
+    row: Mapping[str, Any], candidates: tuple[str, ...]
+) -> str | None:
+    """Return the first non-empty stripped value across candidate keys."""
+    for key in candidates:
+        raw = row.get(key)
+        if raw is not None and (text := str(raw).strip()):
+            return text
+    return None
+
+
+def parse_optional_int(value: str | None, *, minimum: int) -> int | None:
+    """Parse an integer string >= ``minimum`` when valid."""
+    if value is None:
+        return None
+    try:
+        parsed = int(value)
+    except ValueError:
+        return None
+    return parsed if parsed >= minimum else None
+
+
+def parse_optional_float(value: str | None) -> float | None:
+    """Parse a finite float string when valid."""
+    if value is None:
+        return None
+    try:
+        parsed = float(value)
+    except ValueError:
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def split_aliases(value: str | None) -> list[str]:
+    """Split a delimited alias cell into non-empty tokens."""
+    if not value:
+        return []
+    parts = value.replace(";", ",").replace("|", ",").split(",")
+    return [part.strip() for part in parts if part.strip()]
+
+
+def resolve_canonical_gene_id(
+    row: Mapping[str, Any],
+    raw_id: str,
+    entity_id: str,
+    alias_map: Mapping[str, str] | None,
+) -> str:
+    """Resolve the canonical gene identifier for one candidate row."""
+    canonical = first_present(row, _CANONICAL_ID_HEADER_CANDIDATES)
+    if canonical is not None:
+        return canonical
+    if alias_map and raw_id in alias_map:
+        return alias_map[raw_id]
+    if alias_map and entity_id in alias_map:
+        return alias_map[entity_id]
+    return raw_id
 
 
 class GeneNetworkState(ParallelDispatchState):
@@ -323,8 +758,10 @@ class GeneNetworkAgents:
             goal_path,
             {"to_id": to_id},
         )
-        meta = append_artifact_manifest_contract(
-            get_prompt(self.gene_network_config.PROMPT_FILE, meta_path)
+        meta = append_network_candidate_snapshot_contract(
+            append_artifact_manifest_contract(
+                get_prompt(self.gene_network_config.PROMPT_FILE, meta_path)
+            )
         )
         data_list = get_data_list(
             self.gene_network_config.DEEPGENOME_DATA,
@@ -469,10 +906,14 @@ class GeneNetworkAgents:
                 },
             ),
         )
-        return finalize_analysis_submission(
+        finalized = finalize_analysis_submission(
             result,
             _network_submission_outcome(result),
         )
+        snapshot = _extract_candidate_snapshot(result)
+        if snapshot is not None:
+            return attach_network_snapshot_artifact(finalized, snapshot)
+        return finalized
 
 
 async def network_analysis(

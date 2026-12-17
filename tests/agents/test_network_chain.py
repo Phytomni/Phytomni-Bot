@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import logging
 import traceback
 from concurrent.futures import Executor, Future
@@ -610,3 +611,80 @@ async def test_network_arun_rejects_projector_doomed_task_ids(
         match="no remote task was accepted",
     ):
         await agent.arun("osa", "TO:0000207")
+
+
+def _write_sample_chain_csv(csv_path: Path) -> Path:
+    """Write a 22-candidate CSV with ties for chain snapshot testing."""
+    lines = ["raw_rank,gene_id,score,network_evidence"]
+    for idx in range(1, 23):
+        score = 0.95 if idx in (3, 4) else round(1.0 - idx * 0.01, 2)
+        lines.append(f"{idx},Os01g{idx:07d},{score},coexpression")
+    csv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return csv_path
+
+
+def _assert_snapshot_file_matches(
+    path_str: str, snapshot: dict[str, Any]
+) -> None:
+    """Assert the persisted local JSON snapshot matches the returned dict."""
+    snapshot_file = Path(path_str)
+    assert snapshot_file.is_file()
+    assert json.loads(snapshot_file.read_text(encoding="utf-8")) == snapshot
+
+
+async def test_chain_persists_pre_cutoff_snapshot_and_artifact_descriptor(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Chain saves local snapshot JSON and attaches V2 artifact metadata."""
+    csv_path = _write_sample_chain_csv(tmp_path / "TO_0000207_top20_gene.csv")
+
+    monkeypatch.setattr(
+        chain,
+        "network_analysis",
+        AsyncMock(
+            return_value={
+                "network_task": {"output_dir": "/obs/phytomni/net-out"},
+                "output_dir": "/obs/phytomni/net-out",
+                "task_id": "net-task",
+            }
+        ),
+    )
+    monkeypatch.setattr(chain, "_scratch_dir_for", lambda _uid: tmp_path)
+    monkeypatch.setattr(
+        chain,
+        "_download_top20_csv",
+        AsyncMock(return_value=csv_path),
+    )
+    monkeypatch.setattr(
+        chain,
+        "gene_function",
+        AsyncMock(return_value={"task_id": "gene-task"}),
+    )
+
+    result = await chain.network_to_deep_genome_chain(
+        "oryza sativa",
+        "TO:0000207",
+        manual_additions=[
+            {
+                "gene_id": "Os01g0000099",
+                "source": "domain_expert_review",
+                "added_at": "2026-12-17T12:00:00Z",
+                "rationale": "Mutant phenotype evidence.",
+            }
+        ],
+    )
+
+    assert len(result["gene_ids"]) == 20
+    snapshot = result["candidate_snapshot"]
+    assert snapshot["coverage"] == "full"
+    assert len(snapshot["raw_candidates"]) == 22
+    assert snapshot["manual_additions"][0]["model_raw_rank"] is None
+    _assert_snapshot_file_matches(result["candidate_snapshot_path"], snapshot)
+    artifacts = result["execution"]["artifacts"]
+    assert len(artifacts) == 1
+    assert artifacts[0]["role"] == "network_candidate_snapshot"
+    assert artifacts[0]["target_kind"] == "artifact"
+    assert artifacts[0]["name"] == "network_candidate_snapshot.json"
+    assert artifacts[0]["media_type"] == "application/json"
+    assert isinstance(artifacts[0]["inline_json"], bytes)
