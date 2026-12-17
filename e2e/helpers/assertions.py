@@ -55,6 +55,9 @@ MIN_REVIEW_SECTIONS = 3
 # captures "the multi-section path ran" without being brittle to that
 # variation, yet still yields 0 for an empty or unstructured answer.
 ATX_SECTION = re.compile(r"^\s{0,3}#{2,6}\s+\S")
+_ARCHIVE_CHILD_SEGMENT = re.compile(
+    r"^part-(?:00[1-9]|0[1-9][0-9]|1[0-9]{2})$"
+)
 
 
 def markdown_body(answer: str) -> str:
@@ -281,6 +284,31 @@ def assert_remote_run_terminal_payload(
     return archive
 
 
+def _resolve_archive_run_root(output_dirs: Any) -> PurePosixPath:
+    """Resolve the OBS prefix where Bot published the result archive.
+
+    Accepts either a single collapsed run root (legacy fixture shape) or
+    settled ``execution.output_dirs`` containing child ``part-NNN`` paths,
+    matching ``runtime.result_archive._run_root``.
+    """
+    assert isinstance(output_dirs, list) and output_dirs
+    paths: list[PurePosixPath] = []
+    for entry in output_dirs:
+        assert isinstance(entry, str) and entry
+        path = PurePosixPath(entry)
+        assert path.is_absolute() and ".." not in path.parts
+        paths.append(path)
+    child_paths = [
+        path for path in paths if _ARCHIVE_CHILD_SEGMENT.fullmatch(path.name)
+    ]
+    if child_paths:
+        parents = {path.parent for path in child_paths}
+        assert len(parents) == 1, "result children did not share one root"
+        return parents.pop()
+    assert len(paths) == 1
+    return paths[0]
+
+
 def fetch_authenticated_result_archive(
     run_record: dict[str, Any],
     *,
@@ -299,12 +327,7 @@ def fetch_authenticated_result_archive(
     assert isinstance(result, dict)
     archive = assert_remote_run_terminal_payload(result, agent=agent)
     execution = result["execution"]
-    output_dirs = execution.get("output_dirs")
-    assert isinstance(output_dirs, list) and len(output_dirs) == 1
-    run_root = output_dirs[0]
-    assert isinstance(run_root, str) and run_root
-    path = PurePosixPath(run_root)
-    assert path.is_absolute() and ".." not in path.parts
+    path = _resolve_archive_run_root(execution.get("output_dirs"))
 
     delivery = execution["delivery"]
     digest = delivery.get("inventory_digest")

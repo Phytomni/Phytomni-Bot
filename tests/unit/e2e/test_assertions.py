@@ -175,3 +175,79 @@ def test_result_archive_fetch_uses_public_run_root(
     access = observed["access"]
     assert isinstance(access, assertions.ObsAccessOptions)
     assert access.client is not None
+
+
+@pytest.mark.parametrize(
+    ("output_dirs", "expected_root"),
+    [
+        (
+            [
+                "/obs/runs/analyst-run",
+                "/obs/runs/analyst-run/children/part-001",
+            ],
+            "/obs/runs/analyst-run/children",
+        ),
+        (
+            ["/obs/runs/analyst-run/children/part-001"],
+            "/obs/runs/analyst-run/children",
+        ),
+    ],
+)
+def test_result_archive_fetch_resolves_settled_child_output_dirs(
+    monkeypatch: pytest.MonkeyPatch,
+    output_dirs: list[str],
+    expected_root: str,
+) -> None:
+    """Settled child output_dirs derive the same parent root as publisher."""
+    digest_hex = "b" * 64
+    observed: dict[str, object] = {}
+    monkeypatch.setattr(
+        assertions,
+        "ServerConfig",
+        lambda: SimpleNamespace(
+            BUCKET_NAME="test-bucket",
+            OBS_SERVER="https://obs.example.test",
+        ),
+    )
+
+    def get_object_bytes(
+        bucket: str,
+        object_ref: str,
+        *,
+        access: assertions.ObsAccessOptions,
+    ) -> bytes:
+        observed.update(bucket=bucket, object_ref=object_ref, access=access)
+        return b"zip-bytes"
+
+    monkeypatch.setattr(assertions, "get_object_bytes", get_object_bytes)
+    run_record = {
+        "user_id": "user-1",
+        "agent": "analyst",
+        "result": {
+            "formatted": {"answer": "Archive ready."},
+            "execution": {
+                "output_dirs": output_dirs,
+                "delivery": {
+                    "status": "ready",
+                    "inventory_digest": f"sha256:{digest_hex}",
+                    "archive": {
+                        "role": "result_archive",
+                        "name": "analyst-results.zip",
+                        "size_bytes": 9,
+                    },
+                },
+            },
+        },
+    }
+
+    assert (
+        fetch_authenticated_result_archive(
+            run_record,
+            authenticated_user="user-1",
+            agent="analyst",
+        )
+        == b"zip-bytes"
+    )
+    assert observed["object_ref"] == (
+        f"{expected_root}/delivery/{digest_hex}/analyst-results.zip"
+    )

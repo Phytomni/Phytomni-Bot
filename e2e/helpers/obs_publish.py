@@ -76,6 +76,33 @@ class PublishTarget:
         )
 
 
+def publish_obs_files(
+    entries: Iterable[tuple[Path, str]],
+    *,
+    target: PublishTarget | None = None,
+) -> tuple[PublishTarget, dict[str, str]]:
+    """Upload ``(local_path, object_key)`` pairs via obsfs or OBS SDK."""
+    resolved_target = target or PublishTarget.from_defaults()
+    obsfs_ready = obsfs_bucket_available(
+        resolved_target.bucket_name,
+        resolved_target.obsfs_mount_root,
+    )
+    obs_client = None if obsfs_ready else _build_obs_client(resolved_target)
+    published: dict[str, str] = {}
+    try:
+        for local_path, object_key in entries:
+            published[object_key] = _publish_one(
+                local_path,
+                object_key,
+                resolved_target,
+                obs_client,
+            )
+    finally:
+        if obs_client is not None:
+            obs_client.close()
+    return resolved_target, published
+
+
 def publish_demo_data(
     demo_data_dir: Path,
     run_identity: RunIdentity,
@@ -94,25 +121,21 @@ def publish_demo_data(
         Mapping from local relative path (e.g. ``docs/sample.pdf``) to
         the published ``/obs/<bucket>/<key>`` URL.
     """
-    resolved_target = target or PublishTarget.from_defaults()
-    obsfs_ready = obsfs_bucket_available(
-        resolved_target.bucket_name,
-        resolved_target.obsfs_mount_root,
-    )
-    obs_client = None if obsfs_ready else _build_obs_client(resolved_target)
-
-    published: dict[str, str] = {}
-    for local_path, rel_path in _iter_publishable_files(
-        demo_data_dir, _PUBLISH_SUBDIRS
-    ):
-        object_key = f"agent_data/demo_data/{run_identity.run_id}/{rel_path}"
-        published[rel_path] = _publish_one(
+    pairs = [
+        (
             local_path,
-            object_key,
-            resolved_target,
-            obs_client,
+            rel_path,
+            f"agent_data/demo_data/{run_identity.run_id}/{rel_path}",
         )
-    return published
+        for local_path, rel_path in _iter_publishable_files(
+            demo_data_dir, _PUBLISH_SUBDIRS
+        )
+    ]
+    _target, by_key = publish_obs_files(
+        ((local_path, key) for local_path, _rel, key in pairs),
+        target=target,
+    )
+    return {rel_path: by_key[key] for _local, rel_path, key in pairs}
 
 
 def _iter_publishable_files(
