@@ -23,6 +23,7 @@ Public surface:
 from __future__ import annotations
 
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -49,6 +50,15 @@ _DEFAULT_APP_MODULE = "mcp_server_phytomni.api.server"
 _PROCESS = LoopbackProcessConfig(
     log_tail_lines=500,
     termination_timeout_seconds=30,
+)
+_CREDENTIAL_PATTERNS = (
+    re.compile(r"(?i)(authorization\s*:\s*bearer\s+)\S+"),
+    re.compile(r"(?i)(bearer\s+)\S+"),
+    re.compile(r"(?i)(x-service-token\s*:\s*)\S+"),
+    re.compile(r"(?i)((?:api_key|password|secret|token)\s*[=:]\s*)\S+"),
+)
+_TOKEN_PREFIX_PATTERN = re.compile(
+    r"\b(?:ptm|sk)-[A-Za-z0-9_-]{6,}|\bptm_[A-Za-z0-9_-]{4,}"
 )
 
 
@@ -151,6 +161,44 @@ def _read_timeout_seconds() -> float:
 def _log_tail(logs: BoundedLogTail) -> str:
     """Return the captured subprocess log tail as one string."""
     return "\n".join(logs.snapshot())
+
+
+def format_sanitized_log_tail(
+    server: ApiServer, *, max_lines: int = 80
+) -> str:
+    """Return a bounded, credential-redacted diagnostic tail for ``server``.
+
+    Args:
+        server: Running API handle carrying the bounded subprocess tail.
+        max_lines: Maximum trailing lines to include (must be positive).
+
+    Returns:
+        Redacted newline-joined log lines, or a placeholder when empty.
+    """
+    if max_lines < 1:
+        raise ValueError("max_lines must be at least 1")
+    lines = server.log_tail.snapshot()[-max_lines:]
+    if not lines:
+        return "(no server logs captured)"
+    literals = tuple(
+        value
+        for value in (
+            server.api_key,
+            server.service_token,
+            server.upload_api_key,
+        )
+        if value
+    )
+    sanitized: list[str] = []
+    for raw_line in lines:
+        line = raw_line
+        for secret in literals:
+            line = line.replace(secret, "[REDACTED]")
+        for pattern in _CREDENTIAL_PATTERNS:
+            line = pattern.sub(r"\1[REDACTED]", line)
+        line = _TOKEN_PREFIX_PATTERN.sub("[REDACTED]", line)
+        sanitized.append(line)
+    return "\n".join(sanitized)
 
 
 def _await_healthy(

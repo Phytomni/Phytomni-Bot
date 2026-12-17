@@ -13,7 +13,10 @@ import pytest
 from e2e.helpers import polling
 from e2e.helpers.api_server import ApiServer, auth_header
 from e2e.helpers.assertions import assert_data_answer
-from e2e.helpers.http_runs import post_agent_run
+from e2e.helpers.http_runs import (
+    complete_chat_completion,
+    post_agent_run,
+)
 from e2e.helpers.loopback_process import BoundedLogTail
 from tests.support.http_fakes import running_agent_run_body
 
@@ -175,3 +178,106 @@ async def test_malformed_poll_fails_immediately(
     client.get.side_effect = [httpx.Response(200, json=body)]
     with pytest.raises(AssertionError):
         await _post_data(client)
+
+
+async def test_review_chat_completion_resumes_input_required(
+    client: AsyncMock,
+) -> None:
+    """phyto-review resumes an approval interrupt and returns markdown."""
+    client.post.side_effect = [
+        httpx.Response(
+            200,
+            json={
+                "status": "input_required",
+                "run_id": "run-review-1",
+                "interrupt": {"thread_id": "run-review-1"},
+            },
+        ),
+        httpx.Response(
+            200,
+            json={
+                "status": "succeeded",
+                "result": {
+                    "formatted": {
+                        "answer": (
+                            "## S1\n\nBody\n\n## S2\n\nMore\n\n## S3\n\nEnd"
+                        )
+                    }
+                },
+            },
+        ),
+    ]
+
+    answer = await complete_chat_completion(
+        client,
+        _SERVER,
+        model="phyto-review",
+        user_query="Review scRNA-seq in rice",
+        allow_review_resume=True,
+    )
+
+    assert "## S1" in answer
+    assert client.post.await_count == 2
+    first, second = client.post.await_args_list
+    assert first.args == ("/v1/chat/completions",)
+    assert second.args == ("/v1/runs/run-review-1/resume",)
+    assert second.kwargs["json"] == {"approved": True, "edits": ""}
+    assert second.kwargs["headers"] == auth_header(_SERVER)
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["phyto-chat", "phyto-knowledge", "phyto-brief-gene"],
+)
+async def test_non_review_model_rejects_input_required(
+    client: AsyncMock, model: str
+) -> None:
+    """Non-review models must never silently accept an input_required pause."""
+    client.post.return_value = httpx.Response(
+        200,
+        json={"status": "input_required", "run_id": "run-unexpected"},
+    )
+    with pytest.raises(AssertionError, match="choices"):
+        await complete_chat_completion(
+            client,
+            _SERVER,
+            model=model,
+            user_query="hello",
+            allow_review_resume=True,
+        )
+    assert client.post.await_count == 1
+
+
+@pytest.mark.parametrize(
+    "resume_response",
+    [
+        httpx.Response(500, text="resume crashed"),
+        httpx.Response(200, json={"status": "failed", "result": {}}),
+        httpx.Response(
+            200,
+            json={
+                "status": "succeeded",
+                "result": {"formatted": {"answer": "   "}},
+            },
+        ),
+    ],
+)
+async def test_review_resume_failure_or_empty_answer_raises(
+    client: AsyncMock, resume_response: httpx.Response
+) -> None:
+    """Failed or empty resumed Review responses must raise AssertionError."""
+    client.post.side_effect = [
+        httpx.Response(
+            200,
+            json={"status": "input_required", "run_id": "run-review-2"},
+        ),
+        resume_response,
+    ]
+    with pytest.raises(AssertionError):
+        await complete_chat_completion(
+            client,
+            _SERVER,
+            model="phyto-review",
+            user_query="Review scRNA-seq in rice",
+            allow_review_resume=True,
+        )
