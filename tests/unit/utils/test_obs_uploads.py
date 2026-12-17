@@ -10,6 +10,9 @@ fallback, and download-list conversion cleanup flags.
 
 from __future__ import annotations
 
+import asyncio
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -105,6 +108,59 @@ def test_convert_single_file_removes_sdk_temp_when_cleanup_true(
     )
 
     assert not source_file.exists()
+
+
+def test_convert_single_file_omits_placeholder_docintel_endpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MarkItDown is constructed without a placeholder docintel endpoint."""
+    source_file = tmp_path / "paper.txt"
+    source_file.write_text("paper text", encoding="utf-8")
+    seen_kwargs: list[dict[str, Any]] = []
+
+    class RecordingMarkItDown(FakeMarkItDown):
+        """Capture constructor kwargs passed to MarkItDown."""
+
+        def __init__(self, **kwargs: Any) -> None:
+            seen_kwargs.append(dict(kwargs))
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(downloads, "MarkItDown", RecordingMarkItDown)
+
+    assert (
+        downloads.convert_single_file(str(source_file), cleanup=False)
+        == "paper text"
+    )
+    assert seen_kwargs == [{}]
+
+
+def test_convert_single_file_cleans_up_sdk_temp_on_conversion_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SDK temp files are removed on conversion failure; obsfs stays intact."""
+
+    class FailingMarkItDown(FakeMarkItDown):
+        """Raise during conversion to exercise cleanup semantics."""
+
+        def convert(self, file_path: str) -> Any:
+            del file_path
+            raise RuntimeError("corrupt document")
+
+    monkeypatch.setattr(downloads, "MarkItDown", FailingMarkItDown)
+
+    sdk_temp = tmp_path / "sdk_temp.pdf"
+    sdk_temp.write_text("bad pdf", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="corrupt document"):
+        downloads.convert_single_file(str(sdk_temp), cleanup=True)
+    assert not sdk_temp.exists()
+
+    obsfs_file = tmp_path / "obsfs_source.pdf"
+    obsfs_file.write_text("bad pdf", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="corrupt document"):
+        downloads.convert_single_file(str(obsfs_file), cleanup=False)
+    assert obsfs_file.exists()
 
 
 def test_convert_document_file_splits_form_feed_sections(
@@ -570,10 +626,10 @@ async def test_sdk_download_maps_error_response_after_retries(
         )
 
 
-def test_convert_multi_files_uses_process_pool(
+def test_convert_multi_files_uses_thread_pool(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The multi-file helper maps conversion across one process pool."""
+    """The multi-file helper maps conversion across one thread pool."""
 
     class ImmediatePool:
         """Execute ``map`` immediately for convert_multi_files tests."""
@@ -599,7 +655,7 @@ def test_convert_multi_files_uses_process_pool(
             """No-op closer so the double meets the public-method floor."""
             return None
 
-    monkeypatch.setattr(downloads, "ProcessPoolExecutor", ImmediatePool)
+    monkeypatch.setattr(downloads, "ThreadPoolExecutor", ImmediatePool)
     monkeypatch.setattr(
         downloads, "convert_single_file", lambda path: f"md:{path}"
     )
@@ -621,10 +677,20 @@ async def test_download_list_convert_rejects_zero_concurrency(
         )
 
 
+async def test_download_list_convert_rejects_nonpositive_convert_timeout(
+    tmp_path: Path,
+) -> None:
+    """Non-positive conversion timeout fails fast before starting work."""
+    with pytest.raises(ValueError, match="convert_timeout_seconds"):
+        await downloads.download_list_convert(
+            ["notes.txt"], str(tmp_path), convert_timeout_seconds=0
+        )
+
+
 async def test_download_list_convert_shuts_down_owned_executor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Omitting an executor creates a pool and shuts it down afterward."""
+    """Omitting an executor creates a thread pool and shuts it down."""
     owned: list[ThreadPoolExecutor] = []
 
     def fake_pool(max_workers: int | None = None) -> ThreadPoolExecutor:
@@ -638,7 +704,7 @@ async def test_download_list_convert_shuts_down_owned_executor(
         del context
         return downloads.ResolvedObsFile(f"/tmp/{obs_file}", False)
 
-    monkeypatch.setattr(downloads, "ProcessPoolExecutor", fake_pool)
+    monkeypatch.setattr(downloads, "ThreadPoolExecutor", fake_pool)
     monkeypatch.setattr(downloads, "convert_single_file", lambda *_a: "md")
     monkeypatch.setattr(downloads, "relay_mode_enabled", lambda: False)
     monkeypatch.setattr(downloads, "_resolve_obs_file", fake_resolve)
@@ -648,3 +714,85 @@ async def test_download_list_convert_shuts_down_owned_executor(
     assert result == ["md"]
     assert owned
     assert getattr(owned[0], "_shutdown") is True
+
+
+async def test_download_list_convert_bounds_concurrency_and_preserves_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Files convert concurrently up to max_concurrency in input order."""
+    in_flight = 0
+    max_in_flight = 0
+    delays = {"first.txt": 0.08, "second.txt": 0.01, "third.txt": 0.01}
+
+    async def fake_resolve(
+        obs_file: str, context: downloads.ObsTransferContext
+    ) -> downloads.ResolvedObsFile:
+        nonlocal in_flight, max_in_flight
+        del context
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(delays[obs_file])
+            return downloads.ResolvedObsFile(f"/tmp/{obs_file}", False)
+        finally:
+            in_flight -= 1
+
+    monkeypatch.setattr(
+        downloads,
+        "convert_single_file",
+        lambda path, cleanup=True: f"md:{Path(path).name}:{cleanup}",
+    )
+    monkeypatch.setattr(downloads, "_resolve_obs_file", fake_resolve)
+
+    result = await downloads.download_list_convert(
+        ["first.txt", "second.txt", "third.txt"],
+        str(tmp_path),
+        max_concurrency=2,
+        max_workers=2,
+    )
+
+    assert result == [
+        "md:first.txt:False",
+        "md:second.txt:False",
+        "md:third.txt:False",
+    ]
+    assert max_in_flight == 2
+
+
+async def test_download_list_convert_times_out_stalled_conversion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stalled conversion times out promptly without hanging shutdown."""
+    release = threading.Event()
+    started = threading.Event()
+
+    async def fake_resolve(
+        obs_file: str, context: downloads.ObsTransferContext
+    ) -> downloads.ResolvedObsFile:
+        del context
+        return downloads.ResolvedObsFile(str(tmp_path / obs_file), False)
+
+    def stalled_convert(file_path: str, cleanup: bool = True) -> str:
+        del file_path, cleanup
+        started.set()
+        release.wait(timeout=5.0)
+        return "late"
+
+    monkeypatch.setattr(downloads, "_resolve_obs_file", fake_resolve)
+    monkeypatch.setattr(downloads, "convert_single_file", stalled_convert)
+
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            await downloads.download_list_convert(
+                ["stalled.pdf"],
+                str(tmp_path),
+                max_concurrency=1,
+                max_workers=1,
+                convert_timeout_seconds=0.05,
+            )
+        elapsed = time.monotonic() - t0
+        assert started.is_set()
+        assert elapsed < 1.0
+    finally:
+        release.set()
