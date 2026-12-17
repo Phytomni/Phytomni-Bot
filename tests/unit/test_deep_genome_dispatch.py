@@ -152,7 +152,7 @@ def test_chat_kwargs_pass_real_provider_validation(
         "locale": locale,
         "locale_instruction": locale_instruction(locale),
     }
-    assert kwargs == expected
+    assert kwargs == {**expected, "with_follow_up": False}
     assert {key: options[key] for key in expected} == expected
 
 
