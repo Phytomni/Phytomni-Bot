@@ -17,6 +17,13 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ...public_agent_catalog import public_agent_spec
+from ...runtime.decision_events import (
+    latest_decision_event,
+    proposal_digest_tag,
+    record_a2ui_proposal,
+    record_approval_steps,
+    record_decision_event_best_effort,
+)
 from ...runtime.execution_drivers_v2 import CANONICAL_DRIVER_TYPES
 from ...runtime.execution_event_flags import execution_log_artifact_enabled
 from ...runtime.execution_journal_store_v2 import (
@@ -279,6 +286,43 @@ def _register_admission_route(
         )
 
 
+def _record_v2_action_approval(
+    *,
+    db_path: str,
+    execution_id: str,
+    run_id: str | None,
+    agent_slug: str,
+    body: ExecutionActionV2,
+) -> str | None:
+    prior = latest_decision_event(
+        execution_id=execution_id,
+        stage="proposal",
+        db_path=db_path,
+    )
+    if prior is None and agent_slug == "chat":
+        prior = record_a2ui_proposal(
+            execution_id=execution_id,
+            run_id=run_id,
+            surface={"surface_id": body.surface_id, "widget": body.widget},
+            db_path=db_path,
+        )
+    events = record_approval_steps(
+        body.payload,
+        execution_id=execution_id,
+        run_id=run_id,
+        operation_id=body.action_id,
+        base_revision=1,
+        parent_id=prior.decision_id if prior is not None else None,
+        prior_digest=proposal_digest_tag(prior),
+        evidence_refs=(
+            f"surface:{body.surface_id}",
+            f"action:{body.action_id}",
+        ),
+        db_path=db_path,
+    )
+    return events[-1].decision_id if events else None
+
+
 def _register_action_route(
     app: FastAPI,
     dependencies: ExecutionV2RouteDependencies,
@@ -328,11 +372,35 @@ def _register_action_route(
                 "execution is not waiting for this input",
                 "execution_action",
             )
-        await dependencies.resume_execution(
-            owner=owner,
-            record=record,
-            action=body,
+        db_path = context.tasks_db_path()
+        last_approval_id = _record_v2_action_approval(
+            db_path=db_path,
+            execution_id=execution_id,
+            run_id=record.run_id,
+            agent_slug=record.agent_slug,
+            body=body,
         )
+        try:
+            await dependencies.resume_execution(
+                owner=owner,
+                record=record,
+                action=body,
+            )
+        except Exception:
+            record_decision_event_best_effort(
+                stage="execution",
+                actor="predetermined_rule",
+                action="fail",
+                revision=1,
+                parent_id=last_approval_id,
+                execution_id=execution_id,
+                run_id=record.run_id,
+                operation_id=body.action_id,
+                summary_digest=f"execution:{record.agent_slug}:failed",
+                evidence_refs=(f"action:{body.action_id}",),
+                db_path=db_path,
+            )
+            raise
         updated = context.reservation(owner, execution_id)
         projection = context.journal(owner, execution_id).get_projection(
             execution_id, owner=owner

@@ -23,6 +23,18 @@ from ..mcp.result_formatting import strip_agent_result
 from ..runtime.checkpoint_instrumentation_v2 import (
     record_projected_input_required,
 )
+from ..runtime.decision_events import (
+    DecisionAction,
+    DecisionEvent,
+    content_digest,
+    current_decision_operation_id,
+    decision_operation_context,
+    latest_decision_event,
+    proposal_digest_tag,
+    record_a2ui_proposal,
+    record_approval_steps,
+    record_decision_event_best_effort,
+)
 from ..runtime.error_types import LOCAL_DURABLE_ERRORS
 from ..runtime.execution_instrumentation_v2 import current_execution_boundary
 from ..runtime.locale import (
@@ -341,6 +353,164 @@ def _review_reinterrupt_response(
     )
 
 
+def _resume_boundary_ids(
+    run_id: str,
+) -> tuple[str | None, str]:
+    boundary = current_execution_boundary()
+    if boundary is not None:
+        return (
+            boundary.context.execution_id,
+            boundary.context.run_id or run_id,
+        )
+    return None, run_id
+
+
+def _resume_refs(
+    surface: Mapping[str, Any], operation_id: str
+) -> tuple[str, ...]:
+    sfc_id = str(surface.get("surface_id") or "")
+    return (
+        (f"surface:{sfc_id}", f"action:{operation_id}")
+        if sfc_id
+        else (f"action:{operation_id}",)
+    )
+
+
+def _record_resume_before(
+    target: tuple[str, str | None, str, str, str],
+    surface: Mapping[str, Any],
+    resume_payload: Mapping[str, Any],
+    refs: tuple[str, ...],
+) -> DecisionEvent | None:
+    db_path, exec_id, run_id, agent, op_id = target
+    prior = latest_decision_event(
+        execution_id=exec_id,
+        run_id=None if exec_id is not None else run_id,
+        stage="proposal",
+        db_path=db_path,
+    )
+    if prior is None and agent == "chat":
+        prior = record_a2ui_proposal(
+            execution_id=exec_id,
+            run_id=run_id,
+            surface=surface,
+            db_path=db_path,
+        )
+    rnd = prior.revision if prior and agent == "review" else 1
+    events = record_approval_steps(
+        resume_payload,
+        execution_id=exec_id,
+        run_id=run_id,
+        operation_id=op_id,
+        base_revision=((rnd - 1) * 2) + 1,
+        parent_id=prior.decision_id if prior else None,
+        prior_digest=proposal_digest_tag(prior) or content_digest(surface),
+        evidence_refs=refs,
+        db_path=db_path,
+    )
+    last_app = events[-1] if events else prior
+    act: DecisionAction = events[-1].action if events else "approve"
+    resume_ev = record_decision_event_best_effort(
+        stage="resume",
+        actor="explicit_user",
+        action=act,
+        revision=1,
+        parent_id=last_app.decision_id if last_app else None,
+        execution_id=exec_id,
+        run_id=run_id,
+        operation_id=op_id,
+        summary_digest=f"resume:{agent}:{act}",
+        evidence_refs=refs,
+        db_path=db_path,
+    )
+    return resume_ev or last_app
+
+
+def _is_withdrawn_resume(
+    agent: str, resume_payload: Mapping[str, Any]
+) -> bool:
+    if resume_payload.get("cancelled") is True:
+        return True
+    if (
+        resume_payload.get("fields") is not None
+        or resume_payload.get("selected") is not None
+    ):
+        return False
+    key = "accepted" if agent == "chat" else "approved"
+    return resume_payload.get(key) is False
+
+
+def _record_resume_outcome(
+    target: tuple[str, str | None, str, str, str],
+    action: DecisionAction,
+    parent_event: DecisionEvent | None,
+    refs: tuple[str, ...],
+) -> None:
+    db_path, exec_id, run_id, agent, op_id = target
+    resume_ev = latest_decision_event(
+        execution_id=exec_id,
+        run_id=None if exec_id is not None else run_id,
+        operation_id=op_id,
+        stage="resume",
+        db_path=db_path,
+    )
+    parent = resume_ev or parent_event
+    record_decision_event_best_effort(
+        stage="execution",
+        actor="predetermined_rule",
+        action=action,
+        revision=1,
+        parent_id=parent.decision_id if parent else None,
+        execution_id=exec_id,
+        run_id=run_id,
+        operation_id=op_id,
+        summary_digest=f"execution:{agent}:{action}",
+        evidence_refs=refs,
+        db_path=db_path,
+    )
+
+
+async def _invoke_resume_tracked(
+    db_path: str,
+    agent: str,
+    operation_id: str,
+    surface: Mapping[str, Any],
+    request: _GraphResumeRequest,
+) -> tuple[dict[str, Any], DecisionEvent | None]:
+    execution_id, resolved_run_id = _resume_boundary_ids(request.run_id)
+    refs = _resume_refs(surface, operation_id)
+    target = (db_path, execution_id, resolved_run_id, agent, operation_id)
+    last_step = _record_resume_before(target, surface, request.payload, refs)
+    try:
+        with decision_operation_context(operation_id):
+            final_state = await _invoke_graph(request)
+    except Exception:
+        _record_resume_outcome(target, "fail", last_step, refs)
+        raise
+    return final_state, last_step
+
+
+def _record_terminal_resume(
+    *,
+    db_path: str,
+    run_id: str,
+    agent: str,
+    operation_id: str,
+    info: tuple[Mapping[str, Any], Mapping[str, Any], DecisionEvent | None],
+) -> None:
+    surface, resume_payload, last_step = info
+    exec_id, resolved_run_id = _resume_boundary_ids(run_id)
+    exec_action: DecisionAction = (
+        "cancel" if _is_withdrawn_resume(agent, resume_payload) else "execute"
+    )
+    _record_resume_outcome(
+        (db_path, exec_id, resolved_run_id, agent, operation_id),
+        exec_action,
+        last_step,
+        _resume_refs(surface, operation_id),
+    )
+
+
 async def resume_a2ui_run(
     *,
     run_id: str,
@@ -359,14 +529,19 @@ async def resume_a2ui_run(
     )
     if not await dependencies.graphs.has_checkpoint(context.graph, run_id):
         raise _checkpoint_error()
-    final_state = await _invoke_graph(
+    db_path = dependencies.persistence.tasks_db_path()
+    final_state, last_step = await _invoke_resume_tracked(
+        db_path,
+        context.agent,
+        body.action_id,
+        context.surface,
         _GraphResumeRequest(
             run_id=run_id,
             graph=context.graph,
             payload=context.resume_payload,
             resume_graph=dependencies.graphs.resume_graph,
             failure_detail="a2ui resume failed",
-        )
+        ),
     )
     interrupt_after = detect_interrupt(final_state, run_id)
     if interrupt_after is not None:
@@ -376,6 +551,13 @@ async def resume_a2ui_run(
             interrupt=interrupt_after,
         )
 
+    _record_terminal_resume(
+        db_path=db_path,
+        run_id=run_id,
+        agent=context.agent,
+        operation_id=body.action_id,
+        info=(context.surface, context.resume_payload, last_step),
+    )
     result = await _terminal_action_result(
         context=context,
         final_state=final_state,
@@ -516,14 +698,23 @@ async def resume_review_run(
     prior_surface = context.prior_surface
     assert prior_surface is not None
     validate_a2ui_surface(prior_surface)
-    final_state = await _invoke_graph(
+    resume_payload = {"approved": payload.approved, "edits": payload.edits}
+    op_id = current_decision_operation_id() or (
+        f"review-resume:{content_digest(resume_payload)}"
+    )
+    db_path = dependencies.persistence.tasks_db_path()
+    final_state, last_step = await _invoke_resume_tracked(
+        db_path,
+        "review",
+        op_id,
+        prior_surface,
         _GraphResumeRequest(
             run_id=thread_id,
             graph=graph,
-            payload={"approved": payload.approved, "edits": payload.edits},
+            payload=resume_payload,
             resume_graph=dependencies.graphs.resume_graph,
             failure_detail="review resume failed",
-        )
+        ),
     )
     interrupt = detect_interrupt(final_state, thread_id)
     if interrupt is not None:
@@ -532,20 +723,29 @@ async def resume_review_run(
             thread_id=thread_id,
             interrupt=interrupt,
         )
-    result = await dependencies.persistence.format_review_result(final_state)
+    _record_terminal_resume(
+        db_path=db_path,
+        run_id=thread_id,
+        agent="review",
+        operation_id=op_id,
+        info=(prior_surface, resume_payload, last_step),
+    )
     result = {
-        **result,
+        **(await dependencies.persistence.format_review_result(final_state)),
         "a2ui": submitted_a2ui_value(
             prior_surface,
             {"approved": payload.approved},
         ),
     }
-    execution = ReviewExecution(
-        run_id=thread_id,
-        status="succeeded",
-        result=result,
+    return (
+        review_run_body(
+            ReviewExecution(
+                run_id=thread_id, status="succeeded", result=result
+            ),
+            debug=debug,
+        ),
+        200,
     )
-    return review_run_body(execution, debug=debug), 200
 
 
 __all__ = [

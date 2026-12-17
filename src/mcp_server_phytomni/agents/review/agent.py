@@ -40,12 +40,14 @@ from ...graphs.chat_adapters import (
     extract_chat_response,
 )
 from ...mcp.progress_events import emit_progress
+from ...runtime import decision_events as _decision_events
 from ...runtime.agent_registry import (
     agent_fingerprint_values,
     get_cached_agent,
 )
 from ...runtime.conversation_context.projection import agent_thread_id
 from ...runtime.conversation_context.store import StoredTurn
+from ...runtime.execution_instrumentation_v2 import current_execution_boundary
 from ...runtime.langgraph_runner import (
     ainvoke_graph,
     ensure_checkpointer,
@@ -230,25 +232,15 @@ class DeepResearchAgent(
         return await self._chat(prompt, response_format_override)
 
     async def approval_node(self, state: DeepResearchState) -> dict[str, Any]:
-        """Pause for human approval of the synthesized summary.
-
-        Emits a progress tick, then calls ``interrupt()`` with the draft
-        summary so a human can approve or reject. On resume, LangGraph
-        replays this node from the top and ``interrupt()`` returns the
-        decision payload the adapter supplied. Each resume increments
-        ``a2ui_round`` (bounded by :data:`A2UI_MAX_ROUNDS`).
-
-        Args:
-            state: Current workflow state; reads ``summary_content`` and
-                ``a2ui_round``.
-
-        Returns:
-            State delta recording the human decision under
-            ``approval_decision``, clearing ``approval_pending``, and
-            bumping ``a2ui_round``.
-        """
+        """Pause for human approval of the synthesized summary."""
         emit_progress("awaiting_approval", 0, detail="awaiting human review")
+        scope, digest, prop = _decision_events.begin_review_approval(
+            state, current_execution_boundary()
+        )
         decision = interrupt({"draft": state["summary_content"]})
+        _decision_events.finish_review_approval(
+            scope, decision, draft_digest=digest, proposal=prop, state=state
+        )
         return {
             "approval_decision": decision,
             "approval_pending": False,

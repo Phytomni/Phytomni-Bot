@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from typing import NotRequired, TypedDict, Unpack
 
 from ..public_agent_catalog import Driver, PublicAgentSpec, public_agent_spec
+from . import decision_events as _de
 from .execution_instrumentation_v2 import bind_execution_boundary
 from .execution_journal_store_v2 import (
     ExecutionJournal,
@@ -189,6 +190,7 @@ class ExecutionRuntime:
             )
 
         context = build_execution_context(record, spec, fields["transport"])
+        _de.backfill_execution(context, self._journal)
         root_span = self._work.create_span(build_root_span_spec(record, spec))
         self._append(
             context,
@@ -452,6 +454,7 @@ class ExecutionRuntime:
             outcome = DriverOutcome(status=ExecutionStatus.TIMED_OUT)
             self._settle_terminal(context, root_span.revision, outcome)
             self._complete_operation(context, command.action_id, outcome)
+            _de.record_op(operation, context, command, outcome, self._journal)
             return outcome
 
         if operation is DriverOperation.RESUME:
@@ -491,7 +494,8 @@ class ExecutionRuntime:
                 operation_token=operation_token,
             )
 
-        outcome = await self._execute_driver(operation, context, command)
+        with _de.decision_operation_context(command.action_id):
+            outcome = await self._execute_driver(operation, context, command)
         self._reservations.require_provider_join_lease(
             owner=owner, execution_id=execution_id
         )
@@ -518,6 +522,7 @@ class ExecutionRuntime:
                 operation_token=operation_token,
             )
         self._complete_operation(context, command.action_id, outcome)
+        _de.record_op(operation, context, command, outcome, self._journal)
         return outcome
 
     def _publish_outcome(

@@ -18,6 +18,7 @@ from tests.support.a2ui_contract_fakes import (
     gene_id_form_props,
     post_a2ui_action,
 )
+from tests.support.execution_v2_api import execution_v2_headers
 from tests.support.http_execution_fixtures import seed_waiting_execution
 
 from mcp_server_phytomni.agents.chat.a2ui_graph import _CANCEL_MESSAGE
@@ -26,6 +27,20 @@ from mcp_server_phytomni.api import app as api_app_module
 from mcp_server_phytomni.api.lifecycle_contract import (
     build_agent_run_response,
     empty_agent_result,
+)
+from mcp_server_phytomni.runtime.checkpoint_instrumentation_v2 import (
+    record_projected_input_required,
+)
+from mcp_server_phytomni.runtime.decision_events import (
+    list_decision_events,
+    resolve_run_attribution,
+)
+from mcp_server_phytomni.runtime.execution_entrypoint_v2 import (
+    invoke_public_agent,
+)
+from mcp_server_phytomni.runtime.execution_journal_v2 import ExecutionStatus
+from mcp_server_phytomni.runtime.execution_reservation_v2 import (
+    SQLiteExecutionReservationRepository,
 )
 from mcp_server_phytomni.runtime.run_registry import (
     RunOutcome,
@@ -844,3 +859,139 @@ def _seed_review_a2ui_form_run(
         agent="review",
         result=result,
     )
+
+
+def _assert_chain(
+    db: str, app: str, end: str, *, edit: bool = False, **kw: Any
+) -> None:
+    head = (
+        ("approval", "human_override", "edit")
+        if edit
+        else ("proposal", "agent_proposal", "propose")
+    )
+    triples = [
+        (e.stage, e.actor, e.action)
+        for e in list_decision_events(db_path=db, **kw)
+    ]
+    assert triples == [
+        head,
+        ("approval", "human_override", app),
+        ("resume", "explicit_user", app),
+        ("execution", "predetermined_rule", end),
+    ]
+
+
+def _install_decision_resume_mock(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _fake(_a: Any, tid: str, _p: dict[str, Any]) -> dict[str, Any]:
+        if tid == "run-dec-rej":
+            return {
+                **cancelled_response(_CANCEL_MESSAGE),
+                "a2ui_surface": _open_surface("sfc-dec-rej"),
+            }
+        if tid in {"run-dec-fail", "run-v2-fail"}:
+            raise RuntimeError("boom")
+        if tid == "run-dec-rev":
+            return {"final_response": {"answer": "OK"}, "all_raw_doc_list": []}
+        return _accepted_final_state()
+
+    async def _fmt(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {"formatted": {"answer": "OK"}, "raw": None}
+
+    monkeypatch.setattr(api_app_module, "_resume_paused_run", _fake)
+    monkeypatch.setattr(api_app_module, "_format_review_result", _fmt)
+
+
+async def _run_v1_decision_cases(
+    client: httpx.AsyncClient, db: str, hdrs: dict[str, str]
+) -> None:
+    for rid, sid, acc, code, app_act, end_act, executed in (
+        ("run-dec-ok", "sfc-dec-ok", True, 200, "approve", "execute", True),
+        ("run-dec-rej", "sfc-dec-rej", False, 200, "reject", "cancel", False),
+        ("run-dec-fail", "sfc-dec-fail", True, 500, "approve", "fail", False),
+    ):
+        _seed_a2ui_run(db, run_id=rid, surface_id=sid)
+        body = _action_body(run_id=rid, surface_id=sid, accepted=acc)
+        url = f"/v1/runs/{rid}/a2ui-actions"
+        r1 = await client.post(url, headers=hdrs, json=body)
+        assert r1.status_code == code
+        if rid == "run-dec-ok":
+            r2 = await client.post(url, headers=hdrs, json=body)
+            assert r2.status_code == 409
+        _assert_chain(db, app_act, end_act, run_id=rid)
+        attr = resolve_run_attribution(run_id=rid, db_path=db)
+        assert attr.executed is executed and attr.execution_outcome == end_act
+
+
+async def _run_v2_action_case(
+    client: httpx.AsyncClient,
+    db: str,
+    hdrs: dict[str, str],
+    case: tuple[str, int, str],
+) -> None:
+    rid, code, end = case
+    eid, sfc = f"exec-{rid}", f"sfc-{rid}"
+
+    async def _pause() -> tuple[dict[str, object], int]:
+        res: dict[str, object] = {
+            "interrupt": {
+                "thread_id": rid,
+                "draft": {"a2ui": _open_surface(sfc)},
+            },
+            "status": "input_required",
+        }
+        RunRegistry(db).update_active_result(rid, owner="u1", result=res)
+        record_projected_input_required(res)
+        return {"status": "input_required"}, 200
+
+    await invoke_public_agent(
+        db_path=db,
+        owner="u1",
+        execution_id=eid,
+        agent_slug="chat",
+        arguments={"query": "pause"},
+        transport="v2_test",
+        call=_pause,
+        run_id=rid,
+        status_mapper=lambda _v: ExecutionStatus.WAITING_INPUT,
+    )
+    repo = SQLiteExecutionReservationRepository(db)
+    exp = repo.get(owner="u1", execution_id=eid).supervisor_revision
+    payload = {
+        "action_id": f"op-{rid}",
+        "expected_revision": exp,
+        "surface_id": sfc,
+        "widget": "confirm",
+        "payload": {"accepted": True},
+    }
+    r = await client.post(
+        f"/v2/executions/{eid}/actions", headers=hdrs, json=payload
+    )
+    assert r.status_code == code
+    _assert_chain(db, "approve", end, execution_id=eid)
+
+
+async def test_a2ui_actions_and_v2_resume_record_distinct_decision_events(
+    api_client: httpx.AsyncClient,
+    issued_api_key: str,
+    tasks_db_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """V1 A2UI, review resume, and V2 actions preserve decision lineage."""
+    _install_decision_resume_mock(monkeypatch)
+    hdrs = {"Authorization": f"Bearer {issued_api_key}"}
+    await _run_v1_decision_cases(api_client, tasks_db_path, hdrs)
+    rev_run = _seed_review_a2ui_form_run(
+        tasks_db_path, run_id="run-dec-rev", surface_id="sfc-dec-rev"
+    )
+    res = await api_client.post(
+        f"/v1/runs/{rev_run}/resume",
+        headers=hdrs,
+        json={"approved": True, "edits": "Edited review B"},
+    )
+    assert res.status_code == 200
+    _assert_chain(
+        tasks_db_path, "approve", "execute", edit=True, run_id=rev_run
+    )
+    v2_hdrs = execution_v2_headers(monkeypatch, owner="u1")
+    for case in (("run-v2-ok", 202, "execute"), ("run-v2-fail", 500, "fail")):
+        await _run_v2_action_case(api_client, tasks_db_path, v2_hdrs, case)

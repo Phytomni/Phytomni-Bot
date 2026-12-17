@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -15,6 +16,11 @@ from typing_extensions import TypedDict
 
 from mcp_server_phytomni.agents.review.agent import DeepResearchAgent
 from mcp_server_phytomni.agents.review.state import DeepResearchState
+from mcp_server_phytomni.runtime.decision_events import (
+    content_digest,
+    decision_operation_context,
+    list_decision_events,
+)
 from mcp_server_phytomni.runtime.langgraph_runner import (
     build_runnable_config,
     make_async_router,
@@ -201,3 +207,104 @@ async def test_minimal_graph_pauses_then_resumes() -> None:
 
     final = await aresume_graph(app, "rev-1", {"approved": True})
     assert final["final_response"] == {"answer": "finalized"}
+
+
+@pytest.mark.asyncio
+async def test_approval_node_replay_does_not_duplicate_proposal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Replaying approval_node from top on resume never duplicates proposal."""
+    db_path = tmp_path / "approval_replay.db"
+    monkeypatch.setenv("API_TASKS_DB_PATH", str(db_path))
+    agent = DeepResearchAgent.__new__(DeepResearchAgent)
+
+    graph = StateGraph(_MinimalGraphState)
+    graph.add_node("approval_node", agent.approval_node)
+    graph.add_node("follow_up_prep_node", _stub_follow_up)
+    graph.add_node("summary_prep_node", _stub_summary_prep)
+    graph.add_edge(START, "approval_node")
+    graph.add_conditional_edges(
+        "approval_node",
+        make_async_router(agent.route_after_approval),
+        {
+            "follow_up_prep_node": "follow_up_prep_node",
+            "summary_prep_node": "summary_prep_node",
+        },
+    )
+    graph.add_edge("follow_up_prep_node", END)
+    graph.add_edge("summary_prep_node", "approval_node")
+    app = graph.compile(checkpointer=MemorySaver())
+
+    await app.ainvoke(
+        {"summary_content": "DRAFT A", "approval_decision": {}},
+        config=build_runnable_config("rev-replay-1"),
+    )
+    events_before = list_decision_events(
+        run_id="rev-replay-1", db_path=str(db_path)
+    )
+    assert [
+        (e.stage, e.actor, e.action, e.revision) for e in events_before
+    ] == [("proposal", "agent_proposal", "propose", 1)]
+
+    with decision_operation_context("op-edit-1"):
+        await aresume_graph(
+            app,
+            "rev-replay-1",
+            {"approved": True, "edits": "REVISED B"},
+        )
+    events_after = list_decision_events(
+        run_id="rev-replay-1", db_path=str(db_path)
+    )
+    assert [(e.stage, e.actor, e.action) for e in events_after] == [
+        ("proposal", "agent_proposal", "propose"),
+        ("approval", "human_override", "edit"),
+        ("approval", "human_override", "approve"),
+    ]
+    proposal_ev, edit_ev, approve_ev = events_after
+    assert edit_ev.parent_id == proposal_ev.decision_id
+    assert approve_ev.parent_id == edit_ev.decision_id
+    assert (
+        f"{content_digest('DRAFT A')}->{content_digest('REVISED B')}"
+        in edit_ev.summary_digest
+    )
+
+
+@pytest.mark.asyncio
+async def test_approval_node_records_reject_and_round2_proposal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Rejecting round 1 links round 2 proposal to the rejection event."""
+    db_path = tmp_path / "approval_redraft.db"
+    monkeypatch.setenv("API_TASKS_DB_PATH", str(db_path))
+    agent = DeepResearchAgent.__new__(DeepResearchAgent)
+
+    graph = StateGraph(_MinimalGraphState)
+    graph.add_node("approval_node", agent.approval_node)
+    graph.add_node("follow_up_prep_node", _stub_follow_up)
+    graph.add_node("summary_prep_node", _stub_summary_prep)
+    graph.add_edge(START, "approval_node")
+    graph.add_conditional_edges(
+        "approval_node",
+        make_async_router(agent.route_after_approval),
+        {
+            "follow_up_prep_node": "follow_up_prep_node",
+            "summary_prep_node": "summary_prep_node",
+        },
+    )
+    graph.add_edge("follow_up_prep_node", END)
+    graph.add_edge("summary_prep_node", "approval_node")
+    app = graph.compile(checkpointer=MemorySaver())
+
+    await app.ainvoke(
+        {"summary_content": "DRAFT 1", "approval_decision": {}},
+        config=build_runnable_config("rev-redraft-1"),
+    )
+    with decision_operation_context("op-reject-1"):
+        await aresume_graph(app, "rev-redraft-1", {"approved": False})
+    events = list_decision_events(run_id="rev-redraft-1", db_path=str(db_path))
+    assert [(e.stage, e.action, e.revision) for e in events] == [
+        ("proposal", "propose", 1),
+        ("approval", "reject", 1),
+        ("proposal", "propose", 2),
+    ]
+    assert events[2].parent_id == events[1].decision_id

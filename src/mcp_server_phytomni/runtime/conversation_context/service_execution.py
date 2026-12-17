@@ -12,13 +12,16 @@ import sqlite3
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from ..call_ledger import current_call_correlation
+from ..decision_events import record_routing_decision
+from ..execution_instrumentation_v2 import current_execution_boundary
 from .models import (
     BusinessContext,
     ContextDelta,
     ContextProjection,
     ConversationEnvelopeV1,
 )
-from .projection import validate_context_delta
+from .projection import agent_thread_id, validate_context_delta
 from .service_types import (
     _SYNC_CONTEXT_AGENTS,
     AgentOutcome,
@@ -131,6 +134,65 @@ def _metadata_only_delta(
     )
 
 
+_NON_DELEGATING_REASON_CODES = frozenset(
+    {"INTENT_CLARIFY", "INTENT_ADVICE_RESTRICTED"}
+)
+
+
+def _retry_reason_code(retry_turn: StoredTurn, source: str) -> str:
+    """Recover the original reason code stored on a retried turn."""
+    metadata = retry_turn.stage_metadata
+    if isinstance(metadata, Mapping):
+        stored_reason = metadata.get("route_reason_code")
+        if isinstance(stored_reason, str) and stored_reason:
+            return stored_reason
+    return "ROUTER_SELECTED" if source == "router" else "EXPLICIT_SELECTION"
+
+
+def _routing_scope(
+    service: ConversationContextService,
+    envelope: ConversationEnvelopeV1,
+) -> tuple[str | None, str | None, str | None, str]:
+    db_path = getattr(service.store, "db_path", None)
+    resolved_db = db_path if isinstance(db_path, str) and db_path else None
+    boundary = current_execution_boundary()
+    corr = current_call_correlation()
+    exec_id = boundary.context.execution_id if boundary else corr.execution_id
+    run_id = boundary.context.run_id if boundary else corr.run_id
+    return resolved_db, exec_id, run_id, f"turn:{envelope.turn_id}"
+
+
+def _record_turn_routing(
+    service: ConversationContextService,
+    envelope: ConversationEnvelopeV1,
+    selection: AgentSelection,
+    *,
+    route_source: str,
+) -> None:
+    db_path, exec_id, run_id, op_id = _routing_scope(service, envelope)
+    is_rule = (
+        route_source == "instant_lock"
+        or selection.reason_code == "CHAT_FALLBACK"
+    )
+    record_routing_decision(
+        mode=route_source,
+        agent_label=selection.selected_agent_id,
+        reason_code=selection.reason_code,
+        is_rule=is_rule,
+        is_explicit=route_source == "explicit_selection",
+        execution_id=exec_id,
+        run_id=run_id,
+        operation_id=op_id,
+        request_id=envelope.request_id,
+        evidence_refs=(
+            f"turn:{envelope.turn_id}",
+            f"conversation:{envelope.conversation_key}",
+            f"agent:{selection.selected_agent_id}",
+        ),
+        db_path=db_path,
+    )
+
+
 async def select_agent_for_turn(
     service: ConversationContextService,
     envelope: ConversationEnvelopeV1,
@@ -144,23 +206,68 @@ async def select_agent_for_turn(
         source = retry_turn.route_source
         if not agent or source not in {"explicit_selection", "router"}:
             raise ValueError("missing original selection")
-        reason = (
-            "ROUTER_SELECTED" if source == "router" else "EXPLICIT_SELECTION"
+        return AgentSelection(agent, _retry_reason_code(retry_turn, source)), (
+            source
         )
-        return AgentSelection(agent, reason), source
     if envelope.mode == "instant":
-        return AgentSelection("ChatAgent", "INSTANT_LOCK"), "instant_lock"
-    if envelope.requested_agent_id is not None:
-        return (
-            AgentSelection(envelope.requested_agent_id, "EXPLICIT_SELECTION"),
-            "explicit_selection",
+        selection = AgentSelection("ChatAgent", "INSTANT_LOCK")
+        _record_turn_routing(
+            service, envelope, selection, route_source="instant_lock"
         )
+        return selection, "instant_lock"
+    if envelope.requested_agent_id is not None:
+        selection = AgentSelection(
+            envelope.requested_agent_id, "EXPLICIT_SELECTION"
+        )
+        _record_turn_routing(
+            service, envelope, selection, route_source="explicit_selection"
+        )
+        return selection, "explicit_selection"
     selection = await service.router(
         envelope.current_message.content,
         tuple(envelope.allowed_agent_ids),
         context,
     )
+    _record_turn_routing(service, envelope, selection, route_source="router")
     return selection, "router"
+
+
+async def _finish_non_delegating_async_agent_turn(
+    service: ConversationContextService,
+    request: _AsyncTurnRequest,
+) -> PreparedTurn:
+    """Settle a non-delegating intent turn without async launch."""
+    projection = ContextProjection(
+        current_query=request.envelope.current_message.content,
+        agent_thread_id=agent_thread_id(
+            request.envelope.conversation_key,
+            request.selection.selected_agent_id,
+        ),
+        locale=request.envelope.current_message.locale,
+        token_budget=1,
+    )
+    outcome = await invoke_sync_turn(
+        service,
+        request.key,
+        request.envelope,
+        request.selection,
+        projection,
+    )
+    return await finish_sync_turn(
+        service,
+        _SyncTurnRequest(
+            key=request.key,
+            envelope=request.envelope,
+            context=request.context,
+            rebuilt=request.rebuilt,
+            selection=request.selection,
+            route_source=request.route_source,
+            projection=projection,
+            prepared_turn=request.prepared_turn,
+            outcome=outcome,
+        ),
+        bounded_metadata=lambda _metadata: None,
+    )
 
 
 async def delegate_async_turn(
@@ -168,7 +275,15 @@ async def delegate_async_turn(
     request: _AsyncTurnRequest,
 ) -> PreparedTurn | None:
     """Run and stage an asynchronous-only agent, or return ``None``."""
-    if request.selection.selected_agent_id in _SYNC_CONTEXT_AGENTS:
+    if (
+        request.selection.selected_agent_id not in _SYNC_CONTEXT_AGENTS
+        and request.selection.reason_code in _NON_DELEGATING_REASON_CODES
+    ):
+        return await _finish_non_delegating_async_agent_turn(service, request)
+    if (
+        request.selection.selected_agent_id in _SYNC_CONTEXT_AGENTS
+        or request.selection.reason_code in _NON_DELEGATING_REASON_CODES
+    ):
         return None
     try:
         acceptance = await service.delegate_async(
@@ -258,6 +373,15 @@ def context_delta_for_outcome(
     return delta, False, False
 
 
+class _StageFlags(NamedTuple):
+    """Progress flags needed to construct ContextStageMetadata."""
+
+    proposed_version: int
+    context_truncated: bool
+    rebuilt: bool
+    degraded: bool
+
+
 class _StageRequest(NamedTuple):
     """Values needed to persist one staged agent outcome."""
 
@@ -299,6 +423,30 @@ class _AsyncTurnRequest(NamedTuple):
     prepared_turn: PreparedTurn
 
 
+def _build_stage_metadata(
+    envelope: ConversationEnvelopeV1,
+    selection: AgentSelection,
+    route_source: str,
+    flags: _StageFlags,
+) -> ContextStageMetadata:
+    """Build bounded public ContextStageMetadata for one turn."""
+    return ContextStageMetadata.from_public(
+        {
+            "selected_agent_id": selection.selected_agent_id,
+            "route_source": route_source,
+            "route_reason_code": selection.reason_code,
+            "base_business_context_version": (
+                envelope.base_business_context_version
+            ),
+            "proposed_business_context_version": flags.proposed_version,
+            "last_applied_ledger_cursor": envelope.ledger_cursor,
+            "context_truncated": flags.context_truncated,
+            "context_rebuilt": flags.rebuilt,
+            "context_degraded": flags.degraded,
+        }
+    )
+
+
 def stage_outcome(
     service: ConversationContextService,
     request: _StageRequest,
@@ -309,22 +457,16 @@ def stage_outcome(
     selection = request.selection
     route_source = request.route_source
     proposed = request.proposed
-    stage = ContextStageMetadata.from_public(
-        {
-            "selected_agent_id": selection.selected_agent_id,
-            "route_source": route_source,
-            "route_reason_code": selection.reason_code,
-            "base_business_context_version": (
-                envelope.base_business_context_version
-            ),
-            "proposed_business_context_version": (
-                envelope.base_business_context_version + 1
-            ),
-            "last_applied_ledger_cursor": envelope.ledger_cursor,
-            "context_truncated": request.context_truncated,
-            "context_rebuilt": request.rebuilt,
-            "context_degraded": request.degraded,
-        }
+    stage = _build_stage_metadata(
+        envelope,
+        selection,
+        route_source,
+        _StageFlags(
+            proposed_version=envelope.base_business_context_version + 1,
+            context_truncated=request.context_truncated,
+            rebuilt=request.rebuilt,
+            degraded=request.degraded,
+        ),
     )
     stage_metadata: dict[str, Any] = stage.as_public_dict()
     if request.review_metadata is not None:
@@ -358,6 +500,26 @@ async def finish_sync_turn(
     """Validate an outcome, advance context, and persist its staged turn."""
     if request.outcome.status != "succeeded":
         service.store.mark_turn_failed(request.key, request.envelope.turn_id)
+        if request.selection.reason_code == "INTENT_ADVICE_RESTRICTED":
+            return PreparedTurn(
+                PrepareStatus.READY,
+                context=request.context,
+                stored_turn=request.prepared_turn.stored_turn,
+                result=request.outcome.result,
+                stage=_build_stage_metadata(
+                    request.envelope,
+                    request.selection,
+                    request.route_source,
+                    _StageFlags(
+                        proposed_version=(
+                            request.envelope.base_business_context_version
+                        ),
+                        context_truncated=False,
+                        rebuilt=request.rebuilt,
+                        degraded=False,
+                    ),
+                ),
+            )
         return PreparedTurn(
             PrepareStatus.IN_PROGRESS,
             stored_turn=request.prepared_turn.stored_turn,
