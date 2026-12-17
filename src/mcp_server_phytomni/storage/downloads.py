@@ -12,8 +12,10 @@ Functions: download_upload_context, download_obs_file,
 
 import asyncio
 import logging
+import math
+import time
 from collections.abc import Mapping
-from concurrent.futures import Executor, ProcessPoolExecutor
+from concurrent.futures import Executor, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -39,6 +41,7 @@ from .path_policy import RunIdentity
 logger = logging.getLogger(__name__)
 
 SERVER_CONFIG = ServerConfig()
+_DEFAULT_CONVERT_TIMEOUT_SECONDS = 300.0
 
 __all__ = [
     "ConvertedDocumentText",
@@ -83,13 +86,15 @@ class ObsTransferContext:
         server_dir: Local temporary directory for SDK downloads.
         download: OBS bucket, mount, and retry options.
         max_concurrency: Maximum concurrent OBS downloads.
-        max_workers: Maximum process workers for document conversion.
+        max_workers: Maximum worker threads for document conversion.
+        convert_timeout_seconds: Per-file conversion timeout in seconds.
     """
 
     server_dir: str
     download: ObsDownloadOptions
     max_concurrency: int = SERVER_CONFIG.MAX_CONCURRENCY
     max_workers: int = SERVER_CONFIG.MAX_WORKERS
+    convert_timeout_seconds: float = _DEFAULT_CONVERT_TIMEOUT_SECONDS
 
 
 @dataclass(frozen=True)
@@ -196,6 +201,10 @@ def _obs_transfer_context(
             SERVER_CONFIG.MAX_CONCURRENCY,
         ),
         max_workers=values.get("max_workers", SERVER_CONFIG.MAX_WORKERS),
+        convert_timeout_seconds=values.get(
+            "convert_timeout_seconds",
+            _DEFAULT_CONVERT_TIMEOUT_SECONDS,
+        ),
     )
 
 
@@ -398,13 +407,29 @@ def convert_single_file(server_file: str, cleanup: bool = True) -> str:
     Returns:
         A string containing the Markdown content of the converted file.
     """
-    md_instance = MarkItDown(
-        docintel_endpoint="<document_intelligence_endpoint>"
-    )
-    result = md_instance.convert(server_file)
     server_path = Path(server_file)
-    if cleanup:
-        server_path.unlink()
+    extension = server_path.suffix.lower() or "none"
+    started = time.monotonic()
+    logger.info(
+        "Document conversion starting extension=%s cleanup=%s",
+        extension,
+        cleanup,
+    )
+    try:
+        md_instance = MarkItDown()
+        result = md_instance.convert(server_file)
+    finally:
+        if cleanup:
+            server_path.unlink(missing_ok=True)
+    elapsed_ms = (time.monotonic() - started) * 1000.0
+    logger.info(
+        "Document conversion completed extension=%s cleanup=%s "
+        "elapsed_ms=%.1f chars=%d",
+        extension,
+        cleanup,
+        elapsed_ms,
+        len(result.text_content),
+    )
     return result.text_content
 
 
@@ -437,21 +462,35 @@ def convert_multi_files(
 ) -> list[str]:
     """Convert multiple files to Markdown in parallel.
 
-    This function uses a `ProcessPoolExecutor` to convert a list of files to
-    Markdown format concurrently, leveraging multiple CPU cores.
+    This function uses a `ThreadPoolExecutor` to convert a list of files to
+    Markdown format concurrently without forking a multithreaded process.
 
     Args:
         server_file_list: A list of local file paths to be converted.
-        max_workers: The maximum number of worker processes to use for the
+        max_workers: The maximum number of worker threads to use for the
             conversion.
 
     Returns:
         A list of strings, where each string is the Markdown content of a
         converted file.
     """
-    with ProcessPoolExecutor(max_workers=max_workers) as executor:
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
         results = list(executor.map(convert_single_file, server_file_list))
     return results
+
+
+def _validate_convert_timeout(timeout_seconds: Any) -> float:
+    """Validate that per-file conversion timeout is a positive finite float."""
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not math.isfinite(timeout_seconds)
+        or timeout_seconds <= 0
+    ):
+        raise ValueError(
+            "convert_timeout_seconds must be a positive finite number"
+        )
+    return float(timeout_seconds)
 
 
 async def download_list_convert(
@@ -460,40 +499,53 @@ async def download_list_convert(
     executor: Executor | None = None,
     **kwargs: Any,
 ) -> list[str]:
-    """Download, and convert multiple files from OBS in a parallel pipeline.
+    """Download and convert multiple files from OBS in a bounded pipeline.
 
-    This function orchestrates a workflow where files are downloaded from OBS
-    concurrently and then converted to Markdown in a parallel process pool.
-    It is designed for efficient batch processing of documents.
+    Files are downloaded from OBS and converted to Markdown in a thread pool
+    bounded by ``max_concurrency`` and ``max_workers``, avoiding POSIX
+    ``fork()`` after background runtime threads are active.
 
     Args:
         obs_file_list: A list of object keys for the files in OBS.
         server_dir: The local directory for temporary file storage.
         executor: An optional existing `Executor` to reuse for conversions.
-            If None, a new `ProcessPoolExecutor` is created and managed.
+            If None, a new `ThreadPoolExecutor` is created and managed.
         **kwargs: Keyword-compatible OBS transfer overrides.
 
     Returns:
         A list of strings, each containing the Markdown content of a
-        processed file.
+        processed file, in the same order as ``obs_file_list``.
     """
     context = _obs_transfer_context(server_dir, kwargs)
     if context.max_concurrency < 1:
         raise ValueError("max_concurrency must be at least 1")
+    _validate_convert_timeout(context.convert_timeout_seconds)
 
     should_shutdown = executor is None
-    active_executor = executor or ProcessPoolExecutor(
+    active_executor = executor or ThreadPoolExecutor(
         max_workers=context.max_workers
     )
+    semaphore = asyncio.Semaphore(context.max_concurrency)
 
+    async def _bounded_item(obs_file: str) -> str:
+        async with semaphore:
+            return await _download_and_convert(
+                obs_file, context, active_executor
+            )
+
+    aborted = False
     try:
-        return [
-            await _download_and_convert(obs_file, context, active_executor)
-            for obs_file in obs_file_list
-        ]
+        return list(
+            await asyncio.gather(
+                *(_bounded_item(obs_file) for obs_file in obs_file_list)
+            )
+        )
+    except BaseException:
+        aborted = True
+        raise
     finally:
         if should_shutdown:
-            active_executor.shutdown(wait=True)
+            active_executor.shutdown(wait=not aborted, cancel_futures=aborted)
 
 
 async def _download_and_convert(
@@ -503,10 +555,22 @@ async def _download_and_convert(
 ) -> str:
     """Download one OBS file and convert it to Markdown."""
     source_file = await _resolve_obs_file(obs_file, context)
-    loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(
-        executor,
-        convert_single_file,
-        source_file.file_path,
-        source_file.cleanup,
-    )
+    loop = asyncio.get_running_loop()
+    extension = Path(source_file.file_path).suffix.lower() or "none"
+    try:
+        return await asyncio.wait_for(
+            loop.run_in_executor(
+                executor,
+                convert_single_file,
+                source_file.file_path,
+                source_file.cleanup,
+            ),
+            timeout=context.convert_timeout_seconds,
+        )
+    except TimeoutError:
+        logger.warning(
+            "Document conversion timed out extension=%s timeout_seconds=%.1f",
+            extension,
+            context.convert_timeout_seconds,
+        )
+        raise

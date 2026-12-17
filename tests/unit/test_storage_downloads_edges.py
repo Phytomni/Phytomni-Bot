@@ -53,8 +53,11 @@ class _Executor:
         del func
         return [f"md:{item}" for item in items]
 
-    def shutdown(self, wait: bool = True) -> None:
+    def shutdown(
+        self, wait: bool = True, *, cancel_futures: bool = False
+    ) -> None:
         """Record the managed-executor shutdown path."""
+        del cancel_futures
         self.shutdown_wait = wait
 
 
@@ -248,11 +251,11 @@ def test_obs_download_error_includes_response_fields() -> None:
     assert "AccessDenied" in str(error)
 
 
-def test_convert_multi_files_uses_process_pool(
+def test_convert_multi_files_uses_thread_pool(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Batch conversion maps every local path through the pool."""
-    monkeypatch.setattr(downloads_module, "ProcessPoolExecutor", _Executor)
+    """Batch conversion maps every local path through the thread pool."""
+    monkeypatch.setattr(downloads_module, "ThreadPoolExecutor", _Executor)
     converted = downloads_module.convert_multi_files(
         ["/tmp/a.pdf", "/tmp/b.pdf"], max_workers=1
     )
@@ -288,7 +291,7 @@ async def test_download_list_convert_shuts_down_owned_executor(
         del args, kwargs
         return "markdown"
 
-    monkeypatch.setattr(downloads_module, "ProcessPoolExecutor", _Owned)
+    monkeypatch.setattr(downloads_module, "ThreadPoolExecutor", _Owned)
     monkeypatch.setattr(downloads_module, "_download_and_convert", _convert)
     texts = await download_list_convert(
         ["obs://a.txt"], "/tmp", max_concurrency=1, max_workers=1
