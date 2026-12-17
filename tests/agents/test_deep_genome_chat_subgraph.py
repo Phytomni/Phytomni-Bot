@@ -20,8 +20,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from mcp_server_phytomni.agents.deep_genome import (
+    dispatch as dispatch_module,
+)
 from mcp_server_phytomni.agents.deep_genome import report as report_module
 from mcp_server_phytomni.config.defaults import DeepGenomeConfig
+from mcp_server_phytomni.config.settings import get_sensitive_config
 
 pytestmark = pytest.mark.agent
 
@@ -63,3 +67,15 @@ async def test_dispatch_chat_uses_subgraph(
 
     assert result == {"choices": [{"message": {"content": "sub"}}]}
     subgraph_app_mock.assert_awaited_once()
+
+
+def test_deep_genome_chat_kwargs_disables_nested_follow_up() -> None:
+    """DeepGenome report synthesis opts out of nested follow-up calls."""
+    stub = SimpleNamespace(
+        deep_genome_config=DeepGenomeConfig(),
+        sensitive_config=get_sensitive_config(),
+    )
+    chat_kwargs = getattr(
+        dispatch_module.DeepGenomeDispatchMixin, "_chat_kwargs"
+    )(stub)
+    assert chat_kwargs["with_follow_up"] is False

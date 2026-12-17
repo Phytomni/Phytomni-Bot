@@ -383,6 +383,7 @@ class KnowledgeAgent:
         chat_kwargs = build_chat_kwargs_for(
             self.knowledge_config,
             self.sensitive_config,
+            with_follow_up=False,
             locale=state.get("locale"),
         )
         chat_payload = build_chat_input(
@@ -491,6 +492,7 @@ class KnowledgeAgent:
         chat_kwargs = build_chat_kwargs_for(
             self.knowledge_config,
             self.sensitive_config,
+            with_follow_up=False,
             locale=state.get("locale"),
         )
         chat_payload = build_chat_input(

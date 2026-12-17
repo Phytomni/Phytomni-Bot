@@ -317,6 +317,7 @@ async def test_extract_schema_includes_optional_dataset_ids() -> None:
         dependencies=_dependencies(chat_app),
     )
     chat_input = chat_app.ainvoke.await_args.args[0]
+    assert chat_input["chat_kwargs"]["with_follow_up"] is False
     items = chat_input["chat_kwargs"]["response_format"]["json_schema"][
         "items"
     ]

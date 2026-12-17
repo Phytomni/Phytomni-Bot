@@ -473,6 +473,7 @@ class DataAgent:
         chat_kwargs = build_chat_kwargs_for(
             self.data_config,
             self.sensitive_config,
+            with_follow_up=False,
             locale=state.get("locale"),
         )
         chat_payload = build_chat_input(

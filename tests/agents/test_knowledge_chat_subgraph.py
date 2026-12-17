@@ -158,7 +158,8 @@ async def test_generate_prep_node_builds_chat_payload_and_pending_post() -> (
     assert "doc1" in chat_payload["user_query"]
     assert "What is photosynthesis?" in chat_payload["user_query"]
     assert isinstance(chat_payload["chat_kwargs"], dict)
-    assert len(chat_payload["chat_kwargs"]) == 18
+    assert len(chat_payload["chat_kwargs"]) == 19
+    assert chat_payload["chat_kwargs"]["with_follow_up"] is False
     assert chat_payload["chat_kwargs"]["relay_timeout_profile"] == (
         "phyto-knowledge"
     )
@@ -211,7 +212,8 @@ async def test_follow_up_prep_node_builds_chat_payload_and_pending_post() -> (
     assert "What is photosynthesis?" in chat_payload["user_query"]
     assert "primary answer body" in chat_payload["user_query"]
     assert isinstance(chat_payload["chat_kwargs"], dict)
-    assert len(chat_payload["chat_kwargs"]) == 18
+    assert len(chat_payload["chat_kwargs"]) == 19
+    assert chat_payload["chat_kwargs"]["with_follow_up"] is False
     assert chat_payload["chat_kwargs"]["relay_timeout_profile"] == (
         "phyto-knowledge"
     )
@@ -310,6 +312,8 @@ async def test_compiled_graph_flag_on_routes_through_shared_chat(
     legacy_mock.assert_not_awaited()
     assert fake_chat_app.ainvoke.await_count == 2
     payloads = [call.args[0] for call in fake_chat_app.ainvoke.await_args_list]
+    assert payloads[0]["chat_kwargs"]["with_follow_up"] is False
+    assert payloads[1]["chat_kwargs"]["with_follow_up"] is False
     assert "doc1" in payloads[0]["user_query"]
     # Second call is the follow-up prompt; it carries the primary
     # answer text the post node merged into ``main_response``.

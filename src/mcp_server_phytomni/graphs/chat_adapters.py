@@ -44,9 +44,9 @@ def build_chat_kwargs_for(
     the key so the chat subgraph router falls back to its existing
     ``True`` default, ``True`` explicitly opts the router into
     ``follow_up_node`` after ``generate_node``, and ``False`` skips
-    the follow-up branch. Review's per-call-site migration to the
-    explicit pattern lives in ``agents/review/``; other consumer
-    agents stay on the ``None``-default until they migrate.
+    the follow-up branch. Internal consumer-agent chat sites opt out
+    explicitly with ``with_follow_up=False`` so they do not trigger
+    redundant follow-up completions.
 
     Args:
         config: Domain config instance (``DataConfig`` /
