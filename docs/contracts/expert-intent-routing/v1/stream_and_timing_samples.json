@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "samples": [
+    {
+      "sample_id": "heartbeat_then_text",
+      "intent": "advice",
+      "mode": "stream",
+      "cache_state": "cold",
+      "http_status": 200,
+      "first_heartbeat_ms": 120,
+      "first_meaningful_text_ms": 840,
+      "accepted_ms": null,
+      "delivered_ms": 1450,
+      "completed": true,
+      "terminal_status": "succeeded",
+      "included_in_denominator": true
+    },
+    {
+      "sample_id": "http_202_accepted_only",
+      "intent": "execute",
+      "mode": "async",
+      "cache_state": "cold",
+      "http_status": 202,
+      "first_heartbeat_ms": null,
+      "first_meaningful_text_ms": null,
+      "accepted_ms": 310,
+      "delivered_ms": null,
+      "completed": false,
+      "terminal_status": "running",
+      "included_in_denominator": true
+    },
+    {
+      "sample_id": "terminal_succeeded",
+      "intent": "execute",
+      "mode": "async",
+      "cache_state": "warm",
+      "http_status": 202,
+      "first_heartbeat_ms": null,
+      "first_meaningful_text_ms": null,
+      "accepted_ms": 295,
+      "delivered_ms": 48200,
+      "completed": true,
+      "terminal_status": "succeeded",
+      "included_in_denominator": true
+    },
+    {
+      "sample_id": "failed_or_disconnected",
+      "intent": "execute",
+      "mode": "stream",
+      "cache_state": "cold",
+      "http_status": 200,
+      "first_heartbeat_ms": 150,
+      "first_meaningful_text_ms": null,
+      "accepted_ms": 340,
+      "delivered_ms": null,
+      "completed": false,
+      "terminal_status": "failed",
+      "failure_reason": "stream_disconnected",
+      "included_in_denominator": true
+    }
+  ]
+}

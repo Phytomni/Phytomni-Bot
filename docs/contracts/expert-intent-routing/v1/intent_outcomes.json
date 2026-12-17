@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "case_id": "advice",
+      "intent": "advice",
+      "execution_status": "succeeded",
+      "delegated_long_tasks": 0,
+      "restricted_refusal": false,
+      "context_stage": {
+        "schema_version": 1,
+        "turn_id": "turn-syn-advice-01",
+        "selected_agent_id": "phyto-chat",
+        "route_source": "router",
+        "route_reason_code": "INTENT_ADVICE",
+        "base_business_context_version": 0,
+        "proposed_business_context_version": 1,
+        "last_applied_ledger_cursor": 0,
+        "context_truncated": false,
+        "context_rebuilt": false
+      },
+      "decision_note": {
+        "summary_key": "expert.intent.advice",
+        "text": "Routed consultation request to lightweight advice without launching a long-running task."
+      }
+    },
+    {
+      "case_id": "clarify",
+      "intent": "clarify",
+      "execution_status": "succeeded",
+      "delegated_long_tasks": 0,
+      "restricted_refusal": false,
+      "missing_inputs": ["species_code", "target_gene_id"],
+      "context_stage": {
+        "schema_version": 1,
+        "turn_id": "turn-syn-clarify-01",
+        "selected_agent_id": "phyto-chat",
+        "route_source": "router",
+        "route_reason_code": "INTENT_CLARIFY",
+        "base_business_context_version": 0,
+        "proposed_business_context_version": 1,
+        "last_applied_ledger_cursor": 0,
+        "context_truncated": false,
+        "context_rebuilt": false
+      },
+      "decision_note": {
+        "summary_key": "expert.intent.clarify",
+        "text": "Requested missing required parameters before delegating a long-running execution."
+      }
+    },
+    {
+      "case_id": "execute",
+      "intent": "execute",
+      "execution_status": "running",
+      "delegated_long_tasks": 1,
+      "restricted_refusal": false,
+      "context_stage": {
+        "schema_version": 1,
+        "turn_id": "turn-syn-execute-01",
+        "selected_agent_id": "phyto-design",
+        "route_source": "router",
+        "route_reason_code": "INTENT_EXECUTE",
+        "base_business_context_version": 1,
+        "proposed_business_context_version": 2,
+        "last_applied_ledger_cursor": 1,
+        "context_truncated": false,
+        "context_rebuilt": false
+      },
+      "decision_note": {
+        "summary_key": "expert.intent.execute",
+        "text": "Confirmed explicit execution request with required inputs complete."
+      }
+    },
+    {
+      "case_id": "advice_restricted_fallback",
+      "intent": "advice",
+      "allowed_tools": ["KnowledgeAgent", "DigitalDesignAgent"],
+      "execution_status": "succeeded",
+      "delegated_long_tasks": 0,
+      "restricted_refusal": false,
+      "context_stage": {
+        "schema_version": 1,
+        "turn_id": "turn-syn-advice-fallback-01",
+        "selected_agent_id": "phyto-knowledge",
+        "route_source": "router",
+        "route_reason_code": "INTENT_ADVICE",
+        "base_business_context_version": 0,
+        "proposed_business_context_version": 1,
+        "last_applied_ledger_cursor": 0,
+        "context_truncated": false,
+        "context_rebuilt": false
+      },
+      "decision_note": {
+        "summary_key": "expert.intent.advice_fallback",
+        "text": "Fell back to an allowed read-only knowledge agent for consultation."
+      }
+    },
+    {
+      "case_id": "advice_restricted_refusal",
+      "intent": "advice",
+      "allowed_tools": ["DigitalDesignAgent"],
+      "execution_status": "failed",
+      "delegated_long_tasks": 0,
+      "restricted_refusal": true,
+      "context_stage": {
+        "schema_version": 1,
+        "turn_id": "turn-syn-advice-refusal-01",
+        "selected_agent_id": "phyto-design",
+        "route_source": "router",
+        "route_reason_code": "INTENT_ADVICE_RESTRICTED",
+        "base_business_context_version": 0,
+        "proposed_business_context_version": 0,
+        "last_applied_ledger_cursor": 0,
+        "context_truncated": false,
+        "context_rebuilt": false
+      },
+      "decision_note": {
+        "summary_key": "expert.intent.advice_restricted_refusal",
+        "text": "Declined consultation because no allowed lightweight tool is permitted."
+      }
+    }
+  ]
+}
