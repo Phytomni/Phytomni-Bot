@@ -14,11 +14,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from itertools import count
 from random import uniform
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import httpx
 from openai import (
@@ -31,6 +33,7 @@ from openai import (
 
 from ...config.settings import get_sensitive_config
 from ...mcp.schemas import agent_openai_tool_specs
+from ...runtime.call_ledger import execute_recorded_call
 from ...runtime.locale import (
     SupportedLocale,
     current_effective_locale,
@@ -46,6 +49,8 @@ from .routing_observability import (
 
 __all__ = [
     "ExpertCompletion",
+    "ExpertIntentDecision",
+    "ExpertIntentKind",
     "ExpertProviderError",
     "ExpertProviderTimeoutError",
     "ExpertRoutingDeclinedError",
@@ -53,25 +58,19 @@ __all__ = [
     "ExpertRoutingContractError",
     "ToolSelection",
     "ToolSelectionError",
+    "clarification_message_for_decision",
+    "classify_consultation_advice",
     "complete_expert_routing",
+    "intent_decision_summary_key",
     "select_agent_tool",
+    "select_expert_intent",
     "select_expert_tool",
 ]
 
 _LOGGER = logging.getLogger(__name__)
 
-# Base URLs observed to reject a constrained ``tool_choice``
-# (``"required"`` or a named function) with HTTP 400. HTTP Expert
-# autonomous routing already sends ``"auto"``; this set only skips a
-# wasted 400 when a caller still passes a constrained choice into
-# ``complete_expert_routing``. Process-local and non-secret; never
-# persisted.
+# Endpoints that reject constrained ``tool_choice`` (cached per process).
 _TOOL_CHOICE_REQUIRED_UNSUPPORTED: set[str] = set()
-
-# Expert routing is a small control-plane request. Two retries are enough to
-# absorb a transient gateway failure without turning a route decision into an
-# unbounded wait. The jitter prevents concurrent requests from retrying in
-# lockstep when the upstream is recovering.
 _EXPERT_PROVIDER_MAX_RETRIES = 2
 _EXPERT_PROVIDER_BACKOFF_BASE = 1.5
 
@@ -89,6 +88,77 @@ _DETERMINISTIC_USER_QUERY_TOOLS = frozenset(
         "ReviewAgent",
     }
 )
+_LONG_RUNNING_EXECUTION_TOOLS = frozenset(
+    {
+        "AnalystAgent",
+        "DeepGenomeAgent",
+        "DigitalDesignAgent",
+        "GeneNetworkAgent",
+        "InSilicoResearchAgent",
+    }
+)
+_LIGHTWEIGHT_ADVICE_TOOLS = ("ChatAgent", "KnowledgeAgent")
+_ADVICE_EXPLICIT_NO_RUN_RE = re.compile(
+    r"\b(?:do\s+not|don't|without)\s+(?:run|execute|launch|submit)\b"
+    r"|\b(?:advice\s+only|just\s+advise|consultation\s+only)\b"
+    r"|(?:仅咨询|只咨询|不执行|先不执行|先不运行|不要运行|不要执行)",
+    re.IGNORECASE,
+)
+_ADVICE_HOWTO_RE = re.compile(
+    r"(?:\bhow\s+(?:to|can\s+i|should\s+i|do\s+i|would\s+you)\b"
+    r"|\bwhat\s+is\s+the\s+best\s+way\s+to\b"
+    r"|\b(?:suggest|recommend)\s+(?:an?|the)\s+"
+    r"(?:experiment|design|strategy|approach|plan|workflow|protocol)\b"
+    r"|\b(?:advice|guidance|tips)\s+(?:on|for)\b)"
+    r"|(?:怎样|如何|怎么)(?:设计|优化|微调|开展|规划|安排|改进|进行)"
+    r"|(?:实验设计|方案设计|调控方案)(?:建议|思路|咨询)"
+    r"|方案咨询",
+    re.IGNORECASE,
+)
+_EXECUTE_IMPERATIVE_RE = re.compile(
+    r"(?:\b(?:please\s+)?(?:execute|run|launch|submit|start|perform)\s+"
+    r"(?:the\s+)?(?:confirmed|approved|this|that|my|a)?\s*"
+    r"(?:plan|workflow|pipeline|job|task|analysis|design|network|"
+    r"deep\s*genome)\b"
+    r"|\b(?:run|execute|submit)\s+(?:AnalystAgent|DeepGenomeAgent|"
+    r"DigitalDesignAgent|GeneNetworkAgent|InSilicoResearchAgent)\b)"
+    r"|(?:请(?:执行|运行|启动|提交)|立即(?:执行|运行)|"
+    r"直接(?:执行|运行)|开始(?:执行|运行|分析))",
+    re.IGNORECASE,
+)
+_EXPLICIT_GENE_TASK_MENTION_RE = re.compile(
+    r"\b(?:DeepGenomeAgent|DigitalDesignAgent)\b"
+    r"|(?:\b(?:run|execute|submit|launch)\b.{0,32}"
+    r"\b(?:promoter\s+design|protein\s+design|deep\s+genome)\b)"
+    r"|(?:请?(?:执行|运行|启动).{0,16}(?:基因深度分析|启动子设计|蛋白设计))",
+    re.IGNORECASE,
+)
+_EXPLICIT_NETWORK_TASK_MENTION_RE = re.compile(
+    r"\bGeneNetworkAgent\b"
+    r"|(?:请?(?:执行|运行|启动).{0,16}(?:基因网络|调控网络))",
+    re.IGNORECASE,
+)
+_GENE_ID_HINT_RE = re.compile(
+    r"\b(?:Os\d{2}g\d{5,7}|LOC_Os\d{2}g\d{4,6}|AT[1-5MC]G\d{5}|"
+    r"Zm\d{5}[a-z]\d+|TraesCS[0-9A-Z]+)\b",
+    re.IGNORECASE,
+)
+_TO_ID_HINT_RE = re.compile(r"\bTO:\d{7}\b")
+
+ExpertIntentKind = Literal["advice", "clarify", "execute"]
+
+
+@dataclass(frozen=True, slots=True)
+class ExpertIntentDecision:
+    """Unified routing intent decision for one autonomous Expert turn."""
+
+    intent: ExpertIntentKind
+    reason_code: str
+    missing_inputs: tuple[str, ...]
+    decision_note: str
+    selected_tool: str | None
+    arguments: dict[str, Any]
+    restricted_refusal: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +176,9 @@ class ToolSelection:
 
     tool_name: str
     arguments: dict[str, Any]
+    intent_decision: ExpertIntentDecision | None = field(
+        default=None, compare=False, repr=False
+    )
 
 
 class ExpertRoutingContractError(RuntimeError):
@@ -117,18 +190,7 @@ class ToolSelectionError(ExpertRoutingContractError):
 
 
 class ExpertRoutingDeclinedError(ToolSelectionError):
-    """The routing model answered directly instead of picking a tool.
-
-    A distinct, non-fault outcome of the strict path: the model returned no
-    tool call (a content-only or empty-choice completion), which on the real
-    endpoint follows the ``required`` -> ``auto`` downgrade and simply means
-    "this turn is plain chat". It subclasses ``ToolSelectionError`` so
-    callers that do not opt into a chat fallback still treat a decline as a
-    contract error. The HTTP Expert boundary degrades an unforced decline to
-    ChatAgent when the caller allowed that tool. Genuine violations
-    (multiple, malformed, or out-of-allowlist tool calls) keep raising
-    ``ToolSelectionError``.
-    """
+    """The routing model answered directly instead of picking a tool."""
 
 
 class ExpertProviderError(RuntimeError):
@@ -172,24 +234,17 @@ async def select_agent_tool(
 ) -> ToolSelection | None:
     """Pick one MCP agent tool for a query with the main conversation model.
 
-    Runs a single OpenAI tool-calling completion over the ten dispatchable
-    agents (``agent_openai_tool_specs``; GetTaskStatus excluded) with
-    ``tool_choice="auto"``. Mirrors the stdio client's
-    ``PhytomniToolRouter.route_query`` selection step, but in-process so
-    the HTTP Expert route needs no subprocess. The model fills each tool's
-    arguments from its JSON schema; the caller forwards them unchanged.
-    Routing takes one ``OutboundPoolName.LLM`` lease; the dispatched
-    agent may take a second lease on the same pool.
+    Runs a single OpenAI tool-calling completion with ``tool_choice="auto"``.
+    Routing takes one ``OutboundPoolName.LLM`` lease; the dispatched agent
+    may take a second lease on the same pool.
 
     Args:
         user_query: The natural-language user turn to route.
-        history: Prior ``{"role", "content"}`` turns for routing context
-            only; never forwarded to the dispatched agent.
+        history: Prior ``{"role", "content"}`` turns for routing context.
 
     Returns:
-        A ``ToolSelection`` when the model picked a tool. Legacy callers
-        without ``allowed_tools`` receive ``None`` when it answered without
-        one (the caller falls back to the chat agent).
+        A ``ToolSelection`` when a tool is selected, or ``None`` when
+        unrestricted callers receive no tool call.
 
     Raises:
         ToolSelectionError: The strict routing contract is violated.
@@ -207,20 +262,12 @@ async def select_agent_tool(
                 completion=completion,
             ),
         )
-
-    request = _build_routing_request(
-        agent_openai_tool_specs(), allowed_tools, forced_tool
-    )
-    messages = [
-        *(dict(turn) for turn in history),
-        {"role": "user", "content": user_query},
-    ]
-    result = await _run_completion(
-        messages=messages,
-        request=request,
+    return await _resolve_tool_selection(
+        user_query=user_query,
+        history=history,
+        forced_tool=forced_tool,
         completion=completion,
     )
-    return _selection_from_completion(result, request, forced_tool)
 
 
 async def select_expert_tool(
@@ -229,29 +276,103 @@ async def select_expert_tool(
     history: Sequence[Mapping[str, Any]],
     options: ExpertRoutingOptions,
 ) -> ToolSelection:
-    """Select exactly one caller-authorized canonical agent tool.
+    """Select exactly one caller-authorized canonical agent tool."""
+    selection = await _resolve_tool_selection(
+        user_query=user_query, history=history, options=options
+    )
+    if selection is None:
+        raise ToolSelectionError("strict routing returned no selection")
+    return selection
 
-    This is the strict HTTP Expert seam. The legacy ``select_agent_tool``
-    wrapper deliberately keeps its optional-selection behavior only when no
-    allowlist is supplied, which is the compatibility path used by A2A.
-    Stdio MCP never calls this path. A pinned ``forced_tool`` or a
-    one-tool allowlist needs no routing model. Only an unpinned allowlist
-    of two or more tools takes an LLM pool lease, and that call uses
-    ``tool_choice="auto"``; a later agent turn may take another.
-    """
+
+async def select_expert_intent(
+    *,
+    user_query: str,
+    history: Sequence[Mapping[str, Any]] = (),
+    options: ExpertRoutingOptions,
+) -> ExpertIntentDecision:
+    """Classify intent and select one authorized tool or refusal."""
+    selection = await select_expert_tool(
+        user_query=user_query, history=history, options=options
+    )
+    if selection.intent_decision is not None:
+        return selection.intent_decision
+    return ExpertIntentDecision(
+        intent="execute",
+        reason_code="INTENT_EXECUTE",
+        missing_inputs=(),
+        decision_note=(
+            "Confirmed explicit execution request with required inputs "
+            "complete."
+        ),
+        selected_tool=selection.tool_name,
+        arguments=dict(selection.arguments),
+    )
+
+
+async def _resolve_tool_selection(
+    *,
+    user_query: str,
+    history: Sequence[Mapping[str, Any]],
+    options: ExpertRoutingOptions | None = None,
+    forced_tool: str | None = None,
+    completion: ExpertCompletion | None = None,
+) -> ToolSelection | None:
+    """Resolve one routing selection with shared intent classification."""
+    forced = options.forced_tool if options is not None else forced_tool
     request = _build_routing_request(
-        agent_openai_tool_specs(), options.allowed_tools, options.forced_tool
+        agent_openai_tool_specs(),
+        options.allowed_tools if options is not None else None,
+        forced,
     )
-    deterministic = _deterministic_selection(
-        request,
-        options.forced_tool,
-        user_query,
+    allowed_order = request.allowed_order if request.strict else None
+    if forced is None and classify_consultation_advice(user_query):
+        advice = _build_advice_decision(user_query, allowed_order)
+        return ToolSelection(
+            advice.selected_tool or "", advice.arguments, advice
+        )
+    selection = _deterministic_or_hint_selection(request, forced, user_query)
+    if selection is None:
+        locale = options.locale if options is not None else None
+        system = (
+            [{"role": "system", "content": locale_instruction(locale)}]
+            if locale is not None
+            else []
+        )
+        messages = [
+            *system,
+            *(dict(turn) for turn in history),
+            {"role": "user", "content": user_query},
+        ]
+        result = await _run_completion(
+            messages=messages,
+            request=request,
+            completion=(
+                options.completion if options is not None else completion
+            ),
+        )
+        selection = _selection_from_completion(result, request, forced)
+    return _evaluate_selected_intent(
+        selection,
+        user_query=user_query,
+        allowed_order=allowed_order,
+        forced_tool=forced,
     )
+
+
+def _deterministic_or_hint_selection(
+    request: _RoutingRequest,
+    forced_tool: str | None,
+    user_query: str,
+) -> ToolSelection | None:
+    """Return a deterministic or network-hint selection when applicable."""
+    deterministic = _deterministic_selection(request, forced_tool, user_query)
     if deterministic is not None:
         return deterministic
     if (
-        options.forced_tool is None
-        and "GeneNetworkAgent" in options.allowed_tools
+        request.strict
+        and forced_tool is None
+        and "GeneNetworkAgent" in request.allowed_order
     ):
         network_hint = resolve_network_route_hint(user_query)
         if network_hint is not None:
@@ -262,23 +383,231 @@ async def select_expert_tool(
                     "to_id": network_hint.to_id,
                 },
             )
+    return None
 
-    messages = [
-        {"role": "system", "content": locale_instruction(options.locale)},
-        *(dict(turn) for turn in history),
-        {"role": "user", "content": user_query},
-    ]
-    result = await _run_completion(
-        messages=messages,
-        request=request,
-        completion=options.completion,
+
+def classify_consultation_advice(user_query: str) -> bool:
+    """Return True when the query asks for consultation rather than a run."""
+    text = user_query.strip()
+    if not text:
+        return False
+    if _ADVICE_EXPLICIT_NO_RUN_RE.search(text):
+        return True
+    if _ADVICE_HOWTO_RE.search(text):
+        return _EXECUTE_IMPERATIVE_RE.search(text) is None
+    return False
+
+
+def intent_decision_summary_key(decision: ExpertIntentDecision) -> str:
+    """Return the canonical public summary key for one intent decision."""
+    if decision.restricted_refusal:
+        return "expert.intent.advice_restricted_refusal"
+    if decision.intent == "advice":
+        if decision.selected_tool == "KnowledgeAgent":
+            return "expert.intent.advice_fallback"
+        return "expert.intent.advice"
+    if decision.intent == "clarify":
+        return "expert.intent.clarify"
+    return "expert.intent.execute"
+
+
+def clarification_message_for_decision(
+    decision: ExpertIntentDecision,
+    locale: SupportedLocale = "en-US",
+) -> str:
+    """Format a bounded clarification prompt naming missing inputs."""
+    fields = ", ".join(decision.missing_inputs) or "required parameters"
+    if locale == "zh-CN":
+        return "在启动长耗时执行任务前，请补充以下必要参数：" f"{fields}。"
+    return (
+        "Before starting a long-running execution task, please provide "
+        f"the missing required parameter(s): {fields}."
     )
-    selection = _selection_from_completion(
-        result, request, options.forced_tool
+
+
+def _build_advice_decision(
+    user_query: str,
+    allowed_order: tuple[str, ...] | None,
+) -> ExpertIntentDecision:
+    """Route advice to a permitted lightweight agent or return refusal."""
+    candidates = (
+        _LIGHTWEIGHT_ADVICE_TOOLS
+        if allowed_order is None
+        else tuple(t for t in _LIGHTWEIGHT_ADVICE_TOOLS if t in allowed_order)
     )
-    if selection is None:
-        raise ToolSelectionError("strict routing returned no selection")
-    return selection
+    if "ChatAgent" in candidates:
+        return ExpertIntentDecision(
+            intent="advice",
+            reason_code="INTENT_ADVICE",
+            missing_inputs=(),
+            decision_note=(
+                "Routed consultation request to lightweight advice without "
+                "launching a long-running task."
+            ),
+            selected_tool="ChatAgent",
+            arguments={"user_query": user_query},
+        )
+    if "KnowledgeAgent" in candidates:
+        return ExpertIntentDecision(
+            intent="advice",
+            reason_code="INTENT_ADVICE",
+            missing_inputs=(),
+            decision_note=(
+                "Fell back to an allowed read-only knowledge agent for "
+                "consultation."
+            ),
+            selected_tool="KnowledgeAgent",
+            arguments={"user_query": user_query},
+        )
+    return ExpertIntentDecision(
+        intent="advice",
+        reason_code="INTENT_ADVICE_RESTRICTED",
+        missing_inputs=(),
+        decision_note=(
+            "Declined consultation because no allowed lightweight tool is "
+            "permitted."
+        ),
+        selected_tool=allowed_order[0] if allowed_order else None,
+        arguments={},
+        restricted_refusal=True,
+    )
+
+
+def _is_blank_arg(value: Any) -> bool:
+    """Return True when a structured routing argument is missing or blank."""
+    return not isinstance(value, str) or not value.strip()
+
+
+_STRUCTURED_REQUIRED_INPUTS: dict[str, tuple[str, ...]] = {
+    "DeepGenomeAgent": ("species_code", "gene_id"),
+    "DigitalDesignAgent": ("species_code", "gene_id"),
+    "GeneNetworkAgent": ("species_code", "to_id"),
+}
+
+
+def _missing_execution_inputs(
+    tool_name: str,
+    arguments: Mapping[str, Any],
+    user_query: str,
+) -> tuple[str, ...]:
+    """Return missing required inputs for an auto-routed execution tool."""
+    missing: tuple[str, ...] = ()
+    needed = _STRUCTURED_REQUIRED_INPUTS.get(tool_name)
+    if needed is not None:
+        missing = tuple(k for k in needed if _is_blank_arg(arguments.get(k)))
+    elif tool_name == "AnalystAgent":
+        has_goal = not _is_blank_arg(
+            arguments.get("goal_description")
+        ) or not _is_blank_arg(arguments.get("user_query"))
+        missing = () if has_goal else ("goal_description",)
+    elif tool_name == "InSilicoResearchAgent":
+        missing = (
+            ()
+            if not _is_blank_arg(arguments.get("user_query"))
+            else ("user_query",)
+        )
+    elif tool_name == "ChatAgent":
+        if (
+            _EXPLICIT_GENE_TASK_MENTION_RE.search(user_query)
+            and _GENE_ID_HINT_RE.search(user_query) is None
+        ):
+            missing = ("species_code", "gene_id")
+        elif (
+            _EXPLICIT_NETWORK_TASK_MENTION_RE.search(user_query)
+            and _TO_ID_HINT_RE.search(user_query) is None
+        ):
+            missing = ("species_code", "to_id")
+    return missing
+
+
+def _clarification_target_tool(
+    allowed_order: tuple[str, ...] | None,
+    fallback_tool: str,
+) -> str:
+    """Prefer ChatAgent or KnowledgeAgent for clarify turns when allowed."""
+    if allowed_order is None or "ChatAgent" in allowed_order:
+        return "ChatAgent"
+    if "KnowledgeAgent" in allowed_order:
+        return "KnowledgeAgent"
+    return fallback_tool
+
+
+def _intent_selection(
+    decision: ExpertIntentDecision,
+) -> ToolSelection:
+    """Build a ToolSelection carrying its typed ExpertIntentDecision."""
+    return ToolSelection(
+        tool_name=decision.selected_tool or "",
+        arguments=decision.arguments,
+        intent_decision=decision,
+    )
+
+
+def _evaluate_selected_intent(
+    selection: ToolSelection | None,
+    *,
+    user_query: str,
+    allowed_order: tuple[str, ...] | None,
+    forced_tool: str | None,
+) -> ToolSelection | None:
+    """Attach the unified ExpertIntentDecision onto a raw selection."""
+    if selection is None or forced_tool is not None:
+        return selection
+    if classify_consultation_advice(user_query):
+        advice = _build_advice_decision(user_query, allowed_order)
+        return ToolSelection(
+            advice.selected_tool or selection.tool_name,
+            advice.arguments,
+            advice,
+        )
+    missing = _missing_execution_inputs(
+        selection.tool_name, selection.arguments, user_query
+    )
+    if missing:
+        target = _clarification_target_tool(allowed_order, selection.tool_name)
+        return _intent_selection(
+            ExpertIntentDecision(
+                intent="clarify",
+                reason_code="INTENT_CLARIFY",
+                missing_inputs=missing,
+                decision_note=(
+                    "Requested missing required parameters before delegating "
+                    "a long-running execution."
+                ),
+                selected_tool=target,
+                arguments={},
+            )
+        )
+    if (
+        selection.tool_name in _LIGHTWEIGHT_ADVICE_TOOLS
+        and selection.tool_name not in _LONG_RUNNING_EXECUTION_TOOLS
+    ):
+        return _intent_selection(
+            ExpertIntentDecision(
+                intent="advice",
+                reason_code="INTENT_ADVICE",
+                missing_inputs=(),
+                decision_note=(
+                    "Routed consultation request to lightweight advice "
+                    "without launching a long-running task."
+                ),
+                selected_tool=selection.tool_name,
+                arguments=dict(selection.arguments),
+            )
+        )
+    return _intent_selection(
+        ExpertIntentDecision(
+            intent="execute",
+            reason_code="INTENT_EXECUTE",
+            missing_inputs=(),
+            decision_note=(
+                "Confirmed explicit execution request with required inputs "
+                "complete."
+            ),
+            selected_tool=selection.tool_name,
+            arguments=dict(selection.arguments),
+        )
+    )
 
 
 async def complete_expert_routing(
@@ -289,22 +618,9 @@ async def complete_expert_routing(
 ) -> Any:
     """Run one provider completion for Expert selection.
 
-    Holds one ``OutboundPoolName.LLM`` lease for the routing call.
-    Provider exception details are intentionally discarded at this boundary;
-    the HTTP layer maps the typed outcome to the public safe error envelope.
-
-    HTTP Expert autonomous routing already sends ``tool_choice="auto"``.
-    Some OpenAI-compatible endpoints (e.g. the Huawei pangu ``mastudio``
-    deployment) still reject a constrained ``tool_choice`` -- both the
-    bare ``"required"`` sentinel and a named
-    ``{"type": "function", ...}`` choice -- with an HTTP 400 while
-    honoring ``"auto"``. The two rejections carry different error bodies
-    (a validation message vs. a generic ``PANGU.3342``), so detection
-    keys off the constrained choice, not the error text: any 400 on a
-    constrained choice records the endpoint and retries once with
-    ``"auto"`` over the full tool list. Later constrained calls to a
-    recorded endpoint skip straight to ``"auto"``. This path is
-    defensive for callers that still pass a constrained choice.
+    Holds one ``OutboundPoolName.LLM`` lease for the routing call and
+    retries once with ``tool_choice="auto"`` if an endpoint rejects a
+    constrained choice with HTTP 400.
     """
     runtime = current_outbound_runtime()
     sensitive = get_sensitive_config()
@@ -314,14 +630,25 @@ async def complete_expert_routing(
     if constrained and base_url_key in _TOOL_CHOICE_REQUIRED_UNSUPPORTED:
         effective_choice = "auto"
 
+    attempt_counter = count(1)
+
     async def _create(choice: Any) -> Any:
-        async with runtime.pools.lease(OutboundPoolName.LLM):
-            return await runtime.openai.chat.completions.create(
-                model=sensitive.MODEL_ID,
-                messages=cast(Any, messages),
-                tools=cast(Any, tools),
-                tool_choice=choice,
-            )
+        async def invoke() -> Any:
+            async with runtime.pools.lease(OutboundPoolName.LLM):
+                return await runtime.openai.chat.completions.create(
+                    model=sensitive.MODEL_ID,
+                    messages=cast(Any, messages),
+                    tools=cast(Any, tools),
+                    tool_choice=choice,
+                )
+
+        return await execute_recorded_call(
+            invoke,
+            attempt=next(attempt_counter),
+            caller="expert_router",
+            cache_state="router",
+            requested_model=sensitive.MODEL_ID,
+        )
 
     try:
         return await _create_with_retries(_create, effective_choice)

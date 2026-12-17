@@ -104,7 +104,12 @@ from .compat import (
     _stream_chat_completion,
     _stream_review_a2ui_pause,
 )
-from .expert_selection import select_expert_routing
+from .expert_selection import (
+    NonDelegatingIntentRequest,
+    execute_non_delegating_intent_v2,
+    record_intent_decision_note,
+    select_expert_routing,
+)
 from .lifecycle_contract import (
     SafeErrorCode,
     empty_agent_result,
@@ -320,6 +325,24 @@ async def _route_expert_query(
         payload, ServerConfig().BUCKET_NAME
     )
     selection, slug = await _select_expert_routing(payload)
+    decision = getattr(selection, "intent_decision", None)
+    owner = current_request_user() or "anonymous"
+    execution_id = options.get("execution_id")
+    if decision is not None and (
+        decision.intent == "clarify" or decision.restricted_refusal
+    ):
+        return await execute_non_delegating_intent_v2(
+            NonDelegatingIntentRequest(
+                decision=decision,
+                agent_slug=slug,
+                user_query=payload.user_query,
+                db_path=resolve_tasks_db_path(),
+                owner=owner,
+                execution_id=execution_id or new_execution_id(),
+                transport="expert_router",
+                locale=current_effective_locale(),
+            )
+        )
     request_json = json.dumps(
         {
             "agent": slug,
@@ -331,7 +354,7 @@ async def _route_expert_query(
         separators=(",", ":"),
     )
     resolved = options.get("attachment_input") or ResolvedAttachmentInput(
-        attachment_owner=current_request_user() or "anonymous",
+        attachment_owner=owner,
         bundle=ResolvedAttachmentBundle(assets=()),
     )
     if selection.tool_name == "InSilicoResearchAgent":
@@ -341,19 +364,28 @@ async def _route_expert_query(
             idempotency_key=options.get("idempotency_key"),
             route_source="expert",
         )
-        return await _agent_runs.invoke_research_http_run_via_runtime(
-            admission,
-            resolved.bundle,
-            arguments=selection.arguments,
-            config=ApiConfig(),
-            db_path=resolve_tasks_db_path(),
-            execution_id=options.get("execution_id"),
-            transport="expert_router",
-            runtime_options=options.get(
-                "research_runtime_options",
-                _agent_runs.ResearchHttpRuntimeOptions(),
-            ),
+        body, status_code = (
+            await _agent_runs.invoke_research_http_run_via_runtime(
+                admission,
+                resolved.bundle,
+                arguments=selection.arguments,
+                config=ApiConfig(),
+                db_path=resolve_tasks_db_path(),
+                execution_id=execution_id,
+                transport="expert_router",
+                runtime_options=options.get(
+                    "research_runtime_options",
+                    _agent_runs.ResearchHttpRuntimeOptions(),
+                ),
+            )
         )
+        record_intent_decision_note(
+            db_path=resolve_tasks_db_path(),
+            owner=owner,
+            execution_id=execution_id,
+            decision=decision,
+        )
+        return body, status_code
     arguments, attachment_context = prepare_selected_expert_arguments(
         agent=slug,
         selected_arguments=selection.arguments,
@@ -362,14 +394,14 @@ async def _route_expert_query(
         db_path=resolve_tasks_db_path(),
     )
     try:
-        return await _invoke_agent_run(
+        body, status_code = await _invoke_agent_run(
             agent=slug,
             arguments=arguments,
             dialogue_id=payload.dialogue_id,
             request_json=request_json,
             debug=options["debug"],
             attachment_evidence=attachment_context.evidence,
-            execution_id=options.get("execution_id"),
+            execution_id=execution_id,
         )
     except McpError as exc:
         if exc.error.code == INVALID_PARAMS:
@@ -381,6 +413,13 @@ async def _route_expert_query(
                 retryable=False,
             ) from exc
         raise
+    record_intent_decision_note(
+        db_path=resolve_tasks_db_path(),
+        owner=owner,
+        execution_id=execution_id,
+        decision=decision,
+    )
+    return body, status_code
 
 
 def _strip_run_result(record: dict[str, Any]) -> dict[str, Any]:

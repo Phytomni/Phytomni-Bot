@@ -12,7 +12,7 @@ owning domain-specific resolver policy while preserving the established HTTP
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -51,6 +51,7 @@ __all__ = [
     "ResolverDispatch",
     "apply_expert_structured_resolver_flags",
     "apply_runs_resolver",
+    "missing_structured_inputs",
     "resolve_chat_query",
 ]
 
@@ -230,6 +231,23 @@ def _blank_structured_id(value: Any) -> bool:
     return not isinstance(value, str) or not value.strip()
 
 
+def missing_structured_inputs(
+    *,
+    agent: str,
+    arguments: Mapping[str, Any],
+) -> tuple[str, ...]:
+    """Return missing required structured identifiers for one agent slug."""
+    if agent in _STRUCTURED_GENE_AGENTS:
+        needed = ("species_code", "gene_id")
+    elif agent in _STRUCTURED_TRAIT_AGENTS:
+        needed = ("species_code", "to_id")
+    else:
+        return ()
+    return tuple(
+        name for name in needed if _blank_structured_id(arguments.get(name))
+    )
+
+
 def apply_expert_structured_resolver_flags(
     *,
     agent: str,
@@ -257,14 +275,12 @@ def apply_expert_structured_resolver_flags(
         one resolver flag added.
     """
     if agent in _STRUCTURED_GENE_AGENTS:
-        needed = ("gene_id", "species_code")
         flag = "resolve_gene_id"
     elif agent in _STRUCTURED_TRAIT_AGENTS:
-        needed = ("to_id", "species_code")
         flag = "resolve_to_id"
     else:
         return arguments
-    if not any(_blank_structured_id(arguments.get(name)) for name in needed):
+    if not missing_structured_inputs(agent=agent, arguments=arguments):
         return arguments
     arguments["user_query"] = user_query
     arguments[flag] = True

@@ -14,10 +14,17 @@ from uuid import UUID
 
 import pytest
 
-from mcp_server_phytomni.agents.expert import ToolSelectionError
+from mcp_server_phytomni.agents.expert import ToolSelection, ToolSelectionError
+from mcp_server_phytomni.agents.expert.router import ExpertIntentDecision
 from mcp_server_phytomni.agents.review.conversation import _candidate_thread_id
-from mcp_server_phytomni.runtime.conversation_context import service as module
+from mcp_server_phytomni.runtime.conversation_context import (
+    service as module,
+)
+from mcp_server_phytomni.runtime.conversation_context import (
+    service_execution,
+)
 from mcp_server_phytomni.runtime.conversation_context.adapters import (
+    ConversationContextExecutor,
     native_history_from_context,
 )
 from mcp_server_phytomni.runtime.conversation_context.models import (
@@ -39,6 +46,7 @@ from mcp_server_phytomni.runtime.conversation_context.service import (
 )
 from mcp_server_phytomni.runtime.conversation_context.store import (
     ConversationContextStore,
+    StoredTurn,
 )
 
 pytestmark = pytest.mark.unit
@@ -846,4 +854,147 @@ async def test_review_settlement_metadata_is_durable_but_not_public(
     assert (
         updated.stage_metadata["_review_settlement"]["settlement_state"]
         == "promoted"
+    )
+
+
+@pytest.mark.asyncio
+async def test_intent_retry_and_non_delegating_settle(
+    store: ConversationContextStore,
+) -> None:
+    """Retry preserves reason_code; non-delegating skips async launch."""
+    calls = 0
+
+    async def router(*_a: object) -> AgentSelection:
+        nonlocal calls
+        calls += 1
+        return AgentSelection("DigitalDesignAgent", "INTENT_EXECUTE")
+
+    env = _envelope(
+        turn_id="1", allowed_agent_ids=["ChatAgent", "DigitalDesignAgent"]
+    )
+    ctx = BusinessContext(
+        schema_version=1,
+        version=0,
+        last_applied_ledger_cursor=0,
+        last_applied_ledger_version="0" * 64,
+        observed_mode="expert",
+    )
+    svc = _service(store, router=router)
+    sel, _ = await service_execution.select_agent_for_turn(svc, env, ctx)
+    assert sel.reason_code == "INTENT_EXECUTE"
+    turn = StoredTurn(
+        str(_CONVERSATION_KEY),
+        "1",
+        "append",
+        0,
+        "failed",
+        "DigitalDesignAgent",
+        "router",
+        None,
+        None,
+        {"route_reason_code": "INTENT_EXECUTE"},
+        "a" * 64,
+        "2026-01-01T00:00:00Z",
+        "2026-01-01T00:00:00Z",
+        None,
+    )
+    retried, src = await service_execution.select_agent_for_turn(
+        svc, env, ctx, retry_turn=turn
+    )
+    assert (retried.selected_agent_id, retried.reason_code, src, calls) == (
+        "DigitalDesignAgent",
+        "INTENT_EXECUTE",
+        "router",
+        1,
+    )
+
+    async def _no_async(*_a: object) -> AsyncAgentAcceptance:
+        raise AssertionError("non-delegating turn must not launch async")
+
+    async def _c_r(*_a: object) -> AgentSelection:
+        return AgentSelection("DigitalDesignAgent", "INTENT_CLARIFY")
+
+    async def _c_i(*_a: object) -> AgentOutcome:
+        return AgentOutcome(
+            result={"formatted": {"answer": "Need gene_id"}},
+            context_delta=ContextDelta(),
+        )
+
+    c_turn = await _service(
+        store, router=_c_r, invoke=_c_i, delegate=_no_async
+    ).execute_turn(env)
+    assert c_turn.status == PrepareStatus.RETURN_STAGED and c_turn.stage
+    assert c_turn.stage.route_reason_code == "INTENT_CLARIFY"
+
+
+@pytest.mark.asyncio
+async def test_executor_carries_intent_decision(
+    store: ConversationContextStore,
+) -> None:
+    """Executor carries intent decision and settles restricted refusal."""
+
+    async def _no_async(*_a: object) -> AsyncAgentAcceptance:
+        raise AssertionError("refusal must not call async delegate")
+
+    async def _r_r(*_a: object) -> AgentSelection:
+        return AgentSelection("DigitalDesignAgent", "INTENT_ADVICE_RESTRICTED")
+
+    async def _r_i(*_a: object) -> AgentOutcome:
+        return AgentOutcome(
+            status="failed",
+            result={"formatted": {"answer": "Declined"}},
+            context_delta=ContextDelta(),
+        )
+
+    r_turn = await _service(
+        store, router=_r_r, invoke=_r_i, delegate=_no_async
+    ).execute_turn(
+        _envelope(
+            turn_id="2",
+            allowed_agent_ids=["DigitalDesignAgent"],
+            ledger_cursor=2,
+        )
+    )
+    assert r_turn.status == PrepareStatus.READY and r_turn.stage
+    assert r_turn.stage.route_reason_code == "INTENT_ADVICE_RESTRICTED"
+    assert (
+        r_turn.stage.proposed_business_context_version
+        == r_turn.stage.base_business_context_version
+    )
+    dec = ExpertIntentDecision(
+        "advice",
+        "INTENT_ADVICE_RESTRICTED",
+        (),
+        "Restricted",
+        "DigitalDesignAgent",
+        {},
+        True,
+    )
+
+    async def _sel(*_a: object, **_kw: object) -> ToolSelection:
+        return ToolSelection(
+            "DigitalDesignAgent", {"user_query": "How?"}, intent_decision=dec
+        )
+
+    async def _sync(
+        _aid: str, _env: ConversationEnvelopeV1, inv: Any
+    ) -> AgentOutcome:
+        assert inv.private_agent_state["expert_intent_decision"] == dec
+        return await _r_i()
+
+    prep = await ConversationContextExecutor(
+        store_factory=lambda: store, select_agent=_sel
+    ).execute(
+        envelope=_envelope(
+            turn_id="3",
+            allowed_agent_ids=["DigitalDesignAgent"],
+            ledger_cursor=3,
+        ),
+        invoke=_sync,
+        delegate_async=_no_async,
+    )
+    assert (
+        prep.stage
+        and prep.stage.route_reason_code == "INTENT_ADVICE_RESTRICTED"
+        and prep.result == {"formatted": {"answer": "Declined"}}
     )

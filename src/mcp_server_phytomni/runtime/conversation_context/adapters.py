@@ -21,6 +21,7 @@ from ...agents.expert import (
     ToolSelection,
     ToolSelectionError,
 )
+from ...agents.expert.router import ExpertIntentDecision
 from ...agents.expert.routing_observability import (
     ExpertRouteOutcome,
     ExpertRoutePath,
@@ -104,6 +105,7 @@ class _ExecutorBindings:
     async_invoker: ContextVar[AsyncInvoker | None]
     selected_arguments: ContextVar[dict[str, Any] | None]
     review_adapter: ContextVar[ReviewConversationAdapter | None]
+    intent_decision: ContextVar[ExpertIntentDecision | None]
 
 
 @dataclass(slots=True)
@@ -338,6 +340,9 @@ class ConversationContextExecutor:
             ),
             review_adapter=ContextVar(
                 "conversation_context_review_adapter", default=None
+            ),
+            intent_decision=ContextVar(
+                "conversation_context_intent_decision", default=None
             ),
         )
         self._review_settlement = _ReviewSettlementRuntime()
@@ -738,6 +743,7 @@ class ConversationContextExecutor:
             dict(options.selected_arguments or {})
         )
         review_token = self._bindings.review_adapter.set(None)
+        intent_token = self._bindings.intent_decision.set(None)
         try:
             try:
                 service = self._service_for_request()
@@ -767,6 +773,7 @@ class ConversationContextExecutor:
                 await adapter.discard_pending_candidate()
             raise
         finally:
+            self._bindings.intent_decision.reset(intent_token)
             self._bindings.review_adapter.reset(review_token)
             self._bindings.selected_arguments.reset(arguments_token)
             self._bindings.async_invoker.reset(async_token)
@@ -788,6 +795,7 @@ class ConversationContextExecutor:
         allowed_agent_ids: Sequence[str],
         context: BusinessContext,
     ) -> AgentSelection:
+        self._bindings.intent_decision.set(None)
         try:
             selection = await self._select_agent(
                 user_query,
@@ -815,18 +823,22 @@ class ConversationContextExecutor:
             forced=False,
             http_status=200,
         )
+        decision = getattr(selection, "intent_decision", None)
+        if isinstance(decision, ExpertIntentDecision):
+            self._bindings.intent_decision.set(decision)
+            self._bindings.selected_arguments.set(dict(decision.arguments))
+            selected_agent = decision.selected_tool or selection.tool_name
+            return AgentSelection(selected_agent, decision.reason_code)
         self._bindings.selected_arguments.set(dict(selection.arguments))
         return AgentSelection(selection.tool_name, "ROUTER_SELECTED")
 
-    async def _invoke(
+    def _build_sync_dispatch(
         self,
         selected_agent_id: str,
         envelope: ConversationEnvelopeV1,
         projection: ContextProjection,
-    ) -> AgentOutcome:
-        invoke = self._bindings.sync_invoker.get()
-        if invoke is None:
-            raise RuntimeError("context sync invoker is unavailable")
+    ) -> ContextAgentInvocation:
+        """Build agent-specific invocation state for one sync context turn."""
         selected_arguments = self._bindings.selected_arguments.get() or {}
         if selected_agent_id == "KnowledgeAgent":
             dispatch = knowledge_agent_invocation(
@@ -854,6 +866,23 @@ class ConversationContextExecutor:
                 projection,
                 selected_arguments=selected_arguments,
             )
+        decision = self._bindings.intent_decision.get()
+        if decision is not None:
+            dispatch.private_agent_state["expert_intent_decision"] = decision
+        return dispatch
+
+    async def _invoke(
+        self,
+        selected_agent_id: str,
+        envelope: ConversationEnvelopeV1,
+        projection: ContextProjection,
+    ) -> AgentOutcome:
+        invoke = self._bindings.sync_invoker.get()
+        if invoke is None:
+            raise RuntimeError("context sync invoker is unavailable")
+        dispatch = self._build_sync_dispatch(
+            selected_agent_id, envelope, projection
+        )
         if selected_agent_id == "ReviewAgent":
             adapter = dispatch.private_agent_state.get("review_adapter")
             review_adapter = (
@@ -879,19 +908,20 @@ class ConversationContextExecutor:
                 store = self._service_for_request().store
                 mutation_lock = await acquire_review_mutation_lock(store)
                 try:
-                    stable_thread_id = review_adapter.stable_thread_id
-                    candidate_thread_id = review_adapter.candidate_thread_id
-                    if stable_thread_id is None or candidate_thread_id is None:
-                        registered = False
-                    else:
-                        registered = store.register_review_candidate(
+                    stable_id = review_adapter.stable_thread_id
+                    candidate_id = review_adapter.candidate_thread_id
+                    registered = (
+                        False
+                        if stable_id is None or candidate_id is None
+                        else store.register_review_candidate(
                             str(envelope.conversation_key),
                             envelope.turn_id,
                             review_operation.value,
-                            stable_thread_id,
-                            candidate_thread_id,
+                            stable_id,
+                            candidate_id,
                             mutation_lock_held=True,
                         )
+                    )
                 finally:
                     mutation_lock.release()
                 if not registered:
@@ -899,22 +929,20 @@ class ConversationContextExecutor:
                     return AgentOutcome(
                         result={"status": "failed"}, status="failed"
                     )
-                return await invoke(
-                    selected_agent_id,
-                    envelope,
-                    dispatch,
-                )
-        return await invoke(
-            selected_agent_id,
-            envelope,
-            dispatch,
-        )
+        return await invoke(selected_agent_id, envelope, dispatch)
 
     async def _delegate_async(
         self,
         selected_agent_id: str,
         envelope: ConversationEnvelopeV1,
     ) -> AsyncAgentAcceptance:
+        decision = self._bindings.intent_decision.get()
+        if decision is not None and (
+            decision.intent != "execute" or decision.restricted_refusal
+        ):
+            raise RuntimeError(
+                "cannot delegate non-execute intent asynchronously"
+            )
         invoke = self._bindings.async_invoker.get()
         if invoke is None:
             raise RuntimeError("context async invoker is unavailable")

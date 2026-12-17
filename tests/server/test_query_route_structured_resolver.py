@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import httpx
@@ -17,10 +18,12 @@ from tests.server.test_query_route import (
     _patch_select,
     _post_context_route,
     _post_query_route,
+    _router_completion,
 )
 from tests.support.execution_contract_fixtures import (
     assert_failed_execution_projection,
 )
+from tests.support.expert_router_fakes import patch_expert_router
 from tests.support.resolver_fakes import register_gene_capture
 
 import mcp_server_phytomni.api.app as api_app
@@ -30,6 +33,10 @@ from mcp_server_phytomni.agents.deep_genome.resolve_query import (
 )
 from mcp_server_phytomni.agents.expert import router as expert_router
 from mcp_server_phytomni.api.lifecycle_contract import empty_agent_result
+from mcp_server_phytomni.api.resolvers import missing_structured_inputs
+from mcp_server_phytomni.runtime.execution_journal_store_v2 import (
+    SQLiteExecutionJournal,
+)
 from mcp_server_phytomni.runtime.run_registry import RunRegistry
 
 pytestmark = pytest.mark.server
@@ -282,3 +289,124 @@ async def test_route_deep_genome_resolver_failure_settles_failed_run(
     assert record.status == "failed"
     assert record.task_ids == ()
     assert_failed_execution_projection(tasks_db_path, record)
+
+
+async def test_auto_routed_incomplete_design_clarifies_without_dispatch(
+    api_client: httpx.AsyncClient,
+    issued_api_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tasks_db_path: str,
+) -> None:
+    """Auto-routed incomplete design requests clarify instead of resolving."""
+    invoked = 0
+
+    async def design_tool(_arguments: dict[str, Any]) -> Any:
+        nonlocal invoked
+        invoked += 1
+        return empty_agent_result()
+
+    monkeypatch.setitem(
+        server.TOOL_HANDLERS,
+        server.PhytomniAgents.DIGITAL_DESIGN_AGENT.value,
+        design_tool,
+    )
+    clarify_completion = _router_completion(
+        (
+            "DigitalDesignAgent",
+            json.dumps({"user_query": "Design guide RNAs for me"}),
+        )
+    )
+    patch_expert_router(monkeypatch, expert_router, clarify_completion)
+
+    response = await api_client.post(
+        "/v1/query/route",
+        headers={
+            "Authorization": f"Bearer {issued_api_key}",
+            "X-Phyto-Execution-Id": "exec-resolver-clarify",
+        },
+        json={
+            "user_query": "Design guide RNAs for me",
+            "allowed_tools": ["ChatAgent", "DigitalDesignAgent"],
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["agent"] == "chat"
+    assert body["status"] == "succeeded"
+    assert body["task_ids"] == []
+    assert "provide" in body["result"]["formatted"]["answer"].lower()
+    page = SQLiteExecutionJournal(tasks_db_path).list_events(
+        "exec-resolver-clarify", owner="u1"
+    )
+    assert page is not None
+    assert any(
+        event.type == "decision.note"
+        and event.summary.key == "expert.intent.clarify"
+        for event in page.items
+    )
+    assert invoked == 0
+    assert missing_structured_inputs(
+        agent="deep_genome",
+        arguments={"user_query": "CAB1 function"},
+    ) == ("species_code", "gene_id")
+    assert missing_structured_inputs(
+        agent="design",
+        arguments={"user_query": "design gRNA"},
+    ) == ("species_code", "gene_id")
+    assert not missing_structured_inputs(
+        agent="chat",
+        arguments={"user_query": "hello"},
+    )
+    runs = RunRegistry(tasks_db_path).list_runs(owner="u1")
+    assert len(runs) == 1
+    assert runs[0].spec.agent == "chat"
+    assert runs[0].task_ids == ()
+
+
+async def test_forced_deep_genome_still_applies_resolver_flags(
+    api_client: httpx.AsyncClient,
+    issued_api_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tasks_db_path: str,
+) -> None:
+    """Forced structured execution still sets pre-execution resolver flags."""
+    captured: dict[str, Any] = {}
+    queries: list[str] = []
+    register_gene_capture(
+        monkeypatch,
+        agent_slug="deep_genome",
+        tool_name=server.PhytomniAgents.DEEP_GENOME_AGENT.value,
+        captured=captured,
+        answer="deep genome submission",
+    )
+
+    async def fake_resolve(raw_query: str, **_kwargs: Any) -> Any:
+        queries.append(raw_query)
+        return SimpleNamespace(gene_id="Os01g0177400", species_code="osa")
+
+    monkeypatch.setattr(
+        api_app, "resolve_deep_genome_user_query", fake_resolve
+    )
+    monkeypatch.setattr(
+        expert_router, "complete_expert_routing", _explode_routing
+    )
+
+    response = await _post_query_route(
+        api_client,
+        issued_api_key,
+        {
+            "user_query": "CAB1 function in rice",
+            "allowed_tools": ["DeepGenomeAgent"],
+            "forced_tool": "DeepGenomeAgent",
+        },
+    )
+
+    assert response.status_code == 202
+    assert response.json()["agent"] == "deep_genome"
+    assert queries == ["CAB1 function in rice"]
+    assert captured == {
+        "species_code": "osa",
+        "gene_id": "Os01g0177400",
+    }
+    assert RunRegistry(tasks_db_path).list_runs(owner="u1")

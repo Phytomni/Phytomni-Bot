@@ -33,6 +33,9 @@ from mcp_server_phytomni.agents.expert import (
     select_expert_tool,
 )
 from mcp_server_phytomni.agents.expert import router as expert_router
+from mcp_server_phytomni.agents.expert.router import (
+    intent_decision_summary_key,
+)
 from mcp_server_phytomni.agents.expert.routing_observability import (
     ExpertProviderAttemptResult,
     record_expert_provider_attempt,
@@ -941,3 +944,54 @@ async def test_complete_expert_routing_logs_timeout_without_payload(
     ]
     assert all(getattr(record, "duration_ms") >= 0 for record in records)
     assert _PROVIDER_SENTINEL not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "How to design an experiment for fine-tuning promoter expression?",
+        "How can I fine-tune expression of Os01g0177400?",
+        "怎样设计一项实验",
+    ],
+)
+async def test_advice_does_not_dispatch_design(
+    monkeypatch: pytest.MonkeyPatch, query: str
+) -> None:
+    """Consultation advice routes to lightweight tools or refuses cleanly."""
+    calls: list[dict[str, Any]] = []
+    args = '{"species_code": "osa", "gene_id": "Os01g0177400"}'
+    comp = _completion(tool_calls=[_tool_call("DigitalDesignAgent", args)])
+    patch_expert_router(monkeypatch, expert_router, comp, calls=calls)
+    chat = await select_agent_tool(
+        query, allowed_tools=["ChatAgent", "DigitalDesignAgent"]
+    )
+    assert chat and chat.tool_name == "ChatAgent" and chat.intent_decision
+    assert (
+        chat.intent_decision.reason_code,
+        intent_decision_summary_key(chat.intent_decision),
+    ) == ("INTENT_ADVICE", "expert.intent.advice")
+    kb = await select_expert_tool(
+        user_query=query,
+        history=[],
+        options=ExpertRoutingOptions(
+            ("KnowledgeAgent", "DigitalDesignAgent"), None, "en-US"
+        ),
+    )
+    assert (
+        kb.tool_name == "KnowledgeAgent"
+        and kb.intent_decision
+        and intent_decision_summary_key(kb.intent_decision)
+        == "expert.intent.advice_fallback"
+    )
+    ref = await select_agent_tool(query, allowed_tools=["DigitalDesignAgent"])
+    assert (
+        ref and ref.intent_decision and ref.intent_decision.restricted_refusal
+    )
+    assert (
+        ref.intent_decision.reason_code,
+        intent_decision_summary_key(ref.intent_decision),
+    ) == (
+        "INTENT_ADVICE_RESTRICTED",
+        "expert.intent.advice_restricted_refusal",
+    )
+    assert not calls

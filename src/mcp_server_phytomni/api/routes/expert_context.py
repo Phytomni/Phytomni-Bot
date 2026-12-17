@@ -13,17 +13,28 @@ from typing import Any, NotRequired, TypedDict, Unpack
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 
+from ...agents.expert.router import (
+    ExpertIntentDecision,
+    classify_consultation_advice,
+)
 from ...agents.research.input_contracts import ResearchInputFailure
 from ...config.defaults import ServerConfig
 from ...runtime.conversation_context.adapters import ContextAgentInvocation
-from ...runtime.conversation_context.models import ConversationEnvelopeV1
+from ...runtime.conversation_context.models import (
+    ContextDelta,
+    ConversationEnvelopeV1,
+)
 from ...runtime.conversation_context.service import (
     AgentOutcome,
     AsyncAgentAcceptance,
     PreparedTurn,
 )
 from ...runtime.conversation_context.service_types import AsyncLaunchError
+from ...runtime.execution_entrypoint_v2 import bind_routed_reservation_identity
+from ...runtime.execution_identity_v2 import new_execution_id
+from ...runtime.execution_runtime_contracts import ExecutionCommand
 from ...runtime.locale import current_effective_locale
+from ...runtime.request_context import current_request_user
 from ...runtime.research_input_store import ResearchAdmissionLookup
 from ..agent_capabilities import (
     agent_uses_user_query,
@@ -32,6 +43,11 @@ from ..agent_capabilities import (
 from ..agent_runs import research_admission_response
 from ..app_support import resolve_http_locale
 from ..attachments import redact_managed_attachment_values
+from ..expert_selection import (
+    NonDelegatingIntentRequest,
+    execute_non_delegating_intent_v2,
+    record_intent_decision_note,
+)
 from ..lifecycle_contract import SafeApiError
 from ..research_fingerprint import (
     research_client_fingerprint_for_http_input,
@@ -572,6 +588,14 @@ async def _delegate_context_expert_async(
     request: _ExpertContextDelegateRequest,
 ) -> AsyncAgentAcceptance:
     """Prepare and accept one remote Expert agent through context V1."""
+    conversation = request.payload.conversation
+    is_auto_routed = request.payload.forced_tool is None and (
+        conversation is None or conversation.requested_agent_id is None
+    )
+    if is_auto_routed and classify_consultation_advice(
+        request.payload.user_query
+    ):
+        raise ValueError("cannot delegate consultation advice asynchronously")
     slug = slug_for_tool(request.selected_agent_id, request.dependencies)
     prepared_arguments = {
         **_expert_context_arguments(slug, request.arguments, request.payload),
@@ -600,6 +624,24 @@ async def _delegate_context_expert_async(
             if run_id is not None:
                 raise AsyncLaunchError(run_id, exc) from exc
         raise
+    if is_auto_routed and request.context_request.execution_id:
+        record_intent_decision_note(
+            db_path=request.dependencies.tasks_db_path(),
+            owner=current_request_user() or "anonymous",
+            execution_id=request.context_request.execution_id,
+            decision=ExpertIntentDecision(
+                intent="execute",
+                reason_code="INTENT_EXECUTE",
+                missing_inputs=(),
+                decision_note=(
+                    "Confirmed explicit execution request with required "
+                    "inputs complete."
+                ),
+                selected_tool=request.selected_agent_id,
+                arguments=dict(request.arguments),
+                restricted_refusal=False,
+            ),
+        )
     if request.attachments.evidence is not None:
         body = redact_managed_attachment_values(
             body, request.attachments.evidence
@@ -607,11 +649,62 @@ async def _delegate_context_expert_async(
     return AsyncAgentAcceptance(body, status_code)
 
 
+async def _invoke_context_expert_non_delegating(
+    request: _ExpertContextInvokeRequest,
+    slug: str,
+    decision: ExpertIntentDecision,
+) -> AgentOutcome:
+    """Settle a clarify or restricted-refusal context turn without running."""
+    execution_id = request.context_request.execution_id or new_execution_id()
+    owner = current_request_user() or "anonymous"
+    db_path = request.dependencies.tasks_db_path()
+    command = ExecutionCommand(
+        agent_slug=slug,
+        arguments={"user_query": request.payload.user_query},
+    )
+    binder = bind_routed_reservation_identity(
+        db_path=db_path,
+        owner=owner,
+        execution_id=execution_id,
+        command=command,
+    )
+    with binder as bound:
+        body, _ = await execute_non_delegating_intent_v2(
+            NonDelegatingIntentRequest(
+                decision=decision,
+                agent_slug=slug,
+                user_query=request.payload.user_query,
+                db_path=db_path,
+                owner=owner,
+                execution_id=execution_id,
+                transport="expert_context",
+                locale=current_effective_locale(),
+                fingerprint_version=(
+                    bound.fingerprint_version if bound is not None else 1
+                ),
+                fingerprint=(bound.fingerprint if bound is not None else None),
+            )
+        )
+    return AgentOutcome(
+        result=body,
+        status="failed" if decision.restricted_refusal else "succeeded",
+        context_delta=None if decision.restricted_refusal else ContextDelta(),
+    )
+
+
 async def _invoke_context_expert_agent(
     request: _ExpertContextInvokeRequest,
 ) -> AgentOutcome:
     """Invoke one selected Expert agent through the shared context seam."""
     slug = slug_for_tool(request.selected_agent_id, request.dependencies)
+    raw_state = dict(request.dispatch.private_agent_state)
+    decision = raw_state.pop("expert_intent_decision", None)
+    if isinstance(decision, ExpertIntentDecision) and (
+        decision.intent == "clarify" or decision.restricted_refusal
+    ):
+        return await _invoke_context_expert_non_delegating(
+            request, slug, decision
+        )
     outcome = await request.helpers.invoke_context_agent(
         selected_agent_id=request.selected_agent_id,
         dispatch=replace(
@@ -622,6 +715,7 @@ async def _invoke_context_expert_agent(
                 ),
                 **request.attachments.arguments,
             },
+            private_agent_state=raw_state,
         ),
         request=ContextAgentRequest(
             dialogue_id=request.context_request.dialogue_id,
@@ -635,6 +729,16 @@ async def _invoke_context_expert_agent(
         dependencies=request.dependencies,
         research_admission=request.attachments.research_admission,
     )
+    if (
+        isinstance(decision, ExpertIntentDecision)
+        and request.context_request.execution_id
+    ):
+        record_intent_decision_note(
+            db_path=request.dependencies.tasks_db_path(),
+            owner=current_request_user() or "anonymous",
+            execution_id=request.context_request.execution_id,
+            decision=decision,
+        )
     if request.attachments.evidence is not None:
         return AgentOutcome(
             result=redact_managed_attachment_values(

@@ -29,6 +29,10 @@ from tests.server.test_query_route import (
     pytest,
     server,
 )
+from tests.server.test_query_route_expert_decline import (
+    INTENT_DISPATCH_CASES,
+    run_v0_v2_intent_case,
+)
 from tests.support.chat_fakes import install_chat_handler
 from tests.support.execution_contract_fixtures import install_successful_review
 from tests.support.expert_router_fakes import patch_expert_router
@@ -896,3 +900,22 @@ async def test_route_unknown_tool_returns_502(
     )
     assert response.status_code == 502
     assert invoked == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", INTENT_DISPATCH_CASES)
+async def test_advice_does_not_dispatch_design(
+    api_client: httpx.AsyncClient,
+    issued_api_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tasks_db_path: Any,
+    case: dict[str, Any],
+) -> None:
+    """Advice and clarification never dispatch design across V0 and V2."""
+    await run_v0_v2_intent_case(
+        api_client,
+        {"Authorization": f"Bearer {issued_api_key}"},
+        monkeypatch,
+        tasks_db_path,
+        case,
+    )

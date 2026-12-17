@@ -26,6 +26,11 @@ from ..runtime.execution_reservation_v2 import (
 from ..runtime.execution_runtime_contracts import ExecutionCommand
 from ..runtime.locale import bind_effective_locale
 from ..runtime.request_context import reset_request_var
+from .expert_selection import (
+    NonDelegatingIntentRequest,
+    execute_non_delegating_intent_v2,
+    record_intent_decision_note,
+)
 from .lifecycle_contract import SafeApiError
 from .schemas import ExpertQueryRequest
 
@@ -328,6 +333,48 @@ def _merge_attachment_evidence(
     }
 
 
+async def _execute_non_delegating_expert_router(
+    *,
+    decision: Any,
+    selected_slug: str,
+    payload: ExpertQueryRequest,
+    request: _DispatchRequest,
+    services: ExecutionDispatchServices,
+) -> tuple[dict[str, Any], int]:
+    """Bind and settle a clarify or restricted-refusal V0 router turn."""
+    owner = services.current_user() or "anonymous"
+    execution_id = request.options["execution_id"]
+    locale = (
+        payload.locale if payload.locale in {"en-US", "zh-CN"} else "en-US"
+    )
+    command = ExecutionCommand(
+        agent_slug=selected_slug,
+        arguments={"user_query": payload.user_query},
+    )
+    with services.routed_reservation_binder(
+        db_path=str(services.tasks_db_path()),
+        owner=owner,
+        execution_id=execution_id,
+        command=command,
+    ) as bound:
+        return await execute_non_delegating_intent_v2(
+            NonDelegatingIntentRequest(
+                decision=decision,
+                agent_slug=selected_slug,
+                user_query=payload.user_query,
+                db_path=str(services.tasks_db_path()),
+                owner=owner,
+                execution_id=execution_id,
+                transport="expert_router",
+                locale=locale,
+                fingerprint_version=(
+                    bound.fingerprint_version if bound is not None else 1
+                ),
+                fingerprint=(bound.fingerprint if bound is not None else None),
+            )
+        )
+
+
 async def _execute_expert_router(
     request: _DispatchRequest,
     services: ExecutionDispatchServices,
@@ -360,6 +407,17 @@ async def _execute_expert_router(
         selection, selected_slug = await services.app_attr(
             "_select_expert_routing"
         )(payload)
+        decision = getattr(selection, "intent_decision", None)
+        if decision is not None and (
+            decision.intent == "clarify" or decision.restricted_refusal
+        ):
+            return await _execute_non_delegating_expert_router(
+                decision=decision,
+                selected_slug=selected_slug,
+                payload=payload,
+                request=request,
+                services=services,
+            )
         selected_arguments, prepared = (
             attachment_inputs.prepare_selected_expert_arguments(
                 agent=selected_slug,
@@ -381,7 +439,7 @@ async def _execute_expert_router(
             arguments=selected_arguments,
         ),
     ):
-        return await import_module(
+        result = await import_module(
             "mcp_server_phytomni.mcp.app"
         ).invoke_tool_enveloped(
             selection.tool_name,
@@ -391,6 +449,13 @@ async def _execute_expert_router(
             private_agent_state=request.conversation.private_state,
             **request.options,
         )
+    record_intent_decision_note(
+        db_path=str(services.tasks_db_path()),
+        owner=services.current_user() or "anonymous",
+        execution_id=request.options["execution_id"],
+        decision=decision,
+    )
+    return result
 
 
 async def _execute_native(
