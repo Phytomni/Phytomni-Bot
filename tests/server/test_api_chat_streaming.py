@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from types import SimpleNamespace
 from typing import (
     Any,
     Self,
@@ -24,7 +25,9 @@ from tests.support.http_fakes import (
     build_instant_chat_context_envelope,
     parse_sse_frames,
 )
+from tests.support.outbound_fakes import patch_openai_runtime
 
+from mcp_server_phytomni.agents.chat import service as chat_service
 from mcp_server_phytomni.api import app as api_app
 from mcp_server_phytomni.api import streaming as streaming_runtime
 from mcp_server_phytomni.api.app import (
@@ -40,6 +43,7 @@ from mcp_server_phytomni.mcp.result_formatting import (
     run_started,
     text_message_content,
 )
+from mcp_server_phytomni.runtime.call_ledger import list_call_entries
 from mcp_server_phytomni.runtime.conversation_context.models import (
     ConversationEnvelopeV1,
 )
@@ -244,16 +248,7 @@ async def test_stream_with_resolve_gene_id_returns_400(
     issued_api_key: str,
     chat_completion: Callable[..., Any],
 ) -> None:
-    """``resolve_gene_id=true`` + ``stream=true`` surfaces a 400.
-
-    Pins the BriefGene-only gate: ``resolve_gene_id`` is valid only
-    for BriefGene calls (``_maybe_resolve_brief_gene_query`` raises
-    400 on misuse), and BriefGene is not in
-    ``_STREAM_CAPABLE_TOOLS``. The combination is therefore always
-    unreachable — ``resolve_gene_id=true`` against ``phyto-chat``
-    yields the "resolve_gene_id is only valid for BriefGene calls"
-    400, exercised here.
-    """
+    """``resolve_gene_id=true`` + ``stream=true`` surfaces a 400."""
     response = await chat_completion(
         api_client,
         issued_api_key,
@@ -505,22 +500,8 @@ async def test_stream_run_settles_succeeded_after_finish(
 ) -> None:
     """The run settles ``succeeded`` after the stream reaches RunFinished.
 
-    Pins the two-stage run write: stage 1 pre-mints ``run_id`` and
-    writes a ``running`` row before the first frame; stage 2 settles
-    the same row to ``succeeded`` before exposing the ``RunFinished``
-    marker. Client history
-    queries through ``GET /v1/runs`` must surface exactly one row for
-    the call, carrying the request-scoped ``dialogue_id`` and the
-    ``origin="local"`` stamp sync agents use.
-
-    Also cross-checks two settle-path contracts: the ``run_id`` carried
-    by the opening ``RunStarted`` SSE frame is the same id the registry
-    persisted (not a placeholder unrelated to the polled row), and the
-    settled row's ``created_at`` was never advanced past its own
-    ``updated_at`` — the regression this test guards settled the run
-    via ``create_run``'s INSERT OR REPLACE, which stamps ``now`` into
-    both columns and would otherwise let a stale ``created_at`` slip
-    past ``updated_at`` on a slow settle.
+    Verifies pre-minted ``run_id`` parity with ``RunStarted``,
+    ``origin="local"``, and persisted answer metadata.
     """
     stream_test_tools.patch_chat_stream(
         [
@@ -961,3 +942,51 @@ async def test_streaming_attachment_redaction_spans_chunk_boundaries(
     assert "data: " in reconstructed
     assert "data: [DONE]\n\n" in reconstructed
     assert source.closed is True
+
+
+async def test_stream_correlates_web_request_id_and_rejects_unsafe_header(
+    api_client: httpx.AsyncClient,
+    issued_api_key: str,
+    tasks_db_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valid ``X-Web-Request-Id`` binds while ``X-Request-Id`` stays Bot."""
+    batches: list[list[dict[str, Any]]] = [
+        [{"model": "m1", "choices": [{"delta": {"content": "Hi"}}]}],
+        [{"choices": [{"delta": {"content": "Hi"}}]}],
+    ]
+
+    async def _aiter() -> AsyncIterator[Any]:
+        for item in batches.pop(0):
+            yield SimpleNamespace(model_dump=lambda data=item: data)
+
+    async def fake_create(**_kwargs: Any) -> AsyncIterator[Any]:
+        return _aiter()
+
+    monkeypatch.setattr(chat_service, "get_prompt", lambda *_args: "prompt")
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create))
+    )
+    patch_openai_runtime(monkeypatch, chat_service, client)
+    for hdr, exp_web, exp_mod in (
+        ("web-42", "web-42", "m1"),
+        ("bad <id>", None, "unknown"),
+    ):
+        resp = await api_client.post(
+            "/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {issued_api_key}",
+                "X-Web-Request-Id": hdr,
+            },
+            json={
+                "model": "phyto-chat",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+            },
+        )
+        row = list_call_entries(
+            request_id=resp.headers["x-request-id"], db_path=tasks_db_path
+        )[0]
+        assert resp.status_code == 200 and resp.headers["x-request-id"] != hdr
+        assert (row.web_request_id, row.reported_model) == (exp_web, exp_mod)
+        assert row.execution_id is not None and row.run_id is not None

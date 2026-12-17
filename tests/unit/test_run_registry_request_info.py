@@ -13,6 +13,15 @@ import pytest
 from tests.support.sqlite import closed_sqlite_connection
 from tests.unit.test_run_registry import _make_registry
 
+from mcp_server_phytomni.runtime.call_ledger import (
+    backfill_execution_context,
+    build_call_ledger_entry,
+    list_call_entries,
+    new_call_id,
+    record_call_entry,
+    web_request_context,
+)
+from mcp_server_phytomni.runtime.request_context import request_context
 from mcp_server_phytomni.runtime.run_registry import (
     RunOutcome,
     RunRegistry,
@@ -219,3 +228,65 @@ def test_init_db_migrates_legacy_table_in_place(tmp_path: Path) -> None:
     assert "locale" in columns
     assert "request_id" in columns
     RunRegistry(db)
+
+
+def test_run_request_info_joins_call_ledger_by_request_and_run_id(
+    tmp_path: Path,
+) -> None:
+    """Task-level ``RunRequestInfo`` correlates with ledger attempt rows."""
+    registry, _, db_path = _make_registry(tmp_path)
+    spec = RunSpec("run-join-1", "alice", "chat", "local")
+    info = RunRequestInfo(
+        dialogue_id="dlg-join",
+        request_id="req-join-1",
+        query="Analyze leaf phenotype",
+        tool_name="ChatAgent",
+        model="phyto-chat",
+        request_json='{"model":"phyto-chat"}',
+        locale="en-US",
+    )
+    registry.create_run(
+        spec,
+        outcome=RunOutcome(status="succeeded", result={"answer": "ok"}),
+        request_info=info,
+    )
+
+    with (
+        web_request_context("web-join-1"),
+        request_context("alice", "req-join-1"),
+    ):
+        record_call_entry(
+            build_call_ledger_entry(
+                call_id=new_call_id(),
+                attempt=1,
+                caller="expert_router",
+                cache_state="router",
+                requested_model="phyto-router",
+                reported_model="phyto-router-v1",
+                route_mode="relay",
+                outcome="succeeded",
+                error_code=None,
+                started_at="2026-12-17T01:00:00+00:00",
+                ended_at="2026-12-17T01:00:01+00:00",
+                duration_ms=7,
+            ),
+            db_path=db_path,
+        )
+
+    assert (
+        backfill_execution_context(
+            "req-join-1",
+            execution_id="exec-join-1",
+            run_id="run-join-1",
+            db_path=db_path,
+        )
+        == 1
+    )
+    run = registry.get_run("run-join-1", owner="alice")
+    assert run is not None
+    assert run.request_info.request_id == "req-join-1"
+    entries = list_call_entries(run_id=run.spec.run_id, db_path=db_path)
+    assert len(entries) == 1
+    assert entries[0].request_id == run.request_info.request_id
+    assert entries[0].web_request_id == "web-join-1"
+    assert entries[0].execution_id == "exec-join-1"

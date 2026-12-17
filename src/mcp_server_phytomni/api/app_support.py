@@ -27,7 +27,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
-from starlette.datastructures import MutableHeaders
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ..agents.research.recovery import recover_registered_startup
@@ -40,6 +40,7 @@ from ..interop.capabilities import DiscoveryError, DiscoveryResult
 from ..interop.models import InteropTarget
 from ..interop.registry import InteropRegistry
 from ..mcp.result_formatting import strip_agent_result
+from ..runtime.call_ledger import WEB_REQUEST_ID_HEADER, bind_web_request_id
 from ..runtime.execution_command_dispatcher_v2 import (
     run_execution_command_dispatcher,
 )
@@ -303,6 +304,14 @@ def memory_revision(value: str | None, *, required: bool) -> int | None:
     return revision
 
 
+def _extract_web_request_id(scope: Scope) -> str | None:
+    """Read a single inbound Web request header without leaking it."""
+    values = Headers(scope=scope).getlist(WEB_REQUEST_ID_HEADER)
+    if len(values) != 1:
+        return None
+    return values[0]
+
+
 def request_context_middleware(app: ASGIApp) -> ASGIApp:
     """Wrap an ASGI app to bind a per-request correlation id."""
 
@@ -313,6 +322,7 @@ def request_context_middleware(app: ASGIApp) -> ASGIApp:
             return
         request_id = IdFactory().new_id("request")
         id_token = bind_request_id(request_id)
+        web_id_token = bind_web_request_id(_extract_web_request_id(scope))
         user_token = bind_request_user(None)
         run_token = bind_run_id(None)
         pre_recorded_token = bind_pre_recorded_task_id(None)
@@ -337,6 +347,7 @@ def request_context_middleware(app: ASGIApp) -> ASGIApp:
             reset_request_var(pre_recorded_token)
             reset_request_var(run_token)
             reset_request_var(user_token)
+            reset_request_var(web_id_token)
             reset_request_var(id_token)
             reset_request_var(locale_token)
 

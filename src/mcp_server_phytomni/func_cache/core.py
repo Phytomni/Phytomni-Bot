@@ -13,9 +13,11 @@ import asyncio
 import contextlib
 import inspect
 import logging
+from collections.abc import Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Any
+from typing import Any, Literal
 
 from .exceptions import CacheError
 from .key_builder import KeyBuilder
@@ -36,6 +38,37 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 _CACHE_MISS = object()
+
+CacheResolution = Literal["direct_hit", "wait_hit", "computed"]
+
+
+@dataclass(slots=True)
+class _CacheResolutionObserver:
+    """Per-invocation slot recording how an async cache lookup resolved."""
+
+    state: CacheResolution | None = None
+
+
+_CACHE_RESOLUTION_OBSERVER: ContextVar[_CacheResolutionObserver | None] = (
+    ContextVar("func_cache_resolution_observer", default=None)
+)
+
+
+@contextlib.contextmanager
+def observe_cache_resolution() -> Iterator[_CacheResolutionObserver]:
+    """Observe how an enclosed ``CacheRuntime.call_async`` call resolves."""
+    observer = _CacheResolutionObserver()
+    token = _CACHE_RESOLUTION_OBSERVER.set(observer)
+    try:
+        yield observer
+    finally:
+        _CACHE_RESOLUTION_OBSERVER.reset(token)
+
+
+def _record_cache_resolution(state: CacheResolution) -> None:
+    observer = _CACHE_RESOLUTION_OBSERVER.get()
+    if observer is not None:
+        observer.state = state
 
 
 def _log_warning(message: str) -> None:
@@ -139,11 +172,13 @@ class CacheRuntime:
         """
         cache_key = self.build_cache_key(args, kwargs)
         if cache_key is None:
+            _record_cache_resolution("computed")
             return await self.func(*args, **kwargs)
 
         cached = await self.read_cached_async(cache_key)
         if cached is not _CACHE_MISS:
             self.stats.hits += 1
+            _record_cache_resolution("direct_hit")
             return cached
 
         return await self.compute_locked_async(cache_key, args, kwargs)
@@ -326,6 +361,7 @@ class CacheRuntime:
             )
             if not await self.acquire_lock_async(cache_key, owner):
                 self.stats.misses += 1
+                _record_cache_resolution("computed")
                 return await self.func(*args, **kwargs)
             try:
                 return await self.compute_after_lock_async(
@@ -396,9 +432,11 @@ class CacheRuntime:
         cached = await self.read_cached_async(cache_key)
         if cached is not _CACHE_MISS:
             self.stats.hits += 1
+            _record_cache_resolution("wait_hit")
             return cached
 
         self.stats.misses += 1
+        _record_cache_resolution("computed")
         result = await self.func(*args, **kwargs)
         await self.write_cached_async(cache_key, result)
         return result

@@ -10,12 +10,18 @@ import asyncio
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager, suppress
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from importlib import import_module
 from typing import Any, NotRequired, TypedDict, Unpack, cast
 
 from ..storage.path_policy import IdFactory
+from .call_ledger import (
+    CallCorrelation,
+    backfill_execution_context_best_effort,
+    bind_call_correlation,
+    reset_call_correlation,
+)
 from .execution_content_stream_v2 import execution_content_stream_for_db
 from .execution_journal_v2 import (
     SpanStatus,
@@ -43,6 +49,7 @@ from .instrumentation_contracts_v2 import (
     ObservationFactIdentity,
     keyword_signature,
 )
+from .request_context import current_request_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +165,41 @@ _CURRENT_MODEL_OBSERVATION: ContextVar[_ModelObservation | None] = ContextVar(
 )
 
 
+def _bind_boundary_ledger_context(
+    context: ExecutionContext,
+    services: ExecutionServices,
+) -> Token[CallCorrelation]:
+    """Backfill pre-admission call rows and bind span/work correlation."""
+    journal = getattr(services, "journal", None)
+    db_path = getattr(journal, "db_path", None)
+    resolved_db_path = (
+        db_path if isinstance(db_path, str) and db_path else None
+    )
+    execution_id = getattr(context, "execution_id", None)
+    run_id = getattr(context, "run_id", None)
+    span_id = getattr(context, "current_span_id", None)
+    request_id = current_request_id()
+    if request_id and (execution_id is not None or run_id is not None):
+        backfill_execution_context_best_effort(
+            request_id,
+            execution_id=execution_id,
+            run_id=run_id,
+            db_path=resolved_db_path,
+        )
+    observation = _CURRENT_MODEL_OBSERVATION.get()
+    work_unit_id = (
+        observation.work_unit.work_unit_id if observation is not None else None
+    )
+    return bind_call_correlation(
+        CallCorrelation(
+            execution_id=execution_id,
+            run_id=run_id,
+            span_id=span_id,
+            work_unit_id=work_unit_id,
+        )
+    )
+
+
 @contextmanager
 def bind_execution_boundary(
     context: ExecutionContext,
@@ -166,9 +208,11 @@ def bind_execution_boundary(
     """Bind one Runtime boundary across awaited and child-task calls."""
     boundary = ExecutionBoundary(context=context, services=services)
     token = _CURRENT_BOUNDARY.set(boundary)
+    corr_token = _bind_boundary_ledger_context(context, services)
     try:
         yield boundary
     finally:
+        reset_call_correlation(corr_token)
         _CURRENT_BOUNDARY.reset(token)
 
 

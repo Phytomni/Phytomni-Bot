@@ -19,11 +19,16 @@ from mcp_server_phytomni.agents.chat import service as chat_service
 from mcp_server_phytomni.agents.expert import router as expert_router
 from mcp_server_phytomni.config.defaults import ServerConfig
 from mcp_server_phytomni.mcp.schemas import agent_openai_tool_specs
+from mcp_server_phytomni.runtime.call_ledger import (
+    backfill_execution_context,
+    list_call_entries,
+)
 from mcp_server_phytomni.runtime.outbound import (
     OutboundPoolName,
     OutboundPoolSnapshot,
     aclose_outbound_runtime,
 )
+from mcp_server_phytomni.runtime.request_context import request_context
 from tests.support.outbound_fakes import (
     RecordingResources,
     bounded_await,
@@ -323,3 +328,58 @@ async def test_expert_constrained_fallback_reacquires_llm_pool(
             completed=1,
             failed=1,
         )
+
+
+async def test_expert_routing_records_attempts_and_supports_backfill(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Router retries log distinct attempts and backfill to execution IDs."""
+    db_path = str(tmp_path / "router-ledger.db")
+    monkeypatch.setenv("API_TASKS_DB_PATH", db_path)
+    calls = 0
+
+    async def create(**_kwargs: Any) -> SimpleNamespace:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise _bad_request(_REQUIRED_REJECTION)
+        return SimpleNamespace(
+            model="router-reported-v1",
+            choices=[SimpleNamespace(message="selected")],
+        )
+
+    harness = _OpenAIHarness(create)
+    _patch_expert_settings(monkeypatch)
+    async with recording_outbound_runtime(
+        config=_config(OUTBOUND_LLM_CONCURRENCY=1),
+        resources=RecordingResources(openai_factory=harness.factory),
+    ):
+        with request_context("u1", "req-expert-ledger"):
+            result = await bounded_await(
+                expert_router.complete_expert_routing(
+                    messages=[{"role": "user", "content": "route"}],
+                    tools=agent_openai_tool_specs(),
+                    tool_choice="required",
+                )
+            )
+    assert result.choices
+    updated = backfill_execution_context(
+        "req-expert-ledger",
+        execution_id="exec-expert-1",
+        run_id="run-expert-1",
+        db_path=db_path,
+    )
+    assert updated == 2
+
+    rows = list_call_entries(
+        execution_id="exec-expert-1",
+        db_path=db_path,
+    )
+    assert [(r.attempt, r.outcome, r.reported_model) for r in rows] == [
+        (1, "failed", "unknown"),
+        (2, "succeeded", "router-reported-v1"),
+    ]
+    assert rows[0].call_id != rows[1].call_id
+    assert all(r.caller == "expert_router" for r in rows)
+    assert all(r.run_id == "run-expert-1" for r in rows)

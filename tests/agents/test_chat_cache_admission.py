@@ -21,6 +21,8 @@ from mcp_server_phytomni.agents.chat.completion_validation import (
     require_successful_chat_completion,
 )
 from mcp_server_phytomni.func_cache import func_cache
+from mcp_server_phytomni.runtime.call_ledger import list_call_entries
+from mcp_server_phytomni.runtime.request_context import request_context
 from tests.support.outbound_fakes import patch_openai_runtime
 
 pytestmark = pytest.mark.agent
@@ -454,3 +456,55 @@ async def test_phyto_chat_invalid_completion_exhaustion_is_sanitized(
     assert raised.value.__cause__ is not None
     assert secret not in str(raised.value.__cause__)
     assert secret not in caplog.text
+
+
+async def test_phyto_chat_retry_records_two_upstream_attempts_and_cache_hit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    instant_retry_sleep: None,
+) -> None:
+    """Retry-then-succeed logs 2 upstream attempts and cache hit logs 0."""
+    del instant_retry_sleep
+    db_path = str(tmp_path / "retry-ledger.db")
+    monkeypatch.setenv("API_TASKS_DB_PATH", db_path)
+    responses = [
+        {"error": {"message": "hidden-provider-err"}, "model": "reported-v1"},
+        {**_successful_completion("ok-after-retry"), "model": "reported-v2"},
+    ]
+    http_client, counter = _install_real_sdk_transport(
+        monkeypatch,
+        responses,
+    )
+    chat_service.clear_chat_cache()
+    kwargs = _phyto_chat_kwargs(max_retries=1)
+
+    try:
+        async with asyncio.timeout(5):
+            with request_context("u1", "req-retry-ledger"):
+                recovered = await chat_service.phyto_chat(
+                    "sdk-retry-ledger",
+                    **kwargs,
+                )
+                cached = await chat_service.phyto_chat(
+                    "sdk-retry-ledger",
+                    **kwargs,
+                )
+    finally:
+        await asyncio.wait_for(http_client.aclose(), timeout=1)
+
+    assert recovered == cached
+    assert counter["requests"] == 2
+    entries = list_call_entries(
+        request_id="req-retry-ledger",
+        db_path=db_path,
+    )
+    assert [(e.attempt, e.cache_state, e.outcome) for e in entries] == [
+        (1, "computed", "failed"),
+        (2, "computed", "succeeded"),
+        (0, "direct_hit", "succeeded"),
+    ]
+    assert entries[0].error_code == "invalid_top_level_error"
+    assert entries[0].reported_model == "reported-v1"
+    assert entries[1].reported_model == "reported-v2"
+    assert entries[2].reported_model == "reported-v2"
+    assert entries[0].call_id != entries[1].call_id

@@ -12,7 +12,9 @@ import asyncio
 import importlib
 import inspect
 import logging
+import time
 from collections.abc import AsyncIterator, Iterable
+from contextvars import ContextVar
 from functools import lru_cache
 from typing import Any, Final, NamedTuple, NotRequired, TypedDict, Unpack
 
@@ -40,6 +42,15 @@ from ...config.relay_mode import (
 )
 from ...config.settings import get_sensitive_config
 from ...func_cache import LONG_TTL_SECONDS, func_cache
+from ...func_cache.core import observe_cache_resolution
+from ...runtime.call_ledger import (
+    StreamCallRecorder,
+    execute_recorded_call,
+    extract_reported_model,
+    outbound_call_context,
+    record_cache_hit,
+    utc_now_iso,
+)
 from ...runtime.execution_instrumentation_v2 import (
     instrument_model_invocation,
     record_model_attempt_started,
@@ -77,6 +88,15 @@ MAX_OPEN_STREAM_RETRIES = 1
 
 
 _CHAT_CACHE_KEY_VERSION: Final[int] = 2
+
+_CURRENT_CHAT_ATTEMPT: ContextVar[int] = ContextVar(
+    "phytomni_chat_attempt",
+    default=1,
+)
+_CURRENT_CHAT_BYPASS: ContextVar[bool] = ContextVar(
+    "phytomni_chat_bypass",
+    default=False,
+)
 
 
 class _ChatCacheKey(NamedTuple):
@@ -136,82 +156,24 @@ async def phyto_chat_with_follow(
     locale: SupportedLocale | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Generate text using a Phyto language model with optional file context.
+    """Generate a Phyto model response and attach follow-up questions.
 
-    This function sends a request to a Phyto language model and returns the
-    generated text. It supports various model parameters, optional file uploads
-    from OBS, and includes a retry mechanism with exponential backoff for
-    transient errors. Files are downloaded, converted to markdown, and
-    integrated into the user query as context.
+    Calls :func:`phyto_chat` for the primary completion, then runs a second
+    call against ``system/follow_up_questions`` and merges parsed suggestions
+    into the first assistant message.
 
     Args:
         user_query: The user's natural language query or instruction.
-        obs_file_list: List of OBS object keys (file paths) to download and
-            include as context in the query. Files are converted to markdown.
-        prompt_file: Path to the YAML template file containing system prompts.
-        prompt_path: Nested path within the template file to locate the
-            specific system prompt (e.g., "system/ai4ps").
-        model: Identifier of the specific language model to use for generation.
-        frequency_penalty: Penalty applied to new tokens based on their
-            frequency in the text so far, discouraging repetition of exact
-            words/phrases. Values range from -2.0 to 2.0.
-        n: Number of completion choices to generate for each input.
-        presence_penalty: Penalty applied to new tokens based on their
-            presence in the text so far, discouraging repetition of concepts.
-            Values range from -2.0 to 2.0.
-        reasoning_effort: Level of reasoning effort for the language model.
-            Typically 'low', 'medium', or 'high'.
-        response_format: Desired response format from the language model.
-            For example, {'type': 'json_object'} to request JSON response.
-        stream: Flag to enable or disable streaming of responses from the
-            language model. If True, responses are sent as a series of events.
-        temperature: Sampling temperature for language model responses
-            (controls randomness). Higher values mean more random responses.
-        top_p: Nucleus sampling parameter for language model responses
-            (controls diversity). Considers tokens with cumulative probability
-            mass up to top_p.
-        user: User identifier for API interactions, particularly for chat or
-            language model services.
-        server_dir: Local directory path for temporary file storage during
-            file downloads and processing.
-        access_key_id: Access key ID for OBS authentication.
-        secret_access_key: Secret access key for OBS authentication.
-        obs_server: Server endpoint URL for the Object Storage Service.
-        bucket_name: Name of the OBS bucket containing the files.
-        part_size: Size of each part for multipart downloads from OBS.
-        task_num: Number of concurrent tasks for multipart downloads from OBS.
-        timeout: General request timeout in seconds for API calls.
-        retriable_codes: List of HTTP status codes that trigger retries
-            for API calls.
-        max_retries: Maximum number of retry attempts for API calls.
-        max_concurrency: Maximum number of files to download from OBS
-            concurrently.
-        max_workers: Maximum number of worker processes to use for file
-            conversion operations.
-        max_tokens: Maximum number of tokens to generate in language model
-            responses.
-        semaphore: Optional asyncio.Semaphore to limit concurrent execution
-            of this function. Useful for controlling resource usage.
+        obs_file_list: Optional OBS object keys converted into query context.
+        semaphore: Optional asyncio semaphore bounding concurrent calls.
+        locale: Optional explicit locale override.
+        **kwargs: Additional keyword options forwarded to :func:`phyto_chat`.
 
     Returns:
-        A dictionary containing the complete API response from the language
-        model, including generated text, usage statistics, and metadata.
+        Complete chat completion dict with ``follow_up_questions`` attached.
 
     Raises:
-        McpError: If the API call fails after all retry attempts, or if
-            file download/conversion operations fail.
-
-    Examples:
-        Basic text generation:
-            >>> result = await phyto_chat("What is photosynthesis?")
-            >>> print(result['choices'][0]['message']['content'])
-
-        With file context:
-            >>> files = ["/obs/bucket/research_paper.pdf"]
-            >>> result = await phyto_chat(
-            ...     "Summarize this paper",
-            ...     obs_file_list=files
-            ... )
+        McpError: Propagated from :func:`phyto_chat` on failure.
     """
     effective_locale = locale or current_effective_locale()
     prompt_file = kwargs.get("prompt_file", CHAT_CONFIG.PROMPT_FILE)
@@ -270,80 +232,21 @@ async def phyto_chat(
 ) -> dict[str, Any]:
     """Generate text using a Phyto language model with optional file context.
 
-    This function sends a request to a Phyto language model and returns the
-    generated text. It supports various model parameters, optional file uploads
-    from OBS, and includes a retry mechanism with exponential backoff for
-    transient errors. Files are downloaded, converted to markdown, and
-    integrated into the user query as context.
+    Runs the compiled Chat graph with optional OBS upload conversion and
+    exponential-backoff retries for transient provider errors.
 
     Args:
         user_query: The user's natural language query or instruction.
-        obs_file_list: List of OBS object keys (file paths) to download and
-            include as context in the query. Files are converted to markdown.
-        prompt_file: Path to the YAML template file containing system prompts.
-        prompt_path: Nested path within the template file to locate the
-            specific system prompt (e.g., "system/ai4ps").
-        model: Identifier of the specific language model to use for generation.
-        frequency_penalty: Penalty applied to new tokens based on their
-            frequency in the text so far, discouraging repetition of exact
-            words/phrases. Values range from -2.0 to 2.0.
-        n: Number of completion choices to generate for each input.
-        presence_penalty: Penalty applied to new tokens based on their
-            presence in the text so far, discouraging repetition of concepts.
-            Values range from -2.0 to 2.0.
-        reasoning_effort: Level of reasoning effort for the language model.
-            Typically 'low', 'medium', or 'high'.
-        response_format: Desired response format from the language model.
-            For example, {'type': 'json_object'} to request JSON response.
-        stream: Flag to enable or disable streaming of responses from the
-            language model. If True, responses are sent as a series of events.
-        temperature: Sampling temperature for language model responses
-            (controls randomness). Higher values mean more random responses.
-        top_p: Nucleus sampling parameter for language model responses
-            (controls diversity). Considers tokens with cumulative probability
-            mass up to top_p.
-        user: User identifier for API interactions, particularly for chat or
-            language model services.
-        server_dir: Local directory path for temporary file storage during
-            file downloads and processing.
-        access_key_id: Access key ID for OBS authentication.
-        secret_access_key: Secret access key for OBS authentication.
-        obs_server: Server endpoint URL for the Object Storage Service.
-        bucket_name: Name of the OBS bucket containing the files.
-        part_size: Size of each part for multipart downloads from OBS.
-        task_num: Number of concurrent tasks for multipart downloads from OBS.
-        timeout: General request timeout in seconds for API calls.
-        retriable_codes: List of HTTP status codes that trigger retries
-            for API calls.
-        max_retries: Maximum number of retry attempts for API calls.
-        max_concurrency: Maximum number of files to download from OBS
-            concurrently.
-        max_workers: Maximum number of worker processes to use for file
-            conversion operations.
-        max_tokens: Maximum number of tokens to generate in language model
-            responses.
-        semaphore: Optional asyncio.Semaphore to limit concurrent execution
-            of this function. Useful for controlling resource usage.
+        obs_file_list: Optional OBS object keys converted into query context.
+        semaphore: Optional asyncio semaphore bounding concurrent calls.
+        locale: Optional explicit locale override.
+        **kwargs: Chat generation, prompt, OBS, and retry keyword options.
 
     Returns:
-        A dictionary containing the complete API response from the language
-        model, including generated text, usage statistics, and metadata.
+        Complete chat completion dict returned by the language model.
 
     Raises:
-        McpError: If the API call fails after all retry attempts, or if
-            file download/conversion operations fail.
-
-    Examples:
-        Basic text generation:
-            >>> result = await phyto_chat("What is photosynthesis?")
-            >>> print(result['choices'][0]['message']['content'])
-
-        With file context:
-            >>> files = ["/obs/bucket/research_paper.pdf"]
-            >>> result = await phyto_chat(
-            ...     "Summarize this paper",
-            ...     obs_file_list=files
-            ... )
+        McpError: If the API call fails after retries or file conversion fails.
     """
     effective_locale = locale or current_effective_locale()
     conversation_messages = normalize_conversation_messages(
@@ -577,16 +480,29 @@ async def _run_chat_completion_cached(
         params["reasoning_effort"] = cache_key.reasoning_effort
     if extra_headers := _relay_timeout_headers(request.relay_timeout_profile):
         params["extra_headers"] = extra_headers
-    async with runtime.pools.lease(OutboundPoolName.LLM):
-        chat_completions = await runtime.openai.chat.completions.create(
-            **params
-        )
-        if request.stream:
-            payload = await _stream_response_to_dict(chat_completions)
-        else:
-            payload = chat_completions.model_dump()
-    normalized = normalize_chat_completion_dict(payload)
-    return require_successful_chat_completion(normalized)
+    reported_ref = ["unknown"]
+
+    async def invoke() -> dict[str, Any]:
+        async with runtime.pools.lease(OutboundPoolName.LLM):
+            chat_completions = await runtime.openai.chat.completions.create(
+                **params
+            )
+            if request.stream:
+                payload = await _stream_response_to_dict(chat_completions)
+            else:
+                payload = chat_completions.model_dump()
+        normalized = normalize_chat_completion_dict(payload)
+        reported_ref[0] = extract_reported_model(normalized)
+        return require_successful_chat_completion(normalized)
+
+    return await execute_recorded_call(
+        invoke,
+        attempt=_CURRENT_CHAT_ATTEMPT.get(),
+        caller="chat_service",
+        cache_state="bypassed" if _CURRENT_CHAT_BYPASS.get() else "computed",
+        requested_model=cache_key.model,
+        reported_model_ref=reported_ref,
+    )
 
 
 async def run_phyto_chat_cached(
@@ -607,14 +523,30 @@ async def run_phyto_chat_cached(
             "__wrapped__",
             _run_chat_completion_cached,
         )
-        return await uncached(
+        token = _CURRENT_CHAT_BYPASS.set(True)
+        try:
+            return await uncached(
+                cache_key=cache_key,
+                request=request,
+            )
+        finally:
+            _CURRENT_CHAT_BYPASS.reset(token)
+    started_at = utc_now_iso()
+    started_ns = time.monotonic_ns()
+    with observe_cache_resolution() as slot:
+        result = await _run_chat_completion_cached(
             cache_key=cache_key,
             request=request,
         )
-    return await _run_chat_completion_cached(
-        cache_key=cache_key,
-        request=request,
-    )
+    if slot.state in ("direct_hit", "wait_hit"):
+        record_cache_hit(
+            cache_state=slot.state,
+            requested_model=cache_key.model,
+            result=result,
+            started_at=started_at,
+            started_ns=started_ns,
+        )
+    return result
 
 
 def clear_chat_cache() -> None:
@@ -653,6 +585,7 @@ async def _run_phyto_chat_attempts(
     for attempt in range(options["max_retries"] + 1):
         if attempt > 0:
             record_model_attempt_started(attempt + 1)
+        attempt_token = _CURRENT_CHAT_ATTEMPT.set(attempt + 1)
         try:
             return await run_phyto_chat_cached(
                 messages=messages,
@@ -709,6 +642,8 @@ async def _run_phyto_chat_attempts(
                     code="model_invalid_response",
                 )
                 continue
+        finally:
+            _CURRENT_CHAT_ATTEMPT.reset(attempt_token)
     # Unreachable: every loop iteration either returns from the try
     # block or raises through a retry helper on the final attempt. A
     # bare RuntimeError keeps the type checker honest and converts a
@@ -719,6 +654,32 @@ async def _run_phyto_chat_attempts(
         "_run_phyto_chat_attempts fell through the retry loop; "
         "retry helpers must raise on the last attempt"
     )
+
+
+async def _prepare_stream_request(
+    user_query: str,
+    obs_file_list: list[str] | None,
+    locale: SupportedLocale | None,
+    kwargs: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Resolve options and provider params for one streaming chat call."""
+    resolved_files = [] if obs_file_list is None else list(obs_file_list)
+    option_values = dict(kwargs)
+    if locale is not None:
+        option_values["locale"] = locale
+    options = _chat_options(option_values)
+    resolved_query = user_query
+    if resolved_files:
+        resolved_query = await _query_with_upload_context(
+            resolved_query, resolved_files, options
+        )
+    system_prompt = get_prompt(options["prompt_file"], options["prompt_path"])
+    messages = build_model_messages(
+        system_prompt=_apply_locale_instruction(system_prompt, options),
+        user_query=resolved_query,
+        conversation_messages=kwargs.get("conversation_messages"),
+    )
+    return options, _build_stream_params(messages, options)
 
 
 async def stream_phyto_chat_chunks(
@@ -760,30 +721,22 @@ async def stream_phyto_chat_chunks(
         McpError: When the open-stream call exhausts its retries on
             transient transport errors.
     """
-    obs_file_list = [] if obs_file_list is None else list(obs_file_list)
-    option_values = dict(kwargs)
-    if locale is not None:
-        option_values["locale"] = locale
-    options = _chat_options(option_values)
-    if obs_file_list:
-        user_query = await _query_with_upload_context(
-            user_query, obs_file_list, options
-        )
-    system_prompt = get_prompt(options["prompt_file"], options["prompt_path"])
-    messages = build_model_messages(
-        system_prompt=_apply_locale_instruction(system_prompt, options),
-        user_query=user_query,
-        conversation_messages=kwargs.get("conversation_messages"),
+    options, params = await _prepare_stream_request(
+        user_query, obs_file_list, locale, kwargs
     )
-    params = _build_stream_params(messages, options)
     runtime = current_outbound_runtime()
     for attempt in range(MAX_OPEN_STREAM_RETRIES + 1):
         open_error: BaseException | None = None
+        recorder = StreamCallRecorder(
+            attempt=attempt + 1,
+            requested_model=options["model"],
+        )
         async with runtime.pools.lease(OutboundPoolName.LLM):
             try:
-                stream_completions = (
-                    await runtime.openai.chat.completions.create(**params)
-                )
+                with outbound_call_context(recorder.call_id):
+                    stream_completions = (
+                        await runtime.openai.chat.completions.create(**params)
+                    )
             except (
                 ConnectError,
                 TimeoutException,
@@ -792,12 +745,25 @@ async def stream_phyto_chat_chunks(
                 APIStatusError,
             ) as exc:
                 open_error = exc
+                recorder.finish(exc)
+            except BaseException as exc:
+                recorder.finish(exc)
+                raise
             else:
+                stream_exc: BaseException | None = None
                 try:
                     async for chunk in stream_completions:
-                        yield chunk.model_dump()
+                        dumped = chunk.model_dump()
+                        recorder.observe_chunk(dumped)
+                        yield dumped
+                except BaseException as exc:
+                    stream_exc = exc
+                    raise
                 finally:
-                    await _close_async_stream(stream_completions)
+                    try:
+                        await _close_async_stream(stream_completions)
+                    finally:
+                        recorder.finish(stream_exc)
                 return
         if open_error is None:
             raise RuntimeError("stream open did not produce a result")
