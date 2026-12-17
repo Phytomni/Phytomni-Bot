@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from types import SimpleNamespace
 from typing import Any
@@ -12,10 +13,17 @@ from typing import Any
 import httpx
 import pytest
 from tests.agents._subgraph_branch_fakes import install_chat_subgraph_mocks
+from tests.agents.test_rice_gene_ids import (
+    sample_rice_bi_query_response,
+    sample_rice_nl2sql_payload,
+)
+from tests.support.contract_fixtures import load_contract_json
+from tests.support.execution_v2_api import execution_v2_headers
 from tests.support.subgraph_fakes import install_knowledge_app
 
 from mcp_server_phytomni.agents.data import agent as data_agent_module
 from mcp_server_phytomni.agents.data.agent import DataAgent
+from mcp_server_phytomni.agents.shared import rice_gene_ids
 from mcp_server_phytomni.api import app as api_app_module
 from mcp_server_phytomni.api.routes import agents as agent_routes_module
 from mcp_server_phytomni.config.defaults import DataConfig
@@ -25,6 +33,9 @@ from mcp_server_phytomni.mcp.formatting.dispatch import (
 )
 from mcp_server_phytomni.runtime.execution_reservation_v2 import (
     SQLiteExecutionReservationRepository,
+)
+from mcp_server_phytomni.runtime.execution_runtime_contracts import (
+    TransportNeutralTabular,
 )
 from mcp_server_phytomni.runtime.stage_trace import (
     DataStage,
@@ -310,3 +321,86 @@ async def test_data_run_persistence_failure_projects_public_stage(
         "native_request",
         "result_format",
     ]
+
+
+def _install_rice_http_mocks(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_knowledge_app(monkeypatch, f"{_DATA_MODULE}.build_knowledge_app")
+    install_chat_subgraph_mocks(
+        monkeypatch,
+        _DATA_MODULE,
+        legacy_response=None,
+        subgraph_response=_CHAT_RESPONSE,
+    )
+
+    async def fake_execute(_request: Any) -> dict[str, Any]:
+        return sample_rice_nl2sql_payload()
+
+    async def fake_bi_query(sql: str, *, retry: Any) -> dict[str, Any]:
+        del sql, retry
+        return sample_rice_bi_query_response()
+
+    monkeypatch.setattr(
+        data_agent_module, "execute_nl2sql_request", fake_execute
+    )
+    monkeypatch.setattr(rice_gene_ids, "bi_query", fake_bi_query)
+    agent = DataAgent(
+        data_config=DataConfig(),
+        sensitive_config=SensitiveConfig.load(),
+    )
+
+    async def fake_invoke(_tool_name: str, arguments: dict[str, Any]) -> Any:
+        payload = await agent.arun(
+            user_query=arguments["user_query"],
+            is_rewrite=True,
+            locale=arguments.get("locale"),
+        )
+        return build_tool_result_envelope(
+            "DataAgent", payload, arguments=arguments
+        )
+
+    monkeypatch.setattr(api_app_module, "invoke_tool_enveloped", fake_invoke)
+
+
+async def test_native_data_run_publishes_rice_dual_id_table_and_v2_artifact(
+    api_client: httpx.AsyncClient,
+    issued_api_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Native DataAgent run emits scalar tabular and V2 inline JSON target."""
+    contract = load_contract_json(
+        "rice-gene-ids", "data_table_and_artifact.json"
+    )
+    _install_rice_http_mocks(monkeypatch)
+
+    execution_id = "turn-rice-data-http"
+    response = await api_client.post(
+        "/v1/agents/data/runs",
+        headers={
+            "Authorization": f"Bearer {issued_api_key}",
+            "X-Phyto-Execution-Id": execution_id,
+        },
+        json={"arguments": {"user_query": "List rice genes"}},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    tabular = body["result"]["formatted"]["tabular"]
+    assert tabular == contract["tabular"]
+    TransportNeutralTabular(
+        headers=tuple(tabular["headers"]),
+        rows=tuple(tuple(row) for row in tabular["rows"]),
+    )
+    artifacts = body["result"]["execution"]["artifacts"]
+    assert len(artifacts) == 1
+    assert artifacts[0]["role"] == "rice_gene_id_mapping"
+    assert "inline_json" not in artifacts[0]
+    target_id = artifacts[0]["id"]
+
+    content_resp = await api_client.get(
+        f"/v2/executions/{execution_id}/targets/artifact/{target_id}/content",
+        headers=execution_v2_headers(monkeypatch, owner="u1"),
+    )
+    assert content_resp.status_code == 200
+    assert content_resp.headers["content-type"].startswith("application/json")
+    artifact_json = json.loads(content_resp.text)
+    assert artifact_json["mapping_version"] == "rice-id-map-2026.01"
+    assert artifact_json["rows"] == contract["artifact"]["rows"]

@@ -42,6 +42,7 @@ from mcp_server_phytomni.agents.deep_genome.remote_io import (
     DeepGenomeRemoteIO,
     RemoteIOHooks,
 )
+from mcp_server_phytomni.agents.shared import rice_gene_ids
 from mcp_server_phytomni.runtime.locale import (
     SupportedLocale,
     bind_effective_locale,
@@ -791,3 +792,45 @@ async def test_remote_io_download_rejects_unsafe_obs_path(tmp_path) -> None:
             "/obs/phytomni/../secrets",
             _fixed_run_identity(),
         )
+
+
+async def test_resolve_analysis_gene_ids_preserves_one_to_many_mappings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-gene resolution keeps str return while batch keeps all maps."""
+    harness = DispatchHarness("/tmp/deep-out")
+
+    async def fake_bi_query(sql: str, *, retry: Any) -> dict[str, Any]:
+        del sql, retry
+        return {
+            "message": "ok",
+            "data": [
+                {
+                    "gene_id": "Os04g0100400",
+                    "msu_gene_id": "LOC_Os04g01040",
+                    "mapping_version": "rice-id-map-2026.01",
+                },
+                {
+                    "gene_id": "Os04g0100400",
+                    "msu_gene_id": "LOC_Os04g01045",
+                    "mapping_version": "rice-id-map-2026.01",
+                },
+            ],
+        }
+
+    monkeypatch.setattr(rice_gene_ids, "bi_query", fake_bi_query)
+    batch = await getattr(harness, "_resolve_analysis_gene_ids")(
+        "osa", ["Os04g0100400"]
+    )
+    assert batch is not None
+    assert batch.rows[0].mapping_status == "ambiguous"
+    assert batch.rows[0].rgap_msu_ids == (
+        "LOC_Os04g01040",
+        "LOC_Os04g01045",
+    )
+    assert (
+        await getattr(harness, "_resolve_analysis_gene_ids")(
+            "ath", ["AT1G01010"]
+        )
+        is None
+    )

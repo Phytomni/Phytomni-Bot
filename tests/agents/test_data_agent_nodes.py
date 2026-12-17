@@ -20,6 +20,21 @@ from mcp.shared.exceptions import McpError
 
 from mcp_server_phytomni.agents.data import agent as data_agent
 from mcp_server_phytomni.agents.data.agent import DataAgent, DataAgentState
+from mcp_server_phytomni.agents.data.conversation import (
+    DataConversationAdapter,
+)
+from mcp_server_phytomni.agents.data.conversation import (
+    _headers as data_conversation_headers,
+)
+from mcp_server_phytomni.agents.shared import rice_gene_ids
+from mcp_server_phytomni.mcp.formatting.tasks import format_data_result
+from mcp_server_phytomni.runtime.execution_runtime_contracts import (
+    TransportNeutralTabular,
+)
+from tests.agents.test_rice_gene_ids import (
+    sample_rice_bi_query_response,
+    sample_rice_nl2sql_payload,
+)
 
 pytestmark = pytest.mark.agent
 
@@ -193,3 +208,94 @@ async def test_retrieve_post_node_stops_at_token_budget(
 
     assert result == {"retrieve_prompt": "prompt"}
     assert captured["scenario_prompts"] == ""
+
+
+async def test_search_node_enriches_rice_gene_table_and_preserves_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rice gene tables gain scalar dual-ID columns and an inline artifact."""
+
+    async def fake_execute(_request: Any) -> dict[str, Any]:
+        return sample_rice_nl2sql_payload((0, 1, 4))
+
+    async def fake_bi_query(sql: str, *, retry: Any) -> dict[str, Any]:
+        del sql, retry
+        return sample_rice_bi_query_response()
+
+    monkeypatch.setattr(data_agent, "execute_nl2sql_request", fake_execute)
+    monkeypatch.setattr(rice_gene_ids, "bi_query", fake_bi_query)
+
+    result = await _agent().search_node(
+        _state(rewrite_query="SELECT gene_id, symbol FROM rice;")
+    )
+    final_response = result["final_response"]
+    assert final_response["rice_gene_id_mapping"]["mapping_version"] == (
+        "rice-id-map-2026.01"
+    )
+    artifacts = final_response["execution"]["artifacts"]
+    assert len(artifacts) == 1
+    assert artifacts[0]["role"] == "rice_gene_id_mapping"
+    assert "inline_json" in artifacts[0]
+
+    formatted = format_data_result(final_response)
+    assert formatted.tabular is not None
+    assert formatted.tabular["headers"] == [
+        "row_index",
+        "RAP-DB ID",
+        "RGAP/MSU ID",
+        "symbol",
+        "mapping_status",
+        "mapping_version",
+    ]
+    assert formatted.tabular["rows"][2][2] == (
+        "LOC_Os04g01040; LOC_Os04g01045"
+    )
+    TransportNeutralTabular(
+        headers=tuple(formatted.tabular["headers"]),
+        rows=tuple(tuple(row) for row in formatted.tabular["rows"]),
+    )
+
+    adapter = DataConversationAdapter()
+    adapter.capture_result(final_response)
+    follow_up_headers = data_conversation_headers(
+        {"result": {"raw": final_response}}
+    )
+    assert follow_up_headers == (
+        "row_index",
+        "RAP-DB ID",
+        "RGAP/MSU ID",
+        "symbol",
+        "mapping_status",
+        "mapping_version",
+    )
+    assert (
+        data_conversation_headers(
+            {"result": {"formatted": {"tabular": formatted.tabular}}}
+        )
+        == follow_up_headers
+    )
+
+
+async def test_search_node_leaves_non_rice_table_untouched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-rice gene tables do not query BI or emit dual-ID artifacts."""
+
+    async def fake_execute(_request: Any) -> dict[str, Any]:
+        return {
+            "header": [{"caption": "gene_id"}],
+            "data": [["AT1G01010"]],
+        }
+
+    async def fail_if_called(sql: str, *, retry: Any) -> dict[str, Any]:
+        del sql, retry
+        raise AssertionError("bi_query must not run for non-rice tables")
+
+    monkeypatch.setattr(data_agent, "execute_nl2sql_request", fake_execute)
+    monkeypatch.setattr(rice_gene_ids, "bi_query", fail_if_called)
+
+    result = await _agent().search_node(
+        _state(rewrite_query="SELECT gene_id FROM ath;")
+    )
+    assert "rice_gene_id_mapping" not in result["final_response"]
+    assert "execution" not in result["final_response"]

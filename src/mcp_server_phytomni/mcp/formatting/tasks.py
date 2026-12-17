@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from ...agents.shared.rice_gene_ids import format_rice_gene_tabular
 from ...contracts.deep_genome import (
     DEEP_GENOME_PROGRESS_FIELDS,
     sanitize_nonnegative_int,
@@ -50,6 +51,9 @@ def format_data_result(
     ]
     raw_rows = content.get("data", [])
     rows = list(raw_rows) if isinstance(raw_rows, Sequence) else []
+    mapping = content.get("rice_gene_id_mapping")
+    if isinstance(mapping, Mapping):
+        headers, rows = format_rice_gene_tabular(headers, rows, mapping)
     row_count = len(rows)
     column_count = len(headers)
     row_label = "row" if row_count == 1 else "rows"

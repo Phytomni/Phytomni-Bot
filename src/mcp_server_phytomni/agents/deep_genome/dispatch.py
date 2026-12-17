@@ -14,12 +14,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, TypedDict, Unpack, cast
 
 from langgraph.graph import END
 
+from ...common.http import JsonPostRetry
 from ...config.relay_mode import relay_mode_enabled
 from ...graphs.analyst_dispatch_adapters import submit_analyst_via_subgraph
 from ...graphs.chat_adapters import build_chat_kwargs_for
@@ -39,6 +40,7 @@ from ..design.agent import (
     promoter_design_for_gene,
     protein_structure_for_gene,
 )
+from ..shared.rice_gene_ids import RiceGeneIdBatch, resolve_many
 from ..shared.sql import gauss_query, relay_bi_query, sql_literal
 from . import remote_io as deep_genome_remote_io
 from . import routing as deep_genome_routing
@@ -679,6 +681,29 @@ class DeepGenomeDispatchMixin:
         if resolved is None or str(resolved).strip() == "":
             return gene_id
         return str(resolved)
+
+    async def _resolve_analysis_gene_ids(
+        self: Any,
+        species_code: str,
+        gene_ids: Sequence[str],
+    ) -> RiceGeneIdBatch | None:
+        """Resolve rice gene IDs in batch while keeping 1-to-many mappings."""
+        if species_code != "osa":
+            return None
+        timeout = float(getattr(self.deep_genome_config, "TIMEOUT", 30.0))
+        retriable = tuple(
+            getattr(self.deep_genome_config, "RETRIABLE_CODES", (429, 503))
+        )
+        max_retries = int(getattr(self.deep_genome_config, "MAX_RETRIES", 2))
+        return await resolve_many(
+            list(enumerate(gene_ids)),
+            retry=JsonPostRetry(
+                timeout=timeout,
+                max_retries=max_retries,
+                retriable_codes=retriable,
+                message="BI rice gene id lookup failed",
+            ),
+        )
 
     def _seed_analysis_plan(
         self: Any,

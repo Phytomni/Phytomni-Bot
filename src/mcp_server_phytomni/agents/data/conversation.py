@@ -19,6 +19,7 @@ from ...runtime.conversation_context.models import (
     ContextEntity,
     ContextProjection,
 )
+from ..shared.rice_gene_ids import enriched_rice_headers
 
 _SPACE_RE = re.compile(r"\s+")
 _GROUP_BY_RE = re.compile(
@@ -534,7 +535,20 @@ def _mapping_strings(
 
 
 def _headers(result: Mapping[str, Any]) -> tuple[str, ...]:
-    """Return the bounded column list from raw or formatted payloads."""
+    """Return the bounded column list from formatted or raw payloads."""
+    formatted = _formatted_payload(result)
+    tabular = formatted.get("tabular")
+    if isinstance(tabular, Mapping):
+        headers = tabular.get("headers")
+        if isinstance(headers, Sequence) and not isinstance(headers, str):
+            if any(not isinstance(item, str) for item in headers):
+                return ()
+            normalized = _validated_list(
+                headers,
+                limit=_MAX_INTENT_COLUMNS,
+            )
+            if normalized:
+                return normalized
     raw = _raw_payload(result)
     header = raw.get("header")
     if isinstance(header, Sequence) and not isinstance(header, str):
@@ -548,21 +562,12 @@ def _headers(result: Mapping[str, Any]) -> tuple[str, ...]:
                     return ()
             else:
                 return ()
+        mapping = raw.get("rice_gene_id_mapping")
+        if isinstance(mapping, Mapping):
+            captions = enriched_rice_headers(captions, mapping)
         normalized = _validated_list(captions, limit=_MAX_INTENT_COLUMNS)
         if normalized:
             return normalized
-    formatted = _formatted_payload(result)
-    tabular = formatted.get("tabular")
-    if isinstance(tabular, Mapping):
-        headers = tabular.get("headers")
-        if isinstance(headers, Sequence) and not isinstance(headers, str):
-            if any(not isinstance(item, str) for item in headers):
-                return ()
-            normalized = _validated_list(
-                headers,
-                limit=_MAX_INTENT_COLUMNS,
-            )
-            return normalized or ()
     return ()
 
 

@@ -10,7 +10,7 @@ Functions: rewrite_nl2sql, retrieve_and_generate.
 """
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -19,6 +19,7 @@ from mcp.shared.exceptions import McpError
 from mcp.types import INTERNAL_ERROR, ErrorData
 
 from ...common.docs import format_retrieved_doc_fragment
+from ...common.http import JsonPostRetry
 from ...common.prompts import get_prompt
 from ...config.defaults import DataConfig
 from ...config.overrides import (
@@ -41,6 +42,9 @@ from ...runtime.agent_registry import (
     agent_fingerprint_values,
     get_cached_agent,
 )
+from ...runtime.execution_public_projection_v2 import (
+    register_inline_json_artifact,
+)
 from ...runtime.langgraph_runner import (
     ainvoke_graph,
     ensure_checkpointer,
@@ -58,6 +62,12 @@ from ..shared.knowledge_subgraph import (
     mount_knowledge_node,
 )
 from ..shared.options import resolve_agent_locale
+from ..shared.rice_gene_ids import (
+    build_rice_gene_inline_artifact,
+    build_rice_gene_mapping_payload,
+    detect_rice_gene_column,
+    resolve_many,
+)
 from .nl2sql import (
     Nl2SqlRequest,
     _default_dialog_id,
@@ -90,6 +100,80 @@ def _result_row_count(result: Any) -> int | None:
         if isinstance(value, list):
             return len(value)
     return None
+
+
+def _extract_rice_gene_inputs(
+    result: Any,
+) -> tuple[int, list[tuple[int, str]]] | None:
+    if not isinstance(result, Mapping):
+        return None
+    raw_header = result.get("header")
+    if raw_header is None:
+        raw_header = result.get("headers")
+    raw_rows = result.get("data")
+    if (
+        not isinstance(raw_header, Sequence)
+        or isinstance(raw_header, (str, bytes))
+        or not isinstance(raw_rows, Sequence)
+        or isinstance(raw_rows, (str, bytes))
+    ):
+        return None
+    headers = [
+        (
+            str(col.get("caption") or col.get("name") or "")
+            if isinstance(col, Mapping)
+            else str(col)
+        )
+        for col in raw_header
+    ]
+    gene_col = detect_rice_gene_column(headers, raw_rows)
+    if gene_col is None:
+        return None
+    inputs = [
+        (
+            (idx, str(row[gene_col]))
+            if isinstance(row, Sequence)
+            and not isinstance(row, (str, bytes))
+            and gene_col < len(row)
+            and row[gene_col] is not None
+            else (idx, "")
+        )
+        for idx, row in enumerate(raw_rows)
+    ]
+    return gene_col, inputs
+
+
+def _attach_rice_gene_enrichment(
+    result: Mapping[str, Any], *, batch: Any, gene_col: int
+) -> dict[str, Any]:
+    mapping_payload = build_rice_gene_mapping_payload(
+        batch, gene_column_index=gene_col
+    )
+    artifact_descriptor, payload_bytes = build_rice_gene_inline_artifact(batch)
+    register_inline_json_artifact(
+        target_id=artifact_descriptor["id"],
+        role=artifact_descriptor["role"],
+        name=artifact_descriptor["name"],
+        media_type=artifact_descriptor["media_type"],
+        payload=payload_bytes,
+    )
+    enriched = dict(result)
+    enriched["rice_gene_id_mapping"] = mapping_payload
+    existing_exec = enriched.get("execution")
+    execution_map = (
+        dict(existing_exec) if isinstance(existing_exec, Mapping) else {}
+    )
+    existing_artifacts = execution_map.get("artifacts")
+    artifacts_list = (
+        list(existing_artifacts)
+        if isinstance(existing_artifacts, Sequence)
+        and not isinstance(existing_artifacts, (str, bytes))
+        else []
+    )
+    artifacts_list.append(artifact_descriptor)
+    execution_map["artifacts"] = artifacts_list
+    enriched["execution"] = execution_map
+    return enriched
 
 
 DATA_CONFIG = DataConfig()
@@ -570,6 +654,7 @@ class DataAgent:
                         message="No response received from SQL database",
                     )
                 )
+        result = await self._enrich_rice_gene_ids(result)
         logger.debug(
             "DataAgent result received",
             extra={
@@ -581,6 +666,25 @@ class DataAgent:
             },
         )
         return {"final_response": result}
+
+    async def _enrich_rice_gene_ids(self, result: Any) -> Any:
+        """Attach batch dual-ID resolution when result holds a rice table."""
+        extracted = _extract_rice_gene_inputs(result)
+        if extracted is None:
+            return result
+        gene_col, inputs = extracted
+        batch = await resolve_many(
+            inputs,
+            retry=JsonPostRetry(
+                timeout=self.data_config.TIMEOUT,
+                max_retries=self.data_config.MAX_RETRIES,
+                retriable_codes=tuple(self.data_config.RETRIABLE_CODES),
+                message="BI rice gene id lookup failed",
+            ),
+        )
+        return _attach_rice_gene_enrichment(
+            result, batch=batch, gene_col=gene_col
+        )
 
     async def arun(
         self,
