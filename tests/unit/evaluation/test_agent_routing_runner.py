@@ -21,7 +21,10 @@ from scripts.agent_routing_eval.runner import (
     EvaluationIncompleteError,
     RunnerOptions,
     RunOutcome,
+    extract_routing_case_ids,
+    linear_percentile,
     run_evaluation,
+    summarize_case_latencies,
 )
 from tests.support.asyncio_helpers import run_coroutine_on_owned_loop
 
@@ -657,3 +660,42 @@ def test_runner_module_has_no_api_or_dispatch_imports() -> None:
     source = inspect.getsource(runner)
     assert "mcp_server_phytomni.api" not in source
     assert "mcp_server_phytomni.mcp.app" not in source
+
+
+def test_run_evaluation_uses_injectable_clock_and_summarizes_cases() -> None:
+    """Fake clock drives deterministic per-case latency percentiles."""
+    selector = RecordingSelector(
+        [
+            _chat_selection("q1"),
+            ExpertProviderError(),
+            ExpertProviderError(),
+            ExpertProviderError(),
+        ]
+    )
+    clock = iter((10.0, 10.25, 20.0, 20.75)).__next__
+    outcomes = run_coroutine_on_owned_loop(
+        run_evaluation(
+            [_case("case-1", question="q1"), _case("case-2", question="q2")],
+            selector,
+            RunnerOptions(
+                repeat_count=1,
+                concurrency=1,
+                retry_delay_seconds=0,
+            ),
+            clock=clock,
+        )
+    )
+    # Also exercise repeat=1 failure outcome kept in denominator
+    assert extract_routing_case_ids(outcomes) == ("case-1", "case-2")
+    assert outcomes[0].latency_ms == pytest.approx(250.0)
+    assert outcomes[1].latency_ms == pytest.approx(750.0)
+    summary = summarize_case_latencies(outcomes)
+    assert summary["case-1"]["completed_count"] == 1
+    assert summary["case-1"]["p50_latency_ms"] == pytest.approx(250.0)
+    assert summary["case-2"]["failed_count"] == 1
+    assert summary["case-2"]["p50_latency_ms"] == pytest.approx(750.0)
+    assert linear_percentile([], 0.50) is None
+    assert linear_percentile([10.0, 20.0, 30.0], 0.50) == pytest.approx(20.0)
+    assert linear_percentile([10.0, 20.0], 0.95) == pytest.approx(19.5)
+    with pytest.raises(ValueError, match="quantile"):
+        linear_percentile([1.0], 1.5)

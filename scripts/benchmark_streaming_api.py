@@ -17,9 +17,15 @@ import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
 import httpx
+from pydantic import BaseModel, ConfigDict, model_validator
+
+from mcp_server_phytomni.api.openai_mapping import (
+    ClassifiedStreamFrame,
+    classify_sse_frame,
+)
 
 _WORD_PATTERN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]|[A-Za-z0-9]+")
 
@@ -67,8 +73,18 @@ class QueryInput:
 
 
 @dataclass(frozen=True)
-class QueryResult:
+class SseEvent:
+    """One decoded SSE frame or keepalive comment line."""
+
+    event: str | None
+    data: str
+    is_comment: bool = False
+
+
+class QueryResult(BaseModel):
     """Terminal measurement or failure for one query."""
+
+    model_config = ConfigDict(frozen=True)
 
     line_number: int
     duration: float
@@ -77,6 +93,34 @@ class QueryResult:
     content_text: str
     word_count: int
     error: str | None
+    first_heartbeat_ms: float | None = None
+    first_meaningful_text_ms: float | None = None
+    delivered_ms: float | None = None
+    completed: bool = False
+    terminal_status: str = ""
+    failure_reason: str | None = None
+    included_in_denominator: bool = True
+
+    @model_validator(mode="after")
+    def _populate_stage_defaults(self) -> QueryResult:
+        if not self.terminal_status:
+            if self.error is None:
+                object.__setattr__(self, "completed", True)
+                object.__setattr__(self, "terminal_status", "succeeded")
+                if self.delivered_ms is None:
+                    object.__setattr__(
+                        self, "delivered_ms", self.duration * 1000.0
+                    )
+            else:
+                object.__setattr__(self, "completed", False)
+                object.__setattr__(self, "terminal_status", "failed")
+                if self.failure_reason is None:
+                    object.__setattr__(self, "failure_reason", self.error)
+        if self.first_meaningful_text_ms is None and self.ttft is not None:
+            object.__setattr__(
+                self, "first_meaningful_text_ms", self.ttft * 1000.0
+            )
+        return self
 
     @property
     def success(self) -> bool:
@@ -84,9 +128,10 @@ class QueryResult:
         return self.error is None
 
 
-@dataclass(frozen=True)
-class BenchmarkSummary:
+class BenchmarkSummary(BaseModel):
     """Aggregate measurements and request counts."""
+
+    model_config = ConfigDict(frozen=True)
 
     average_ttft: float | None
     total_duration: float | None
@@ -94,15 +139,36 @@ class BenchmarkSummary:
     words_per_second: float | None
     success_count: int
     failure_count: int
+    total_count: int = 0
+    completion_rate: float | None = None
+    timeout_count: int = 0
+    cancelled_count: int = 0
+    average_first_heartbeat_ms: float | None = None
+    average_first_meaningful_text_ms: float | None = None
+    average_delivered_ms: float | None = None
 
 
 @dataclass(frozen=True)
 class _StreamCapture:
-    """Text and first-token clock captured from one successful stream."""
+    """Text and stage timestamps captured from one successful stream."""
 
     first_text_at: float
     reasoning_text: str
     content_text: str
+    first_heartbeat_at: float | None = None
+    terminal_status: str = "succeeded"
+
+
+@dataclass
+class StreamTracker:
+    """Mutable per-stream stage tracker preserved across mid-stream errors."""
+
+    first_heartbeat_at: float | None = None
+    first_text_at: float | None = None
+    saw_run_started: bool = False
+    saw_terminal_frame: bool = False
+    reasoning_parts: list[str] = field(default_factory=list)
+    content_parts: list[str] = field(default_factory=list)
 
 
 def count_words(text: str) -> int:
@@ -110,27 +176,52 @@ def count_words(text: str) -> int:
     return len(_WORD_PATTERN.findall(text))
 
 
-async def iter_sse_data(
+async def iter_sse_events(
     lines: AsyncIterator[str],
-) -> AsyncIterator[str]:
-    """Yield complete SSE data values from decoded response lines."""
+) -> AsyncIterator[SseEvent]:
+    """Yield SSE frames and keepalive comments preserving ``event:`` names."""
+    event_name: str | None = None
     data_lines: list[str] = []
     async for line in lines:
         if line == "":
             if data_lines:
-                yield "\n".join(data_lines)
+                yield SseEvent(
+                    event=event_name,
+                    data="\n".join(data_lines),
+                    is_comment=False,
+                )
                 data_lines.clear()
+            event_name = None
             continue
         if line.startswith(":"):
+            yield SseEvent(
+                event="comment",
+                data=line[1:].strip(),
+                is_comment=True,
+            )
             continue
         field_name, separator, value = line.partition(":")
-        if field_name != "data":
-            continue
         if separator and value.startswith(" "):
             value = value[1:]
-        data_lines.append(value)
+        if field_name == "event":
+            event_name = value.strip() or None
+        elif field_name == "data":
+            data_lines.append(value)
     if data_lines:
-        yield "\n".join(data_lines)
+        yield SseEvent(
+            event=event_name,
+            data="\n".join(data_lines),
+            is_comment=False,
+        )
+
+
+async def iter_sse_data(
+    lines: AsyncIterator[str],
+) -> AsyncIterator[str]:
+    """Yield complete SSE data values from decoded response lines."""
+    async for frame in iter_sse_events(lines):
+        if not frame.is_comment:
+            yield frame.data
 
 
 def _string_value(value: object) -> str:
@@ -162,48 +253,111 @@ def decode_stream_delta(data: str) -> StreamDelta | None:
     )
 
 
+def _apply_classified_frame(
+    classified: ClassifiedStreamFrame,
+    state: StreamTracker,
+    clock: Callable[[], float],
+) -> bool:
+    """Apply one classified non-comment SSE frame to ``state``."""
+    kind = classified.kind
+    if kind in {"done", "terminal_success"}:
+        state.saw_terminal_frame = True
+        return kind == "done"
+    if kind == "heartbeat":
+        if state.first_heartbeat_at is None:
+            state.first_heartbeat_at = clock()
+        return False
+    if kind == "terminal_error":
+        raise SseProtocolError(classified.error or "stream run error")
+    if kind == "control":
+        if classified.event_name == "RunStarted":
+            state.saw_run_started = True
+    elif state.first_text_at is None:
+        state.first_text_at = clock()
+    if classified.reasoning_content:
+        state.reasoning_parts.append(classified.reasoning_content)
+    if classified.content:
+        state.content_parts.append(classified.content)
+    return False
+
+
+def apply_stream_frame(
+    frame: SseEvent,
+    state: StreamTracker,
+    clock: Callable[[], float],
+) -> bool:
+    """Process one SSE frame; return True when terminal ``[DONE]`` arrives."""
+    if frame.is_comment:
+        if state.first_heartbeat_at is None:
+            state.first_heartbeat_at = clock()
+        return False
+    try:
+        classified = classify_sse_frame(frame.event, frame.data)
+    except ValueError as exc:
+        raise SseProtocolError(str(exc)) from exc
+    return _apply_classified_frame(classified, state, clock)
+
+
+async def consume_sse_stream(
+    lines: AsyncIterator[str],
+    tracker: StreamTracker,
+    clock: Callable[[], float],
+) -> float:
+    """Consume an SSE line iterator into ``tracker`` and return text clock."""
+    async for frame in iter_sse_events(lines):
+        if apply_stream_frame(frame, tracker, clock):
+            break
+    if tracker.saw_run_started and not tracker.saw_terminal_frame:
+        raise SseProtocolError("stream disconnected before terminal frame")
+    if tracker.first_text_at is None:
+        raise SseProtocolError("stream contained no generated text")
+    return tracker.first_text_at
+
+
+def sse_request_kwargs(
+    api_key: str, model_id: str, prompt: str
+) -> dict[str, Any]:
+    """Return headers and JSON payload for one streaming chat request."""
+    return {
+        "headers": {
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "text/event-stream",
+            "Content-Type": "application/json",
+        },
+        "json": {
+            "model": model_id,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": True,
+        },
+    }
+
+
 async def _read_stream(
     config: BenchmarkConfig,
     query: QueryInput,
     client: httpx.AsyncClient,
     clock: Callable[[], float],
+    *,
+    state: StreamTracker | None = None,
 ) -> _StreamCapture:
-    """Read one response stream and capture provider-independent text."""
-    first_text_at: float | None = None
-    reasoning_parts: list[str] = []
-    content_parts: list[str] = []
+    """Read one response stream and capture stage-separated timestamps."""
+    tracker = state if state is not None else StreamTracker()
+    req_kwargs = sse_request_kwargs(
+        config.api_key, config.model_id, query.text
+    )
     async with client.stream(
-        "POST",
-        config.endpoint,
-        headers={
-            "Authorization": f"Bearer {config.api_key}",
-            "Accept": "text/event-stream",
-            "Content-Type": "application/json",
-        },
-        json={
-            "model": config.model_id,
-            "messages": [{"role": "user", "content": query.text}],
-            "stream": True,
-        },
+        "POST", config.endpoint, **req_kwargs
     ) as response:
         response.raise_for_status()
-        async for data in iter_sse_data(response.aiter_lines()):
-            delta = decode_stream_delta(data)
-            if delta is None:
-                continue
-            if delta.done:
-                break
-            reasoning_parts.append(delta.reasoning_content)
-            content_parts.append(delta.content)
-            has_text = delta.reasoning_content.strip() or delta.content.strip()
-            if first_text_at is None and has_text:
-                first_text_at = clock()
-    if first_text_at is None:
-        raise SseProtocolError("stream contained no generated text")
+        first_text_at = await consume_sse_stream(
+            response.aiter_lines(), tracker, clock
+        )
     return _StreamCapture(
         first_text_at=first_text_at,
-        reasoning_text="".join(reasoning_parts),
-        content_text="".join(content_parts),
+        reasoning_text="".join(tracker.reasoning_parts),
+        content_text="".join(tracker.content_parts),
+        first_heartbeat_at=tracker.first_heartbeat_at,
+        terminal_status="succeeded",
     )
 
 
@@ -218,6 +372,29 @@ def sanitize_error(error: BaseException, api_key: str) -> str:
     return message[:200]
 
 
+def classify_stream_failure(
+    exc: BaseException, api_key: str
+) -> tuple[str, str]:
+    """Map one stream exception to ``(terminal_status, failure_reason)``."""
+    sanitized = sanitize_error(exc, api_key)
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+        return "timed_out", "timeout"
+    lowered = sanitized.lower()
+    if "cancelled" in lowered:
+        return "cancelled", "cancelled"
+    if (
+        isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError))
+        or "disconnected" in lowered
+    ):
+        return "failed", "stream_disconnected"
+    return "failed", sanitized
+
+
+def _elapsed_ms(start: float, point: float | None) -> float | None:
+    """Convert a monotonic clock delta into milliseconds."""
+    return None if point is None else (point - start) * 1000.0
+
+
 async def run_query(
     config: BenchmarkConfig,
     query: QueryInput,
@@ -229,21 +406,38 @@ async def run_query(
     """Run and measure one streaming request inside a concurrency slot."""
     async with semaphore:
         started_at = clock()
+        state = StreamTracker()
         try:
-            capture = await _read_stream(config, query, client, clock)
+            capture = await _read_stream(
+                config, query, client, clock, state=state
+            )
             finished_at = clock()
+            duration = finished_at - started_at
+            ttft = capture.first_text_at - started_at
             return QueryResult(
                 line_number=query.line_number,
-                duration=finished_at - started_at,
-                ttft=capture.first_text_at - started_at,
+                duration=duration,
+                ttft=ttft,
                 reasoning_text=capture.reasoning_text,
                 content_text=capture.content_text,
                 word_count=count_words(capture.reasoning_text)
                 + count_words(capture.content_text),
                 error=None,
+                first_heartbeat_ms=_elapsed_ms(
+                    started_at, capture.first_heartbeat_at
+                ),
+                first_meaningful_text_ms=ttft * 1000.0,
+                delivered_ms=duration * 1000.0,
+                completed=True,
+                terminal_status="succeeded",
+                failure_reason=None,
+                included_in_denominator=True,
             )
-        except (httpx.HTTPError, SseProtocolError) as exc:
+        except (httpx.HTTPError, SseProtocolError, TimeoutError) as exc:
             finished_at = clock()
+            terminal_status, failure_reason = classify_stream_failure(
+                exc, config.api_key
+            )
             return QueryResult(
                 line_number=query.line_number,
                 duration=finished_at - started_at,
@@ -252,32 +446,49 @@ async def run_query(
                 content_text="",
                 word_count=0,
                 error=sanitize_error(exc, config.api_key),
+                first_heartbeat_ms=_elapsed_ms(
+                    started_at, state.first_heartbeat_at
+                ),
+                first_meaningful_text_ms=_elapsed_ms(
+                    started_at, state.first_text_at
+                ),
+                delivered_ms=None,
+                completed=False,
+                terminal_status=terminal_status,
+                failure_reason=failure_reason,
+                included_in_denominator=True,
             )
+
+
+def _mean_optional(values: Sequence[float | None]) -> float | None:
+    """Return arithmetic mean of non-None values, or None when empty."""
+    present = [value for value in values if value is not None]
+    return sum(present) / len(present) if present else None
 
 
 def summarize_results(
     results: Sequence[QueryResult],
     total_duration: float,
 ) -> BenchmarkSummary:
-    """Aggregate successful measurements over the approved denominators."""
-    successful = [result for result in results if result.success]
+    """Aggregate measurements while retaining failures in the denominator."""
+    denominator = [r for r in results if r.included_in_denominator]
+    total_count = len(denominator)
+    successful = [r for r in results if r.success]
     success_count = len(successful)
     failure_count = len(results) - success_count
-    ttft_values = [
-        result.ttft for result in successful if result.ttft is not None
-    ]
+    ttft_values = [r.ttft for r in successful if r.ttft is not None]
     average_ttft = (
         sum(ttft_values) / success_count
         if success_count and len(ttft_values) == success_count
         else None
     )
     average_query_duration = (
-        sum(result.duration for result in successful) / success_count
+        sum(r.duration for r in successful) / success_count
         if success_count
         else None
     )
     words_per_second = (
-        sum(result.word_count for result in successful) / total_duration
+        sum(r.word_count for r in successful) / total_duration
         if success_count and total_duration > 0
         else None
     )
@@ -288,6 +499,23 @@ def summarize_results(
         words_per_second=words_per_second,
         success_count=success_count,
         failure_count=failure_count,
+        total_count=total_count,
+        completion_rate=(success_count / total_count if total_count else None),
+        timeout_count=sum(
+            1 for r in denominator if r.terminal_status == "timed_out"
+        ),
+        cancelled_count=sum(
+            1 for r in denominator if r.terminal_status == "cancelled"
+        ),
+        average_first_heartbeat_ms=_mean_optional(
+            [r.first_heartbeat_ms for r in denominator]
+        ),
+        average_first_meaningful_text_ms=_mean_optional(
+            [r.first_meaningful_text_ms for r in denominator]
+        ),
+        average_delivered_ms=_mean_optional(
+            [r.delivered_ms for r in successful]
+        ),
     )
 
 
@@ -329,7 +557,7 @@ async def run_benchmark(
     return summarize_results(results, total_duration), list(results)
 
 
-def _positive_int(value: str) -> int:
+def positive_int(value: str) -> int:
     """Parse a strictly positive integer for argparse."""
     try:
         parsed = int(value)
@@ -340,7 +568,7 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
-def _positive_float(value: str) -> float:
+def positive_float(value: str) -> float:
     """Parse a strictly positive float for argparse."""
     try:
         parsed = float(value)
@@ -359,7 +587,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--max-concurrency",
         required=True,
-        type=_positive_int,
+        type=positive_int,
     )
     parser.add_argument(
         "--query-file",
@@ -372,7 +600,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--timeout-seconds",
         default=600.0,
-        type=_positive_float,
+        type=positive_float,
     )
     return parser.parse_args(argv)
 

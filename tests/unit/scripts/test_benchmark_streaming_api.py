@@ -77,18 +77,7 @@ def test_build_config_uses_env_key_and_hides_it_from_repr(
     """Resolve the environment fallback without exposing the key."""
     query_file = tmp_path / "queries.txt"
     query_file.write_text("question\n", encoding="utf-8")
-    args = benchmark.parse_args(
-        [
-            "--max-concurrency",
-            "3",
-            "--query-file",
-            str(query_file),
-            "--base-url",
-            "https://example.invalid/v1/",
-            "--model-id",
-            "model-a",
-        ]
-    )
+    args = benchmark.parse_args(_cli_args(query_file, concurrency="3")[:-2])
 
     config = benchmark.build_config(
         args,
@@ -107,20 +96,7 @@ def test_build_config_rejects_explicit_blank_key_without_env_fallback(
     """Treat an explicitly blank key as invalid rather than omitted."""
     query_file = tmp_path / "queries.txt"
     query_file.write_text("question\n", encoding="utf-8")
-    args = benchmark.parse_args(
-        [
-            "--max-concurrency",
-            "1",
-            "--query-file",
-            str(query_file),
-            "--base-url",
-            "https://example.invalid/v1",
-            "--model-id",
-            "model-a",
-            "--api-key",
-            "",
-        ]
-    )
+    args = benchmark.parse_args(_cli_args(query_file, api_key=""))
 
     with pytest.raises(benchmark.BenchmarkInputError, match="API key"):
         benchmark.build_config(args, {"OPENAI_API_KEY": "env-secret"})
@@ -536,6 +512,24 @@ def _successful_result(
     )
 
 
+def _failed_result(
+    line_number: int,
+    *,
+    duration: float = 1.0,
+    error: str = "timeout",
+) -> benchmark.QueryResult:
+    """Build a failed terminal result for aggregation tests."""
+    return benchmark.QueryResult(
+        line_number=line_number,
+        duration=duration,
+        ttft=None,
+        reasoning_text="",
+        content_text="",
+        word_count=0,
+        error=error,
+    )
+
+
 def test_summarize_results_uses_approved_denominators() -> None:
     """Use successful busy time and global physical throughput time."""
     results = [
@@ -562,15 +556,7 @@ def test_summarize_results_excludes_failures_from_averages() -> None:
     """Keep failed requests in counts but not successful averages."""
     results = [
         _successful_result(1, duration=2.0, ttft=0.4, word_count=8),
-        benchmark.QueryResult(
-            line_number=2,
-            duration=9.0,
-            ttft=None,
-            reasoning_text="",
-            content_text="",
-            word_count=0,
-            error="timeout",
-        ),
+        _failed_result(2, duration=9.0, error="timeout"),
     ]
 
     summary = benchmark.summarize_results(results, total_duration=10.0)
@@ -584,17 +570,7 @@ def test_summarize_results_excludes_failures_from_averages() -> None:
 
 def test_summarize_results_uses_none_when_every_query_fails() -> None:
     """Represent unavailable successful measurements explicitly."""
-    results = [
-        benchmark.QueryResult(
-            line_number=1,
-            duration=3.0,
-            ttft=None,
-            reasoning_text="",
-            content_text="",
-            word_count=0,
-            error="timeout",
-        )
-    ]
+    results = [_failed_result(1, duration=3.0, error="timeout")]
 
     summary = benchmark.summarize_results(results, total_duration=3.0)
 
@@ -681,15 +657,7 @@ async def test_run_benchmark_keeps_running_after_one_failure(
         async with semaphore:
             attempted.append(query.line_number)
         if query.line_number == 1:
-            return benchmark.QueryResult(
-                line_number=1,
-                duration=1.0,
-                ttft=None,
-                reasoning_text="",
-                content_text="",
-                word_count=0,
-                error="upstream failure",
-            )
+            return _failed_result(1, duration=1.0, error="upstream failure")
         return _successful_result(2, word_count=4)
 
     monkeypatch.setattr(benchmark, "run_query", fake_run_query)
@@ -758,24 +726,33 @@ def test_print_summary_uses_na_for_zero_success() -> None:
 def test_print_failures_uses_line_numbers_not_queries() -> None:
     """Report bounded failure identity without echoing query content."""
     stream = StringIO()
-    results = [
-        _successful_result(1),
-        benchmark.QueryResult(
-            line_number=7,
-            duration=1.0,
-            ttft=None,
-            reasoning_text="",
-            content_text="",
-            word_count=0,
-            error="timeout",
-        ),
-    ]
+    results = [_successful_result(1), _failed_result(7, error="timeout")]
 
     benchmark.print_failures(results, stream=stream)
 
     assert stream.getvalue() == (
         "query line 7 failed: timeout\n" "成功 1/2，失败 1\n"
     )
+
+
+def _cli_args(
+    query_file: Path,
+    *,
+    concurrency: str = "1",
+    api_key: str = "secret",
+) -> list[str]:
+    return [
+        "--max-concurrency",
+        concurrency,
+        "--query-file",
+        str(query_file),
+        "--base-url",
+        "https://example.invalid/v1",
+        "--model-id",
+        "model-a",
+        "--api-key",
+        api_key,
+    ]
 
 
 @pytest.mark.usefixtures("isolated_cli_event_loop")
@@ -797,24 +774,8 @@ def test_main_returns_zero_for_complete_run(
         return summary, results
 
     monkeypatch.setattr(benchmark, "run_benchmark", fake_run_benchmark)
-
-    exit_code = benchmark.main(
-        [
-            "--max-concurrency",
-            "1",
-            "--query-file",
-            str(query_file),
-            "--base-url",
-            "https://example.invalid/v1",
-            "--model-id",
-            "model-a",
-            "--api-key",
-            "secret",
-        ],
-        environ={},
-    )
+    exit_code = benchmark.main(_cli_args(query_file), environ={})
     captured = capsys.readouterr()
-
     assert exit_code == 0
     assert len(captured.out.splitlines()) == 4
     assert captured.err == ""
@@ -834,15 +795,7 @@ def test_main_prints_partial_metrics_and_returns_one(
     )
     results = [
         _successful_result(1, word_count=10),
-        benchmark.QueryResult(
-            line_number=2,
-            duration=2.0,
-            ttft=None,
-            reasoning_text="",
-            content_text="",
-            word_count=0,
-            error="<redacted> timeout",
-        ),
+        _failed_result(2, duration=2.0, error="<redacted> timeout"),
     ]
     summary = benchmark.summarize_results(results, total_duration=4.0)
 
@@ -853,24 +806,11 @@ def test_main_prints_partial_metrics_and_returns_one(
         return summary, results
 
     monkeypatch.setattr(benchmark, "run_benchmark", fake_run_benchmark)
-
     exit_code = benchmark.main(
-        [
-            "--max-concurrency",
-            "2",
-            "--query-file",
-            str(query_file),
-            "--base-url",
-            "https://example.invalid/v1",
-            "--model-id",
-            "model-a",
-            "--api-key",
-            "top-secret",
-        ],
+        _cli_args(query_file, concurrency="2", api_key="top-secret"),
         environ={},
     )
     captured = capsys.readouterr()
-
     assert exit_code == 1
     assert len(captured.out.splitlines()) == 4
     assert "query line 2 failed" in captured.err
@@ -887,24 +827,8 @@ def test_main_returns_two_for_empty_query_file(
     """Input rejection does not claim benchmark measurements."""
     query_file = tmp_path / "queries.txt"
     query_file.write_text("\n", encoding="utf-8")
-
-    exit_code = benchmark.main(
-        [
-            "--max-concurrency",
-            "1",
-            "--query-file",
-            str(query_file),
-            "--base-url",
-            "https://example.invalid/v1",
-            "--model-id",
-            "model-a",
-            "--api-key",
-            "secret",
-        ],
-        environ={},
-    )
+    exit_code = benchmark.main(_cli_args(query_file), environ={})
     captured = capsys.readouterr()
-
     assert exit_code == 2
     assert captured.out == ""
     assert "no queries" in captured.err
@@ -927,24 +851,8 @@ def test_main_returns_130_without_metrics_when_interrupted(
         raise KeyboardInterrupt
 
     monkeypatch.setattr(benchmark, "run_benchmark", interrupted_run)
-
-    exit_code = benchmark.main(
-        [
-            "--max-concurrency",
-            "1",
-            "--query-file",
-            str(query_file),
-            "--base-url",
-            "https://example.invalid/v1",
-            "--model-id",
-            "model-a",
-            "--api-key",
-            "secret",
-        ],
-        environ={},
-    )
+    exit_code = benchmark.main(_cli_args(query_file), environ={})
     captured = capsys.readouterr()
-
     assert exit_code == 130
     assert captured.out == ""
     assert captured.err == "benchmark interrupted\n"
@@ -967,24 +875,11 @@ def test_main_hides_unexpected_runtime_failure_details(
         raise ValueError("top-secret unexpected runtime failure")
 
     monkeypatch.setattr(benchmark, "run_benchmark", failed_run)
-
     exit_code = benchmark.main(
-        [
-            "--max-concurrency",
-            "1",
-            "--query-file",
-            str(query_file),
-            "--base-url",
-            "https://example.invalid/v1",
-            "--model-id",
-            "model-a",
-            "--api-key",
-            "top-secret",
-        ],
+        _cli_args(query_file, api_key="top-secret"),
         environ={},
     )
     captured = capsys.readouterr()
-
     assert exit_code == 1
     assert captured.out == (
         "平均首 Token 时间: N/A\n"
@@ -997,3 +892,108 @@ def test_main_hides_unexpected_runtime_failure_details(
     assert "top-secret" not in captured.out
     assert "top-secret" not in captured.err
     assert "private query" not in captured.err
+
+
+async def _run_with_handler(
+    handler: Callable[[httpx.Request], httpx.Response],
+    clock_values: tuple[float, ...],
+    line_number: int = 1,
+) -> benchmark.QueryResult:
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        return await benchmark.run_query(
+            _runtime_config(),
+            benchmark.QueryInput(line_number, f"q{line_number}"),
+            asyncio.Semaphore(1),
+            client,
+            clock=iter(clock_values).__next__,
+        )
+
+
+async def _run_with_chunks(
+    chunks: list[bytes],
+    clock_values: tuple[float, ...],
+    line_number: int = 1,
+) -> benchmark.QueryResult:
+    return await _run_with_handler(
+        lambda _req: httpx.Response(200, stream=_AsyncChunks(chunks)),
+        clock_values,
+        line_number,
+    )
+
+
+async def test_ack_and_heartbeat_are_not_delivery() -> None:
+    """Separate keepalive heartbeats and control frames from text."""
+    chunks = [
+        b'event: RunStarted\ndata: {"type":"RunStarted","run_id":"r1"}\n\n',
+        b": heartbeat\n\n",
+        b'event: StepStarted\ndata: {"type":"StepStarted"}\n\n',
+        b'event: TextMessageStart\ndata: {"type":"TextMessageStart"}\n\n',
+        b'event: TextMessageContent\ndata: {"delta":"   "}\n\n',
+        b'event: TextMessageContent\ndata: {"delta":"rice pathway"}\n\n',
+        b'event: TextMessageEnd\ndata: {"type":"TextMessageEnd"}\n\n',
+        b'event: RunFinished\ndata: {"type":"RunFinished","run_id":"r1"}\n\n',
+        b"data: [DONE]\n\n",
+    ]
+    result = await _run_with_chunks(chunks, (1.0, 1.12, 1.84, 2.45))
+    assert result.success is True
+    assert result.completed is True
+    assert result.terminal_status == "succeeded"
+    assert result.included_in_denominator is True
+    assert result.first_heartbeat_ms == pytest.approx(120.0)
+    assert result.first_meaningful_text_ms == pytest.approx(840.0)
+    assert result.delivered_ms == pytest.approx(1450.0)
+    assert result.content_text == "rice pathway"
+
+
+async def test_disconnected_and_timed_out_streams_stay_in_denominator() -> (
+    None
+):
+    """Failed, timed-out, cancelled, and disconnected runs remain counted."""
+    disc = await _run_with_chunks(
+        [
+            (
+                b'event: RunStarted\ndata: {"type":"RunStarted",'
+                b'"run_id":"r2"}\n\n'
+            ),
+            b": heartbeat\n\n",
+        ],
+        (10.0, 10.15, 10.34),
+        1,
+    )
+    timed_out = await _run_with_handler(
+        lambda _req: (_ for _ in ()).throw(httpx.ReadTimeout("timed out")),
+        (20.0, 25.0),
+        2,
+    )
+    cancelled = await _run_with_chunks(
+        [
+            (
+                b'event: RunError\ndata: {"type":"RunError",'
+                b'"code":"cancelled","message":"cancelled"}\n\n'
+            )
+        ],
+        (30.0, 31.0),
+        3,
+    )
+    assert disc.completed is False
+    assert disc.delivered_ms is None
+    assert disc.first_heartbeat_ms == pytest.approx(150.0)
+    assert disc.first_meaningful_text_ms is None
+    assert disc.terminal_status == "failed"
+    assert disc.failure_reason == "stream_disconnected"
+    assert disc.included_in_denominator is True
+    assert timed_out.terminal_status == "timed_out"
+    assert cancelled.terminal_status == "cancelled"
+
+    summary = benchmark.summarize_results(
+        [disc, timed_out, cancelled, _successful_result(4)],
+        total_duration=10.0,
+    )
+    assert summary.total_count == 4
+    assert summary.success_count == 1
+    assert summary.failure_count == 3
+    assert summary.timeout_count == 1
+    assert summary.cancelled_count == 1
+    assert summary.completion_rate == pytest.approx(0.25)

@@ -174,6 +174,7 @@ async def run_evaluation(
     options: RunnerOptions | None = None,
     *,
     partial_sink: PartialSink | None = None,
+    clock: Callable[[], float] = time.perf_counter,
 ) -> tuple[RunOutcome, ...]:
     """Evaluate routing selections concurrently without dispatching tools.
 
@@ -184,6 +185,7 @@ async def run_evaluation(
             five.
         partial_sink: Optional callback used once if orchestration is
             cancelled or otherwise incomplete.
+        clock: Monotonic clock callable used to measure case latency.
 
     Returns:
         Outcomes sorted by case ID and repeat index.
@@ -198,7 +200,10 @@ async def run_evaluation(
     tasks = [
         asyncio.create_task(
             _run_with_limit(
-                case, repeat_index, selector, run_options, semaphore
+                _CaseRunContext(
+                    case, repeat_index, selector, run_options, clock
+                ),
+                semaphore,
             )
         )
         for case in cases
@@ -226,24 +231,29 @@ async def run_evaluation(
     return tuple(_sort_outcomes(tuple(completed.values())))
 
 
+@dataclass(frozen=True, slots=True)
+class _CaseRunContext:
+    """Internal immutable execution context for one case repetition."""
+
+    case: AgentRoutingCase
+    repeat_index: int
+    selector: Selector
+    options: RunnerOptions
+    clock: Callable[[], float]
+
+
 async def _run_with_limit(
-    case: AgentRoutingCase,
-    repeat_index: int,
-    selector: Selector,
-    options: RunnerOptions,
+    context: _CaseRunContext,
     semaphore: asyncio.Semaphore,
 ) -> RunOutcome:
     async with semaphore:
-        return await _run_case(case, repeat_index, selector, options)
+        return await _run_case(context)
 
 
-async def _run_case(
-    case: AgentRoutingCase,
-    repeat_index: int,
-    selector: Selector,
-    options: RunnerOptions,
-) -> RunOutcome:
-    started = time.perf_counter()
+async def _run_case(context: _CaseRunContext) -> RunOutcome:
+    case = context.case
+    options = context.options
+    started = context.clock()
     attempts = 0
     provider_error: BaseException | None = None
     for attempts in range(1, options.max_attempts + 1):
@@ -251,7 +261,7 @@ async def _run_case(
         try:
             try:
                 async with asyncio.timeout(options.timeout_seconds):
-                    selection = await selector(
+                    selection = await context.selector(
                         case.question,
                         history=(),
                         allowed_tools=_ALLOWED_TOOLS,
@@ -263,23 +273,15 @@ async def _run_case(
                 provider_error = exc
             except (ToolSelectionError, ExpertRoutingContractError):
                 return _routing_outcome(
-                    case,
-                    repeat_index,
-                    attempts,
-                    started,
-                    "routing_contract_error",
+                    context, attempts, started, "routing_contract_error"
                 )
             else:
                 if selection is None:
                     return _routing_outcome(
-                        case,
-                        repeat_index,
-                        attempts,
-                        started,
-                        "routing_missing_selection",
+                        context, attempts, started, "routing_missing_selection"
                     )
                 return _selection_outcome(
-                    case, repeat_index, attempts, started, selection
+                    context, attempts, started, selection
                 )
         finally:
             reset_request_var(token)
@@ -296,7 +298,7 @@ async def _run_case(
     )
     return RunOutcome(
         case_id=case.case_id,
-        repeat_index=repeat_index,
+        repeat_index=context.repeat_index,
         expected_agent=case.expected_agent,
         predicted_agent=PROVIDER_ERROR,
         language=case.language,
@@ -306,7 +308,7 @@ async def _run_case(
         core_args_correct=None,
         provider_completed=False,
         attempts=attempts,
-        latency_ms=_latency_ms(started),
+        latency_ms=_latency_ms(started, clock=context.clock),
         selected_arguments={},
         error_code=error_code,
         validation_codes=(),
@@ -314,15 +316,15 @@ async def _run_case(
 
 
 def _routing_outcome(
-    case: AgentRoutingCase,
-    repeat_index: int,
+    context: _CaseRunContext,
     attempts: int,
     started: float,
     error_code: str,
 ) -> RunOutcome:
+    case = context.case
     return RunOutcome(
         case_id=case.case_id,
-        repeat_index=repeat_index,
+        repeat_index=context.repeat_index,
         expected_agent=case.expected_agent,
         predicted_agent=ROUTING_ERROR,
         language=case.language,
@@ -332,47 +334,42 @@ def _routing_outcome(
         core_args_correct=None,
         provider_completed=True,
         attempts=attempts,
-        latency_ms=_latency_ms(started),
+        latency_ms=_latency_ms(started, clock=context.clock),
         selected_arguments={},
         error_code=error_code,
         validation_codes=(),
     )
 
 
+def _validate_selection_arguments(
+    selection: ToolSelection,
+) -> tuple[bool, dict[str, JsonValue], str | None, tuple[str, ...]]:
+    model = _MODEL_BY_AGENT.get(selection.tool_name)
+    if model is None:
+        return False, {}, "routing_contract_error", ("unknown_agent",)
+    try:
+        validated = model.model_validate(selection.arguments)
+    except ValidationError as exc:
+        codes = tuple(
+            sorted(
+                {str(item["type"]) for item in exc.errors(include_url=False)}
+            )
+        )
+        return False, {}, "schema_validation_error", codes
+    return True, validated.model_dump(mode="json"), None, ()
+
+
 def _selection_outcome(
-    case: AgentRoutingCase,
-    repeat_index: int,
+    context: _CaseRunContext,
     attempts: int,
     started: float,
     selection: ToolSelection,
 ) -> RunOutcome:
+    case = context.case
     agent_correct = selection.tool_name == case.expected_agent
-    model = _MODEL_BY_AGENT.get(selection.tool_name)
-    validation_codes: tuple[str, ...] = ()
-    if model is None:
-        schema_valid = False
-        normalized_arguments: dict[str, JsonValue] = {}
-        error_code = "routing_contract_error"
-        validation_codes = ("unknown_agent",)
-    else:
-        try:
-            validated = model.model_validate(selection.arguments)
-        except ValidationError as exc:
-            schema_valid = False
-            normalized_arguments = {}
-            validation_codes = tuple(
-                sorted(
-                    {
-                        str(item["type"])
-                        for item in exc.errors(include_url=False)
-                    }
-                )
-            )
-            error_code = "schema_validation_error"
-        else:
-            schema_valid = True
-            normalized_arguments = validated.model_dump(mode="json")
-            error_code = None
+    schema_valid, normalized_arguments, error_code, validation_codes = (
+        _validate_selection_arguments(selection)
+    )
     dispatchable = agent_correct and schema_valid
     core_args_correct: bool | None = None
     if dispatchable and case.expected_core_args:
@@ -383,7 +380,7 @@ def _selection_outcome(
             error_code = "core_argument_mismatch"
     return RunOutcome(
         case_id=case.case_id,
-        repeat_index=repeat_index,
+        repeat_index=context.repeat_index,
         expected_agent=case.expected_agent,
         predicted_agent=selection.tool_name,
         language=case.language,
@@ -393,7 +390,7 @@ def _selection_outcome(
         core_args_correct=core_args_correct,
         provider_completed=True,
         attempts=attempts,
-        latency_ms=_latency_ms(started),
+        latency_ms=_latency_ms(started, clock=context.clock),
         selected_arguments=normalized_arguments,
         error_code=error_code,
         validation_codes=validation_codes,
@@ -421,8 +418,68 @@ def _normalize_strings(value: JsonValue | None) -> JsonValue | None:
     return value
 
 
-def _latency_ms(started: float) -> float:
-    return (time.perf_counter() - started) * 1000
+def _latency_ms(
+    started: float,
+    *,
+    clock: Callable[[], float] = time.perf_counter,
+) -> float:
+    return (clock() - started) * 1000
+
+
+def extract_routing_case_ids(
+    items: Sequence[AgentRoutingCase | RunOutcome],
+) -> tuple[str, ...]:
+    """Return unique ordered routing case IDs from cases or outcomes."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if item.case_id not in seen:
+            seen.add(item.case_id)
+            ordered.append(item.case_id)
+    return tuple(ordered)
+
+
+def linear_percentile(
+    values: Sequence[float],
+    quantile: float,
+) -> float | None:
+    """Compute a linear-interpolated percentile, or None when empty."""
+    if not values:
+        return None
+    if not 0.0 <= quantile <= 1.0:
+        raise ValueError("quantile must be between 0.0 and 1.0")
+    ordered = sorted(float(value) for value in values)
+    if len(ordered) == 1:
+        return ordered[0]
+    index = (len(ordered) - 1) * quantile
+    lower = math.floor(index)
+    upper = math.ceil(index)
+    if lower == upper:
+        return ordered[lower]
+    weight = index - lower
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * weight
+
+
+def summarize_case_latencies(
+    outcomes: Sequence[RunOutcome],
+) -> dict[str, dict[str, float | int | None]]:
+    """Summarize per-case latency percentiles while retaining failures."""
+    grouped: dict[str, list[RunOutcome]] = {}
+    for outcome in outcomes:
+        grouped.setdefault(outcome.case_id, []).append(outcome)
+    summary: dict[str, dict[str, float | int | None]] = {}
+    for case_id in extract_routing_case_ids(outcomes):
+        rows = grouped[case_id]
+        latencies = [row.latency_ms for row in rows]
+        completed = sum(1 for row in rows if row.provider_completed)
+        summary[case_id] = {
+            "sample_count": len(rows),
+            "completed_count": completed,
+            "failed_count": len(rows) - completed,
+            "p50_latency_ms": linear_percentile(latencies, 0.50),
+            "p95_latency_ms": linear_percentile(latencies, 0.95),
+        }
+    return summary
 
 
 __all__ = [
@@ -432,5 +489,8 @@ __all__ = [
     "EvaluationIncompleteError",
     "RunOutcome",
     "RunnerOptions",
+    "extract_routing_case_ids",
+    "linear_percentile",
     "run_evaluation",
+    "summarize_case_latencies",
 ]

@@ -22,7 +22,7 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from ..mcp.result_formatting import AguiEvent
 from ..public_agent_catalog import PUBLIC_AGENT_CATALOG, model_to_tool
@@ -38,7 +38,11 @@ from .agent_capabilities import (
 
 __all__ = [
     "ChatTurnInput",
+    "ClassifiedStreamFrame",
     "MODEL_TO_TOOL",
+    "StreamFrameKind",
+    "classify_agui_event",
+    "classify_sse_frame",
     "split_chat_messages",
     "to_chat_completion",
     "to_chat_completion_chunks",
@@ -48,6 +52,31 @@ __all__ = [
     "tool_accepts_stream",
     "tool_for_model",
 ]
+
+StreamFrameKind = Literal[
+    "heartbeat",
+    "control",
+    "meaningful_text",
+    "terminal_success",
+    "terminal_error",
+    "done",
+]
+
+_HEARTBEAT_EVENT_NAMES = frozenset({"Heartbeat", "KeepAlive"})
+_HEARTBEAT_CUSTOM_NAMES = frozenset(
+    {"heartbeat", "keepalive", "phyto.heartbeat"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ClassifiedStreamFrame:
+    """Protocol-level classification of one streamed SSE or AG-UI frame."""
+
+    kind: StreamFrameKind
+    event_name: str | None = None
+    content: str = ""
+    reasoning_content: str = ""
+    error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,6 +248,139 @@ def to_chat_completion(
         completion["execution"] = dict(execution)
     completion["raw"] = raw
     return completion
+
+
+def _classify_custom_agui_event(
+    event_type: str, data: Mapping[str, Any]
+) -> ClassifiedStreamFrame:
+    """Classify a ``Custom`` AG-UI frame."""
+    custom_name = data.get("name")
+    is_heartbeat = (
+        isinstance(custom_name, str)
+        and custom_name.strip().lower() in _HEARTBEAT_CUSTOM_NAMES
+    )
+    return ClassifiedStreamFrame(
+        kind="heartbeat" if is_heartbeat else "control",
+        event_name=event_type,
+    )
+
+
+def classify_agui_event(event: AguiEvent) -> ClassifiedStreamFrame:
+    """Classify an AG-UI event into heartbeat, control, text, or terminal."""
+    event_type = event.type
+    data = event.data
+    if event_type in _HEARTBEAT_EVENT_NAMES:
+        return ClassifiedStreamFrame(kind="heartbeat", event_name=event_type)
+    if event_type == "Custom":
+        return _classify_custom_agui_event(event_type, data)
+    if event_type == "TextMessageContent":
+        delta = data.get("delta")
+        text = delta if isinstance(delta, str) else ""
+        return ClassifiedStreamFrame(
+            kind="meaningful_text" if text.strip() else "heartbeat",
+            event_name=event_type,
+            content=text if text.strip() else "",
+        )
+    if event_type == "RunFinished":
+        return ClassifiedStreamFrame(
+            kind="terminal_success", event_name=event_type
+        )
+    if event_type == "RunError":
+        detail = data.get("message") or data.get("code") or "run_error"
+        return ClassifiedStreamFrame(
+            kind="terminal_error", event_name=event_type, error=str(detail)
+        )
+    return ClassifiedStreamFrame(kind="control", event_name=event_type)
+
+
+def _classify_openai_choices(
+    event_name: str | None,
+    payload: Mapping[str, Any],
+) -> ClassifiedStreamFrame:
+    """Classify an OpenAI-shaped SSE payload with a ``choices`` field."""
+    choices = payload.get("choices")
+    if choices is None or choices == []:
+        if (
+            payload.get("heartbeat") is True
+            or payload.get("keepalive") is True
+        ):
+            return ClassifiedStreamFrame(
+                kind="heartbeat", event_name=event_name
+            )
+        return ClassifiedStreamFrame(kind="control", event_name=event_name)
+    if not isinstance(choices, list) or not isinstance(choices[0], dict):
+        raise ValueError("SSE choices must contain an object")
+    delta = choices[0].get("delta")
+    if not isinstance(delta, dict):
+        raise ValueError("SSE choice delta must be an object")
+    raw_reasoning = delta.get("reasoning_content")
+    raw_content = delta.get("content")
+    reasoning = raw_reasoning if isinstance(raw_reasoning, str) else ""
+    content = raw_content if isinstance(raw_content, str) else ""
+    if reasoning.strip() or content.strip():
+        return ClassifiedStreamFrame(
+            kind="meaningful_text",
+            event_name=event_name,
+            content=content,
+            reasoning_content=reasoning,
+        )
+    if delta.get("heartbeat") is True or delta.get("keepalive") is True:
+        return ClassifiedStreamFrame(kind="heartbeat", event_name=event_name)
+    if not delta:
+        return ClassifiedStreamFrame(kind="heartbeat", event_name=event_name)
+    return ClassifiedStreamFrame(
+        kind="control",
+        event_name=event_name,
+        content=content,
+        reasoning_content=reasoning,
+    )
+
+
+def classify_sse_frame(
+    event_name: str | None,
+    data: str,
+) -> ClassifiedStreamFrame:
+    """Classify one SSE frame across OpenAI and AG-UI wire protocols.
+
+    Protocol control frames (``RunStarted``, ``StepStarted``,
+    ``TextMessageStart``, ``TextMessageEnd``, usage-only frames, role-only
+    headers) and keepalive heartbeats never produce ``meaningful_text``.
+
+    Args:
+        event_name: Optional SSE ``event:`` header name.
+        data: Joined SSE ``data:`` payload string.
+
+    Returns:
+        A :class:`ClassifiedStreamFrame` separating heartbeats, control
+        frames, meaningful text, and terminal frames.
+
+    Raises:
+        ValueError: When ``data`` is malformed JSON or violates OpenAI choice
+            or delta object structure.
+    """
+    if data.strip() == "[DONE]":
+        return ClassifiedStreamFrame(kind="done", event_name=event_name)
+    if event_name is None and data.lstrip().startswith(":"):
+        return ClassifiedStreamFrame(kind="heartbeat", event_name="comment")
+    try:
+        payload = json.loads(data)
+    except json.JSONDecodeError as exc:
+        raise ValueError("malformed SSE JSON") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("SSE JSON must be an object")
+    raw_type = payload.get("type")
+    resolved_type = (
+        event_name
+        if event_name is not None
+        else (raw_type if isinstance(raw_type, str) else None)
+    )
+    if "choices" in payload:
+        return _classify_openai_choices(event_name, payload)
+    if resolved_type is not None:
+        return classify_agui_event(AguiEvent(type=resolved_type, data=payload))
+    if payload.get("heartbeat") is True or payload.get("keepalive") is True:
+        return ClassifiedStreamFrame(kind="heartbeat", event_name=event_name)
+    return ClassifiedStreamFrame(kind="control", event_name=event_name)
 
 
 async def to_chat_completion_chunks(
