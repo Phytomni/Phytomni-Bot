@@ -15,20 +15,13 @@ from typing import Any, NotRequired, TypedDict, Unpack
 from fastapi import HTTPException
 
 from ..mcp.result_formatting import strip_agent_result
-from ..runtime.execution_entrypoint_v2 import (
-    bind_routed_reservation_identity,
-    invoke_public_agent,
-)
+from ..runtime.execution_entrypoint_v2 import invoke_public_agent
 from ..runtime.execution_instrumentation_v2 import current_execution_boundary
 from ..runtime.execution_reservation_v2 import (
-    ExecutionReservationConflictError,
     ExecutionReservationNotFoundError,
     SQLiteExecutionReservationRepository,
 )
-from ..runtime.execution_runtime_contracts import (
-    ExecutionCommand,
-    ExecutionRuntimeError,
-)
+from ..runtime.execution_runtime_contracts import ExecutionRuntimeError
 from ..runtime.research_input_store import ResearchAdmissionLookup
 from ..runtime.research_input_store_support import (
     discard_unadmitted_research_reservation,
@@ -369,7 +362,7 @@ class ResearchRuntimeInvocation:
     callbacks: ResearchRuntimeCallbacks
 
 
-def _research_execution_id(request: ResearchHttpAdmissionInput) -> str:
+def research_execution_id(request: ResearchHttpAdmissionInput) -> str:
     """Derive a stable fallback only when a caller omitted its execution ID."""
     identity = parse_idempotency_identity(
         request.idempotency_key,
@@ -408,116 +401,35 @@ def lookup_existing_research_runtime_admission(
     return existing, retryable
 
 
-def _lookup_existing_reservation(
-    repository: SQLiteExecutionReservationRepository,
+def execution_identity_conflict_error() -> SafeApiError:
+    """Return the stable 409 error for conflicting V2 execution ids."""
+    return SafeApiError(
+        status_code=409,
+        code="execution_identity_conflict",
+        message="Execution identity conflicts with this request.",
+        stage="execution_admission",
+        retryable=False,
+    )
+
+
+def lookup_existing_research_reservation(
+    db_path: str,
     *,
     owner: str,
     execution_id: str,
-) -> Any | None:
-    """Read an existing V2 reservation and reject non-Research reuse."""
+) -> tuple[Any | None, str]:
+    """Read an existing V2 reservation or mint a fresh Research run id."""
+    repository = SQLiteExecutionReservationRepository(db_path)
     try:
         reservation = repository.get(owner=owner, execution_id=execution_id)
     except ExecutionReservationNotFoundError:
-        return None
+        return None, IdFactory().new_id("run", "research")
     if reservation.agent_slug != "research":
-        raise SafeApiError(
-            status_code=409,
-            code="execution_identity_conflict",
-            message="Execution identity conflicts with this request.",
-            stage="execution_admission",
-            retryable=False,
-        )
-    return reservation
+        raise execution_identity_conflict_error()
+    return reservation, reservation.run_id
 
 
-async def invoke_research_runtime(
-    invocation: ResearchRuntimeInvocation,
-) -> tuple[dict[str, Any], int]:
-    """Bind one prepared Research admission to its execution identity."""
-    request = invocation.request
-    db_path = invocation.location.db_path
-    callbacks = invocation.callbacks
-    owner = request.get("owner")
-    if not isinstance(owner, str) or not owner.strip():
-        return await callbacks.invoke_http_run(
-            request,
-            invocation.attachment_bundle,
-            config=invocation.location.config,
-            db_path=db_path,
-            runtime_options=invocation.runtime_options,
-        )
-    try:
-        existing, retryable = lookup_existing_research_runtime_admission(
-            request, db_path=db_path
-        )
-    except ValueError as exc:
-        raise callbacks.admission_error(exc) from exc
-    if existing is not None:
-        if not retryable:
-            return callbacks.admission_response(existing, owner, db_path)
-        return await callbacks.invoke_http_run(
-            request,
-            invocation.attachment_bundle,
-            config=invocation.location.config,
-            db_path=db_path,
-            runtime_options=invocation.runtime_options,
-        )
-    return await _invoke_fresh_research_runtime(invocation, owner=owner)
-
-
-async def _invoke_fresh_research_runtime(
-    invocation: ResearchRuntimeInvocation,
-    *,
-    owner: str,
-) -> tuple[dict[str, Any], int]:
-    """Reserve a fresh V2 execution and roll back on pre-admission failure."""
-    request = invocation.request
-    db_path = invocation.location.db_path
-    public_execution_id = (
-        invocation.identity.execution_id or _research_execution_id(request)
-    )
-    repository = SQLiteExecutionReservationRepository(db_path)
-    selected_command = ExecutionCommand(
-        agent_slug="research",
-        arguments=dict(invocation.arguments),
-    )
-    try:
-        with bind_routed_reservation_identity(
-            db_path=db_path,
-            owner=owner,
-            execution_id=public_execution_id,
-            command=selected_command,
-        ):
-            reservation = _lookup_existing_reservation(
-                repository, owner=owner, execution_id=public_execution_id
-            )
-            run_id = (
-                reservation.run_id
-                if reservation is not None
-                else IdFactory().new_id("run", "research")
-            )
-            return await _run_fresh_research_admission(
-                invocation,
-                owner=owner,
-                execution_id=public_execution_id,
-                reservation=reservation,
-                run_id=run_id,
-            )
-    except (ExecutionReservationConflictError, ExecutionRuntimeError) as exc:
-        if isinstance(exc, ExecutionRuntimeError) and exc.code != (
-            "execution_identity_conflict"
-        ):
-            raise
-        raise SafeApiError(
-            status_code=409,
-            code="execution_identity_conflict",
-            message="Execution identity conflicts with this request.",
-            stage="execution_admission",
-            retryable=False,
-        ) from exc
-
-
-async def _run_fresh_research_admission(
+async def run_fresh_research_admission(
     invocation: ResearchRuntimeInvocation,
     *,
     owner: str,
@@ -581,14 +493,17 @@ __all__ = [
     "ResearchRuntimeIdentity",
     "ResearchRuntimeInvocation",
     "ResearchRuntimeLocation",
+    "execution_identity_conflict_error",
     "existing_execution_identity",
     "failed_remote_runtime_response",
     "format_agent_run_result",
-    "invoke_research_runtime",
+    "lookup_existing_research_reservation",
     "lookup_existing_research_runtime_admission",
     "preflight_agent_run",
     "prepare_agent_run",
     "remote_agent_run_response",
+    "research_execution_id",
     "resolve_remote_run",
+    "run_fresh_research_admission",
     "sync_agent_run_response",
 ]
