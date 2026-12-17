@@ -17,8 +17,9 @@ evidence locators.
 ## Version source and evidence relations
 
 - Each binding records `doc_id`, `doc_version`, `version_source`
-  (`"upstream"` when supplied by the retrieval service, or `"content_hash"`
-  when derived deterministically from slice content SHA-256), `locator`,
+  (`"upstream"` when supplied by the retrieval service, `"content_hash"` when
+  derived deterministically from slice content SHA-256, or `null` when no
+  supporting document exists for an `"unsupported"` claim), `locator`,
   `relation` (`"supports"`, `"contradicts"`, `"related_only"`, or
   `"unsupported"`), and `verification_origin` (`"auto_suggested"` versus
   `"human_verified"`).

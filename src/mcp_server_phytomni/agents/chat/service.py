@@ -440,6 +440,8 @@ def _chat_options(values: dict[str, Any]) -> dict[str, Any]:
         "task_num": values.get("task_num", CHAT_CONFIG.TASK_NUM),
         "timeout": values.get("timeout", CHAT_CONFIG.TIMEOUT),
         "relay_timeout_profile": values.get("relay_timeout_profile"),
+        "deployment_version": values.get("deployment_version"),
+        "bypass_cache": bool(values.get("bypass_cache", False)),
         "retriable_codes": (
             list(CHAT_CONFIG.RETRIABLE_CODES)
             if retriable_codes is None
@@ -668,6 +670,8 @@ async def _run_phyto_chat_attempts(
                 stream=options["stream"],
                 locale=options["locale"],
                 relay_timeout_profile=options.get("relay_timeout_profile"),
+                deployment_version=options.get("deployment_version"),
+                bypass_cache=bool(options.get("bypass_cache", False)),
             )
         except (HTTPStatusError, APIStatusError) as exc:
             if await retry_http_status_or_raise(

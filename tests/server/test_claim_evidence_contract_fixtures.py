@@ -42,8 +42,17 @@ def test_claim_evidence_artifact_uses_v2_kind_and_covers_relations() -> None:
         "unsupported",
     } <= relations
 
-    sources = {binding["version_source"] for binding in bindings}
+    sources = {
+        binding["version_source"]
+        for binding in bindings
+        if binding["version_source"] is not None
+    }
     assert {"upstream", "content_hash"} <= sources
+    for binding in bindings:
+        if binding["doc_version"] is None:
+            assert binding["version_source"] is None
+        else:
+            assert binding["version_source"] in {"upstream", "content_hash"}
     assert {
         binding["verification_origin"] for binding in bindings
     } <= _VALID_ORIGINS

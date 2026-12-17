@@ -3,7 +3,7 @@
   "full_snapshot": {
     "coverage": "full",
     "data_version": "network-ref-2026.01",
-    "source_file_sha256": "e3b0c44298fc1c149afbf4c8996fb924",
+    "source_file_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "missing_scope_note": null,
     "alias_dedup_map": {
       "OsSYN02_ALIAS": "Os01g0000002"
@@ -52,7 +52,7 @@
   "partial_snapshot": {
     "coverage": "partial",
     "data_version": "network-ref-2026.01",
-    "source_file_sha256": "5d41402abc4b2a76b9719d911017c592",
+    "source_file_sha256": "5d41402abc4b2a76b9719d911017c59227ae41e4649b934ca495991b7852b855",
     "missing_scope_note": "Upstream service returned only truncated top-20 CSV; ranks beyond 20 cannot be reconstructed.",
     "raw_candidates_count": 20
   }

@@ -34,14 +34,6 @@ _GENERATION_MUTATIONS: tuple[tuple[str, Any], ...] = (
 )
 
 
-class _LegacyChatCacheKey(NamedTuple):
-    """Historical 3-field chat cache key shape prior to key versioning."""
-
-    messages: list[dict[str, str]]
-    response_format: dict[str, Any]
-    locale: str
-
-
 def _completion_payload(marker: str) -> dict[str, Any]:
     """Return a minimal normalized Chat Completions payload."""
     return {
@@ -184,27 +176,83 @@ async def test_explicit_zero_and_none_stay_distinct_in_key_and_request(
         assert sent_params[-1][field] == zero
 
 
+async def test_reasoner_model_forwards_reasoning_effort_and_isolates_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Forward reasoning_effort on reasoner models and isolate each setting."""
+    chat_service.clear_chat_cache()
+    calls, sent_params = _install_recording_openai(monkeypatch)
+    reasoner_base = cast(
+        chat_service.ChatCacheCall, {**_base_call(), "model": "phyto-reasoner"}
+    )
+
+    first = await chat_service.run_phyto_chat_cached(
+        **cast(
+            chat_service.ChatCacheCall,
+            {**reasoner_base, "reasoning_effort": "medium"},
+        )
+    )
+    second = await chat_service.run_phyto_chat_cached(
+        **cast(
+            chat_service.ChatCacheCall,
+            {**reasoner_base, "reasoning_effort": "high"},
+        )
+    )
+    third = await chat_service.run_phyto_chat_cached(
+        **cast(
+            chat_service.ChatCacheCall,
+            {**reasoner_base, "reasoning_effort": None},
+        )
+    )
+
+    assert calls["create"] == 3
+    assert (
+        len(
+            {
+                first["choices"][0]["message"]["content"],
+                second["choices"][0]["message"]["content"],
+                third["choices"][0]["message"]["content"],
+            }
+        )
+        == 3
+    )
+    assert sent_params[0]["reasoning_effort"] == "medium"
+    assert sent_params[1]["reasoning_effort"] == "high"
+    assert "reasoning_effort" not in sent_params[2]
+
+
 async def test_legacy_three_field_cache_entry_does_not_hit_v2_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Reject pre-seeded legacy 3-field keys after upgrading to v2 keys."""
+    """Reject byte-identical legacy 3-field _ChatCacheKey entries under v2."""
     chat_service.clear_chat_cache()
     calls, _ = _install_recording_openai(monkeypatch)
     base = _base_call()
 
     builder = _chat_key_builder()
     build_inputs = getattr(chat_service, "_build_chat_cache_inputs")
-    legacy_key = _LegacyChatCacheKey(
-        messages=base["messages"],
-        response_format=base["response_format"],
-        locale=base.get("locale", "en-US"),
-    )
     _, req = build_inputs(base)
-    legacy_hash = builder.build_key(
-        (), {"cache_key": legacy_key, "request": req}
-    )
-    stale_payload = _completion_payload("legacy-stale")
 
+    class _ChatCacheKey(NamedTuple):
+        messages: list[dict[str, str]]
+        response_format: dict[str, Any]
+        locale: str
+
+    _ChatCacheKey.__module__ = chat_service.__name__
+    _ChatCacheKey.__qualname__ = "_ChatCacheKey"
+    with monkeypatch.context() as scoped:
+        scoped.setattr(chat_service, "_ChatCacheKey", _ChatCacheKey)
+        legacy_key = _ChatCacheKey(
+            messages=base["messages"],
+            response_format=base["response_format"],
+            locale=base.get("locale", "en-US"),
+        )
+        legacy_hash = builder.build_key(
+            (), {"cache_key": legacy_key, "request": req}
+        )
+
+    assert legacy_hash != _chat_cache_digest(base)
+    stale_payload = _completion_payload("legacy-stale")
     storage = Storage(default_cache_db_path())
     try:
         storage.set(
@@ -224,20 +272,62 @@ async def test_legacy_three_field_cache_entry_does_not_hit_v2_key(
 async def test_bypass_cache_skips_read_and_write_for_unverified_upstream(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Bypass both cache read and write when bypass_cache=True."""
+    """Skip both cold-cache writes and warm-cache reads on bypass_cache."""
     chat_service.clear_chat_cache()
     calls, _ = _install_recording_openai(monkeypatch)
     base = _base_call()
-
     bypass_call = cast(
         chat_service.ChatCacheCall, {**base, "bypass_cache": True}
     )
-    first = await chat_service.run_phyto_chat_cached(**bypass_call)
-    second = await chat_service.run_phyto_chat_cached(**bypass_call)
-    assert first != second
+
+    # Cold cache: bypass does not write entries for later cached calls.
+    cold_first = await chat_service.run_phyto_chat_cached(**bypass_call)
+    cold_second = await chat_service.run_phyto_chat_cached(**bypass_call)
+    assert cold_first != cold_second
     assert calls["create"] == 2
 
-    third = await chat_service.run_phyto_chat_cached(**base)
-    fourth = await chat_service.run_phyto_chat_cached(**base)
-    assert third == fourth
+    # Populate cache via a normal call, then prove bypass skips reading it
+    # AND does not overwrite the stored entry.
+    cached = await chat_service.run_phyto_chat_cached(**base)
     assert calls["create"] == 3
+    bypassed_warm = await chat_service.run_phyto_chat_cached(**bypass_call)
+    assert bypassed_warm != cached
+    assert calls["create"] == 4
+    re_read = await chat_service.run_phyto_chat_cached(**base)
+    assert re_read == cached
+    assert calls["create"] == 4
+
+
+async def test_phyto_chat_forwards_deployment_version_and_bypass_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Forward deployment_version and bypass_cache through phyto_chat."""
+    chat_service.clear_chat_cache()
+    calls, _ = _install_recording_openai(monkeypatch)
+
+    first = await chat_service.phyto_chat(
+        "rice growth public entrypoint",
+        model="M-A",
+        deployment_version="dep-v1",
+        with_follow_up=False,
+    )
+    second = await chat_service.phyto_chat(
+        "rice growth public entrypoint",
+        model="M-A",
+        deployment_version="dep-v2",
+        with_follow_up=False,
+    )
+    bypassed = await chat_service.phyto_chat(
+        "rice growth public entrypoint",
+        model="M-A",
+        deployment_version="dep-v1",
+        bypass_cache=True,
+        with_follow_up=False,
+    )
+
+    assert calls["create"] == 3
+    first_text = first["choices"][0]["message"]["content"]
+    second_text = second["choices"][0]["message"]["content"]
+    bypassed_text = bypassed["choices"][0]["message"]["content"]
+    assert first_text != second_text
+    assert bypassed_text != first_text

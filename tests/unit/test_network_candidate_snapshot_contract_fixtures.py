@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from tests.support.contract_fixtures import (
     assert_public_contract_readme_safe,
@@ -15,6 +17,7 @@ from tests.support.contract_fixtures import (
 pytestmark = pytest.mark.unit
 
 _FAMILY = "network-candidate-snapshot"
+_SHA256_HEX = re.compile(r"^[a-f0-9]{64}$")
 
 
 def test_network_snapshot_captures_pre_top20_and_partial_coverage() -> None:
@@ -24,6 +27,7 @@ def test_network_snapshot_captures_pre_top20_and_partial_coverage() -> None:
 
     full = payload["full_snapshot"]
     assert full["coverage"] == "full"
+    assert _SHA256_HEX.fullmatch(full["source_file_sha256"])
     assert len(full["raw_candidates"]) == 22
     assert len(full["top20_gene_ids"]) == 20
 
@@ -46,6 +50,7 @@ def test_network_snapshot_captures_pre_top20_and_partial_coverage() -> None:
 
     partial = payload["partial_snapshot"]
     assert partial["coverage"] == "partial"
+    assert _SHA256_HEX.fullmatch(partial["source_file_sha256"])
     assert partial["missing_scope_note"]
 
 

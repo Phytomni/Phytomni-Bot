@@ -68,7 +68,7 @@
           "doc_id": null,
           "doc_title": null,
           "doc_version": null,
-          "version_source": "content_hash",
+          "version_source": null,
           "locator": null,
           "snippet": null,
           "relation": "unsupported",
