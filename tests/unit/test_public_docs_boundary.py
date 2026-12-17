@@ -20,7 +20,12 @@ PUBLIC_DOCS = tuple(
         "README.md",
         "docs/README.md",
         "docs/contracts/a2ui/README.md",
+        "docs/contracts/claim-evidence/v1/README.md",
         "docs/contracts/deep-genome/README.md",
+        "docs/contracts/execution-provenance-export/v1/README.md",
+        "docs/contracts/expert-intent-routing/v1/README.md",
+        "docs/contracts/network-candidate-snapshot/v1/README.md",
+        "docs/contracts/rice-gene-ids/v1/README.md",
         "docs/explanation/architecture.md",
         "docs/guides/deployment.md",
         "docs/guides/releasing.md",
@@ -40,6 +45,7 @@ FORBIDDEN_MARKERS = (
     "owner packet",
 )
 ACCEPTANCE_ID = re.compile(r"\bRC-[A-Z]+-[0-9]+\b")
+INTERNAL_HANDOFF_TICKET_ID = re.compile(r"\b(?:BOT|WEB|MAN)-[0-9]{2,}\b")
 
 
 def test_internal_document_paths_are_not_public() -> None:
@@ -57,3 +63,6 @@ def test_public_docs_do_not_reference_internal_acceptance_material() -> None:
         for marker in FORBIDDEN_MARKERS:
             assert marker not in text, f"{marker!r} leaked into {path}"
         assert not ACCEPTANCE_ID.search(text), f"RC-* leaked into {path}"
+        assert not INTERNAL_HANDOFF_TICKET_ID.search(
+            text
+        ), f"Internal ticket ID leaked into {path}"

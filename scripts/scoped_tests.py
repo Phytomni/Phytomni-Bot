@@ -103,6 +103,21 @@ _RULES = {
     "docs/contracts/unified-attachments/*": (
         "tests/server/test_unified_attachment_contract_fixtures.py",
     ),
+    "docs/contracts/rice-gene-ids/*": (
+        "tests/server/test_rice_gene_ids_contract_fixtures.py",
+    ),
+    "docs/contracts/expert-intent-routing/*": (
+        "tests/server/test_expert_intent_routing_contract_fixtures.py",
+    ),
+    "docs/contracts/execution-provenance-export/*": (
+        "tests/unit/test_execution_provenance_contract_fixtures.py",
+    ),
+    "docs/contracts/claim-evidence/*": (
+        "tests/server/test_claim_evidence_contract_fixtures.py",
+    ),
+    "docs/contracts/network-candidate-snapshot/*": (
+        "tests/unit/test_network_candidate_snapshot_contract_fixtures.py",
+    ),
     f"{_SERVER}/api/*.py": _HTTP + _CAPABILITIES,
     f"{_SERVER}/api/agent_runs.py": _OWNERSHIP + _RESEARCH,
     f"{_SERVER}/api/app.py": _REPLAY,

@@ -206,6 +206,20 @@ def test_public_input_selects_its_consumer(path: str, check: str) -> None:
             "unified-attachments",
             "server/test_unified_attachment_contract_fixtures",
         ),
+        ("rice-gene-ids", "server/test_rice_gene_ids_contract_fixtures"),
+        (
+            "expert-intent-routing",
+            "server/test_expert_intent_routing_contract_fixtures",
+        ),
+        (
+            "execution-provenance-export",
+            "unit/test_execution_provenance_contract_fixtures",
+        ),
+        ("claim-evidence", "server/test_claim_evidence_contract_fixtures"),
+        (
+            "network-candidate-snapshot",
+            "unit/test_network_candidate_snapshot_contract_fixtures",
+        ),
     ],
 )
 def test_fixture_selects_its_contract(family: str, check: str) -> None:
