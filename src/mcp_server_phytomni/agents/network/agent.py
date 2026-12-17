@@ -405,6 +405,31 @@ def order_filter_events(
     )
 
 
+def _apply_exclude_replay_event(
+    event: Mapping[str, Any],
+    gene_id: str,
+    entity_id: object,
+    state: dict[str, Any],
+) -> None:
+    """Apply an ``exclude`` replay event without dropping canonical genes."""
+    selected: list[str] = state["selected_gene_ids"]
+    excluded: list[str] = state["excluded_gene_ids"]
+    reason = event.get("reason")
+    if reason == "duplicate_alias":
+        excluded_target = (
+            entity_id if isinstance(entity_id, str) and entity_id else gene_id
+        )
+    else:
+        excluded_target = gene_id
+        if gene_id in selected:
+            selected.remove(gene_id)
+    if excluded_target not in excluded:
+        excluded.append(excluded_target)
+    state["exclusion_reasons"][excluded_target] = (
+        str(reason) if reason is not None else None
+    )
+
+
 def _apply_replay_event(
     event: Mapping[str, Any], state: dict[str, Any]
 ) -> None:
@@ -431,14 +456,7 @@ def _apply_replay_event(
         if gene_id not in selected:
             selected.append(gene_id)
     elif action == "exclude":
-        if gene_id in selected:
-            selected.remove(gene_id)
-        if gene_id not in excluded:
-            excluded.append(gene_id)
-        reason = event.get("reason")
-        state["exclusion_reasons"][gene_id] = (
-            str(reason) if reason is not None else None
-        )
+        _apply_exclude_replay_event(event, gene_id, entity_id, state)
     elif action == "add_manual_candidate":
         if gene_id not in state["manual_gene_ids"]:
             state["manual_gene_ids"].append(gene_id)

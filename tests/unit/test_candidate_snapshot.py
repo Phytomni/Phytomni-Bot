@@ -735,3 +735,40 @@ async def test_v2_inline_artifact_end_to_end_round_trip(
     await _assert_v2_inline_http_read(
         monkeypatch, db_path, "exec-net-snap-e2e", target_id, expected_bytes
     )
+
+
+def test_replay_keeps_canonical_on_duplicate_alias_exclude() -> None:
+    """Excluding a duplicate alias must keep the selected canonical gene."""
+    snapshot = build_candidate_snapshot_from_rows(
+        [
+            {
+                "gene_id": "LOC_Os01g01000",
+                "canonical_gene_id": "Os01g0100100",
+                "score": 0.99,
+            },
+            {
+                "gene_id": "Os01t0100100",
+                "canonical_gene_id": "Os01g0100100",
+                "score": 0.95,
+            },
+            {
+                "gene_id": "Os02g0200200",
+                "score": 0.90,
+            },
+        ]
+    )
+    selected_from_rows = [
+        row["gene_id"]
+        for row in snapshot["raw_candidates"]
+        if row["selection_status"] == "selected_top20"
+    ]
+    assert selected_from_rows == ["Os01g0100100", "Os02g0200200"]
+
+    replayed = replay_filter_events(snapshot["filter_events"])
+    assert replayed["selected_gene_ids"] == ["Os01g0100100", "Os02g0200200"]
+    assert replayed["excluded_gene_ids"] == ["Os01t0100100"]
+    assert replayed["exclusion_reasons"]["Os01t0100100"] == "duplicate_alias"
+    assert replayed["alias_dedup_map"] == {
+        "LOC_Os01g01000": "Os01g0100100",
+        "Os01t0100100": "Os01g0100100",
+    }
