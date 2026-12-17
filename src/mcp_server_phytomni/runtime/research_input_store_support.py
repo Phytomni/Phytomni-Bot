@@ -135,6 +135,7 @@ _SPECULATIVE_V2_TABLES: frozenset[str] = frozenset(
         "execution_commands_v2",
         "execution_event_idempotency_v2",
         "execution_events_v2",
+        "execution_json_artifacts_v2",
         "execution_log_artifacts_v2",
         "execution_operations_v2",
         "execution_projection_v2",

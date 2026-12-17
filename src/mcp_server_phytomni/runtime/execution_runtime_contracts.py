@@ -36,6 +36,7 @@ from .execution_work_store_v2 import (
 CancellationOutcome = Literal[
     "requested", "confirmed", "best_effort", "unsupported"
 ]
+INLINE_ARTIFACT_REF_PREFIX: Final = "inline-artifact:"
 TERMINAL_EXECUTION_STATUSES: Final = frozenset(
     {
         ExecutionStatus.SUCCEEDED,

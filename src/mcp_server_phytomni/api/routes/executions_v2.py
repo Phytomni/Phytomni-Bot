@@ -23,6 +23,9 @@ from ...runtime.execution_journal_store_v2 import (
     ExecutionJournalNotFoundError,
     SQLiteExecutionJournal,
 )
+from ...runtime.execution_json_artifact_v2 import (
+    SQLiteExecutionJsonArtifactStore,
+)
 from ...runtime.execution_log_artifact_v2 import (
     SQLiteExecutionLogArtifactStore,
 )
@@ -406,6 +409,9 @@ def _register_cancel_route(
                 SQLiteExecutionLogArtifactStore(dependencies.tasks_db_path())
                 if execution_log_artifact_enabled()
                 else None
+            ),
+            json_artifact_store=SQLiteExecutionJsonArtifactStore(
+                dependencies.tasks_db_path()
             ),
         )
         try:

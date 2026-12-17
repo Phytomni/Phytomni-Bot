@@ -227,6 +227,21 @@ CREATE TABLE IF NOT EXISTS execution_log_artifacts_v2 (
 )
 """
 
+_CREATE_EXECUTION_JSON_ARTIFACTS_V2 = """
+CREATE TABLE IF NOT EXISTS execution_json_artifacts_v2 (
+    owner_ref TEXT NOT NULL,
+    execution_id TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    media_type TEXT NOT NULL,
+    content_blob BLOB NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (owner_ref, execution_id, target_id)
+)
+"""
+
 _INDEX_DDL = (
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_owner_execution_v2 "
     "ON runs(user_id, execution_id) WHERE execution_id IS NOT NULL",
@@ -250,6 +265,8 @@ _INDEX_DDL = (
     "ON execution_target_bindings_v2(owner_ref, execution_id)",
     "CREATE INDEX IF NOT EXISTS idx_execution_log_artifacts_v2_execution "
     "ON execution_log_artifacts_v2(owner_ref, execution_id)",
+    "CREATE INDEX IF NOT EXISTS idx_execution_json_artifacts_v2_execution "
+    "ON execution_json_artifacts_v2(owner_ref, execution_id)",
 )
 
 
@@ -296,5 +313,6 @@ def migrate_execution_journal_v2(connection: sqlite3.Connection) -> None:
             )
     connection.execute(_CREATE_EXECUTION_TARGET_BINDINGS_V2)
     connection.execute(_CREATE_EXECUTION_LOG_ARTIFACTS_V2)
+    connection.execute(_CREATE_EXECUTION_JSON_ARTIFACTS_V2)
     for statement in _INDEX_DDL:
         connection.execute(statement)

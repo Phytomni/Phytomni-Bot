@@ -35,6 +35,9 @@ from ...runtime.execution_journal_v2 import (
     PublicWarningV2,
     TrackingHealth,
 )
+from ...runtime.execution_json_artifact_v2 import (
+    SQLiteExecutionJsonArtifactStore,
+)
 from ...runtime.execution_log_artifact_v2 import (
     SQLiteExecutionLogArtifactStore,
 )
@@ -659,6 +662,28 @@ def _register_target_content_route(
                 headers={
                     "Content-Disposition": (
                         'attachment; filename="execution-log.json"'
+                    )
+                },
+            )
+        if binding.delivery_ref.startswith("inline-artifact:"):
+            if binding.delivery_ref != f"inline-artifact:{target_id}":
+                raise _not_found()
+            content = SQLiteExecutionJsonArtifactStore(
+                dependencies.tasks_db_path()
+            ).get(
+                owner=owner,
+                execution_id=execution_id,
+                target_id=target_id,
+            )
+            if content is None:
+                raise _not_found()
+            safe_name = binding.name.replace('"', "")
+            return Response(
+                content=content,
+                media_type=binding.media_type,
+                headers={
+                    "Content-Disposition": (
+                        f'attachment; filename="{safe_name}"'
                     )
                 },
             )

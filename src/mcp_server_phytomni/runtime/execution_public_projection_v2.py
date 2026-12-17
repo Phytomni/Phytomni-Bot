@@ -10,13 +10,16 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from typing import Any, TypeGuard
 
 from .execution_journal_v2 import ExecutionStatus, TrackingHealth
 from .execution_runtime_contracts import (
+    INLINE_ARTIFACT_REF_PREFIX,
     ExecutionArtifactRef,
     TransportNeutralResult,
     TransportNeutralTabular,
@@ -80,11 +83,61 @@ PublicScalar = str | int | float | bool | None
 
 
 @dataclass(frozen=True, slots=True)
+class _CapturedInlineArtifact:
+    """Ephemeral inline JSON payload registered inside an execution scope."""
+
+    target_id: str
+    role: str
+    name: str
+    media_type: str
+    payload: bytes
+
+
+_INLINE_ARTIFACTS: ContextVar[dict[str, _CapturedInlineArtifact] | None] = (
+    ContextVar("phytomni_inline_json_artifacts", default=None)
+)
+
+
+@contextmanager
+def capture_inline_json_artifacts() -> Iterator[None]:
+    """Scope an ephemeral inline-artifact buffer for one runtime call."""
+    token = _INLINE_ARTIFACTS.set({})
+    try:
+        yield
+    finally:
+        _INLINE_ARTIFACTS.reset(token)
+
+
+def register_inline_json_artifact(
+    *,
+    target_id: str,
+    role: str,
+    name: str,
+    media_type: str = "application/json",
+    payload: bytes,
+) -> None:
+    """Register inline artifact bytes for the active execution projection."""
+    bucket = _INLINE_ARTIFACTS.get()
+    if bucket is None:
+        return
+    bucket[target_id] = _CapturedInlineArtifact(
+        target_id=target_id,
+        role=role,
+        name=name,
+        media_type=media_type,
+        payload=payload,
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class PrivateInvocation:
     """Ephemeral value/error carrier; never written to journal or storage."""
 
     value: Any = None
     error: BaseException | None = None
+    inline_artifacts: Mapping[str, bytes] = dataclass_field(
+        default_factory=dict
+    )
 
 
 @dataclass(slots=True)
@@ -98,6 +151,7 @@ class _ProjectedResult:
     artifacts: list[ExecutionArtifactRef] = dataclass_field(
         default_factory=list
     )
+    inline_artifacts: dict[str, bytes] = dataclass_field(default_factory=dict)
     metadata: dict[str, PublicScalar] = dataclass_field(default_factory=dict)
 
     def add_archive(self, archive: ExecutionArtifactRef | None) -> None:
@@ -183,7 +237,16 @@ def public_result_with_private(
 ) -> TransportNeutralResult:
     """Project common transport values without copying Agent decisions."""
     candidate = _result_candidate(value)
-    projected = _project_candidate(candidate, agent_slug=agent_slug)
+    private_candidate = (
+        _result_candidate(private_value)
+        if private_value is not _PRIVATE_VALUE_UNSET
+        else None
+    )
+    projected = _project_candidate(
+        candidate,
+        agent_slug=agent_slug,
+        private_candidate=private_candidate,
+    )
     return TransportNeutralResult(
         answer=projected.answer,
         follow_up_questions=projected.follow_up_questions,
@@ -196,7 +259,8 @@ def public_result_with_private(
                 value
                 if private_value is _PRIVATE_VALUE_UNSET
                 else private_value
-            )
+            ),
+            inline_artifacts=dict(projected.inline_artifacts),
         ),
     )
 
@@ -208,7 +272,10 @@ def _result_candidate(value: Any) -> Any:
 
 
 def _project_candidate(
-    candidate: Any, *, agent_slug: str | None
+    candidate: Any,
+    *,
+    agent_slug: str | None,
+    private_candidate: Any = None,
 ) -> _ProjectedResult:
     projected = _ProjectedResult()
     if not isinstance(candidate, Mapping):
@@ -230,7 +297,11 @@ def _project_candidate(
     execution_mapping = (
         execution if isinstance(execution, Mapping) else result_mapping
     )
-    projected.artifacts.extend(_public_artifacts(execution_mapping))
+    artifacts, inline_artifacts = _resolve_execution_artifacts(
+        execution_mapping, private_candidate
+    )
+    projected.artifacts.extend(artifacts)
+    projected.inline_artifacts.update(inline_artifacts)
     projected.add_archive(
         _public_result_archive(
             result_mapping,
@@ -239,6 +310,30 @@ def _project_candidate(
         )
     )
     return projected
+
+
+def _resolve_execution_artifacts(
+    execution_mapping: Mapping[str, Any],
+    private_candidate: Any,
+) -> tuple[list[ExecutionArtifactRef], dict[str, bytes]]:
+    artifacts, inline_artifacts = _public_artifacts_with_inline(
+        execution_mapping
+    )
+    if artifacts or not isinstance(private_candidate, Mapping):
+        return artifacts, inline_artifacts
+    private_result = private_candidate.get("result")
+    private_result_map = (
+        private_result
+        if isinstance(private_result, Mapping)
+        else private_candidate
+    )
+    private_exec = private_result_map.get("execution")
+    private_exec_map = (
+        private_exec
+        if isinstance(private_exec, Mapping)
+        else private_result_map
+    )
+    return _public_artifacts_with_inline(private_exec_map)
 
 
 def _project_answer(
@@ -279,14 +374,26 @@ def _public_metadata(result: Mapping[str, Any]) -> dict[str, PublicScalar]:
 def _public_artifacts(
     execution: Mapping[str, Any],
 ) -> list[ExecutionArtifactRef]:
+    artifacts, _inline = _public_artifacts_with_inline(execution)
+    return artifacts
+
+
+def _public_artifacts_with_inline(
+    execution: Mapping[str, Any],
+) -> tuple[list[ExecutionArtifactRef], dict[str, bytes]]:
     raw_artifacts = execution.get("artifacts")
     if not _is_non_string_sequence(raw_artifacts):
-        return []
-    return [
-        artifact
-        for raw_artifact in raw_artifacts
-        if (artifact := _public_artifact(raw_artifact)) is not None
-    ]
+        return [], {}
+    artifacts: list[ExecutionArtifactRef] = []
+    inline_artifacts: dict[str, bytes] = {}
+    for raw_artifact in raw_artifacts:
+        artifact, payload_bytes = _public_artifact_with_inline(raw_artifact)
+        if artifact is None:
+            continue
+        artifacts.append(artifact)
+        if payload_bytes is not None:
+            inline_artifacts[artifact.target_id] = payload_bytes
+    return artifacts, inline_artifacts
 
 
 def _is_non_string_sequence(value: object) -> TypeGuard[Sequence[Any]]:
@@ -558,6 +665,88 @@ def _redact_task_identifiers(
     return redacted
 
 
+def _encode_inline_json_payload(raw_inline: Any) -> bytes | None:
+    if isinstance(raw_inline, bytes):
+        return raw_inline
+    if isinstance(raw_inline, str):
+        return raw_inline.encode("utf-8", errors="strict")
+    try:
+        return json.dumps(
+            raw_inline,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8", errors="strict")
+    except (TypeError, ValueError, UnicodeEncodeError):
+        return None
+
+
+def _inline_artifact_from_payload(
+    value: Mapping[str, Any],
+) -> tuple[ExecutionArtifactRef | None, bytes | None]:
+    raw_inline = (
+        value["inline_json"]
+        if "inline_json" in value
+        else value["inline_payload"]
+    )
+    payload_bytes = _encode_inline_json_payload(raw_inline)
+    if payload_bytes is None:
+        return None, None
+    role = value.get("role")
+    target_id = value.get("id", value.get("artifact_id"))
+    if target_id is None and isinstance(role, str) and role:
+        digest = hashlib.sha256(
+            f"{role}:".encode() + payload_bytes
+        ).hexdigest()[:32]
+        target_id = f"artifact-{digest}"
+    sanitized = {
+        key: item
+        for key, item in value.items()
+        if key not in {"inline_json", "inline_payload"}
+    }
+    sanitized.setdefault("media_type", "application/json")
+    sanitized["size_bytes"] = len(payload_bytes)
+    if isinstance(target_id, str):
+        sanitized["download_ref"] = f"{INLINE_ARTIFACT_REF_PREFIX}{target_id}"
+    artifact = _build_artifact_ref(sanitized, target_id=target_id)
+    return (artifact, payload_bytes) if artifact is not None else (None, None)
+
+
+def _captured_inline_artifact(
+    value: Mapping[str, Any],
+) -> tuple[ExecutionArtifactRef | None, bytes | None]:
+    target_id = value.get("id", value.get("artifact_id"))
+    captured = _INLINE_ARTIFACTS.get()
+    if (
+        not isinstance(target_id, str)
+        or captured is None
+        or target_id not in captured
+    ):
+        return _public_artifact(value), None
+    entry = captured[target_id]
+    sanitized = {
+        **dict(value),
+        "role": value.get("role", entry.role),
+        "name": value.get("name", entry.name),
+        "media_type": entry.media_type,
+        "size_bytes": len(entry.payload),
+        "download_ref": f"{INLINE_ARTIFACT_REF_PREFIX}{target_id}",
+    }
+    artifact = _build_artifact_ref(sanitized, target_id=target_id)
+    return (artifact, entry.payload) if artifact is not None else (None, None)
+
+
+def _public_artifact_with_inline(
+    value: Any,
+) -> tuple[ExecutionArtifactRef | None, bytes | None]:
+    """Accept bounded artifact metadata and isolate inline JSON bytes."""
+    if not isinstance(value, Mapping):
+        return None, None
+    if "inline_json" in value or "inline_payload" in value:
+        return _inline_artifact_from_payload(value)
+    return _captured_inline_artifact(value)
+
+
 def _public_artifact(value: Any) -> ExecutionArtifactRef | None:
     """Accept only opaque, bounded descriptors from the existing envelope."""
     if not isinstance(value, Mapping):
@@ -571,15 +760,22 @@ def _public_artifact(value: Any) -> ExecutionArtifactRef | None:
                 delivery_ref.encode("utf-8", errors="strict")
             ).hexdigest()[:32]
         )
+    return _build_artifact_ref(value, target_id=target_id)
+
+
+def _build_artifact_ref(
+    value: Mapping[str, Any], *, target_id: object
+) -> ExecutionArtifactRef | None:
+    delivery_ref = value.get("download_ref")
     artifact_values = _artifact_values(value, target_id=target_id)
     if artifact_values is None:
         return None
-    target_id, role, name, media_type, size_bytes = artifact_values
+    resolved_target_id, role, name, media_type, size_bytes = artifact_values
     try:
         return ExecutionArtifactRef(
             role=role,
             target_kind="artifact",
-            target_id=target_id,
+            target_id=resolved_target_id,
             name=name,
             media_type=media_type,
             size_bytes=size_bytes,

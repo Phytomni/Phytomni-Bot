@@ -32,9 +32,13 @@ from .execution_instrumentation_v2 import (
 )
 from .execution_journal_store_v2 import SQLiteExecutionJournal
 from .execution_journal_v2 import ExecutionStatus
+from .execution_json_artifact_v2 import SQLiteExecutionJsonArtifactStore
 from .execution_log_artifact_v2 import SQLiteExecutionLogArtifactStore
 from .execution_public_projection_v2 import (
     PrivateInvocation as _PrivateInvocation,
+)
+from .execution_public_projection_v2 import (
+    capture_inline_json_artifacts as _capture_inline_json_artifacts,
 )
 from .execution_public_projection_v2 import (
     default_status as _default_status,
@@ -430,29 +434,30 @@ def _make_start_handler(request: _AgentInvocation) -> Any:
         context: Any, command: Any, services: Any
     ) -> DriverOutcome:
         del context, command, services
-        captured = await _capture_active_call(request.call)
-        if captured.error is not None:
-            return _failed_private_outcome(captured.error)
-        value = captured.value
-        status = (
-            request.status_mapper(value)
-            if request.status_mapper is not None
-            else _default_status(value)
-        )
-        projected_value = (
-            request.public_result_mapper(value)
-            if request.public_result_mapper is not None
-            else value
-        )
-        return DriverOutcome(
-            status=status,
-            result=_public_result_with_private(
-                projected_value,
-                private_value=value,
-                agent_slug=request.target.agent_slug,
-            ),
-            tracking_health=_default_tracking_health(value),
-        )
+        with _capture_inline_json_artifacts():
+            captured = await _capture_active_call(request.call)
+            if captured.error is not None:
+                return _failed_private_outcome(captured.error)
+            value = captured.value
+            status = (
+                request.status_mapper(value)
+                if request.status_mapper is not None
+                else _default_status(value)
+            )
+            projected_value = (
+                request.public_result_mapper(value)
+                if request.public_result_mapper is not None
+                else value
+            )
+            return DriverOutcome(
+                status=status,
+                result=_public_result_with_private(
+                    projected_value,
+                    private_value=value,
+                    agent_slug=request.target.agent_slug,
+                ),
+                tracking_health=_default_tracking_health(value),
+            )
 
     return start_handler
 
@@ -527,6 +532,7 @@ def _build_runtime(
             if execution_log_artifact_enabled()
             else None
         ),
+        json_artifact_store=SQLiteExecutionJsonArtifactStore(db_path),
     )
 
 
@@ -867,31 +873,32 @@ def _make_operation_handler(request: _OperationInvocation) -> Any:
         services: Any,
     ) -> DriverOutcome:
         del context, command, services
-        captured = await _capture_active_call(request.call)
-        if captured.error is not None:
-            return _failed_private_outcome(captured.error)
-        value = captured.value
-        status = (
-            request.status_mapper(value)
-            if request.status_mapper is not None
-            else _default_status(value)
-        )
-        result = _public_result_with_private(
-            value,
-            agent_slug=request.target.agent_slug,
-        )
-        if status is ExecutionStatus.SUCCEEDED:
-            return DriverOutcome.succeeded(result)
-        if status is ExecutionStatus.FAILED:
-            return DriverOutcome(
-                status=status,
-                failure=DriverFailure(
-                    code="business_execution_failed",
-                    retryable=False,
-                ),
-                result=result,
+        with _capture_inline_json_artifacts():
+            captured = await _capture_active_call(request.call)
+            if captured.error is not None:
+                return _failed_private_outcome(captured.error)
+            value = captured.value
+            status = (
+                request.status_mapper(value)
+                if request.status_mapper is not None
+                else _default_status(value)
             )
-        return DriverOutcome(status=status, result=result)
+            result = _public_result_with_private(
+                value,
+                agent_slug=request.target.agent_slug,
+            )
+            if status is ExecutionStatus.SUCCEEDED:
+                return DriverOutcome.succeeded(result)
+            if status is ExecutionStatus.FAILED:
+                return DriverOutcome(
+                    status=status,
+                    failure=DriverFailure(
+                        code="business_execution_failed",
+                        retryable=False,
+                    ),
+                    result=result,
+                )
+            return DriverOutcome(status=status, result=result)
 
     return operation_handler
 

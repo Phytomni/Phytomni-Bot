@@ -27,6 +27,10 @@ from .execution_journal_v2 import (
     TrackingHealth,
     parse_execution_event_intent_v2,
 )
+from .execution_json_artifact_v2 import (
+    ExecutionJsonArtifactStore,
+    publish_outcome_artifacts,
+)
 from .execution_log_artifact_v2 import (
     ExecutionLogArtifactStore,
     build_execution_log_document,
@@ -50,8 +54,6 @@ from .execution_runtime_support_v2 import (
     RuntimeAppendFields,
     RuntimeEventPublication,
     artifact_public_payload,
-    build_artifact_publication,
-    build_artifact_target_binding,
     build_execution_log_target_binding,
     build_message_publications,
     deserialize_driver_outcome,
@@ -61,10 +63,7 @@ from .execution_runtime_support_v2 import (
     reservation_outcome,
     serialize_driver_outcome,
 )
-from .execution_target_store_v2 import (
-    ExecutionTargetBindingFenceError,
-    ExecutionTargetStore,
-)
+from .execution_target_store_v2 import ExecutionTargetStore
 from .execution_work_store_v2 import SpanSpec, SQLiteExecutionWorkRepository
 
 
@@ -75,6 +74,7 @@ class _ExecutionRuntimeFields(TypedDict):
     drivers: Mapping[Driver, ExecutionDriver]
     target_store: NotRequired[ExecutionTargetStore | None]
     execution_log_store: NotRequired[ExecutionLogArtifactStore | None]
+    json_artifact_store: NotRequired[ExecutionJsonArtifactStore | None]
     clock: NotRequired[Callable[[], datetime] | None]
 
 
@@ -142,10 +142,21 @@ class ExecutionRuntime:
         self._journal = fields["journal"]
         self._work = fields["work"]
         self._drivers = dict(fields["drivers"])
-        self._target_store = fields.get("target_store")
-        self._execution_log_store = fields.get("execution_log_store")
+        self._stores = (
+            fields.get("target_store"),
+            fields.get("execution_log_store"),
+            fields.get("json_artifact_store"),
+        )
         clock = fields.get("clock")
         self._clock = clock or (lambda: datetime.now(UTC))
+
+    @property
+    def _target_store(self) -> ExecutionTargetStore | None:
+        return self._stores[0]
+
+    @property
+    def _execution_log_store(self) -> ExecutionLogArtifactStore | None:
+        return self._stores[1]
 
     async def start(
         self,
@@ -556,26 +567,13 @@ class ExecutionRuntime:
         outcome: DriverOutcome,
     ) -> None:
         """Publish public artifact facts and persist private delivery refs."""
-        result = outcome.result
-        if result is None:
-            return
-        for artifact in result.artifacts:
-            if (
-                self._target_store is not None
-                and artifact.private_delivery_ref is not None
-            ):
-                try:
-                    self._target_store.put(
-                        build_artifact_target_binding(context, artifact)
-                    )
-                except ExecutionTargetBindingFenceError as exc:
-                    raise ExecutionReservationConflictError(
-                        "provider_join_lease_lost"
-                    ) from exc
-            self._append_publication(
-                context,
-                build_artifact_publication(outcome, artifact),
-            )
+        publish_outcome_artifacts(
+            json_store=self._stores[2],
+            target_store=self._target_store,
+            context=context,
+            outcome=outcome,
+            append_publication=self._append_publication,
+        )
 
     def _append_publication(
         self,

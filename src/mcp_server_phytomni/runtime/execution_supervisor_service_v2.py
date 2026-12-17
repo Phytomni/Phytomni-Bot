@@ -27,6 +27,7 @@ from .execution_journal_store_v2 import (
     SQLiteExecutionJournal,
 )
 from .execution_journal_v2 import ExecutionStatus
+from .execution_json_artifact_v2 import SQLiteExecutionJsonArtifactStore
 from .execution_log_artifact_v2 import SQLiteExecutionLogArtifactStore
 from .execution_reservation_v2 import SQLiteExecutionReservationRepository
 from .execution_runtime_contracts import DriverOutcome
@@ -323,6 +324,9 @@ class DomainTerminalReconciler:
                     SQLiteExecutionLogArtifactStore(self._reservations.db_path)
                     if execution_log_artifact_enabled()
                     else None
+                ),
+                json_artifact_store=SQLiteExecutionJsonArtifactStore(
+                    self._reservations.db_path
                 ),
             )
             projected += int(
