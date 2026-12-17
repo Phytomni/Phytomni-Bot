@@ -957,5 +957,7 @@ class DeepGenomeDispatchMixin:
     def _chat_kwargs(self: Any) -> dict[str, Any]:
         """Return shared Phyto chat kwargs for report nodes."""
         return build_chat_kwargs_for(
-            self.deep_genome_config, self.sensitive_config
+            self.deep_genome_config,
+            self.sensitive_config,
+            with_follow_up=False,
         )

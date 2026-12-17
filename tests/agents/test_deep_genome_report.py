@@ -194,8 +194,8 @@ async def test_report_dispatch_chat_uses_process_owned_model(
     assert result is not None
     message = result["choices"][0]["message"]
     assert message["content"] == '["Validate gene expression"]'
-    assert message["follow_up_questions"] == ["Validate gene expression"]
-    assert report_chat_model.await_count == 2
+    assert "follow_up_questions" not in message
+    assert report_chat_model.await_count == 1
     for call in report_chat_model.await_args_list:
         assert "api_key" not in call.kwargs
         assert "base_url" not in call.kwargs
@@ -228,7 +228,7 @@ async def test_experiment_synthesis_uses_real_chat_validation(
         "## 1. Step-by-Step Validate gene expression Protocol\n\n"
         "protocol-for-Validate gene expression\n"
     )
-    assert report_chat_model.await_count == 2
+    assert report_chat_model.await_count == 1
     messages = report_chat_model.await_args_list[0].kwargs["messages"]
     assert state["preamble"] in messages[-1]["content"]
     assert state["synthesize_report"] in messages[-1]["content"]

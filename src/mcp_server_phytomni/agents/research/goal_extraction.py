@@ -216,6 +216,7 @@ async def _extract_goals_from_prompt(
                 },
             },
         },
+        with_follow_up=False,
         locale=locale,
     )
     last_error: BaseException | None = None

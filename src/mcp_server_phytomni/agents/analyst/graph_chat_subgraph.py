@@ -93,6 +93,7 @@ class AnalystChatSubgraphMixin:
             self.analyst_config,
             self.sensitive_config,
             response_format={"type": "json_schema"},
+            with_follow_up=False,
             locale=state.get("locale"),
         )
         chat_payload = build_chat_input(parse_prompt, chat_kwargs)
@@ -192,6 +193,7 @@ class AnalystChatSubgraphMixin:
             self.analyst_config,
             self.sensitive_config,
             response_format={"type": "json_schema"},
+            with_follow_up=False,
             locale=state.get("locale"),
         )
         chat_kwargs["max_tokens"] = _DATA_SELECTION_MAX_TOKENS
@@ -330,6 +332,7 @@ class AnalystChatSubgraphMixin:
         chat_kwargs = build_chat_kwargs_for(
             self.analyst_config,
             self.sensitive_config,
+            with_follow_up=False,
             locale=state.get("locale"),
         )
         chat_payload = build_chat_input(user_query, chat_kwargs)
@@ -421,6 +424,7 @@ class AnalystChatSubgraphMixin:
             self.analyst_config,
             self.sensitive_config,
             response_format={"type": "json_object"},
+            with_follow_up=False,
             locale=state.get("locale"),
         )
         chat_payload = build_chat_input(check_prompt, chat_kwargs)
@@ -517,6 +521,7 @@ class AnalystChatSubgraphMixin:
             self.analyst_config,
             self.sensitive_config,
             response_format={"type": "json_object"},
+            with_follow_up=False,
             locale=state.get("locale"),
         )
         chat_payload = build_chat_input(tool_extract_prompt, chat_kwargs)

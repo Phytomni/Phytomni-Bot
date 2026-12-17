@@ -55,3 +55,5 @@ async def test_environment_region_codes_uses_chat_subgraph(
 
     assert result == ("110000", "110100", "110108")
     subgraph_app_mock.ainvoke.assert_awaited_once()
+    chat_input = subgraph_app_mock.ainvoke.await_args.args[0]
+    assert chat_input["chat_kwargs"]["with_follow_up"] is False

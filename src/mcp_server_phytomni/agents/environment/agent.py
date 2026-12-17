@@ -54,8 +54,10 @@ __all__ = [
 
 def environment_chat_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
     """Return chat kwargs for environment code extraction."""
+    overrides = dict(kwargs)
+    overrides.setdefault("with_follow_up", False)
     return build_chat_kwargs(
-        kwargs, ENVIRONMENT_CONFIG, get_sensitive_config()
+        overrides, ENVIRONMENT_CONFIG, get_sensitive_config()
     )
 
 
