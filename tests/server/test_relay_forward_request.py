@@ -14,6 +14,7 @@ successful relay.
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from pathlib import Path
 from typing import Any, cast
@@ -341,35 +342,60 @@ async def test_relay_profile_selects_timeout_for_real_provider_model(
     assert _RELAY_TIMEOUT_PROFILE_HEADER not in seen[0].headers
 
 
-async def test_request_audit_redacts_credentials_and_caps_body(
+async def test_request_audit_stores_metadata_summary_without_prompt_or_secrets(
     monkeypatch: pytest.MonkeyPatch, store: RelayAuditStore
 ) -> None:
-    """Request audit copies do not retain credential-shaped payload fields."""
+    """Request audit rows store bounded metadata, never prompts or secrets."""
     monkeypatch.setenv("PHYTOMNI_RELAY_REQUEST_AUDIT_MAX_BYTES", "64")
 
     def handler(_req: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, content=b"{}")
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=(
+                b'data: {"model":"openpangu-2.1-pro","choices":[{"delta":'
+                b'{"reasoning_content":"Say ok.","content":"ok"}}]}\n\n'
+            ),
+        )
 
     _patch_client(monkeypatch, handler)
 
+    raw_body = (
+        b'{"messages":[{"role":"user","content":"Say ok. '
+        + b"x" * 200
+        + b'"}],"api_key":"ptm-secret","password":"letmein",'
+        b'"url":"https://private.internal/v1"}'
+    )
     response = await _forward(
         store,
-        _make_request({}),
+        _make_request({"content-type": "application/json"}),
         _upstream(RelayErrorMode.TRANSPARENT),
-        body=(
-            b'{"prompt":"'
-            + b"x" * 200
-            + b'","api_key":"ptm-secret","password":"letmein"}'
-        ),
+        body=raw_body,
     )
     assert isinstance(response, StreamingResponse)
     async for _ in response.body_iterator:
         pass
 
-    request_body = store.query()[0].request_body or ""
-    assert "ptm-secret" not in request_body
-    assert "letmein" not in request_body
-    assert "<truncated:" in request_body
+    row = store.query()[0]
+    req_text = row.request_body or ""
+    resp_text = row.response_body or ""
+    req_meta = json.loads(req_text)
+    resp_meta = json.loads(resp_text)
+    assert req_meta["redacted"] is True
+    assert req_meta["byte_length"] == len(raw_body)
+    assert req_meta["message_count"] == 1
+    assert resp_meta["redacted"] is True
+    assert resp_meta["finish_reason"] == "complete"
+    assert row.upstream_reported_model == "openpangu-2.1-pro"
+    for forbidden in (
+        "Say ok.",
+        "ptm-secret",
+        "letmein",
+        "private.internal",
+        "reasoning_content",
+    ):
+        assert forbidden not in req_text
+        assert forbidden not in resp_text
 
 
 async def test_transparent_upstream_500_seen_as_500(
@@ -390,16 +416,19 @@ async def test_transparent_upstream_500_seen_as_500(
     assert store.query()[0].status_code == 500
 
 
-async def test_response_audit_redacts_credentials(
+async def test_response_audit_stores_metadata_without_raw_body_or_secrets(
     monkeypatch: pytest.MonkeyPatch, store: RelayAuditStore
 ) -> None:
-    """Buffered response audit copies redact credential-shaped fields."""
+    """Buffered response audit rows omit answers, secrets, and raw URLs."""
 
     def handler(_req: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
             headers={"content-type": "application/json"},
-            content=b'{"answer":"ok","access_token":"oauth-secret"}',
+            content=(
+                b'{"answer":"private result","access_token":"oauth-secret",'
+                b'"endpoint":"https://secret.internal/db"}'
+            ),
         )
 
     _patch_client(monkeypatch, handler)
@@ -412,8 +441,12 @@ async def test_response_audit_redacts_credentials(
 
     assert response.status_code == 200
     response_body = store.query()[0].response_body or ""
+    meta = json.loads(response_body)
+    assert meta["redacted"] is True
+    assert meta["byte_length"] > 0
     assert "oauth-secret" not in response_body
-    assert '"access_token":"[REDACTED]"' in response_body
+    assert "private result" not in response_body
+    assert "secret.internal" not in response_body
 
 
 async def test_transparent_non2xx_scrubs_injected_secret(

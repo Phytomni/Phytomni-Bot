@@ -10,6 +10,7 @@ listing, request-id lookup, and the no-secret-leak response contract.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 
@@ -165,9 +166,17 @@ async def test_get_by_request_id_returns_match(
     assert len(body["data"]) == 1
     assert body["data"][0]["user_id"] == "alice"
     request_body = body["data"][0]["request_body"]
+    response_body = body["data"][0]["response_body"]
     assert request_body is not None
-    assert request_body == '{"prompt":"hello","api_key":"[REDACTED]"}'
+    assert response_body is not None
+    assert json.loads(request_body) == {
+        "prompt": "[REDACTED]",
+        "api_key": "[REDACTED]",
+    }
+    assert json.loads(response_body)["redacted"] is True
+    assert "hello" not in request_body
     assert "ptm-secret" not in request_body
+    assert "world" not in response_body
 
 
 async def test_legacy_audit_db_remains_readable_and_exports_provenance(
@@ -267,6 +276,9 @@ async def test_legacy_audit_db_remains_readable_and_exports_provenance(
     assert set(by_req) == {"legacy-req-1", "new-req-2", "sanitized-req-3"}
     assert by_req["legacy-req-1"]["call_id"] is None
     assert by_req["legacy-req-1"]["upstream_reported_model"] is None
+    assert "legacy prompt" not in (
+        by_req["legacy-req-1"]["request_body"] or ""
+    )
     assert by_req["new-req-2"]["call_id"] == "call-new-002"
     assert by_req["new-req-2"]["configured_model"] == "model-a"
     assert by_req["new-req-2"]["relay_bound_model"] == "model-b"
@@ -275,3 +287,83 @@ async def test_legacy_audit_db_remains_readable_and_exports_provenance(
         by_req["new-req-2"]["deployment_verified_version"]
         == "deploy-2026.12.01"
     )
+
+
+async def test_audit_export_scrubs_legacy_sse_urls_tokens_and_keeps_meta(
+    api_client: httpx.AsyncClient,
+    service_token: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Export scrubs legacy raw SSE/prompts/URLs while preserving safe meta."""
+    db = tmp_path / "export_scrub.sqlite"
+    monkeypatch.setenv("PHYTOMNI_RELAY_AUDIT_DB_PATH", str(db))
+    store = RelayAuditStore(str(db))
+    # Insert raw legacy values directly in SQLite to prove export scrubbing.
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO relay_audit ("
+            "request_id, user_id, key_prefix, service, status_code, "
+            "request_body, response_body, created_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "raw-sse-req",
+                "alice",
+                "ptm_alice01",
+                "llm",
+                200,
+                json.dumps(
+                    {
+                        "messages": [
+                            {"role": "user", "content": "Say ok secret?"}
+                        ],
+                        "callback": "https://internal.local:8443/secret",
+                        "token": "Bearer sk-raw-token-99",
+                    }
+                ),
+                'data: {"choices":[{"delta":{"reasoning_content":'
+                '"Say ok secret?","content":"raw answer"}}]}\n\n',
+                "2026-12-18T00:00:00+00:00",
+            ),
+        )
+    store.record(
+        RelayAuditRecord(
+            request_id="css-meta-req",
+            user_id="alice",
+            key_prefix="ptm_alice01",
+            service="css",
+            status_code=200,
+            request_body=json.dumps(
+                {
+                    "role": "general",
+                    "rerank_enable": False,
+                    "external_rerank_policy": "off",
+                }
+            ),
+        )
+    )
+
+    response = await api_client.get(
+        "/v1/relay/audit",
+        headers={"Authorization": f"Bearer {service_token}"},
+    )
+    assert response.status_code == 200
+    rows = {row["request_id"]: row for row in response.json()["data"]}
+
+    raw_row = rows["raw-sse-req"]
+    dumped = json.dumps(raw_row)
+    for forbidden in (
+        "Say ok secret?",
+        "raw answer",
+        "internal.local",
+        "sk-raw-token-99",
+    ):
+        assert forbidden not in dumped
+    assert json.loads(raw_row["response_body"])["redacted"] is True
+
+    css_meta = json.loads(rows["css-meta-req"]["request_body"])
+    assert css_meta == {
+        "role": "general",
+        "rerank_enable": False,
+        "external_rerank_policy": "off",
+    }

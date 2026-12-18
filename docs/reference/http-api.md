@@ -1524,13 +1524,17 @@ the operator-credentialed call. Each key is bounded to
 `RELAY_MAX_CONCURRENT_PER_KEY` in-flight forwards (excess returns `503`),
 and a forward's total wall-clock lifetime is capped at
 `RELAY_TIMEOUT_SECONDS`. Every call is audited best-effort (a failed
-audit write never fails a successful relay); audit rows store redacted
-request/response bodies. Request copies are capped by
-`RELAY_REQUEST_AUDIT_MAX_BYTES`, response copies by
-`RELAY_RESPONSE_AUDIT_MAX_BYTES`, and credential-shaped JSON/key-value
-fields are replaced with `[REDACTED]`. The public key prefix is retained,
-never the key hash or any injected credential header. Query audits with the
-service-token `GET /v1/relay/audit` routes.
+audit write never fails a successful relay); forwarded audit rows store
+metadata-only JSON summaries (`byte_length`, `sha256`, `redacted`, safe
+content type, and structural hints) rather than raw prompts, model answers,
+reasoning traces, or full service URLs. Exported records from the
+service-token `GET /v1/relay/audit` routes apply defense-in-depth scrubbing
+(collapsing any legacy raw text rows to metadata summaries and redacting
+credential fields, prompt/content fields, tokens, and full URLs while keeping
+safe operational metadata and model provenance). `RELAY_REQUEST_AUDIT_MAX_BYTES`
+and `RELAY_RESPONSE_AUDIT_MAX_BYTES` continue to bound retained metadata and
+streaming tee scan budgets. The public key prefix is retained, never the key
+hash or any injected credential header.
 
 See *Relay Variables* in `docs/reference/configuration.md` for the knobs and the
 *Relay* section of `docs/ops/http-api-runbook.md` for operator

@@ -19,7 +19,10 @@ from mcp_server_phytomni.api.relay.audit_filter import (
     CREDENTIAL_HEADERS,
     decode_body,
     drop_credential_headers,
+    redact_body_text,
     sanitize_audit_body,
+    sanitize_export_audit_body,
+    summarize_audit_body,
 )
 
 pytestmark = pytest.mark.unit
@@ -67,11 +70,13 @@ def test_drop_credential_headers_keeps_non_credentials_unchanged() -> None:
     assert filtered is not headers
 
 
-def test_sanitize_audit_body_redacts_nested_json_credentials() -> None:
-    """Nested credential-shaped JSON fields never reach the audit store."""
+def test_sanitize_audit_body_redacts_nested_credentials_and_content() -> None:
+    """Credentials, prompt content, URLs, and tokens never reach audit rows."""
     raw = json.dumps(
         {
-            "q": "héllo",
+            "role": "general",
+            "q": "private rice question",
+            "upstream": "https://internal.example.invalid/v1/chat",
             "credentials": {
                 "api_key": "ptm-secret",
                 "nested": [{"access_token": "oauth-secret"}],
@@ -81,37 +86,103 @@ def test_sanitize_audit_body_redacts_nested_json_credentials() -> None:
 
     sanitized = json.loads(sanitize_audit_body(raw, max_bytes=4096))
 
-    assert sanitized["q"] == "héllo"
+    assert sanitized["role"] == "general"
+    assert sanitized["q"] == "[REDACTED]"
+    assert sanitized["upstream"] == "[REDACTED_URL]"
     assert sanitized["credentials"]["api_key"] == "[REDACTED]"
     assert sanitized["credentials"]["nested"][0]["access_token"] == (
         "[REDACTED]"
     )
-    assert "ptm-secret" not in json.dumps(sanitized)
-    assert "oauth-secret" not in json.dumps(sanitized)
+    dumped = json.dumps(sanitized)
+    assert "private rice question" not in dumped
+    assert "internal.example.invalid" not in dumped
+    assert "ptm-secret" not in dumped
+    assert "oauth-secret" not in dumped
 
 
-def test_sanitize_audit_body_redacts_form_encoded_credentials() -> None:
-    """Non-JSON key/value bodies receive the same credential redaction."""
-    raw = b"query=hello&api_key=ptm-secret&password=letmein"
+def test_sanitize_audit_body_redacts_form_encoded_credentials_and_urls() -> (
+    None
+):
+    """Non-JSON key/value bodies redact credentials, URLs, and tokens."""
+    raw = (
+        b"endpoint=https://svc.internal/x&api_key=ptm-secret"
+        b"&password=letmein&tok=Bearer sk-live-9999"
+    )
 
     sanitized = sanitize_audit_body(raw, max_bytes=4096)
 
-    assert "query=hello" in sanitized
     assert "api_key=[REDACTED]" in sanitized
     assert "password=[REDACTED]" in sanitized
+    assert "[REDACTED_URL]" in sanitized
+    assert "svc.internal" not in sanitized
     assert "ptm-secret" not in sanitized
     assert "letmein" not in sanitized
+    assert "sk-live-9999" not in sanitized
 
 
 def test_sanitize_audit_body_caps_redacted_text() -> None:
     """Audit copies are capped after redaction, with an explicit marker."""
-    raw = json.dumps({"prompt": "x" * 200, "token": "secret"}).encode()
+    raw = json.dumps({"note": "x" * 200, "token": "secret"}).encode()
 
     sanitized = sanitize_audit_body(raw, max_bytes=64)
 
     assert "secret" not in sanitized
     assert "<truncated:" in sanitized
     assert len(sanitized.encode()) > 64
+
+
+def test_summarize_audit_body_keeps_only_metadata_and_digest() -> None:
+    """Forward audit summaries omit prompts, answers, URLs, and tokens."""
+    raw = json.dumps(
+        {
+            "model": "alias-a",
+            "stream": True,
+            "messages": [{"role": "user", "content": "Say ok. sk-secret"}],
+            "callback": "https://private.internal/hook",
+        }
+    ).encode()
+
+    summary_text = summarize_audit_body(
+        raw,
+        content_type="application/json; charset=utf-8",
+    )
+    summary = json.loads(summary_text)
+
+    assert summary["redacted"] is True
+    assert summary["byte_length"] == len(raw)
+    assert len(summary["sha256"]) == 64
+    assert summary["content_type"] == "application/json"
+    assert summary["stream"] is True
+    assert summary["message_count"] == 1
+    assert "messages" in summary["top_level_keys"]
+    assert "Say ok" not in summary_text
+    assert "sk-secret" not in summary_text
+    assert "private.internal" not in summary_text
+
+
+def test_sanitize_export_audit_body_folds_legacy_raw_text_and_keeps_meta() -> (
+    None
+):
+    """Export scrubber collapses legacy SSE/text while keeping safe meta."""
+    sse_raw = (
+        'data: {"choices":[{"delta":{"reasoning_content":"Say ok.",'
+        '"content":"ok"}}]}\n\n'
+    )
+    folded_sse = json.loads(sanitize_export_audit_body(sse_raw) or "{}")
+    assert folded_sse["redacted"] is True
+    assert folded_sse["byte_length"] == len(sse_raw.encode("utf-8"))
+    assert "Say ok" not in json.dumps(folded_sse)
+
+    safe_meta = json.dumps(
+        {"role": "general", "rerank_enable": False, "sql_len": 42}
+    )
+    exported_meta = json.loads(sanitize_export_audit_body(safe_meta) or "{}")
+    assert exported_meta == {
+        "role": "general",
+        "rerank_enable": False,
+        "sql_len": 42,
+    }
+    assert redact_body_text("token ptm_abc12345") == "token [REDACTED]"
 
 
 def test_decode_body_returns_utf8_text_verbatim() -> None:

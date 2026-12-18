@@ -9,6 +9,7 @@ Drop credential headers and redact/cap untrusted audit bodies.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Mapping
@@ -19,6 +20,8 @@ __all__ = [
     "decode_body",
     "redact_body_text",
     "sanitize_audit_body",
+    "sanitize_export_audit_body",
+    "summarize_audit_body",
 ]
 
 # Lowercase header names that may carry a credential. Both the inbound
@@ -38,7 +41,11 @@ CREDENTIAL_HEADERS: frozenset[str] = frozenset(
 
 _BINARY_BODY_PLACEHOLDER = "<binary body omitted>"
 _REDACTED = "[REDACTED]"
+_REDACTED_URL = "[REDACTED_URL]"
 _TRUNCATED = "<truncated: {bytes} bytes>"
+_SAFE_META_KEY = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+_SAFE_MEDIA_TYPE = re.compile(r"[A-Za-z0-9.+/_-]{1,64}")
+_MAX_SUMMARY_KEYS = 16
 
 _SENSITIVE_BODY_KEYS: frozenset[str] = frozenset(
     {
@@ -67,6 +74,31 @@ _SENSITIVE_BODY_KEYS: frozenset[str] = frozenset(
     }
 )
 
+_SENSITIVE_CONTENT_KEYS: frozenset[str] = frozenset(
+    {
+        "a",
+        "answer",
+        "choices",
+        "content",
+        "delta",
+        "goaldescription",
+        "input",
+        "instructions",
+        "messages",
+        "output",
+        "prompt",
+        "q",
+        "query",
+        "reasoningcontent",
+        "sql",
+        "systemprompt",
+        "text",
+        "text1",
+        "text2",
+        "userquery",
+    }
+)
+
 _KEY_VALUE_SECRET = re.compile(
     r"(?i)(?P<prefix>\b(?:authorization|api[-_]?key|x[-_]?api[-_]?key|"
     r"service[-_]?token|x[-_]?service[-_]?token|auth[-_]?token|"
@@ -77,6 +109,11 @@ _KEY_VALUE_SECRET = re.compile(
 _AUTHORIZATION_SECRET = re.compile(
     r"(?i)(\bauthorization\b\s*[:=]\s*(?:bearer|basic)\s+)" + r"[^\s,;&}]+"
 )
+_BEARER_TOKEN = re.compile(
+    r"(?i)(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{4,}"
+)
+_PREFIXED_TOKEN = re.compile(r"\b(?:ptm_|sk-)[A-Za-z0-9_-]{4,}\b")
+_URL_PATTERN = re.compile(r"(?i)\b(?:https?|wss?)://[^\s'\"<>;&}]+")
 
 
 def _normalize_body_key(key: str) -> str:
@@ -85,15 +122,27 @@ def _normalize_body_key(key: str) -> str:
 
 
 def _is_sensitive_body_key(key: object) -> bool:
-    """Return whether a JSON key is treated as credential-bearing."""
+    """Return whether a JSON key is credential- or raw-content-bearing."""
+    if not isinstance(key, str):
+        return False
+    normalized = _normalize_body_key(key)
     return (
-        isinstance(key, str)
-        and _normalize_body_key(key) in _SENSITIVE_BODY_KEYS
+        normalized in _SENSITIVE_BODY_KEYS
+        or normalized in _SENSITIVE_CONTENT_KEYS
     )
 
 
+def _redact_string_value(text: str) -> str:
+    """Scrub URLs, bearer/API tokens, and credential key-values from text."""
+    redacted = _AUTHORIZATION_SECRET.sub(r"\1" + _REDACTED, text)
+    redacted = _KEY_VALUE_SECRET.sub(r"\g<prefix>" + _REDACTED, redacted)
+    redacted = _URL_PATTERN.sub(_REDACTED_URL, redacted)
+    redacted = _BEARER_TOKEN.sub(r"\1" + _REDACTED, redacted)
+    return _PREFIXED_TOKEN.sub(_REDACTED, redacted)
+
+
 def _redact_json(value: object) -> object:
-    """Recursively replace credential-shaped JSON values."""
+    """Recursively replace credential, prompt, URL, and token values."""
     if isinstance(value, Mapping):
         return {
             str(key): (
@@ -105,6 +154,8 @@ def _redact_json(value: object) -> object:
         }
     if isinstance(value, list):
         return [_redact_json(item) for item in value]
+    if isinstance(value, str):
+        return _redact_string_value(value)
     return value
 
 
@@ -113,12 +164,95 @@ def _redact_text(text: str) -> str:
     try:
         parsed = json.loads(text)
     except (TypeError, ValueError):
-        redacted = _AUTHORIZATION_SECRET.sub(r"\1" + _REDACTED, text)
-        return _KEY_VALUE_SECRET.sub(r"\g<prefix>" + _REDACTED, redacted)
+        return _redact_string_value(text)
     redacted_json = _redact_json(parsed)
     if redacted_json == parsed:
         return text
     return json.dumps(redacted_json, ensure_ascii=False, separators=(",", ":"))
+
+
+def _safe_media_type(content_type: str | None) -> str | None:
+    """Extract a bounded MIME type without parameters or URLs."""
+    if not isinstance(content_type, str):
+        return None
+    mime = content_type.split(";", 1)[0].strip().lower()
+    if not mime or _SAFE_MEDIA_TYPE.fullmatch(mime) is None:
+        return None
+    return mime
+
+
+def summarize_audit_body(
+    raw: bytes,
+    *,
+    content_type: str | None = None,
+    truncated: bool = False,
+    total_bytes: int | None = None,
+    finish_reason: str | None = None,
+) -> str:
+    """Build a bounded metadata-only JSON summary for one relayed body.
+
+    Never retains raw user prompts, LLM answers, reasoning traces, URLs,
+    or credentials. Retains only byte length, SHA-256 digest, safe MIME
+    type, stream status, and bounded structural hints.
+    """
+    summary: dict[str, object] = {
+        "byte_length": total_bytes if total_bytes is not None else len(raw),
+        "redacted": True,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    if (mime := _safe_media_type(content_type)) is not None:
+        summary["content_type"] = mime
+    if truncated:
+        summary["truncated"] = True
+    if finish_reason:
+        summary["finish_reason"] = finish_reason
+    if raw:
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            parsed = None
+        if isinstance(parsed, Mapping):
+            keys = sorted(
+                key
+                for key in parsed
+                if isinstance(key, str)
+                and _SAFE_META_KEY.fullmatch(key) is not None
+            )
+            if keys:
+                summary["top_level_keys"] = keys[:_MAX_SUMMARY_KEYS]
+            stream_flag = parsed.get("stream")
+            if isinstance(stream_flag, bool):
+                summary["stream"] = stream_flag
+            messages = parsed.get("messages")
+            if isinstance(messages, list):
+                summary["message_count"] = len(messages)
+    return json.dumps(
+        summary, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+    )
+
+
+def sanitize_export_audit_body(
+    text: str | None, max_bytes: int | None = None
+) -> str | None:
+    """Scrub one audit body before returning it from ``/v1/relay/audit``.
+
+    Structured JSON metadata objects survive with credential, prompt,
+    URL, and token scrubbing applied. Legacy non-JSON text (such as raw
+    SSE streams or plain responses) is collapsed to a metadata summary
+    so pre-existing SQLite rows never leak user prompts or answers.
+    """
+    if text is None:
+        return None
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return summarize_audit_body(text.encode("utf-8"))
+    if not isinstance(parsed, Mapping):
+        return summarize_audit_body(text.encode("utf-8"))
+    scrubbed = json.dumps(
+        _redact_json(parsed), ensure_ascii=False, separators=(",", ":")
+    )
+    return redact_body_text(scrubbed, max_bytes)
 
 
 def redact_body_text(

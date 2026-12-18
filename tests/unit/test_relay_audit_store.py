@@ -73,8 +73,10 @@ def test_record_returns_row_id_and_round_trips(tmp_path: Path) -> None:
     assert record.service == "llm"
     assert record.status_code == 200
     assert record.duration_ms == 42
-    assert record.request_body == '{"q":"hi","api_key":"[REDACTED]"}'
-    assert record.response_body == '{"a": "hello"}'
+    assert record.request_body == '{"q":"[REDACTED]","api_key":"[REDACTED]"}'
+    assert record.response_body == '{"a":"[REDACTED]"}'
+    assert "hi" not in (record.request_body or "")
+    assert "hello" not in (record.response_body or "")
     assert record.created_at
 
 

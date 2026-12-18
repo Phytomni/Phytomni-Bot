@@ -28,7 +28,7 @@ from ..runtime.run_registry import RunRecord
 from ..storage.path_policy import IdFactory
 from . import a2ui_runtime, run_lifecycle, streaming
 from .lifecycle_contract import SafeApiError, SafeErrorCode
-from .relay.audit_filter import redact_body_text
+from .relay.audit_filter import sanitize_export_audit_body
 from .schemas import A2uiActionRequest, ChatCompletionRequest, ChatStreamCall
 
 
@@ -89,12 +89,12 @@ def _run_record_to_dict(record: Any) -> dict[str, Any]:
 def _relay_audit_record_to_dict(
     record: Any, config: ApiConfig
 ) -> dict[str, Any]:
-    """Project a relay audit row with defense-in-depth body redaction."""
+    """Project a relay audit row with defense-in-depth export scrubbing."""
     payload = record.model_dump()
-    payload["request_body"] = redact_body_text(
+    payload["request_body"] = sanitize_export_audit_body(
         payload.get("request_body"), config.RELAY_REQUEST_AUDIT_MAX_BYTES
     )
-    payload["response_body"] = redact_body_text(
+    payload["response_body"] = sanitize_export_audit_body(
         payload.get("response_body"), config.RELAY_RESPONSE_AUDIT_MAX_BYTES
     )
     return payload

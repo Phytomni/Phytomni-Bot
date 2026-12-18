@@ -62,8 +62,7 @@ from ..auth import ApiPrincipal
 from .audit import RelayAuditRecord, RelayAuditStore
 from .audit_filter import (
     CREDENTIAL_HEADERS,
-    redact_body_text,
-    sanitize_audit_body,
+    summarize_audit_body,
 )
 
 __all__ = [
@@ -626,7 +625,9 @@ async def _buffered_relay_response(
     status = upstream.status_code
     record(
         status_code=status,
-        response_body=sanitize_audit_body(raw, plan.response_audit_cap),
+        response_body=summarize_audit_body(
+            raw, content_type=upstream.headers.get("content-type")
+        ),
         error_type=None,
         upstream_reported_model=_extract_reported_model_from_bytes(raw),
     )
@@ -671,13 +672,13 @@ def _streaming_relay_response(
     async def _on_complete(outcome: TeeOutcome) -> None:
         nonlocal terminal_outcome
         terminal_outcome = outcome
-        body_text = sanitize_audit_body(outcome.body, plan.response_audit_cap)
-        if outcome.truncated:
-            dropped = outcome.total_bytes - len(outcome.body)
-            body_text = (
-                redact_body_text(body_text + f"<truncated: {dropped} bytes>")
-                or ""
-            )
+        body_text = summarize_audit_body(
+            outcome.body,
+            content_type=upstream.headers.get("content-type"),
+            truncated=outcome.truncated,
+            total_bytes=outcome.total_bytes,
+            finish_reason=outcome.finish_reason.value,
+        )
         error_type = outcome.error_type
         if (
             error_type is None
@@ -919,8 +920,8 @@ async def forward_relay_request(
             operation=upstream.operation,
             status_code=status_code,
             duration_ms=int((time.monotonic() - started) * 1000),
-            request_body=sanitize_audit_body(
-                body, config.RELAY_REQUEST_AUDIT_MAX_BYTES
+            request_body=summarize_audit_body(
+                body, content_type=request.headers.get("content-type")
             ),
             response_body=response_body,
             error_type=error_type,
