@@ -8,33 +8,32 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import os
 import sys
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from functools import lru_cache
+from importlib import import_module
 from pathlib import Path
-from typing import Any, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
-from scripts.agent_routing_eval.dataset import AgentRoutingCase, load_dataset
-from scripts.agent_routing_eval.runner import (
-    extract_routing_case_ids,
-    linear_percentile,
-)
-from scripts.benchmark_streaming_api import (
-    BenchmarkInputError,
-    SseProtocolError,
-    StreamTracker,
-    classify_stream_failure,
-    consume_sse_stream,
-    positive_float,
-    positive_int,
-    sanitize_error,
-    sse_request_kwargs,
-)
+if TYPE_CHECKING:
+    from scripts.agent_routing_eval.dataset import AgentRoutingCase
+    from scripts.benchmark_streaming_api import StreamTracker
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+@lru_cache(maxsize=8)
+def _dep(name: str) -> Any:
+    """Bootstrap repo path + offline env defaults and load a helper module."""
+    if (root := str(REPO_ROOT)) not in sys.path:
+        sys.path.insert(0, root)
+    return import_module("scripts._cli_bootstrap").load_cli_module(name)
+
 
 IntentKind = Literal["advice", "clarify", "execute"]
 TurnMode = Literal["stream", "async", "sync"]
@@ -275,7 +274,8 @@ def cases_from_routing_dataset(
         **(mode_by_intent or {}),
     }
     output: list[ExpertTurnCase] = []
-    for cid in extract_routing_case_ids(cases):
+    runner = _dep("scripts.agent_routing_eval.runner")
+    for cid in runner.extract_routing_case_ids(cases):
         item = by_id[cid]
         intent: IntentKind = (intent_by_case or {}).get(
             cid,
@@ -353,45 +353,54 @@ def _stream_timings(
 async def _measure_stream_case(
     config: ExpertTurnConfig, case: ExpertTurnCase, runtime: _RuntimeDeps
 ) -> ExpertTurnMeasurement:
+    stream = _dep("scripts.benchmark_streaming_api")
     started_at = runtime.clock()
-    timeout_s = case.timeout_seconds or config.per_case_timeout_seconds
-    tracker = StreamTracker()
+    tracker = stream.StreamTracker()
     http_status: int | None = None
     try:
-        async with asyncio.timeout(timeout_s):
+        async with asyncio.timeout(
+            case.timeout_seconds or config.per_case_timeout_seconds
+        ):
             async with runtime.client.stream(
                 "POST",
                 f"{config.base_url}{config.stream_path}",
-                **sse_request_kwargs(
+                **stream.sse_request_kwargs(
                     config.api_key, config.model_id, case.question
                 ),
             ) as resp:
                 http_status = resp.status_code
                 if http_status == 202:
                     ack = _elapsed_ms(started_at, runtime.clock())
-                    spec = _OutcomeSpec(
-                        202, False, "running", {"accepted_ms": ack}
+                    return _build_measurement(
+                        case,
+                        _OutcomeSpec(
+                            202, False, "running", {"accepted_ms": ack}
+                        ),
                     )
-                    return _build_measurement(case, spec)
                 resp.raise_for_status()
-                first_text = await consume_sse_stream(
+                first_text = await stream.consume_sse_stream(
                     resp.aiter_lines(), tracker, runtime.clock
                 )
         timings = _stream_timings(
             started_at, tracker, first_text, runtime.clock()
         )
         spec = _OutcomeSpec(http_status, True, "succeeded", timings)
-    except (httpx.HTTPError, SseProtocolError, TimeoutError) as exc:
-        status, reason = classify_stream_failure(exc, config.api_key)
+    except (httpx.HTTPError, stream.SseProtocolError, TimeoutError) as exc:
+        status, reason = stream.classify_stream_failure(exc, config.api_key)
         timings = _stream_timings(started_at, tracker, tracker.first_text_at)
         spec = _OutcomeSpec(http_status, False, status, timings, reason)
     return _build_measurement(case, spec)
 
 
 def _route_payload(case: ExpertTurnCase) -> dict[str, Any]:
-    body: dict[str, Any] = {"user_query": case.question}
-    if case.allowed_tools is not None:
-        body["allowed_tools"] = list(case.allowed_tools)
+    default_tools = _dep("scripts._cli_bootstrap").DEFAULT_ROUTE_ALLOWED_TOOLS
+    tools = case.allowed_tools or (
+        (case.forced_tool,) if case.forced_tool else default_tools
+    )
+    body: dict[str, Any] = {
+        "user_query": case.question,
+        "allowed_tools": list(tools),
+    }
     if case.forced_tool is not None:
         body["forced_tool"] = case.forced_tool
     return body
@@ -536,7 +545,8 @@ async def _measure_route_case(
             )
     except (httpx.HTTPError, ValueError, TimeoutError) as exc:
         is_to = isinstance(exc, (httpx.TimeoutException, TimeoutError))
-        reason = "timeout" if is_to else sanitize_error(exc, config.api_key)
+        san = _dep("scripts.benchmark_streaming_api").sanitize_error
+        reason = "timeout" if is_to else san(exc, config.api_key)
         spec = _OutcomeSpec(
             None, False, "timed_out" if is_to else "failed", {}, reason
         )
@@ -594,6 +604,7 @@ def _group_percentiles(
     denom: Sequence[ExpertTurnMeasurement],
 ) -> dict[str, float | None]:
     stats: dict[str, float | None] = {}
+    pct = _dep("scripts.agent_routing_eval.runner").linear_percentile
     for name in (
         "first_heartbeat_ms",
         "first_meaningful_text_ms",
@@ -602,8 +613,8 @@ def _group_percentiles(
         "estimation_error_ms",
     ):
         vals = _metric_values(denom, name)
-        stats[f"p50_{name}"] = linear_percentile(vals, 0.50)
-        stats[f"p95_{name}"] = linear_percentile(vals, 0.95)
+        stats[f"p50_{name}"] = pct(vals, 0.50)
+        stats[f"p95_{name}"] = pct(vals, 0.95)
     abs_err = _metric_values(denom, "estimation_abs_error_ms")
     stats["mae_estimation_ms"] = (
         sum(abs_err) / len(abs_err) if abs_err else None
@@ -676,7 +687,8 @@ async def run_expert_turn_benchmark(
 ) -> ExpertTurnReport:
     """Run all expert-turn cases through one bounded HTTP client."""
     if not cases:
-        raise BenchmarkInputError("benchmark requires at least one case")
+        err = _dep("scripts.benchmark_streaming_api").BenchmarkInputError
+        raise err("benchmark requires at least one case")
     sem = asyncio.Semaphore(config.max_concurrency)
     limits = httpx.Limits(
         max_connections=config.max_concurrency,
@@ -749,7 +761,9 @@ def _median_primary_latency(report: ExpertTurnReport) -> float | None:
         for m in report.per_case
         if m.first_meaningful_text_ms is not None
     ]
-    return linear_percentile(vals, 0.50)
+    return _dep("scripts.agent_routing_eval.runner").linear_percentile(
+        vals, 0.50
+    )
 
 
 def _pair_one(
@@ -880,9 +894,8 @@ def report_from_dict(payload: Mapping[str, Any]) -> ExpertTurnReport:
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse expert-turn benchmark CLI arguments."""
-    p = argparse.ArgumentParser(
-        description="Benchmark stage-separated expert turn latency."
-    )
+    stream = _dep("scripts.benchmark_streaming_api")
+    p = argparse.ArgumentParser(description="Benchmark expert turn latency.")
     p.add_argument("--routing-dataset", type=Path)
     p.add_argument("--cases-json", type=Path)
     p.add_argument("--output", type=Path)
@@ -892,58 +905,52 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--base-url")
     p.add_argument("--api-key")
     p.add_argument("--model-id", default="phyto-chat")
-    p.add_argument("--max-concurrency", default=4, type=positive_int)
-    p.add_argument("--per-case-timeout", default=120.0, type=positive_float)
-    p.add_argument("--poll-interval", default=0.5, type=positive_float)
+    p.add_argument("--max-concurrency", default=4, type=stream.positive_int)
+    p.add_argument(
+        "--per-case-timeout", default=120.0, type=stream.positive_float
+    )
+    p.add_argument("--poll-interval", default=0.5, type=stream.positive_float)
     p.add_argument("--no-poll-terminal", action="store_true")
     p.add_argument("--max-acceptable-quality-delta", default=0.05, type=float)
     return p.parse_args(argv)
 
 
-def _read_json(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def _write_json_output(path: Path | None, payload: Mapping[str, Any]) -> None:
-    encoded = json.dumps(payload, ensure_ascii=False, indent=2)
-    if path is None:
-        print(encoded)
-        return
-    path.write_text(encoded + "\n", encoding="utf-8")
-
-
 def _run_compare_cli(args: argparse.Namespace) -> int:
+    boot = _dep("scripts._cli_bootstrap")
     reviews = (
         {
             r["case_id"]: QualityReviewRecord.model_validate(r)
-            for r in _read_json(args.quality_reviews_json)
+            for r in boot.read_json_file(args.quality_reviews_json)
         }
         if args.quality_reviews_json is not None
         else {}
     )
-    comparison = compare_paired_runs(
-        report_from_dict(_read_json(args.compare_before)),
-        report_from_dict(_read_json(args.compare_after)),
-        quality_reviews=reviews,
-        policy=QualityComparisonPolicy(
-            max_acceptable_quality_delta=args.max_acceptable_quality_delta
-        ),
+    policy = QualityComparisonPolicy(
+        max_acceptable_quality_delta=args.max_acceptable_quality_delta
     )
-    _write_json_output(args.output, comparison.model_dump(mode="json"))
+    comparison = compare_paired_runs(
+        report_from_dict(boot.read_json_file(args.compare_before)),
+        report_from_dict(boot.read_json_file(args.compare_after)),
+        quality_reviews=reviews,
+        policy=policy,
+    )
+    boot.write_json_output(args.output, comparison.model_dump(mode="json"))
     return 0 if comparison.overall_verdict == "improved" else 1
 
 
 def _load_cli_cases(args: argparse.Namespace) -> tuple[ExpertTurnCase, ...]:
     if args.cases_json is not None:
+        read = _dep("scripts._cli_bootstrap").read_json_file
         return tuple(
-            ExpertTurnCase.model_validate(item)
-            for item in _read_json(args.cases_json)
+            ExpertTurnCase.model_validate(i) for i in read(args.cases_json)
         )
     if args.routing_dataset is not None:
-        return cases_from_routing_dataset(load_dataset(args.routing_dataset))
-    raise BenchmarkInputError(
-        "provide --cases-json, --routing-dataset, or comparison paths"
-    )
+        ds = _dep("scripts.agent_routing_eval.dataset")
+        return cases_from_routing_dataset(
+            ds.load_dataset(args.routing_dataset)
+        )
+    err = _dep("scripts.benchmark_streaming_api").BenchmarkInputError
+    raise err("provide --cases-json, --routing-dataset, or comparison paths")
 
 
 def main(
@@ -956,19 +963,19 @@ def main(
     if args.compare_before is not None and args.compare_after is not None:
         return _run_compare_cli(args)
     env = os.environ if environ is None else environ
-    raw_key = (
+    api_key = (
         env.get("PHYTOMNI_API_KEY", "")
         if args.api_key is None
         else args.api_key
-    )
-    api_key = raw_key.strip()
+    ).strip()
     base_url = str(args.base_url or "").strip().rstrip("/")
     if not base_url or not api_key:
         print("base URL and API key are required", file=sys.stderr)
         return 2
+    err = _dep("scripts.benchmark_streaming_api").BenchmarkInputError
     try:
         cases = _load_cli_cases(args)
-    except (BenchmarkInputError, OSError, ValueError, TypeError) as exc:
+    except (err, OSError, ValueError, TypeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
     cfg = ExpertTurnConfig(
@@ -981,7 +988,9 @@ def main(
         poll_terminal=not args.no_poll_terminal,
     )
     report = asyncio.run(run_expert_turn_benchmark(cfg, cases))
-    _write_json_output(args.output, report_to_dict(report))
+    _dep("scripts._cli_bootstrap").write_json_output(
+        args.output, report_to_dict(report)
+    )
     return 0 if report.incomplete_count == 0 else 1
 
 

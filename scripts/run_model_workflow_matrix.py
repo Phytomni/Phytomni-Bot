@@ -13,43 +13,50 @@ import json
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
+from importlib import import_module
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import SecretStr
 
-from mcp_server_phytomni.agents.knowledge.retrieval_result import (
-    ExternalRerankEffective,
-    InternalRerankEffective,
-)
-from mcp_server_phytomni.agents.shared.profiles import (
-    DEFAULT_PROFILE_REGISTRY,
-    ModelProfile,
-    ProfileRegistry,
-    WorkflowProfile,
-    evaluation_profile_scope,
-)
-from mcp_server_phytomni.config.defaults import KnowledgeConfig
-from mcp_server_phytomni.config.settings import SensitiveConfig
-from mcp_server_phytomni.graphs import SubgraphRegistry, SubgraphSpec
-from mcp_server_phytomni.mcp.handler_support import (
-    chat_kwargs,
-    retrieve_kwargs,
-)
-from mcp_server_phytomni.runtime.agent_registry import (
-    agent_fingerprint_values,
-    agent_workflow_signature,
-    clear_agent_registry,
-    get_cached_agent,
-)
-from mcp_server_phytomni.runtime.outbound.lifecycle import (
-    EffectiveEndpointSummary,
-    resolve_effective_endpoint_summary,
-)
-from mcp_server_phytomni.runtime.task_dedup import (
-    ExperimentContext,
-    analyst_task_fingerprint,
-)
+if TYPE_CHECKING:
+    from mcp_server_phytomni.agents.knowledge.retrieval_result import (
+        ExternalRerankEffective,
+        InternalRerankEffective,
+    )
+    from mcp_server_phytomni.agents.shared.profiles import (
+        ModelProfile,
+        ProfileRegistry,
+        WorkflowProfile,
+    )
+    from mcp_server_phytomni.config.defaults import KnowledgeConfig
+    from mcp_server_phytomni.config.settings import SensitiveConfig
+    from mcp_server_phytomni.graphs import SubgraphRegistry
+    from mcp_server_phytomni.runtime.outbound.lifecycle import (
+        EffectiveEndpointSummary,
+    )
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+@lru_cache(maxsize=1)
+def _matrix_deps() -> dict[str, Any]:
+    """Bootstrap repo path + offline env defaults and load runtime modules."""
+    if (root := str(REPO_ROOT)) not in sys.path:
+        sys.path.insert(0, root)
+    load = import_module("scripts._cli_bootstrap").load_cli_module
+    return {
+        "profiles": load("mcp_server_phytomni.agents.shared.profiles"),
+        "defaults": load("mcp_server_phytomni.config.defaults"),
+        "settings": load("mcp_server_phytomni.config.settings"),
+        "graphs": load("mcp_server_phytomni.graphs"),
+        "handler": load("mcp_server_phytomni.mcp.handler_support"),
+        "agent_reg": load("mcp_server_phytomni.runtime.agent_registry"),
+        "lifecycle": load("mcp_server_phytomni.runtime.outbound.lifecycle"),
+        "dedup": load("mcp_server_phytomni.runtime.task_dedup"),
+    }
+
 
 SCHEMA_VERSION = 1
 
@@ -208,10 +215,11 @@ def _make_subgraph_factory(sub_id: str) -> Callable[[], dict[str, str]]:
 
 
 def _default_subgraph_registry() -> SubgraphRegistry:
-    registry = SubgraphRegistry()
+    graphs = _matrix_deps()["graphs"]
+    registry: SubgraphRegistry = graphs.SubgraphRegistry()
     for sub_id in ("knowledge", "chat"):
         registry.register(
-            SubgraphSpec(
+            graphs.SubgraphSpec(
                 id=sub_id,
                 factory=_make_subgraph_factory(sub_id),
             )
@@ -262,13 +270,14 @@ def _compute_dedup_identity(
         },
         length=16,
     )
-    context = ExperimentContext(
+    dedup = _matrix_deps()["dedup"]
+    context = dedup.ExperimentContext(
         workflow_version=workflow_profile.workflow_version,
         effective_model=model_profile.model_id,
         plan_digest=plan_digest,
         replicate_id=run_options.replicate_id,
     )
-    fp = analyst_task_fingerprint(
+    fp = dedup.analyst_task_fingerprint(
         goal_description=question.prompt,
         data_list={"question_id": question.question_id},
         obs_file_list=None,
@@ -283,10 +292,13 @@ def _compute_dedup_identity(
 def _offline_config_and_sensitive(
     manifest_path: str | None,
 ) -> tuple[KnowledgeConfig, SensitiveConfig]:
-    config = KnowledgeConfig().model_copy(
-        update={"DEPLOYMENT_MANIFEST_PATH": manifest_path}
+    deps = _matrix_deps()
+    config = (
+        deps["defaults"]
+        .KnowledgeConfig()
+        .model_copy(update={"DEPLOYMENT_MANIFEST_PATH": manifest_path})
     )
-    sensitive = SensitiveConfig.model_construct(
+    sensitive = deps["settings"].SensitiveConfig.model_construct(
         MODEL_ID="default-model",
         API_KEY=SecretStr("offline-placeholder"),
         BASE_URL="",
@@ -586,14 +598,17 @@ def _resolve_cell_context(
     workflow_profile: WorkflowProfile,
     bundle: _MatrixRuntimeBundle,
 ) -> MatrixCellContext:
+    deps = _matrix_deps()
     sub_id = workflow_profile.subgraph_id or "knowledge"
-    with evaluation_profile_scope(
+    with deps["profiles"].evaluation_profile_scope(
         model_profile=model_profile,
         workflow_profile=workflow_profile,
         registry=bundle.profile_registry,
     ):
-        resolved_chat = chat_kwargs(bundle.config, bundle.sensitive)
-        resolved_retrieve = retrieve_kwargs(bundle.config)
+        resolved_chat = deps["handler"].chat_kwargs(
+            bundle.config, bundle.sensitive
+        )
+        resolved_retrieve = deps["handler"].retrieve_kwargs(bundle.config)
         bundle.subgraph_registry.get_or_compile(
             sub_id,
             fingerprint_values={
@@ -602,10 +617,10 @@ def _resolve_cell_context(
             },
             workflow_profile=workflow_profile,
         )
-        get_cached_agent(
+        deps["agent_reg"].get_cached_agent(
             workflow_profile.agent_name,
             lambda: {"agent": workflow_profile.agent_name},
-            agent_fingerprint_values(
+            deps["agent_reg"].agent_fingerprint_values(
                 workflow_profile=workflow_profile,
                 config=bundle.config,
                 sensitive_config=bundle.sensitive,
@@ -615,11 +630,13 @@ def _resolve_cell_context(
             sub_id,
             workflow_profile=workflow_profile,
         )
-        agent_sig = agent_workflow_signature(
+        agent_sig = deps["agent_reg"].agent_workflow_signature(
             workflow_profile.agent_name,
             workflow_profile=workflow_profile,
         )
-        endpoint_summary = resolve_effective_endpoint_summary(
+        endpoint_summary = deps[
+            "lifecycle"
+        ].resolve_effective_endpoint_summary(
             bundle.config,
             service_alias=model_profile.service_alias,
         )
@@ -689,6 +706,10 @@ def _build_matrix_summary(
 def _build_runtime_bundle(
     run_options: MatrixRunOptions,
 ) -> _MatrixRuntimeBundle:
+    profile_reg = (
+        run_options.registry
+        or _matrix_deps()["profiles"].DEFAULT_PROFILE_REGISTRY
+    )
     config, sensitive = _offline_config_and_sensitive(
         run_options.manifest_path
     )
@@ -696,7 +717,7 @@ def _build_runtime_bundle(
         config=config,
         sensitive=sensitive,
         subgraph_registry=_default_subgraph_registry(),
-        profile_registry=run_options.registry or DEFAULT_PROFILE_REGISTRY,
+        profile_registry=profile_reg,
         run_options=run_options,
     )
 
@@ -729,7 +750,7 @@ def run_matrix(
     if not resolved_questions:
         raise ValueError("questions must not be empty")
 
-    clear_agent_registry()
+    _matrix_deps()["agent_reg"].clear_agent_registry()
     cell_executor = executor or _default_offline_executor
     records = [
         _run_single_cell(

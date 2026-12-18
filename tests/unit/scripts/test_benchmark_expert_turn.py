@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 import pytest
 from scripts import benchmark_expert_turn as expert_bench
+from scripts._cli_bootstrap import DEFAULT_ROUTE_ALLOWED_TOOLS
 from scripts.agent_routing_eval.dataset import AgentRoutingCase
 from tests.support.contract_fixtures import load_contract_json
 
@@ -21,6 +22,7 @@ from mcp_server_phytomni.api.openai_mapping import (
     classify_agui_event,
     classify_sse_frame,
 )
+from mcp_server_phytomni.api.schemas import ExpertQueryRequest
 from mcp_server_phytomni.mcp.result_formatting import (
     AguiEvent,
     custom,
@@ -642,3 +644,49 @@ def test_classify_agui_and_sse_frames_separates_protocol_roles() -> None:
     for bad in ("{bad", "[]", '{"choices":{}}', '{"choices":[{"delta":1}]}'):
         with pytest.raises(ValueError):
             classify_sse_frame(None, bad)
+
+
+async def test_route_payload_satisfies_expert_query_request_schema() -> None:
+    """Async route requests always send valid ``allowed_tools``."""
+    sent_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        sent_bodies.append(body)
+        ExpertQueryRequest.model_validate(body)
+        return httpx.Response(200, json={"status": "succeeded"})
+
+    cases = (
+        expert_bench.ExpertTurnCase(
+            case_id="default-tools",
+            question="Explain Os01g0100100.",
+            intent="execute",
+            mode="async",
+        ),
+        expert_bench.ExpertTurnCase(
+            case_id="forced-only",
+            question="Explain Hd1.",
+            intent="execute",
+            mode="async",
+            forced_tool="ChatAgent",
+        ),
+        expert_bench.ExpertTurnCase(
+            case_id="explicit-tools",
+            question="Query rice table.",
+            intent="execute",
+            mode="async",
+            allowed_tools=("DataAgent", "ChatAgent"),
+        ),
+    )
+    report = await expert_bench.run_expert_turn_benchmark(
+        _config(),
+        cases,
+        transport=httpx.MockTransport(handler),
+        clock=iter((0.0, 0.1, 0.2, 0.3, 0.4, 0.5)).__next__,
+        sleeper=_noop_sleep,
+    )
+    assert report.completed_count == 3
+    assert sent_bodies[0]["allowed_tools"] == list(DEFAULT_ROUTE_ALLOWED_TOOLS)
+    assert sent_bodies[1]["allowed_tools"] == ["ChatAgent"]
+    assert sent_bodies[1]["forced_tool"] == "ChatAgent"
+    assert sent_bodies[2]["allowed_tools"] == ["DataAgent", "ChatAgent"]

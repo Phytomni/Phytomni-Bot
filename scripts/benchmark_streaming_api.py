@@ -16,16 +16,31 @@ import sys
 import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
+from importlib import import_module
 from pathlib import Path
-from typing import Any, TextIO
+from typing import TYPE_CHECKING, Any, TextIO
 
 import httpx
 from pydantic import BaseModel, ConfigDict, model_validator
 
-from mcp_server_phytomni.api.openai_mapping import (
-    ClassifiedStreamFrame,
-    classify_sse_frame,
-)
+if TYPE_CHECKING:
+    from mcp_server_phytomni.api.openai_mapping import ClassifiedStreamFrame
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+@lru_cache(maxsize=1)
+def _load_classify_sse_frame() -> Callable[[str | None, str], Any]:
+    """Bootstrap offline placeholders and load ``classify_sse_frame``."""
+    if (root := str(REPO_ROOT)) not in sys.path:
+        sys.path.insert(0, root)
+    loader = import_module("scripts._cli_bootstrap").load_cli_module
+    classifier: Callable[[str | None, str], Any] = loader(
+        "mcp_server_phytomni.api.openai_mapping"
+    ).classify_sse_frame
+    return classifier
+
 
 _WORD_PATTERN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]|[A-Za-z0-9]+")
 
@@ -292,7 +307,7 @@ def apply_stream_frame(
             state.first_heartbeat_at = clock()
         return False
     try:
-        classified = classify_sse_frame(frame.event, frame.data)
+        classified = _load_classify_sse_frame()(frame.event, frame.data)
     except ValueError as exc:
         raise SseProtocolError(str(exc)) from exc
     return _apply_classified_frame(classified, state, clock)

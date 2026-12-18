@@ -9,12 +9,23 @@ from __future__ import annotations
 
 import argparse
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from importlib import import_module
 from pathlib import Path
 
-from mcp_server_phytomni.runtime.provenance_export import (
-    export_provenance_jsonl,
-)
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_exporter() -> Callable[..., str]:
+    """Bootstrap offline config placeholders and load the SQLite exporter."""
+    repo = str(REPO_ROOT)
+    if repo not in sys.path:
+        sys.path.insert(0, repo)
+    mod = import_module("scripts._cli_bootstrap").load_cli_module(
+        "mcp_server_phytomni.runtime.provenance_export"
+    )
+    exporter: Callable[..., str] = mod.export_provenance_jsonl
+    return exporter
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -61,6 +72,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:
+        export_provenance_jsonl = _load_exporter()
         payload = export_provenance_jsonl(
             args.tasks_db,
             relay_audit_db=args.relay_audit_db,
