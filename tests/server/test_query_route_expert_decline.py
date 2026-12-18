@@ -591,3 +591,89 @@ async def test_complete_execute_and_forced_intent_selection(
         "execute",
         "DigitalDesignAgent",
     )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        ("请帮我做基因网络分析", ("species_code", "to_id")),
+        ("帮我跑一个分析", ("goal_description",)),
+        ("Please run an analysis", ("goal_description",)),
+    ],
+)
+async def test_declined_incomplete_execution_classifies_as_clarify(
+    api_client: httpx.AsyncClient,
+    issued_api_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tasks_db_path: str,
+    case: tuple[str, tuple[str, ...]],
+) -> None:
+    """Declined incomplete execution queries return INTENT_CLARIFY in V0/V2."""
+    query, expected_missing = case
+    patch_expert_router(
+        monkeypatch, expert_router, _router_completion(empty_choices=True)
+    )
+    dec = await select_expert_intent(
+        user_query=query,
+        options=ExpertRoutingOptions(
+            ("ChatAgent", "GeneNetworkAgent", "AnalystAgent"),
+            None,
+            "zh-CN",
+        ),
+    )
+    assert (dec.intent, dec.reason_code, dec.missing_inputs) == (
+        "clarify",
+        "INTENT_CLARIFY",
+        expected_missing,
+    )
+
+    exec_id = f"turn-declined-clarify-{abs(hash(query)) % 100000}"
+    res = await api_client.post(
+        "/v1/query/route",
+        headers={
+            "Authorization": f"Bearer {issued_api_key}",
+            "X-Phyto-Execution-Id": exec_id,
+        },
+        json={
+            "user_query": query,
+            "allowed_tools": [
+                "ChatAgent",
+                "GeneNetworkAgent",
+                "AnalystAgent",
+            ],
+        },
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "succeeded"
+    assert body["task_ids"] == []
+    assert "expert.intent.clarify" in _journal_note_keys(
+        tasks_db_path, exec_id
+    )
+
+    env = _conversation_envelope(
+        allowed_agent_ids=["ChatAgent", "GeneNetworkAgent", "AnalystAgent"]
+    )
+    env["current_message"]["content"] = env["history_delta"][0]["content"] = (
+        query
+    )
+    v2_res = await _post_query_route(
+        api_client,
+        issued_api_key,
+        {
+            "user_query": query,
+            "allowed_tools": [
+                "ChatAgent",
+                "GeneNetworkAgent",
+                "AnalystAgent",
+            ],
+            "conversation": env,
+        },
+    )
+    assert v2_res.status_code == 200
+    v2_body = v2_res.json()
+    assert (
+        v2_body["conversation_context"]["route_reason_code"]
+        == "INTENT_CLARIFY"
+    )
+    assert v2_body["task_ids"] == []

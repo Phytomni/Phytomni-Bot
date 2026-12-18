@@ -128,14 +128,28 @@ _EXECUTE_IMPERATIVE_RE = re.compile(
 )
 _EXPLICIT_GENE_TASK_MENTION_RE = re.compile(
     r"\b(?:DeepGenomeAgent|DigitalDesignAgent)\b"
-    r"|(?:\b(?:run|execute|submit|launch)\b.{0,32}"
+    r"|(?:\b(?:run|execute|submit|launch|do|perform)\b.{0,32}"
     r"\b(?:promoter\s+design|protein\s+design|deep\s+genome)\b)"
-    r"|(?:请?(?:执行|运行|启动).{0,16}(?:基因深度分析|启动子设计|蛋白设计))",
+    r"|(?:(?:请|帮我|帮忙)?(?:执行|运行|启动|做|开展).{0,16}"
+    r"(?:基因深度分析|启动子设计|蛋白设计))",
     re.IGNORECASE,
 )
 _EXPLICIT_NETWORK_TASK_MENTION_RE = re.compile(
     r"\bGeneNetworkAgent\b"
-    r"|(?:请?(?:执行|运行|启动).{0,16}(?:基因网络|调控网络))",
+    r"|(?:\b(?:run|execute|submit|launch|build|construct|do|perform)\b"
+    r".{0,32}\b(?:gene\s+network|regulatory\s+network)\b)"
+    r"|(?:(?:请|帮我|帮忙)?(?:执行|运行|启动|做|构建|开展).{0,16}"
+    r"(?:基因网络|调控网络))",
+    re.IGNORECASE,
+)
+_BARE_ANALYSIS_REQUEST_RE = re.compile(
+    r"^(?:"
+    r"(?:请|麻烦|能不能|可以)?(?:帮我|帮忙)?(?:跑|做|执行|运行|启动)"
+    r"(?:一个|一下|个)?(?:分析|任务|分析任务)[。！!.?？]*"
+    r"|(?:please\s+)?(?:help\s+me\s+)?"
+    r"(?:run|execute|start|do|perform)\s+(?:an?|some)\s+"
+    r"(?:analysis|task|job|workflow)[.!?]*"
+    r")$",
     re.IGNORECASE,
 )
 _GENE_ID_HINT_RE = re.compile(
@@ -351,7 +365,17 @@ async def _resolve_tool_selection(
                 options.completion if options is not None else completion
             ),
         )
-        selection = _selection_from_completion(result, request, forced)
+        try:
+            selection = _selection_from_completion(result, request, forced)
+        except ExpertRoutingDeclinedError:
+            if forced is not None or not _missing_execution_inputs(
+                "ChatAgent", {}, user_query
+            ):
+                raise
+            selection = ToolSelection(
+                tool_name="ChatAgent",
+                arguments={"user_query": user_query},
+            )
     return _evaluate_selected_intent(
         selection,
         user_query=user_query,
@@ -517,6 +541,8 @@ def _missing_execution_inputs(
             and _TO_ID_HINT_RE.search(user_query) is None
         ):
             missing = ("species_code", "to_id")
+        elif _BARE_ANALYSIS_REQUEST_RE.fullmatch(user_query.strip()):
+            missing = ("goal_description",)
     return missing
 
 
