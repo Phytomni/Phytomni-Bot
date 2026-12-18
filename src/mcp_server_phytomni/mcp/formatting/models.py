@@ -10,8 +10,9 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field, replace
-from typing import Any, Literal
+from copy import deepcopy
+from dataclasses import InitVar, asdict, dataclass, field, replace
+from typing import TYPE_CHECKING, Any, Literal
 
 from ...runtime.execution_models import ExecutionWarning
 from ...runtime.execution_public_projection_v2 import (
@@ -141,9 +142,9 @@ def _is_valid_failed_delivery(delivery: ResultDelivery) -> bool:
     )
 
 
-@dataclass(frozen=True)
-class FormattedToolResult:
-    """Normalized client-facing representation of one tool response."""
+@dataclass(frozen=True, eq=False)
+class _FormattedToolResultFields:
+    """Six public dataclass fields serialized by ``dataclasses.asdict``."""
 
     answer: str
     follow_up_questions: tuple[str, ...] = ()
@@ -151,7 +152,59 @@ class FormattedToolResult:
     references: tuple[Mapping[str, Any], ...] = ()
     tabular: Mapping[str, Any] | None = None
     output_dirs: tuple[str, ...] = ()
-    claim_evidence: tuple[Mapping[str, Any], ...] = ()
+    claim_evidence: InitVar[tuple[Mapping[str, Any], ...]] = ()
+
+    def __post_init__(
+        self, claim_evidence: tuple[Mapping[str, Any], ...]
+    ) -> None:
+        object.__setattr__(self, "_claim_evidence", tuple(claim_evidence))
+
+
+class FormattedToolResult(_FormattedToolResultFields):
+    """Normalized client-facing representation of one tool response."""
+
+    if TYPE_CHECKING:
+        claim_evidence: tuple[Mapping[str, Any], ...]
+    else:
+
+        @property
+        def claim_evidence(self) -> tuple[Mapping[str, Any], ...]:
+            """Optional redacted claim-to-evidence bindings."""
+            return getattr(self, "_claim_evidence", ())
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, FormattedToolResult):
+            return NotImplemented
+        return (
+            self.answer,
+            self.follow_up_questions,
+            self.metadata,
+            self.references,
+            self.tabular,
+            self.output_dirs,
+            self.claim_evidence,
+        ) == (
+            other.answer,
+            other.follow_up_questions,
+            other.metadata,
+            other.references,
+            other.tabular,
+            other.output_dirs,
+            other.claim_evidence,
+        )
+
+    def __repr__(self) -> str:
+        base = (
+            f"FormattedToolResult(answer={self.answer!r}, "
+            f"follow_up_questions={self.follow_up_questions!r}, "
+            f"metadata={self.metadata!r}, "
+            f"references={self.references!r}, "
+            f"tabular={self.tabular!r}, "
+            f"output_dirs={self.output_dirs!r}"
+        )
+        if self.claim_evidence:
+            return f"{base}, claim_evidence={self.claim_evidence!r})"
+        return f"{base})"
 
 
 @dataclass(frozen=True, slots=True)
@@ -797,8 +850,9 @@ def formatted_result_to_dict(
 ) -> dict[str, Any]:
     """Serialize a formatted result while omitting empty claim evidence."""
     payload = asdict(formatted)
-    if not getattr(formatted, "claim_evidence", ()):
-        payload.pop("claim_evidence", None)
+    claims = getattr(formatted, "claim_evidence", ())
+    if claims:
+        payload["claim_evidence"] = deepcopy(claims)
     return payload
 
 

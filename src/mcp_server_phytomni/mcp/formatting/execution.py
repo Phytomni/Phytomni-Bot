@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from typing import Any, Literal, cast
 
 from .models import (
@@ -65,10 +65,14 @@ def apply_compatibility_projection(
     }
     if execution.report is not None:
         metadata["report"] = asdict(execution.report)
-    return replace(
-        formatted,
+    return FormattedToolResult(
+        answer=formatted.answer,
+        follow_up_questions=formatted.follow_up_questions,
         metadata=metadata,
+        references=formatted.references,
+        tabular=formatted.tabular,
         output_dirs=execution.output_dirs,
+        claim_evidence=formatted.claim_evidence,
     )
 
 
