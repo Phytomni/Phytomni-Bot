@@ -49,6 +49,7 @@ from .handler_support import (
     chat_call_kwargs,
     chat_kwargs,
     coder_kwargs,
+    extract_chat_generation_overrides,
     load_chat_runtime,
     load_handler_runtime,
     obs_kwargs,
@@ -180,6 +181,12 @@ async def handle_chat_agent(args: ChatAgent) -> HandlerResult:
         ChatAgent response envelope dict.
     """
     chat_config, runtime = load_chat_runtime()
+    generation_overrides = extract_chat_generation_overrides(
+        private_agent_state()
+    )
+    override_kwargs: dict[str, Any] = {}
+    if generation_overrides:
+        override_kwargs["generation_overrides"] = generation_overrides
     thread_kwargs: dict[str, Any] = {}
     if (thread_id := private_agent_thread_id()) is not None:
         thread_kwargs["thread_id"] = thread_id
@@ -189,6 +196,7 @@ async def handle_chat_agent(args: ChatAgent) -> HandlerResult:
             server_dir=scratch_server_dir(chat_config, "chat"),
             config=chat_config,
             runtime=runtime,
+            **override_kwargs,
         ),
         conversation_messages=private_conversation_messages(),
         **thread_kwargs,

@@ -1566,6 +1566,17 @@ agent:
 - `phyto-review`
 - `phyto-brief-gene`
 
+For `phyto-chat` (`ChatAgent`), the endpoint validates and forwards the
+following OpenAI generation parameters across blocking, streaming, and Instant
+conversation-context paths, isolating each distinct parameter combination in
+the chat completion cache: `temperature` (`0.0`–`2.0`), `top_p` (`0.0`–`1.0`),
+`frequency_penalty` (`-2.0`–`2.0`), `presence_penalty` (`-2.0`–`2.0`), `n`
+(`1`–`16`), `max_tokens` (`>= 1`), `reasoning_effort`, and `response_format`.
+Out-of-range values return `422`. Non-`ChatAgent` domain models accept and
+ignore these sampling parameters so multi-step workflows retain their internal
+generation configuration. Other unknown OpenAI fields remain accepted and
+ignored.
+
 A completed, non-streaming JSON response adds `formatted` and `execution`
 to the OpenAI ChatCompletion fields. The default view puts the answer in
 `choices[0].message.content` and omits the duplicate `formatted.answer`.

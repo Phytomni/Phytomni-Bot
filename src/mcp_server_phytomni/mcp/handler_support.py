@@ -13,7 +13,8 @@ so phyto_chat defaults stay in one place. Zero business logic.
 
 from __future__ import annotations
 
-from typing import Any, NamedTuple
+from collections.abc import Mapping
+from typing import Any, Final, NamedTuple
 
 from ..agents.shared.options import build_chat_kwargs
 from ..agents.shared.profiles import (
@@ -31,17 +32,50 @@ from ..runtime.locale import SupportedLocale
 from .schemas import ChatAgent
 
 __all__ = [
+    "CHAT_GENERATION_OVERRIDE_KEYS",
+    "CHAT_NUMERIC_GENERATION_KEYS",
     "HandlerRuntime",
     "analysis_platform_kwargs",
     "chat_call_kwargs",
     "chat_kwargs",
+    "chat_stream_call_kwargs",
     "coder_kwargs",
+    "extract_chat_generation_overrides",
     "load_chat_runtime",
     "load_handler_runtime",
     "obs_kwargs",
     "retrieve_kwargs",
     "retry_kwargs",
 ]
+
+CHAT_NUMERIC_GENERATION_KEYS: Final[tuple[str, ...]] = (
+    "temperature",
+    "top_p",
+    "frequency_penalty",
+    "presence_penalty",
+    "n",
+    "max_tokens",
+)
+CHAT_GENERATION_OVERRIDE_KEYS: Final[frozenset[str]] = frozenset(
+    (*CHAT_NUMERIC_GENERATION_KEYS, "reasoning_effort", "response_format")
+)
+
+
+def extract_chat_generation_overrides(
+    private_state: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Extract allowlisted HTTP chat generation overrides."""
+    if not isinstance(private_state, Mapping):
+        return {}
+    raw = private_state.get("chat_generation_overrides")
+    if not isinstance(raw, Mapping):
+        return {}
+    overrides: dict[str, Any] = {}
+    for key, value in raw.items():
+        if key not in CHAT_GENERATION_OVERRIDE_KEYS or value is None:
+            continue
+        overrides[key] = dict(value) if key == "response_format" else value
+    return overrides
 
 
 class HandlerRuntime(NamedTuple):
@@ -77,6 +111,7 @@ def chat_kwargs(
     sensitive: SensitiveConfig,
     *,
     locale: SupportedLocale | None = None,
+    generation_overrides: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return phyto_chat-flavored kwargs for a handler wrapper call.
 
@@ -92,6 +127,12 @@ def chat_kwargs(
     kwargs = build_chat_kwargs({}, config, sensitive, locale=locale)
     kwargs["response_format"] = config.RESPONSE_FORMAT
     kwargs["max_tokens"] = config.MAX_TOKENS
+    if generation_overrides:
+        for key, value in generation_overrides.items():
+            if key in CHAT_GENERATION_OVERRIDE_KEYS and value is not None:
+                kwargs[key] = (
+                    dict(value) if key == "response_format" else value
+                )
     return apply_evaluation_profile_to_chat_kwargs(kwargs)
 
 
@@ -100,15 +141,46 @@ def chat_call_kwargs(
     server_dir: str,
     config: ChatConfig,
     runtime: HandlerRuntime,
+    *,
+    generation_overrides: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return the complete provider kwargs for a chat execution path."""
     return {
         "user_query": request.user_query,
         "obs_file_list": request.obs_file_list,
         "server_dir": server_dir,
-        **chat_kwargs(config, runtime.sensitive, locale=request.locale),
+        **chat_kwargs(
+            config,
+            runtime.sensitive,
+            locale=request.locale,
+            generation_overrides=generation_overrides,
+        ),
         **obs_kwargs(config, runtime.obs_credentials),
     }
+
+
+def chat_stream_call_kwargs(
+    request: ChatAgent,
+    server_dir: str,
+    config: ChatConfig,
+    runtime: HandlerRuntime,
+    *,
+    private: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return provider kwargs for streaming ChatAgent with private state."""
+    ctx = private or {}
+    overrides = extract_chat_generation_overrides(
+        ctx.get("private_agent_state")
+    )
+    kwargs = chat_call_kwargs(
+        request,
+        server_dir,
+        config,
+        runtime,
+        **({"generation_overrides": overrides} if overrides else {}),
+    )
+    kwargs["conversation_messages"] = ctx.get("conversation_messages", ())
+    return kwargs
 
 
 def retrieve_kwargs(config: KnowledgeConfig) -> dict[str, Any]:

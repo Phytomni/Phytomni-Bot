@@ -38,11 +38,15 @@ def ordinary_chat_private_context(
         if tool_name in {"ChatAgent", "KnowledgeAgent"}
         else ()
     )
-    private_agent_state = (
-        {"retrieval_query": prepared["user_query"]}
-        if tool_name == "KnowledgeAgent"
-        else None
-    )
+    private_agent_state: dict[str, Any] | None = None
+    if tool_name == "KnowledgeAgent":
+        private_agent_state = {"retrieval_query": prepared["user_query"]}
+    elif tool_name == "ChatAgent":
+        overrides = prepared.get("chat_generation_overrides")
+        if isinstance(overrides, Mapping) and overrides:
+            private_agent_state = {
+                "chat_generation_overrides": dict(overrides)
+            }
     return conversation_messages, private_agent_state
 
 

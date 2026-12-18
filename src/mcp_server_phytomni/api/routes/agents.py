@@ -292,6 +292,11 @@ async def _prepare_ordinary_chat_request(
         "resolve_meta": resolve_meta,
         "arguments": arguments,
         "evidence": attachment_context.evidence,
+        "chat_generation_overrides": (
+            payload.chat_generation_overrides()
+            if tool_name == "ChatAgent"
+            else {}
+        ),
     }
 
 
@@ -384,15 +389,23 @@ async def _execute_context_chat(
             brief_gene_resolver=(dependencies.chat.input.brief_gene_resolver),
         )
         arguments["user_query"] = user_query
+        generation_overrides = payload.chat_generation_overrides()
+        invoke_kwargs: dict[str, Any] = {
+            "conversation_messages": dispatch.conversation_messages,
+            "agent_thread_id": dispatch.agent_thread_id,
+            "execution_id": execution_id,
+            "transport": "openai_context_blocking",
+            "db_path": dependencies.tasks_db_path(),
+        }
+        if generation_overrides:
+            invoke_kwargs["private_agent_state"] = {
+                "chat_generation_overrides": generation_overrides
+            }
         tool_envelope = (
             await dependencies.chat.execution.invoke_tool_enveloped(
                 "ChatAgent",
                 arguments,
-                conversation_messages=dispatch.conversation_messages,
-                agent_thread_id=dispatch.agent_thread_id,
-                execution_id=execution_id,
-                transport="openai_context_blocking",
-                db_path=dependencies.tasks_db_path(),
+                **invoke_kwargs,
             )
         )
         formatted_dict = formatted_with_metadata(tool_envelope, resolve_meta)

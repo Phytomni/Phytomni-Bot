@@ -197,6 +197,12 @@ async def phyto_chat_with_follow(
         "prompt_file": prompt_file,
         "locale": effective_locale,
     }
+    if "response_format" in base_kwargs:
+        follow_kwargs["response_format"] = dict(CHAT_CONFIG.RESPONSE_FORMAT)
+    if "max_tokens" in base_kwargs:
+        follow_kwargs["max_tokens"] = CHAT_CONFIG.MAX_TOKENS
+    if "n" in base_kwargs:
+        follow_kwargs["n"] = CHAT_CONFIG.N
     follow_up_response = await phyto_chat(
         user_query=get_prompt(
             prompt_file,

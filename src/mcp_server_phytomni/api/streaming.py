@@ -521,16 +521,24 @@ def _prepare_contextual_raw_events(
     if "obs_file_list" in arguments:
         stream_arguments["obs_file_list"] = list(arguments["obs_file_list"])
 
+    generation_overrides = _payload.chat_generation_overrides()
+
     async def _wrapped() -> AsyncIterator[AguiEvent]:
         token = set_private_conversation_messages(
             dispatch.conversation_messages
         )
         try:
+            stream_private: dict[str, Any] = {}
+            if generation_overrides:
+                stream_private["private_agent_state"] = {
+                    "chat_generation_overrides": generation_overrides
+                }
             raw_events = dependencies.request.prepare_tool_stream(
                 tool_name,
                 stream_arguments,
                 run_id=run_id,
                 dialogue_id=str(context_stream.envelope.dialogue_id),
+                **stream_private,
             )
             async for event in raw_events:
                 yield event

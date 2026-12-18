@@ -67,10 +67,7 @@ from .formatting.models import (
     replace_claim_evidence_artifact,
     with_claim_evidence_artifact,
 )
-from .handler_support import (
-    chat_call_kwargs,
-    load_chat_runtime,
-)
+from .handler_support import chat_stream_call_kwargs, load_chat_runtime
 from .handlers import (
     handle_get_task_status,
     reset_private_agent_state,
@@ -512,7 +509,7 @@ def prepare_tool_stream(
             cast(ChatAgent, args),
             run_id=run_id,
             dialogue_id=dialogue_id,
-            conversation_messages=private.get("conversation_messages", ()),
+            private=private,
         )
     if tool_name in {
         PhytomniAgents.KNOWLEDGE_AGENT.value,
@@ -597,15 +594,13 @@ async def _stream_chat_events(
     *,
     run_id: str,
     dialogue_id: str | None,
-    conversation_messages: Sequence[Mapping[str, str]] = (),
+    private: Mapping[str, Any] | None = None,
 ) -> AsyncIterator[AguiEvent]:
     """Project provider chat deltas into raw AG-UI event frames."""
     yield run_started(run_id, dialogue_id)
     message_id = IdFactory().new_id("msg")
     started = False
-    chunks = _stream_chat_agent(
-        args, conversation_messages=conversation_messages
-    )
+    chunks = _stream_chat_agent(args, private=private)
     try:
         async for chunk in chunks:
             delta = _chunk_content_delta(chunk)
@@ -905,15 +900,19 @@ def _chunk_content_delta(chunk: Mapping[str, Any]) -> str:
 async def _stream_chat_agent(
     args: ChatAgent,
     *,
-    conversation_messages: Sequence[Mapping[str, str]] = (),
+    private: Mapping[str, Any] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Stream provider chat chunks with the standard handler wiring."""
-    chat_config, runtime = load_chat_runtime()
-    call_kwargs = chat_call_kwargs(
-        args, scratch_server_dir(chat_config, "chat"), chat_config, runtime
+    cfg, runtime = load_chat_runtime()
+    provider_chunks = stream_phyto_chat_chunks(
+        **chat_stream_call_kwargs(
+            args,
+            scratch_server_dir(cfg, "chat"),
+            cfg,
+            runtime,
+            private=private,
+        )
     )
-    call_kwargs["conversation_messages"] = conversation_messages
-    provider_chunks = stream_phyto_chat_chunks(**call_kwargs)
     try:
         async for chunk in provider_chunks:
             yield chunk

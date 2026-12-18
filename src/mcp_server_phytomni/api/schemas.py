@@ -20,6 +20,10 @@ from pydantic import (
     model_validator,
 )
 
+from ..mcp.handler_support import (
+    CHAT_GENERATION_OVERRIDE_KEYS,
+    CHAT_NUMERIC_GENERATION_KEYS,
+)
 from ..mcp.schemas import AGENT_TOOL_DEFINITIONS
 from ..runtime.conversation_context.models import ConversationEnvelopeV1
 from ..runtime.locale import SupportedLocale
@@ -161,11 +165,47 @@ def _normalize_owner_subject(value: str | None) -> str | None:
     return normalized_value
 
 
+def _reject_bool_number(value: Any) -> Any:
+    """Reject booleans on numeric OpenAI sampling fields."""
+    if isinstance(value, bool):
+        raise ValueError("boolean values are not valid numeric parameters")
+    return value
+
+
+def _normalize_reasoning_effort(value: Any) -> Any:
+    """Strip and validate optional reasoning_effort strings."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("reasoning_effort must be a string")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("reasoning_effort must be non-empty")
+    return cleaned
+
+
+def _validate_response_format(value: Any) -> Any:
+    """Require an OpenAI-style mapping with a non-empty string ``type``."""
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ValueError("response_format must be an object")
+    fmt_type = value.get("type")
+    if not isinstance(fmt_type, str) or not fmt_type.strip():
+        raise ValueError("response_format.type must be a non-empty string")
+    return dict(value)
+
+
 class ChatCompletionRequest(BaseModel):
     """OpenAI-compatible chat completion request subset.
 
-    Unknown OpenAI fields (temperature, top_p, ...) are accepted and
-    ignored so standard OpenAI clients work unchanged.
+    Explicitly declared sampling and formatting fields (``temperature``,
+    ``top_p``, ``frequency_penalty``, ``presence_penalty``, ``n``,
+    ``max_tokens``, ``reasoning_effort``, ``response_format``) are
+    validated and forwarded to ``ChatAgent`` (``phyto-chat``) so
+    provider calls and cache keys honor caller settings. Other unknown
+    OpenAI fields remain accepted and ignored so standard OpenAI clients
+    work unchanged.
 
     Attributes:
         model: Selects the backing chat-like agent.
@@ -175,6 +215,14 @@ class ChatCompletionRequest(BaseModel):
             ``text/event-stream`` graph or token events. Review uses
             its dedicated A2UI stream (A2UI is always on). Other models
             with ``stream=True`` return HTTP 400.
+        temperature: Optional sampling temperature (``0.0`` to ``2.0``).
+        top_p: Optional nucleus sampling mass (``0.0`` to ``1.0``).
+        frequency_penalty: Optional repetition penalty (``-2.0`` to ``2.0``).
+        presence_penalty: Optional topic novelty penalty (``-2.0`` to ``2.0``).
+        n: Optional completion count (``1`` to ``16``).
+        max_tokens: Optional completion token cap (``>= 1``).
+        reasoning_effort: Optional reasoning effort label for reasoner models.
+        response_format: Optional OpenAI response format object.
         obs_file_list: Optional OBS document paths for the agent.
         attachments: Managed upload assets forwarded when the selected
             capability accepts them.
@@ -200,6 +248,24 @@ class ChatCompletionRequest(BaseModel):
     model: str
     messages: list[ChatMessage]
     stream: bool = False
+    temperature: float | None = Field(
+        default=None, ge=0.0, le=2.0, allow_inf_nan=False
+    )
+    top_p: float | None = Field(
+        default=None, ge=0.0, le=1.0, allow_inf_nan=False
+    )
+    frequency_penalty: float | None = Field(
+        default=None, ge=-2.0, le=2.0, allow_inf_nan=False
+    )
+    presence_penalty: float | None = Field(
+        default=None, ge=-2.0, le=2.0, allow_inf_nan=False
+    )
+    n: int | None = Field(default=None, ge=1, le=16)
+    max_tokens: int | None = Field(default=None, ge=1)
+    reasoning_effort: str | None = Field(
+        default=None, min_length=1, max_length=32
+    )
+    response_format: dict[str, Any] | None = None
     obs_file_list: list[str] | None = None
     attachments: list[AttachmentAsset] = Field(
         default_factory=list, exclude_if=lambda value: not value
@@ -219,6 +285,28 @@ class ChatCompletionRequest(BaseModel):
     _trim_owner_subject = field_validator("owner_subject", mode="before")(
         _normalize_owner_subject
     )
+    _reject_bool_generation_numbers = field_validator(
+        *CHAT_NUMERIC_GENERATION_KEYS,
+        mode="before",
+    )(_reject_bool_number)
+    _check_reasoning_effort = field_validator(
+        "reasoning_effort", mode="before"
+    )(_normalize_reasoning_effort)
+    _check_response_format = field_validator("response_format", mode="before")(
+        _validate_response_format
+    )
+
+    def chat_generation_overrides(self) -> dict[str, Any]:
+        """Return explicitly supplied OpenAI generation overrides."""
+        overrides: dict[str, Any] = {}
+        for name in CHAT_GENERATION_OVERRIDE_KEYS:
+            value = getattr(self, name)
+            if value is None:
+                continue
+            overrides[name] = (
+                dict(value) if name == "response_format" else value
+            )
+        return overrides
 
 
 class UploadCreateRequest(BaseModel):
