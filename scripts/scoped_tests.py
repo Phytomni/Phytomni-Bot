@@ -138,7 +138,21 @@ _RULES = {
     f"{_SERVER}/runtime/conversation_context/store*.py": _REPLAY,
     f"{_SERVER}/runtime/research_input*.py": _RESEARCH,
     f"{_SERVER}/runtime/background_policy.py": _DOCS,
-    f"{_SERVER}/contracts/*.py": _HTTP + _CLIENT,
+    f"{_SERVER}/contracts/canonical_json.py": (
+        "tests/unit/test_contract_canonical_json.py",
+    ),
+    f"{_SERVER}/contracts/candidate_snapshot.py": (
+        "tests/unit/test_candidate_snapshot_contract.py",
+        "tests/unit/test_contract_packs.py",
+        "tests/unit/test_candidate_snapshot.py",
+    ),
+    f"{_SERVER}/contracts/*.py": _HTTP
+    + _CLIENT
+    + (
+        "tests/unit/test_contract_canonical_json.py",
+        "tests/unit/test_candidate_snapshot_contract.py",
+        "tests/unit/test_contract_packs.py",
+    ),
     f"{_SERVER}/mcp/*.py": _MCP,
     f"{_SERVER}/config/*.py": _CONFIG,
     f"{_SERVER}/config/.env*.example": _CONFIG,

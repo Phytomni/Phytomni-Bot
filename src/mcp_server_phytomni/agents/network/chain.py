@@ -37,6 +37,7 @@ from ...contracts.candidate_snapshot import (
     initial_order,
     replay_candidate_snapshot,
     replay_items,
+    validate_candidate_snapshot,
 )
 from ...runtime.outbound import ObsProfileName, current_outbound_runtime
 from ...storage.downloads import download_obs_file
@@ -389,6 +390,23 @@ def _resolve_scope(
     return SCOPE_TRUNCATED_ONLY, _PARTIAL_SCOPE_NOTE
 
 
+def _apply_top20_cutoff(body: dict[str, Any], max_rows: int) -> dict[str, Any]:
+    """Replay working order, append cutoff events, and finalize snapshot."""
+    try:
+        order = replay_items(body)
+    except SnapshotContractError as exc:
+        raise ValueError(exc.code) from exc
+    events = body["filter_events"]
+    seq = len(events) + len(body["manual_additions"])
+    for position, item in enumerate(order, start=1):
+        seq += 1
+        events.append(cutoff_event(seq, item, keep=position <= max_rows))
+    body["top20_gene_ids"] = replay_candidate_snapshot(body)
+    finalized = finalize_candidate_snapshot(body)
+    validate_candidate_snapshot(finalized)
+    return finalized
+
+
 def build_candidate_snapshot_from_rows(
     rows: Sequence[Mapping[str, Any]],
     *,
@@ -399,7 +417,10 @@ def build_candidate_snapshot_from_rows(
     parsed = _parse_candidate_rows(rows, opts)
     candidates = _with_tie_groups(parsed["entries"])
     scope, note = _resolve_scope(parsed, opts.full_table)
-    if scope == SCOPE_FULL_SNAPSHOT and not opts.source_ref:
+    clean_source_ref = (
+        opts.source_ref.strip() or None if opts.source_ref else None
+    )
+    if scope == SCOPE_FULL_SNAPSHOT and not clean_source_ref:
         raise ValueError("full_snapshot requires source_ref")
     events = _dedup_events(candidates)
     manuals = _manual_records(opts.manual_additions, start=len(events) + 1)
@@ -411,7 +432,7 @@ def build_candidate_snapshot_from_rows(
         ),
         "data_version": parsed["data_version"],
         "source_file_sha256": opts.source_file_sha256,
-        "source_ref": opts.source_ref,
+        "source_ref": clean_source_ref,
         "missing_scope_note": note,
         "alias_dedup_map": parsed["alias_dedup_map"],
         "candidates": candidates,
@@ -419,16 +440,7 @@ def build_candidate_snapshot_from_rows(
         "manual_additions": manuals,
         "top20_gene_ids": [],
     }
-    try:
-        order = replay_items(body)
-    except SnapshotContractError as exc:
-        raise ValueError(exc.code) from exc
-    seq = len(events) + len(manuals)
-    for position, item in enumerate(order, start=1):
-        seq += 1
-        events.append(cutoff_event(seq, item, keep=position <= opts.max_rows))
-    body["top20_gene_ids"] = replay_candidate_snapshot(body)
-    return finalize_candidate_snapshot(body)
+    return _apply_top20_cutoff(body, opts.max_rows)
 
 
 def capture_candidate_snapshot(
@@ -481,6 +493,7 @@ def _write_snapshot_json(
             ensure_ascii=False,
             indent=2,
             sort_keys=True,
+            allow_nan=False,
         )
         handle.write("\n")
 

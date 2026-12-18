@@ -24,6 +24,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "SCOPE_FULL_SNAPSHOT",
     "SCOPE_TRUNCATED_ONLY",
+    "TIMESTAMP_PATTERN",
     "CandidateSnapshotV1",
     "ReplayItem",
     "SnapshotContractError",
@@ -40,7 +41,8 @@ SCOPE_FULL_SNAPSHOT = "full_snapshot"
 SCOPE_TRUNCATED_ONLY = "truncated_only"
 MAX_DISPATCH = 20
 _SHA256 = r"^[a-f0-9]{64}$"
-_TS = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$"
+_TS = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$"
+TIMESTAMP_PATTERN = _TS
 _DERIVED_KEYS = frozenset({"snapshot_id", "snapshot_sha256"})
 
 

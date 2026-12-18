@@ -173,6 +173,18 @@ SERVER = "src/mcp_server_phytomni"
         ),
         ("scripts/contract_manifest.py", "unit/test_contract_packs"),
         ("scripts/export_contract_schemas.py", "unit/test_contract_packs"),
+        (
+            f"{SERVER}/contracts/canonical_json.py",
+            "unit/test_contract_canonical_json",
+        ),
+        (
+            f"{SERVER}/contracts/candidate_snapshot.py",
+            "unit/test_candidate_snapshot_contract",
+        ),
+        (
+            f"{SERVER}/contracts/candidate_snapshot.py",
+            "unit/test_contract_packs",
+        ),
     ],
 )
 def test_public_input_selects_its_consumer(path: str, check: str) -> None:

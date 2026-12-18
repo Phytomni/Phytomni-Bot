@@ -11,9 +11,9 @@ them through AnalystAgent, and returns submitted task metadata.
 """
 
 import hashlib
-import json
 import logging
 import operator
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -32,10 +32,12 @@ from ...config.defaults import GeneNetworkConfig, resolve_compute_resource
 from ...config.settings import SensitiveConfig, get_sensitive_config
 from ...contracts.candidate_snapshot import (
     MAX_DISPATCH,
+    TIMESTAMP_PATTERN,
     ReplayItem,
     finalize_candidate_snapshot,
     replay_candidate_snapshot,
     replay_items,
+    validate_candidate_snapshot,
 )
 from ...contracts.canonical_json import canonical_json_bytes
 from ...graphs.analyst_dispatch_adapters import submit_analyst_via_subgraph
@@ -141,12 +143,7 @@ def build_network_snapshot_artifact_descriptor(
         ``name``, ``media_type``, ``size_bytes``, ``download_ref``, and
         ephemeral ``inline_json`` bytes for V2 runtime target binding.
     """
-    payload_bytes = json.dumps(
-        dict(snapshot),
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
+    payload_bytes = canonical_json_bytes(dict(snapshot))
     digest = hashlib.sha256(payload_bytes).hexdigest()[:32]
     target_id = f"artifact-{digest}"
     return {
@@ -268,6 +265,29 @@ class _ManualAdditionDetails(_ManualAdditionOptions, total=False):
     network_evidence: str | None
 
 
+_ADDED_TS_RE: Final[re.Pattern[str]] = re.compile(TIMESTAMP_PATTERN)
+_MANUAL_ADDITION_OPTION_KEYS: Final[frozenset[str]] = frozenset(
+    {"added_ts", "target_rank"}
+)
+_MANUAL_ADDITION_DETAIL_KEYS: Final[frozenset[str]] = frozenset(
+    {"added_ts", "target_rank", "score", "network_evidence"}
+)
+
+
+def _reject_unexpected_kwargs(
+    func_name: str,
+    kwargs: Mapping[str, object],
+    allowed: frozenset[str],
+) -> None:
+    """Raise TypeError when runtime kwargs contain unaccepted keys."""
+    unexpected = sorted(set(kwargs) - allowed)
+    if unexpected:
+        names = ", ".join(repr(key) for key in unexpected)
+        raise TypeError(
+            f"{func_name}() got unexpected keyword argument(s): {names}"
+        )
+
+
 def build_manual_candidate_addition(
     entity_id: str,
     *,
@@ -277,6 +297,11 @@ def build_manual_candidate_addition(
     **details: Unpack[_ManualAdditionDetails],
 ) -> dict[str, Any]:
     """Build one contract ``manual_additions`` record."""
+    _reject_unexpected_kwargs(
+        "build_manual_candidate_addition",
+        details,
+        _MANUAL_ADDITION_DETAIL_KEYS,
+    )
     clean_entity = entity_id.strip()
     clean_source = source_ref.strip()
     clean_reason = reason.strip()
@@ -288,9 +313,11 @@ def build_manual_candidate_addition(
     if added_ts is None:
         timestamp = _now_ts()
     else:
-        timestamp = added_ts.strip()
-        if not timestamp:
+        if not added_ts.strip():
             raise ValueError("added_ts must not be blank")
+        if not _ADDED_TS_RE.fullmatch(added_ts):
+            raise ValueError("added_ts must match YYYY-MM-DDTHH:mm:ss.sssZ")
+        timestamp = added_ts
     return {
         "entity_id": clean_entity,
         "reason": clean_reason,
@@ -333,6 +360,11 @@ def add_manual_candidate(
     dispatch limit get explicit exclude events, so the replayed list
     stays the dispatched list.
     """
+    _reject_unexpected_kwargs(
+        "add_manual_candidate",
+        options,
+        _MANUAL_ADDITION_OPTION_KEYS,
+    )
     events = [dict(e) for e in snapshot["filter_events"]]
     manuals = [dict(m) for m in snapshot["manual_additions"]]
     seq = len(events) + len(manuals) + 1
@@ -355,7 +387,9 @@ def add_manual_candidate(
         seq += 1
         events.append(cutoff_event(seq, item, keep=False))
     body["top20_gene_ids"] = replay_candidate_snapshot(body)
-    return finalize_candidate_snapshot(body)
+    result = finalize_candidate_snapshot(body)
+    validate_candidate_snapshot(result)
+    return result
 
 
 def manual_addition_decision_event_record(

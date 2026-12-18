@@ -197,6 +197,30 @@ def test_digest_ignores_array_order_and_derived_fields() -> None:
             "schema",
         ),
         (
+            lambda d: d["manual_additions"][0].__setitem__(
+                "added_ts", "\u0662026-12-18T00:00:00.000Z"
+            ),
+            "schema",
+        ),
+        (
+            lambda d: d["manual_additions"][0].__setitem__(
+                "added_ts", "2026-12-18T00:00:00.000Z\n"
+            ),
+            "schema",
+        ),
+        (
+            lambda d: d.update(snapshot_id=f"{d['snapshot_id']}\n"),
+            "schema",
+        ),
+        (
+            lambda d: d.update(snapshot_sha256=f"{d['snapshot_sha256']}\n"),
+            "schema",
+        ),
+        (
+            lambda d: d.update(source_file_sha256=f"{'a' * 64}\n"),
+            "schema",
+        ),
+        (
             lambda d: d.update(snapshot_sha256="f" * 64),
             "snapshot_sha256_mismatch",
         ),
@@ -400,7 +424,9 @@ def _outcome(path: Path) -> tuple[str | None, list[str] | None]:
         doc = load_strict_json_bytes(path.read_bytes())
     except CanonicalJsonError as exc:
         code = (
-            "duplicate_key" if "duplicate key" in str(exc) else "invalid_json"
+            "duplicate_key"
+            if str(exc).startswith("duplicate key:")
+            else "invalid_json"
         )
         return code, None
     try:
@@ -443,7 +469,7 @@ def test_fixture_matches_expected(path: Path) -> None:
 def test_producer_output_equals_valid_fixture(
     name: str, csv_name: str, options: CandidateSnapshotOptions
 ) -> None:
-    """The real builder reproduces the frozen fixture byte for byte."""
+    """The real builder reproduces the frozen fixture document exactly."""
     produced = capture_candidate_snapshot(
         _PACK / "fixtures" / "producer" / csv_name, options=options
     )

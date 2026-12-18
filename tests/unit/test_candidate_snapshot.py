@@ -34,6 +34,7 @@ from mcp_server_phytomni.agents.network.chain import (
     ChainTop20MissingError,
     ManualDecisionContext,
     _parse_top20_gene_ids,
+    _write_snapshot_json,
     add_manual_candidate,
     build_candidate_snapshot_from_rows,
     build_manual_candidate_addition,
@@ -47,9 +48,11 @@ from mcp_server_phytomni.api.routes.executions_v2 import (
 )
 from mcp_server_phytomni.config.settings import SensitiveConfig
 from mcp_server_phytomni.contracts.candidate_snapshot import (
+    SnapshotContractError,
     replay_candidate_snapshot,
     validate_candidate_snapshot,
 )
+from mcp_server_phytomni.contracts.canonical_json import CanonicalJsonError
 from mcp_server_phytomni.public_agent_catalog import public_agent_spec
 from mcp_server_phytomni.runtime.execution_drivers_v2 import RemoteFanoutDriver
 from mcp_server_phytomni.runtime.execution_journal_store_v2 import (
@@ -357,6 +360,65 @@ def test_manual_additions_keep_null_model_rank_and_decision_record() -> None:
         manual_addition_decision_event_record(
             addition, context=ManualDecisionContext(revision=0)
         )
+
+
+def test_manual_addition_guards_and_nan_rejection(tmp_path: Path) -> None:
+    """Reject unknown kwargs, bad timestamps, bad schema, and NaN."""
+    build_any = cast(Any, build_manual_candidate_addition)
+    add_any = cast(Any, add_manual_candidate)
+    snap = build_candidate_snapshot_from_rows([{"gene_id": "Os01g0000001"}])
+    for extra in ({"added_at": "2026-12-17T12:00:00.000Z"}, {"rank": 1}):
+        key = next(iter(extra))
+        with pytest.raises(TypeError, match=key):
+            build_any(
+                "Os01g9", source_ref="s", reason="r", step_seq=1, **extra
+            )
+        with pytest.raises(TypeError, match=key):
+            add_any(
+                snap, entity_id="Os01g9", source_ref="s", reason="r", **extra
+            )
+
+    ts_err = "added_ts must match YYYY-MM-DDTHH:mm:ss.sssZ"
+    for bad_ts in (
+        "2026-12-17T12:00:00Z",
+        "\u0662026-12-18T00:00:00.000Z",
+        "2026-12-17T12:00:00.000Z\n",
+    ):
+        with pytest.raises(ValueError, match=ts_err):
+            build_manual_candidate_addition(
+                "Os01g9",
+                source_ref="s",
+                reason="r",
+                step_seq=1,
+                added_ts=bad_ts,
+            )
+    with pytest.raises(ValueError, match=ts_err):
+        add_manual_candidate(
+            snap,
+            entity_id="Os01g9",
+            source_ref="s",
+            reason="r",
+            added_ts="2026-12-17T12:00:00Z",
+        )
+    bad_opts = CandidateSnapshotOptions(source_file_sha256="bad")
+    with pytest.raises(SnapshotContractError) as row_exc:
+        build_candidate_snapshot_from_rows(
+            [{"gene_id": "Os01g0000001"}], options=bad_opts
+        )
+    assert row_exc.value.code == "schema"
+    with pytest.raises(SnapshotContractError) as add_exc:
+        add_manual_candidate(
+            {**snap, "source_file_sha256": "bad"},
+            entity_id="Os01g9",
+            source_ref="s",
+            reason="r",
+        )
+    assert add_exc.value.code == "schema"
+    bad_snapshot = {"candidates": [{"score": float("nan")}]}
+    with pytest.raises(CanonicalJsonError):
+        build_network_snapshot_artifact_descriptor(bad_snapshot)
+    with pytest.raises(ValueError):
+        _write_snapshot_json(tmp_path / "bad.json", bad_snapshot)
 
 
 def _stub_network_agent() -> GeneNetworkAgents:
@@ -913,12 +975,20 @@ def test_non_finite_score_is_rejected(bad: str) -> None:
 
 
 def test_full_snapshot_without_source_ref_is_rejected() -> None:
-    """Rows-only full snapshots need an explicit source reference."""
-    with pytest.raises(ValueError, match="source_ref"):
-        build_candidate_snapshot_from_rows(
-            [{"gene_id": "Os01g0000001"}],
-            options=CandidateSnapshotOptions(full_table=True),
-        )
+    """Rows-only full snapshots need a non-blank source reference."""
+    rows = [{"gene_id": "Os01g0000001"}]
+    for ref in (None, "   "):
+        with pytest.raises(ValueError, match="source_ref"):
+            build_candidate_snapshot_from_rows(
+                rows,
+                options=CandidateSnapshotOptions(
+                    full_table=True, source_ref=ref
+                ),
+            )
+    partial = build_candidate_snapshot_from_rows(
+        rows, options=CandidateSnapshotOptions(source_ref="   ")
+    )
+    assert partial["source_ref"] is None
 
 
 def test_rows_without_file_have_null_source_digest() -> None:
