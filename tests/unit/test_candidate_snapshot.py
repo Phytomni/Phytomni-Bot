@@ -449,20 +449,22 @@ def test_prompt_contract_requests_pre_cutoff_snapshot_metadata(
     _goal, instructions, _data = getattr(agent, "_analysis_prompt_parts")(
         "gene_network_analysis", "osa", "TO:0000207"
     )
-    for required_token in (
-        ".phytomni-artifacts.json",
-        "source_row_index",
-        "raw_rank",
-        "gene_id",
-        "entity_id",
-        "score",
-        "network_evidence",
-        "data_version",
-        "source_file_sha256",
-        "missing_scope_note",
-    ):
-        assert required_token in instructions
-
+    assert (
+        ".phytomni-artifacts.json" in instructions
+        and "schema_version" in instructions
+        and "source_row_index" in instructions
+        and "initial_rank" in instructions
+        and "raw_id" in instructions
+        and "entity_id" in instructions
+        and "score" in instructions
+        and "network_evidence" in instructions
+        and "data_version" in instructions
+        and "source_file_sha256" in instructions
+        and "scope_flag" in instructions
+        and "truncated_only" in instructions
+        and "missing_scope_note" in instructions
+    )
+    assert "raw_rank" not in instructions and "coverage" not in instructions
     assert (
         append_network_candidate_snapshot_contract(instructions)
         == instructions

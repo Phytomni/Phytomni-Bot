@@ -111,12 +111,14 @@ _CANONICAL_ID_HEADER_CANDIDATES: Final[tuple[str, ...]] = (
 NETWORK_CANDIDATE_SNAPSHOT_INSTRUCTIONS = """### CANDIDATE SNAPSHOT CONTRACT
 
 Persist the complete pre-cutoff candidate table before applying any top-20
-truncation (`scientific_data` in `.phytomni-artifacts.json`). Retain every
-candidate row beyond rank 20 and include `source_row_index`, `raw_rank`,
-`gene_id`, `entity_id`, `score`, `network_evidence`, `data_version`, and
-`source_file_sha256`. When only a truncated top-20 table is available, set
-`coverage` to `"partial"` with an explicit `missing_scope_note` instead of
-fabricating ranks beyond 20.
+truncation (`scientific_data` in `.phytomni-artifacts.json`). Emit the
+`candidate-snapshot/v1` schema (`schema_version: 1`) retaining every
+candidate row beyond rank 20 with `source_row_index`, `initial_rank`,
+`raw_id`, `entity_id`, `score`, `network_evidence`, `data_version`, and
+`source_file_sha256`. Set `scope_flag` to `"full_snapshot"` only when the
+full pre-truncation table is persisted; when only a truncated top-20 table
+is available, set `scope_flag` to `"truncated_only"` with an explicit
+`missing_scope_note` instead of fabricating ranks beyond 20.
 """
 
 

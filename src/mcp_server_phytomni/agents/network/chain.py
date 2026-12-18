@@ -126,7 +126,13 @@ _SOURCE_ROW_INDEX_CANDIDATES: Final[tuple[str, ...]] = (
     "row_index",
 )
 _RAW_RANK_CANDIDATES: Final[tuple[str, ...]] = ("raw_rank", "rank")
-_SCORE_CANDIDATES: Final[tuple[str, ...]] = ("score", "weight", "importance")
+_INDEX_RANK_CANDIDATES: Final[tuple[str, ...]] = ("index",)
+_SCORE_CANDIDATES: Final[tuple[str, ...]] = (
+    "score",
+    "weight",
+    "importance",
+    "degree",
+)
 _EVIDENCE_CANDIDATES: Final[tuple[str, ...]] = (
     "network_evidence",
     "evidence",
@@ -243,10 +249,37 @@ class ChainTop20MissingError(FileNotFoundError):
         super().__init__(full_message)
 
 
+def _can_use_index_as_rank(
+    rows: Sequence[Mapping[str, Any]],
+    opts: CandidateSnapshotOptions,
+) -> bool:
+    """Return True when ``index`` is strictly 1-based and no rank exists.
+
+    Upstream ``construct_network.py`` writes ``index,gene_id,degree`` with a
+    1-based ``index``. A 0-based pandas ``index`` or malformed cell disables
+    this fallback table-wide so row 0 is never sorted behind later rows.
+    """
+    saw_index = False
+    for row in rows:
+        if not str(row.get(opts.gene_id_key) or "").strip():
+            continue
+        if first_present(row, _RAW_RANK_CANDIDATES) is not None:
+            return False
+        raw_index = first_present(row, _INDEX_RANK_CANDIDATES)
+        if raw_index is None:
+            continue
+        if parse_optional_int(raw_index, minimum=1) is None:
+            return False
+        saw_index = True
+    return saw_index
+
+
 def _parse_single_row(
     row_index: int,
     row: Mapping[str, Any],
     opts: CandidateSnapshotOptions,
+    *,
+    rank_candidates: tuple[str, ...] = _RAW_RANK_CANDIDATES,
 ) -> tuple[dict[str, Any], dict[str, str], str | None, str | None] | None:
     """Parse one non-blank candidate row and its alias/scope metadata."""
     raw_id = str(row.get(opts.gene_id_key) or "").strip()
@@ -267,9 +300,7 @@ def _parse_single_row(
     row_idx = parse_optional_int(
         first_present(row, _SOURCE_ROW_INDEX_CANDIDATES), minimum=0
     )
-    rank = parse_optional_int(
-        first_present(row, _RAW_RANK_CANDIDATES), minimum=1
-    )
+    rank = parse_optional_int(first_present(row, rank_candidates), minimum=1)
     score = parse_optional_float(first_present(row, _SCORE_CANDIDATES))
     if score is not None and not math.isfinite(score):
         raise ValueError(f"non-finite score at source_row_index {row_index}")
@@ -302,8 +333,15 @@ def _parse_candidate_rows(
         ),
         "explicit_full": False,
     }
+    rank_candidates = (
+        _INDEX_RANK_CANDIDATES
+        if _can_use_index_as_rank(rows, opts)
+        else _RAW_RANK_CANDIDATES
+    )
     for row_index, row in enumerate(rows):
-        parsed = _parse_single_row(row_index, row, opts)
+        parsed = _parse_single_row(
+            row_index, row, opts, rank_candidates=rank_candidates
+        )
         if parsed is None:
             continue
         entry, aliases, row_ver, scope_token = parsed
