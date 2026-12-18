@@ -45,7 +45,7 @@ _REAL_ASYNC_REQUEST = httpx.AsyncClient.request
 # ``_normalized_openapi`` helper removes only unstable version/server
 # fields.
 _OPENAPI_HASH = (
-    "9a414c387fcfb41c7d766eac89688952f134d6fcbbd84f59f1fefe43ff29c223"
+    "0c03af09d0f3f079dede650c2ca9ae06a090194c3cd7d7491589f8ff17214d0e"
 )
 
 
