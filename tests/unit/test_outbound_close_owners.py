@@ -317,6 +317,13 @@ _EXPECTED_CLOSE_OWNERS: dict[str, Counter[str]] = {
     "mcp_server_phytomni/runtime/outbound/registry.py": Counter(
         {"OutboundPoolRegistry._acquire": 2}
     ),
+    "mcp_server_phytomni/runtime/provenance_export.py": Counter(
+        {
+            "_load_relay_audit": 1,
+            "_open_readonly_sqlite": 1,
+            "collect_provenance_records": 1,
+        }
+    ),
     "mcp_server_phytomni/runtime/run_registry_views.py": Counter(
         {"RunRegistryViewsMixin.claim_a2ui_action": 1}
     ),
@@ -410,6 +417,7 @@ _EXPECTED_CLOSE_PATH_DISPOSITIONS: dict[str, _CloseDisposition] = {
     "mcp_server_phytomni/runtime/outbound/registry.py": (
         "server_outbound_owner"
     ),
+    "mcp_server_phytomni/runtime/provenance_export.py": "local_not_outbound",
     "mcp_server_phytomni/runtime/run_registry_views.py": "local_not_outbound",
     "mcp_server_phytomni/runtime/sqlite.py": "local_not_outbound",
     "mcp_server_phytomni/runtime/task_manager.py": "local_not_outbound",

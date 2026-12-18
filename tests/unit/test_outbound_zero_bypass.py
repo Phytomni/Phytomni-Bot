@@ -322,6 +322,11 @@ _EXPECTED_LOCAL_SQLITE_CALLS: Counter[_CallSite] = Counter(
             "SQLiteExecutionEventStore.get_projection",
             "sqlite3.connect",
         ): 1,
+        (
+            "mcp_server_phytomni/runtime/provenance_export.py",
+            "_open_readonly_sqlite",
+            "sqlite3.connect",
+        ): 2,
     }
 )
 
