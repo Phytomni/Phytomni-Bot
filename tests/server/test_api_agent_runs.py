@@ -703,3 +703,31 @@ async def test_agent_run_remote_returns_chokepoint_run_id(
     # absence so a future regression that always-sets the flag does
     # not silently degrade every 202 response.
     assert "degraded_tracking" not in body
+
+
+@pytest.mark.parametrize(
+    ("slug", "payload"),
+    [
+        ("knowledge", {"user_query": "secret payload without wrapper"}),
+        ("network", {}),
+    ],
+)
+async def test_agent_run_invalid_or_missing_arguments_returns_422(
+    api_client: httpx.AsyncClient,
+    issued_api_key: str,
+    slug: str,
+    payload: dict[str, Any],
+) -> None:
+    """Missing arguments wrapper or required tool fields return HTTP 422."""
+    response = await api_client.post(
+        f"/v1/agents/{slug}/runs",
+        headers={"Authorization": f"Bearer {issued_api_key}"},
+        json=payload,
+    )
+
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["code"] == "invalid_request"
+    assert error["stage"] == "request_validation"
+    assert error["retryable"] is False
+    assert "secret payload" not in response.text

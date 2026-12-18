@@ -13,7 +13,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from mcp.shared.exceptions import McpError
-from mcp.types import INTERNAL_ERROR
+from mcp.types import INTERNAL_ERROR, INVALID_PARAMS
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ..agents.knowledge.retrieval_result import RETRIEVAL_UNAVAILABLE_MESSAGE
@@ -141,6 +141,16 @@ def register_error_handlers(
                         "upstream_timeout" if is_timeout else "upstream_failed"
                     ),
                     retryable=True,
+                ),
+            )
+        if exc.error.code == INVALID_PARAMS:
+            return app_attr("_error_response")(
+                422,
+                _SAFE_DEFAULT_MESSAGES[422],
+                options=_ErrorResponseOptions(
+                    code="invalid_request",
+                    stage="request_validation",
+                    retryable=False,
                 ),
             )
         if (

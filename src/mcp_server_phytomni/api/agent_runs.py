@@ -20,6 +20,8 @@ from inspect import Parameter, Signature
 from typing import Any, NotRequired, TypedDict, Unpack, cast
 
 from fastapi.responses import JSONResponse
+from mcp.shared.exceptions import McpError
+from mcp.types import INVALID_PARAMS
 
 from ..agents.brief_gene.resolve_query import resolve_brief_gene_user_query
 from ..agents.deep_genome.resolve_query import resolve_deep_genome_user_query
@@ -681,6 +683,16 @@ async def _invoke_agent_run_request(
             stage="run_persist",
             retryable=False,
         ) from exc
+    except McpError as exc:
+        if exc.error.code == INVALID_PARAMS:
+            raise
+        if agent in _app_attr("_REMOTE_AGENT_SLUGS"):
+            return _failed_remote_runtime_response(
+                owner=preflight.owner,
+                execution_id=execution_id,
+                agent=agent,
+            )
+        raise
     except Exception:
         if agent in _app_attr("_REMOTE_AGENT_SLUGS"):
             return _failed_remote_runtime_response(

@@ -17,7 +17,7 @@ from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from mcp.shared.exceptions import McpError
-from mcp.types import INTERNAL_ERROR, ErrorData
+from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, ErrorData
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
 from tests.support.http_fakes import open_asgi_client
@@ -412,3 +412,31 @@ async def test_http_safe_validation_and_lifecycle_envelopes() -> None:
         ),
     )
     assert life_body.status_code == 500
+
+
+async def test_mcp_invalid_params_maps_to_422_envelope() -> None:
+    """MCP INVALID_PARAMS maps to a safe 422 invalid_request envelope."""
+    app = FastAPI()
+    register_error_handlers(app, lambda _name: error_response)
+    handler = app.exception_handlers[McpError]
+    exc = McpError(
+        ErrorData(
+            code=INVALID_PARAMS,
+            message=(
+                "Invalid arguments for KnowledgeAgent: user_query: missing"
+            ),
+        )
+    )
+
+    response = await cast(Awaitable[Any], handler(_request(), exc))
+
+    assert response.status_code == 422
+    assert json.loads(response.body) == {
+        "error": {
+            "code": "invalid_request",
+            "message": "request validation failed",
+            "request_id": "unknown",
+            "stage": "request_validation",
+            "retryable": False,
+        }
+    }
