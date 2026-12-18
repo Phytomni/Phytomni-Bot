@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, TypedDict, Unpack, cast
 
@@ -695,6 +695,17 @@ class DeepGenomeDispatchMixin:
             getattr(self.deep_genome_config, "RETRIABLE_CODES", (429, 503))
         )
         max_retries = int(getattr(self.deep_genome_config, "MAX_RETRIES", 2))
+        query_fn: (
+            Callable[[str, JsonPostRetry], Awaitable[Mapping[str, Any]]] | None
+        ) = None
+        if callable(self.__dict__.get("_bi_json")):
+
+            async def _custom_query(
+                sql: str, _retry: JsonPostRetry
+            ) -> Mapping[str, Any]:
+                return await self._bi_json(sql)
+
+            query_fn = _custom_query
         return await resolve_many(
             list(enumerate(gene_ids)),
             retry=JsonPostRetry(
@@ -703,6 +714,7 @@ class DeepGenomeDispatchMixin:
                 retriable_codes=retriable,
                 message="BI rice gene id lookup failed",
             ),
+            query_fn=query_fn,
         )
 
     def _seed_analysis_plan(
@@ -735,39 +747,33 @@ class DeepGenomeDispatchMixin:
         )
 
     async def _prepare_analysis_tasks(self: Any, state: DeepGenomeState):
-        """Initialize analysis tasks for parallel execution.
-
-        The immutable work-item plan owns the concrete analysis universe.
-        ``analysis_tasks`` remains the eleven-entry logical branch list used
-        by the existing LangGraph barrier, while ``work_items`` carries all
-        twelve serialized concrete jobs (protein and promoter design are two
-        jobs under the one ``digital_design`` section).
-
-        Args:
-            state: Current workflow state containing gene_id and species_code.
-
-        Returns:
-            Dict with the legacy logical ``analysis_tasks`` list and the
-            serialized concrete ``work_items`` list.
-        """
+        """Initialize the 11 logical branches and 12 concrete work items."""
         gene_id = state["gene_id"]
         species_code = state.get("species_code", "")
-        resolved_gene_id = (
-            await DeepGenomeDispatchMixin._resolve_analysis_gene_id(
-                self,
-                species_code,
-                gene_id,
-            )
+        batch = await DeepGenomeDispatchMixin._resolve_analysis_gene_ids(
+            self, species_code, [gene_id]
         )
+        if batch is not None and batch.rows:
+            row = batch.rows[0]
+            resolved_gene_id = (
+                row.rgap_msu_ids[0] if row.rgap_msu_ids else gene_id
+            )
+            extra: dict[str, Any] = {"rice_gene_id_mapping": row.to_dict()}
+        else:
+            resolved_gene_id = (
+                await DeepGenomeDispatchMixin._resolve_analysis_gene_id(
+                    self, species_code, gene_id
+                )
+            )
+            extra = {}
         plan = build_work_item_plan(species_code, gene_id, resolved_gene_id)
         DeepGenomeDispatchMixin._seed_analysis_plan(self, state, plan)
         return {
             "analysis_tasks": build_logical_analysis_tasks(
-                plan,
-                species_code,
-                gene_id,
+                plan, species_code, gene_id
             ),
             "work_items": [asdict(item) for item in plan],
+            **extra,
         }
 
     async def _poll_remote_submission(

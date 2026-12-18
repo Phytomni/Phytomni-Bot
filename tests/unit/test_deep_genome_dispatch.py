@@ -469,7 +469,14 @@ async def test_prepare_analysis_tasks_escapes_gene_id_and_builds_tasks() -> (
     async def _fake_bi_json(sql: str) -> dict[str, Any]:
         """Record the SQL and return a canned osa id-table row."""
         recorded["sql"] = sql
-        return {"data": [{"msu_gene_id": "LOC_Os01g012345"}]}
+        return {
+            "data": [
+                {
+                    "gene_id": "Os01'; DROP TABLE id_table; --",
+                    "msu_gene_id": "LOC_Os01g012345",
+                }
+            ]
+        }
 
     setattr(harness, "_bi_json", _fake_bi_json)
     prepare = getattr(harness, "_prepare_analysis_tasks")
@@ -551,7 +558,14 @@ async def test_prepare_analysis_tasks_generic_types_match_node_constant() -> (
 
     async def _fake_bi_json(sql: str) -> dict[str, Any]:
         del sql
-        return {"data": [{"msu_gene_id": "LOC_Os01g012345"}]}
+        return {
+            "data": [
+                {
+                    "gene_id": "Os01g012345",
+                    "msu_gene_id": "LOC_Os01g012345",
+                }
+            ]
+        }
 
     setattr(harness, "_bi_json", _fake_bi_json)
     prepare = getattr(harness, "_prepare_analysis_tasks")
@@ -834,3 +848,51 @@ async def test_resolve_analysis_gene_ids_preserves_one_to_many_mappings(
         )
         is None
     )
+
+
+async def test_prepare_analysis_tasks_uses_batch_rice_resolver_keeps_ambiguous(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_prepare_analysis_tasks routes osa via batch resolver keeping 1:N."""
+    harness = DispatchHarness("/tmp/deep-out")
+    calls = 0
+
+    async def fake_bi_query(sql: str, *, retry: Any) -> dict[str, Any]:
+        nonlocal calls
+        del sql, retry
+        calls += 1
+        return {
+            "message": "ok",
+            "data": [
+                {
+                    "gene_id": "Os04g0100400",
+                    "msu_gene_id": "LOC_Os04g01040",
+                    "mapping_version": "rice-id-map-2026.01",
+                },
+                {
+                    "gene_id": "Os04g0100400",
+                    "msu_gene_id": "LOC_Os04g01045",
+                    "mapping_version": "rice-id-map-2026.01",
+                },
+            ],
+        }
+
+    monkeypatch.setattr(rice_gene_ids, "bi_query", fake_bi_query)
+    prepare = getattr(harness, "_prepare_analysis_tasks")
+    result = await prepare({"gene_id": "Os04g0100400", "species_code": "osa"})
+
+    assert calls == 1
+    tissue = next(
+        task
+        for task in result["analysis_tasks"]
+        if task["analysis_type"] == "gene_expression_tissues"
+    )
+    assert tissue["target_gene"] == "LOC_Os04g01040"
+    assert result["rice_gene_id_mapping"] == {
+        "row_index": 0,
+        "input_id": "Os04g0100400",
+        "mapping_status": "ambiguous",
+        "mapping_version": "rice-id-map-2026.01",
+        "rap_db_ids": ["Os04g0100400"],
+        "rgap_msu_ids": ["LOC_Os04g01040", "LOC_Os04g01045"],
+    }

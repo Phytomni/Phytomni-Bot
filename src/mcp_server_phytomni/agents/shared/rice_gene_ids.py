@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -391,34 +391,60 @@ def _build_resolved_row(
     return _resolve_unclassified_row(row_index, input_id, normalized, lookup)
 
 
+def _chunk_rap_candidates(
+    raw_value: object,
+    queried: frozenset[str],
+) -> tuple[str, ...]:
+    """Return split RAP-DB candidates plus any exact queried string."""
+    raw_gene = str(raw_value or "").strip()
+    candidates = _split_id_cell(raw_gene)
+    if raw_gene and raw_gene.casefold() in queried:
+        return tuple(dict.fromkeys((*candidates, raw_gene)))
+    return candidates
+
+
+def _make_query_executor(
+    query_fn: (
+        Callable[[str, JsonPostRetry], Awaitable[Mapping[str, Any]]] | None
+    ),
+    retry: JsonPostRetry,
+) -> Callable[[str], Awaitable[Mapping[str, Any]]]:
+    """Build a single-argument SQL executor for chunked rice ID lookups."""
+
+    async def _execute(sql: str) -> Mapping[str, Any]:
+        if query_fn is not None:
+            return await query_fn(sql, retry)
+        return await bi_query(sql, retry=retry)
+
+    return _execute
+
+
 async def _fetch_chunk_mappings(
     chunk: Sequence[str],
     *,
-    retry: JsonPostRetry,
+    execute: Callable[[str], Awaitable[Mapping[str, Any]]],
     rap_to_msu: dict[str, set[str]],
     msu_to_rap: dict[str, set[str]],
 ) -> str | None:
     literals = ", ".join(sql_literal(gene_id) for gene_id in chunk)
-    sql = (
+    response = await execute(
         "SELECT * FROM id_table WHERE species_code = 'osa' "
         f"AND (gene_id IN ({literals}) OR msu_gene_id IN ({literals}))"
     )
-    response = await bi_query(sql, retry=retry)
     if not isinstance(response, Mapping):
         raise ValueError("unexpected BI query payload")
     raw_rows = response.get("data")
     if not isinstance(raw_rows, list):
         raise ValueError("missing BI query rows")
     observed_version: str | None = None
+    queried = frozenset(gene_id.casefold() for gene_id in chunk)
     for row in raw_rows:
         if not isinstance(row, Mapping):
             continue
         if observed_version is None:
             observed_version = _row_mapping_version(row)
-        rap_candidates = _split_id_cell(row.get("gene_id"))
-        msu_candidates = _split_id_cell(row.get("msu_gene_id"))
-        for rap_id in rap_candidates:
-            for msu_id in msu_candidates:
+        for rap_id in _chunk_rap_candidates(row.get("gene_id"), queried):
+            for msu_id in _split_id_cell(row.get("msu_gene_id")):
                 _record_mapping_pair(rap_id, msu_id, rap_to_msu, msu_to_rap)
     return observed_version
 
@@ -429,6 +455,9 @@ async def resolve_many(
     retry: JsonPostRetry,
     chunk_size: int = 100,
     mapping_version: str | None = None,
+    query_fn: (
+        Callable[[str, JsonPostRetry], Awaitable[Mapping[str, Any]]] | None
+    ) = None,
 ) -> RiceGeneIdBatch:
     """Resolve rice RAP-DB and RGAP/MSU IDs in bounded batches."""
     if chunk_size < 1:
@@ -450,12 +479,12 @@ async def resolve_many(
     rap_to_msu: dict[str, set[str]] = {}
     msu_to_rap: dict[str, set[str]] = {}
     observed_version: str | None = None
+    execute = _make_query_executor(query_fn, retry)
     try:
         for start in range(0, len(unique_ids), chunk_size):
-            chunk = unique_ids[slice(start, start + chunk_size)]
             chunk_version = await _fetch_chunk_mappings(
-                chunk,
-                retry=retry,
+                unique_ids[slice(start, start + chunk_size)],
+                execute=execute,
                 rap_to_msu=rap_to_msu,
                 msu_to_rap=msu_to_rap,
             )
@@ -470,14 +499,13 @@ async def resolve_many(
             ),
             service_error=True,
         )
-    resolved_version = observed_version or effective_version
     lookup = _MappingLookup(
         rap_to_msu=rap_to_msu,
         msu_to_rap=msu_to_rap,
-        mapping_version=resolved_version,
+        mapping_version=observed_version or effective_version,
     )
     return RiceGeneIdBatch(
-        mapping_version=resolved_version,
+        mapping_version=lookup.mapping_version,
         rows=tuple(
             _build_resolved_row(row_index, str(raw_id), lookup)
             for row_index, raw_id in inputs

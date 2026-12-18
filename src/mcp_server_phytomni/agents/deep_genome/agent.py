@@ -14,7 +14,7 @@ import asyncio
 import logging
 import operator
 import sqlite3
-from typing import Annotated, Any, NamedTuple, TypedDict
+from typing import Annotated, Any, NamedTuple, NotRequired, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
@@ -243,6 +243,7 @@ class DeepGenomeState(TypedDict):
     task_submit_sleep: int
     analysis_tasks: list[dict[str, Any]]
     work_items: list[dict[str, Any]]
+    rice_gene_id_mapping: NotRequired[dict[str, Any]]
     raw_analyst_data: Annotated[dict[str, Any], update_dict]
     analyst_summaries: Annotated[dict, update_dict]
     synthesize_report: str | None
