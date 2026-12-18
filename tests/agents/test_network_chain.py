@@ -667,19 +667,19 @@ async def test_chain_persists_pre_cutoff_snapshot_and_artifact_descriptor(
         "TO:0000207",
         manual_additions=[
             {
-                "gene_id": "Os01g0000099",
-                "source": "domain_expert_review",
-                "added_at": "2026-12-17T12:00:00Z",
-                "rationale": "Mutant phenotype evidence.",
+                "entity_id": "Os01g0000099",
+                "source_ref": "domain_expert_review",
+                "added_ts": "2026-12-17T12:00:00.000Z",
+                "reason": "Mutant phenotype evidence.",
             }
         ],
     )
 
     assert len(result["gene_ids"]) == 20
     snapshot = result["candidate_snapshot"]
-    assert snapshot["coverage"] == "full"
-    assert len(snapshot["raw_candidates"]) == 22
-    assert snapshot["manual_additions"][0]["model_raw_rank"] is None
+    assert snapshot["scope_flag"] == "truncated_only"
+    assert len(snapshot["candidates"]) == 22
+    assert "initial_rank" not in snapshot["manual_additions"][0]
     _assert_snapshot_file_matches(result["candidate_snapshot_path"], snapshot)
     artifacts = result["execution"]["artifacts"]
     assert len(artifacts) == 1

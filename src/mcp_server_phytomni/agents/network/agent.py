@@ -13,7 +13,6 @@ them through AnalystAgent, and returns submitted task metadata.
 import hashlib
 import json
 import logging
-import math
 import operator
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -22,6 +21,8 @@ from typing import (
     Annotated,
     Any,
     Final,
+    TypedDict,
+    Unpack,
 )
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -29,6 +30,14 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from ...common.prompts import get_prompt
 from ...config.defaults import GeneNetworkConfig, resolve_compute_resource
 from ...config.settings import SensitiveConfig, get_sensitive_config
+from ...contracts.candidate_snapshot import (
+    MAX_DISPATCH,
+    ReplayItem,
+    finalize_candidate_snapshot,
+    replay_candidate_snapshot,
+    replay_items,
+)
+from ...contracts.canonical_json import canonical_json_bytes
 from ...graphs.analyst_dispatch_adapters import submit_analyst_via_subgraph
 from ...runtime.artifact_roles import append_artifact_manifest_contract
 from ...runtime.langgraph_runner import ensure_checkpointer
@@ -205,14 +214,21 @@ def _extract_candidate_snapshot(
     return None
 
 
-@dataclass(frozen=True, slots=True)
-class CandidateSnapshotOptions:
-    """Configuration options for pre-cutoff candidate snapshot capture."""
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _SnapshotProvenanceOptions:
+    """Optional provenance and scope flags for snapshot capture."""
 
-    gene_id_key: str = "gene_id"
     source_file_sha256: str | None = None
     data_version: str | None = None
     full_table: bool | None = None
+    source_ref: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateSnapshotOptions(_SnapshotProvenanceOptions):
+    """Configuration options for pre-cutoff candidate snapshot capture."""
+
+    gene_id_key: str = "gene_id"
     alias_map: Mapping[str, str] | None = None
     manual_additions: Sequence[Mapping[str, Any]] | None = None
     max_rows: int = DEFAULT_TOP20_MAX_ROWS
@@ -229,107 +245,117 @@ class ManualDecisionContext:
     snapshot_sha256: str | None = None
 
 
-def canonical_json_bytes(payload: Mapping[str, Any]) -> bytes:
-    """Encode a mapping as canonical UTF-8 JSON bytes."""
-    return json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
+def _now_ts() -> str:
+    """Return the current UTC time with millisecond precision."""
+    return (
+        datetime.now(UTC)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )
 
 
-def compute_snapshot_sha256(snapshot: Mapping[str, Any]) -> str:
-    """Compute a deterministic SHA-256 digest of snapshot contents."""
-    payload = {k: v for k, v in snapshot.items() if k != "snapshot_sha256"}
-    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+class _ManualAdditionOptions(TypedDict, total=False):
+    """Optional timestamp and target rank for one manual addition."""
+
+    added_ts: str | None
+    target_rank: int | None
+
+
+class _ManualAdditionDetails(_ManualAdditionOptions, total=False):
+    """Optional metadata fields for ``build_manual_candidate_addition``."""
+
+    score: float | None
+    network_evidence: str | None
 
 
 def build_manual_candidate_addition(
-    gene_id: str,
+    entity_id: str,
     *,
-    source: str,
-    rationale: str,
-    added_at: str | None = None,
+    source_ref: str,
+    reason: str,
+    step_seq: int,
+    **details: Unpack[_ManualAdditionDetails],
 ) -> dict[str, Any]:
-    """Build a manual candidate addition with ``model_raw_rank=None``."""
-    clean_gene = gene_id.strip()
-    clean_source = source.strip()
-    clean_rationale = rationale.strip()
-    if not clean_gene or not clean_source or not clean_rationale:
+    """Build one contract ``manual_additions`` record."""
+    clean_entity = entity_id.strip()
+    clean_source = source_ref.strip()
+    clean_reason = reason.strip()
+    if not clean_entity or not clean_source or not clean_reason:
         raise ValueError(
-            "manual addition requires non-empty gene_id, source, and rationale"
+            "manual addition requires entity_id, source_ref, and reason"
         )
-    if added_at is None:
-        timestamp = (
-            datetime.now(UTC)
-            .replace(microsecond=0)
-            .isoformat()
-            .replace("+00:00", "Z")
-        )
+    added_ts = details.get("added_ts")
+    if added_ts is None:
+        timestamp = _now_ts()
     else:
-        timestamp = added_at.strip()
+        timestamp = added_ts.strip()
         if not timestamp:
-            raise ValueError("added_at must not be blank")
+            raise ValueError("added_ts must not be blank")
     return {
-        "gene_id": clean_gene,
-        "source": clean_source,
-        "added_at": timestamp,
-        "rationale": clean_rationale,
-        "model_raw_rank": None,
+        "entity_id": clean_entity,
+        "reason": clean_reason,
+        "source_ref": clean_source,
+        "added_ts": timestamp,
+        "step_seq": step_seq,
+        "target_rank": details.get("target_rank"),
+        "score": details.get("score"),
+        "network_evidence": details.get("network_evidence"),
+    }
+
+
+def cutoff_event(
+    step_seq: int, item: ReplayItem, *, keep: bool
+) -> dict[str, Any]:
+    """Build one ``top20_cutoff`` keep or exclude event."""
+    return {
+        "step_seq": step_seq,
+        "stage": "top20_cutoff",
+        "source_row_index": item.source_row_index,
+        "entity_id": item.entity_id,
+        "action": "keep" if keep else "exclude",
+        "reason": None if keep else "below_top20_cutoff",
+        "new_rank": None,
+        "new_score": None,
     }
 
 
 def add_manual_candidate(
     snapshot: Mapping[str, Any],
     *,
-    gene_id: str,
-    source: str,
-    rationale: str,
-    added_at: str | None = None,
+    entity_id: str,
+    source_ref: str,
+    reason: str,
+    **options: Unpack[_ManualAdditionOptions],
 ) -> dict[str, Any]:
-    """Return a snapshot copy with a manual addition and updated digest."""
-    entry = build_manual_candidate_addition(
-        gene_id, source=source, rationale=rationale, added_at=added_at
+    """Return a new snapshot with one more manual addition.
+
+    The addition takes the next ``step_seq``; entries pushed past the
+    dispatch limit get explicit exclude events, so the replayed list
+    stays the dispatched list.
+    """
+    events = [dict(e) for e in snapshot["filter_events"]]
+    manuals = [dict(m) for m in snapshot["manual_additions"]]
+    seq = len(events) + len(manuals) + 1
+    manuals.append(
+        build_manual_candidate_addition(
+            entity_id,
+            source_ref=source_ref,
+            reason=reason,
+            step_seq=seq,
+            added_ts=options.get("added_ts"),
+            target_rank=options.get("target_rank"),
+        )
     )
-    additions = [
-        dict(item)
-        for item in snapshot.get("manual_additions", [])
-        if isinstance(item, Mapping)
-    ]
-    additions.append(entry)
-    events = [
-        dict(item)
-        for item in snapshot.get("filter_events", [])
-        if isinstance(item, Mapping)
-    ]
-    next_seq = max(
-        (
-            int(item["step_seq"])
-            for item in events
-            if isinstance(item.get("step_seq"), int)
-            and not isinstance(item.get("step_seq"), bool)
-        ),
-        default=0,
-    )
-    events.append(
-        {
-            "step_seq": next_seq + 1,
-            "stage": "manual_addition",
-            "action": "add_manual_candidate",
-            "gene_id": entry["gene_id"],
-            "entity_id": entry["gene_id"],
-            "reason": entry["rationale"],
-            "source": entry["source"],
-        }
-    )
-    updated = {
+    body = {
         **snapshot,
-        "manual_additions": additions,
         "filter_events": events,
+        "manual_additions": manuals,
     }
-    updated["snapshot_sha256"] = compute_snapshot_sha256(updated)
-    return updated
+    for item in replay_items(body)[MAX_DISPATCH:]:
+        seq += 1
+        events.append(cutoff_event(seq, item, keep=False))
+    body["top20_gene_ids"] = replay_candidate_snapshot(body)
+    return finalize_candidate_snapshot(body)
 
 
 def manual_addition_decision_event_record(
@@ -339,31 +365,28 @@ def manual_addition_decision_event_record(
 ) -> dict[str, Any]:
     """Build a pure-dict decision-event record for one manual addition."""
     ctx = context or ManualDecisionContext()
-    if addition.get("model_raw_rank") is not None:
-        raise ValueError("manual addition must keep model_raw_rank as None")
-    gene_id = str(addition.get("gene_id") or "").strip()
-    source = str(addition.get("source") or "").strip()
-    rationale = str(addition.get("rationale") or "").strip()
-    added_at = str(addition.get("added_at") or "").strip()
-    if not gene_id or not source or not rationale or not added_at:
+    entity_id = str(addition.get("entity_id") or "").strip()
+    source_ref = str(addition.get("source_ref") or "").strip()
+    reason = str(addition.get("reason") or "").strip()
+    added_ts = str(addition.get("added_ts") or "").strip()
+    if not entity_id or not source_ref or not reason or not added_ts:
         raise ValueError("manual addition record is incomplete")
     if ctx.revision < 1:
         raise ValueError("revision must be >= 1")
     digest = hashlib.sha256(
         canonical_json_bytes(
             {
-                "gene_id": gene_id,
-                "source": source,
-                "rationale": rationale,
-                "added_at": added_at,
+                "entity_id": entity_id,
+                "source_ref": source_ref,
+                "reason": reason,
+                "added_ts": added_ts,
             }
         )
     ).hexdigest()
     evidence_ref: dict[str, Any] = {
         "kind": "network_manual_addition",
-        "gene_id": gene_id,
-        "source": source,
-        "model_raw_rank": None,
+        "entity_id": entity_id,
+        "source_ref": source_ref,
     }
     if ctx.snapshot_sha256:
         evidence_ref["snapshot_sha256"] = ctx.snapshot_sha256
@@ -379,106 +402,8 @@ def manual_addition_decision_event_record(
         "action": "edit",
         "summary_digest": digest,
         "evidence_refs": [evidence_ref],
-        "created_at": added_at,
+        "created_at": added_ts,
     }
-
-
-def order_filter_events(
-    filter_events: Sequence[Mapping[str, Any]],
-) -> list[dict[str, Any]]:
-    """Sort filter events deterministically by ``step_seq``."""
-    normalized: list[dict[str, Any]] = []
-    for event in filter_events:
-        step_seq = event.get("step_seq")
-        if isinstance(step_seq, bool) or not isinstance(step_seq, int):
-            raise ValueError("every filter event requires an int step_seq")
-        normalized.append(dict(event))
-    return sorted(
-        normalized,
-        key=lambda item: (
-            int(item["step_seq"]),
-            str(item.get("stage") or ""),
-            str(item.get("action") or ""),
-            str(item.get("gene_id") or ""),
-            str(item.get("entity_id") or ""),
-        ),
-    )
-
-
-def _apply_exclude_replay_event(
-    event: Mapping[str, Any],
-    gene_id: str,
-    entity_id: object,
-    state: dict[str, Any],
-) -> None:
-    """Apply an ``exclude`` replay event without dropping canonical genes."""
-    selected: list[str] = state["selected_gene_ids"]
-    excluded: list[str] = state["excluded_gene_ids"]
-    reason = event.get("reason")
-    if reason == "duplicate_alias":
-        excluded_target = (
-            entity_id if isinstance(entity_id, str) and entity_id else gene_id
-        )
-    else:
-        excluded_target = gene_id
-        if gene_id in selected:
-            selected.remove(gene_id)
-    if excluded_target not in excluded:
-        excluded.append(excluded_target)
-    state["exclusion_reasons"][excluded_target] = (
-        str(reason) if reason is not None else None
-    )
-
-
-def _apply_replay_event(
-    event: Mapping[str, Any], state: dict[str, Any]
-) -> None:
-    """Apply one ordered filter event to the replay state."""
-    action = str(event.get("action") or "")
-    gene_id = event.get("gene_id")
-    entity_id = event.get("entity_id")
-    if action == "deduplicate_alias":
-        if (
-            isinstance(entity_id, str)
-            and entity_id
-            and isinstance(gene_id, str)
-            and gene_id
-        ):
-            state["alias_dedup_map"][entity_id] = gene_id
-        return
-    if not isinstance(gene_id, str) or not gene_id:
-        return
-    selected: list[str] = state["selected_gene_ids"]
-    excluded: list[str] = state["excluded_gene_ids"]
-    if action == "select":
-        if gene_id in excluded:
-            excluded.remove(gene_id)
-        if gene_id not in selected:
-            selected.append(gene_id)
-    elif action == "exclude":
-        _apply_exclude_replay_event(event, gene_id, entity_id, state)
-    elif action == "add_manual_candidate":
-        if gene_id not in state["manual_gene_ids"]:
-            state["manual_gene_ids"].append(gene_id)
-
-
-def replay_filter_events(
-    filter_events: Sequence[Mapping[str, Any]],
-) -> dict[str, Any]:
-    """Replay out-of-order ``filter_events`` sorted by ``step_seq``."""
-    ordered = order_filter_events(filter_events)
-    payload: dict[str, Any] = {
-        "ordered_events": ordered,
-        "selected_gene_ids": [],
-        "excluded_gene_ids": [],
-        "exclusion_reasons": {},
-        "alias_dedup_map": {},
-        "manual_gene_ids": [],
-    }
-    for event in ordered:
-        _apply_replay_event(event, payload)
-    digest = hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
-    return {**payload, "replay_sha256": digest}
 
 
 def first_present(
@@ -504,14 +429,13 @@ def parse_optional_int(value: str | None, *, minimum: int) -> int | None:
 
 
 def parse_optional_float(value: str | None) -> float | None:
-    """Parse a finite float string when valid."""
+    """Parse a float string when valid."""
     if value is None:
         return None
     try:
-        parsed = float(value)
+        return float(value)
     except ValueError:
         return None
-    return parsed if math.isfinite(parsed) else None
 
 
 def split_aliases(value: str | None) -> list[str]:

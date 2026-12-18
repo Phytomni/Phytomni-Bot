@@ -39,8 +39,6 @@ from mcp_server_phytomni.agents.network.chain import (
     build_manual_candidate_addition,
     capture_candidate_snapshot,
     manual_addition_decision_event_record,
-    order_filter_events,
-    replay_filter_events,
 )
 from mcp_server_phytomni.api.lifecycle_contract import SafeApiError
 from mcp_server_phytomni.api.routes.executions_v2 import (
@@ -48,6 +46,10 @@ from mcp_server_phytomni.api.routes.executions_v2 import (
     register_execution_v2_routes,
 )
 from mcp_server_phytomni.config.settings import SensitiveConfig
+from mcp_server_phytomni.contracts.candidate_snapshot import (
+    replay_candidate_snapshot,
+    validate_candidate_snapshot,
+)
 from mcp_server_phytomni.public_agent_catalog import public_agent_spec
 from mcp_server_phytomni.runtime.execution_drivers_v2 import RemoteFanoutDriver
 from mcp_server_phytomni.runtime.execution_journal_store_v2 import (
@@ -140,26 +142,29 @@ def _write_22_row_csv(path: Path, *, with_duplicate_row: bool = False) -> Path:
 def test_snapshot_precedes_top20_cutoff(tmp_path: Path) -> None:
     """Capture 22-row snapshot before cutoff, preserving top-20 order."""
     csv_path = _write_22_row_csv(tmp_path / "TO_0000207_top20_gene.csv")
-    legacy_ids = _parse_top20_gene_ids(csv_path)
-    snapshot = capture_candidate_snapshot(csv_path)
+    snapshot = capture_candidate_snapshot(
+        csv_path, options=CandidateSnapshotOptions(full_table=True)
+    )
+    validate_candidate_snapshot(snapshot)
 
     assert snapshot["schema_version"] == 1
-    assert snapshot["coverage"] == "full"
-    assert snapshot["scope_flag"] == "full"
+    assert "coverage" not in snapshot
+    assert snapshot["scope_flag"] == "full_snapshot"
+    assert snapshot["pre_truncation_total"] == 22
     assert snapshot["missing_scope_note"] is None
     assert snapshot["data_version"] == "network-ref-2026.01"
     expected_file_sha = hashlib.sha256(csv_path.read_bytes()).hexdigest()
     assert snapshot["source_file_sha256"] == expected_file_sha
     assert len(snapshot["snapshot_sha256"]) == 64
 
-    assert snapshot["top20_gene_ids"] == legacy_ids
+    assert snapshot["top20_gene_ids"] == _ids(range(1, 21))
     assert len(snapshot["top20_gene_ids"]) == 20
 
-    raw = snapshot["raw_candidates"]
+    raw = snapshot["candidates"]
     assert len(raw) == 22
     assert raw[0]["source_row_index"] == 0
-    assert raw[1]["entity_id"] == "OsSYN02_ALIAS"
-    assert raw[1]["gene_id"] == "Os01g0000002"
+    assert raw[1]["entity_id"] == "Os01g0000002"
+    assert raw[1]["raw_id"] == "Os01g0000002"
     assert snapshot["alias_dedup_map"] == {
         "OsSYN02_ALIAS": "Os01g0000002",
         "OsSYN02_ALT": "Os01g0000002",
@@ -169,35 +174,47 @@ def test_snapshot_precedes_top20_cutoff(tmp_path: Path) -> None:
     assert raw[3]["tie_group"] == "tie-0.95"
     assert raw[0]["tie_group"] is None
 
-    rank21 = next(item for item in raw if item["raw_rank"] == 21)
-    rank22 = next(item for item in raw if item["raw_rank"] == 22)
-    assert rank21["selection_status"] == "excluded_after_cutoff"
-    assert rank21["exclusion_reason"] == "below_top20_cutoff"
-    assert rank22["selection_status"] == "excluded_after_cutoff"
-    assert rank22["exclusion_reason"] == "below_top20_cutoff"
+    rank21 = next(item for item in raw if item["initial_rank"] == 21)
+    rank22 = next(item for item in raw if item["initial_rank"] == 22)
+    excluded = {
+        e["entity_id"]: e
+        for e in snapshot["filter_events"]
+        if e["action"] == "exclude"
+    }
+    assert excluded[rank21["entity_id"]]["reason"] == "below_top20_cutoff"
+    assert excluded[rank22["entity_id"]]["reason"] == "below_top20_cutoff"
 
 
 def test_snapshot_marks_duplicate_alias_rows_and_preserves_order(
     tmp_path: Path,
 ) -> None:
-    """Duplicate alias rows are tracked without breaking top-20 order."""
+    """Duplicate alias rows are deduplicated and order is preserved."""
     csv_path = _write_22_row_csv(
         tmp_path / "TO_0000207_top20_gene.csv",
         with_duplicate_row=True,
     )
-    legacy_ids = _parse_top20_gene_ids(csv_path)
-    snapshot = capture_candidate_snapshot(csv_path)
+    snapshot = capture_candidate_snapshot(
+        csv_path, options=CandidateSnapshotOptions(full_table=True)
+    )
+    validate_candidate_snapshot(snapshot)
 
-    assert snapshot["top20_gene_ids"] == legacy_ids
-    dup_row = snapshot["raw_candidates"][4]
-    assert dup_row["entity_id"] == "OsSYN02_DUP_ROW"
-    assert dup_row["selection_status"] == "excluded_duplicate_alias"
-    assert dup_row["exclusion_reason"] == "duplicate_alias"
+    assert snapshot["top20_gene_ids"] == _ids([1, 2, 3, 4, *range(6, 22)])
+    dup_row = snapshot["candidates"][4]
+    assert dup_row["entity_id"] == "Os01g0000002"
     assert snapshot["alias_dedup_map"]["OsSYN02_DUP_ROW"] == "Os01g0000002"
+    dedup = [
+        e
+        for e in snapshot["filter_events"]
+        if e["action"] == "deduplicate_alias"
+    ]
+    assert len(dedup) == 1
+    assert dedup[0]["source_row_index"] == 4
+    assert dedup[0]["entity_id"] == "Os01g0000002"
+    assert dedup[0]["reason"] == "duplicate_alias"
 
 
 def test_partial_snapshot_for_truncated_top20_input(tmp_path: Path) -> None:
-    """Mark 20-row input without full indicator as partial scope."""
+    """Mark 20-row input without full indicator as truncated_only."""
     csv_path = tmp_path / "TO_0000207_top20_gene.csv"
     rows = ["gene_id,score,network_evidence"]
     for idx in range(1, 21):
@@ -205,17 +222,21 @@ def test_partial_snapshot_for_truncated_top20_input(tmp_path: Path) -> None:
     csv_path.write_text("\n".join(rows) + "\n", encoding="utf-8-sig")
 
     snapshot = capture_candidate_snapshot(csv_path)
-    assert snapshot["coverage"] == "partial"
-    assert snapshot["scope_flag"] == "partial"
+    validate_candidate_snapshot(snapshot)
+    assert "coverage" not in snapshot
+    assert snapshot["scope_flag"] == "truncated_only"
+    assert snapshot["pre_truncation_total"] is None
     assert snapshot["missing_scope_note"]
-    assert len(snapshot["raw_candidates"]) == 20
+    assert len(snapshot["candidates"]) == 20
     assert len(snapshot["top20_gene_ids"]) == 20
 
     explicit_full = capture_candidate_snapshot(
         csv_path,
         options=CandidateSnapshotOptions(full_table=True),
     )
-    assert explicit_full["coverage"] == "full"
+    validate_candidate_snapshot(explicit_full)
+    assert explicit_full["scope_flag"] == "full_snapshot"
+    assert explicit_full["pre_truncation_total"] == 20
     assert explicit_full["missing_scope_note"] is None
 
 
@@ -225,21 +246,26 @@ def test_coverage_marker_columns_and_override_flags() -> None:
         {"gene_id": f"Os01g{idx:07d}", "table_scope": "full"}
         for idx in range(1, 6)
     ]
-    full_marked = build_candidate_snapshot_from_rows(rows)
-    assert full_marked["coverage"] == "full"
+    full_marked = build_candidate_snapshot_from_rows(
+        rows, options=CandidateSnapshotOptions(source_ref="explicit-table")
+    )
+    validate_candidate_snapshot(full_marked)
+    assert full_marked["scope_flag"] == "full_snapshot"
     assert full_marked["missing_scope_note"] is None
 
     forced_partial = build_candidate_snapshot_from_rows(
         rows,
         options=CandidateSnapshotOptions(full_table=False),
     )
-    assert forced_partial["coverage"] == "partial"
+    validate_candidate_snapshot(forced_partial)
+    assert forced_partial["scope_flag"] == "truncated_only"
     assert forced_partial["missing_scope_note"]
 
     partial_marked = build_candidate_snapshot_from_rows(
         [{"gene_id": "Os01g0000001", "coverage": "partial"}]
     )
-    assert partial_marked["coverage"] == "partial"
+    validate_candidate_snapshot(partial_marked)
+    assert partial_marked["scope_flag"] == "truncated_only"
 
 
 def test_out_of_order_filter_events_replay_deterministically(
@@ -247,65 +273,49 @@ def test_out_of_order_filter_events_replay_deterministically(
 ) -> None:
     """Permuting filter_events replays identically when sorted by step_seq."""
     csv_path = _write_22_row_csv(tmp_path / "TO_0000207_top20_gene.csv")
-    snapshot = capture_candidate_snapshot(csv_path)
+    snapshot = capture_candidate_snapshot(
+        csv_path, options=CandidateSnapshotOptions(full_table=True)
+    )
     enriched = add_manual_candidate(
         snapshot,
-        gene_id="Os01g0000099",
-        source="domain_expert_review",
-        rationale="Orthogonal mutant phenotype.",
-        added_at="2026-12-17T12:00:00Z",
+        entity_id="Os01g0000099",
+        source_ref="domain_expert_review",
+        reason="Orthogonal mutant phenotype.",
+        added_ts="2026-12-17T12:00:00.000Z",
+        target_rank=1,
     )
+    validate_candidate_snapshot(enriched)
     events = list(enriched["filter_events"])
     assert len(events) > 5
 
-    canonical_replay = replay_filter_events(events)
+    canonical_replay = replay_candidate_snapshot(enriched)
     shuffled = list(events)
     random.Random(42).shuffle(shuffled)
-    shuffled_replay = replay_filter_events(shuffled)
+    shuffled_replay = replay_candidate_snapshot(
+        {**enriched, "filter_events": shuffled}
+    )
 
     assert shuffled_replay == canonical_replay
-    assert canonical_replay["ordered_events"] == order_filter_events(shuffled)
-    assert "Os01g0000021" in canonical_replay["excluded_gene_ids"]
-    assert (
-        canonical_replay["exclusion_reasons"]["Os01g0000021"]
-        == "below_top20_cutoff"
+    assert canonical_replay == ["Os01g0000099", *_ids(range(1, 20))]
+    excluded = [e for e in events if e["action"] == "exclude"]
+    assert any(
+        e["entity_id"] == "Os01g0000021"
+        and e["reason"] == "below_top20_cutoff"
+        for e in excluded
     )
-    assert canonical_replay["manual_gene_ids"] == ["Os01g0000099"]
-
-    transition_replay = replay_filter_events(
-        [
-            {"step_seq": 3, "action": "select", "gene_id": "G2"},
-            {
-                "step_seq": 1,
-                "action": "exclude",
-                "gene_id": "G2",
-                "reason": "r",
-            },
-            {"step_seq": 2, "action": "select", "gene_id": "G1"},
-            {
-                "step_seq": 4,
-                "action": "exclude",
-                "gene_id": "G1",
-                "reason": "x",
-            },
-        ]
-    )
-    assert transition_replay["selected_gene_ids"] == ["G2"]
-    assert transition_replay["excluded_gene_ids"] == ["G1"]
-
-    with pytest.raises(ValueError, match="step_seq"):
-        order_filter_events([{"step_seq": True, "action": "select"}])
 
 
 def test_manual_additions_keep_null_model_rank_and_decision_record() -> None:
-    """Manual additions keep model_raw_rank=None and build decision dicts."""
+    """Manual additions omit initial_rank and build decision dicts."""
     addition = build_manual_candidate_addition(
         "Os01g0000099",
-        source="domain_expert_review",
-        rationale="Literature mutant evidence.",
+        source_ref="domain_expert_review",
+        reason="Literature mutant evidence.",
+        step_seq=1,
     )
-    assert addition["model_raw_rank"] is None
-    assert addition["added_at"].endswith("Z")
+    assert "initial_rank" not in addition
+    assert "model_raw_rank" not in addition
+    assert addition["added_ts"].endswith("Z")
 
     record = manual_addition_decision_event_record(
         addition,
@@ -322,21 +332,27 @@ def test_manual_additions_keep_null_model_rank_and_decision_record() -> None:
     assert record["stage"] == "proposal"
     assert record["execution_id"] == "exec-1"
     assert record["run_id"] == "run-1"
-    assert record["evidence_refs"][0]["model_raw_rank"] is None
-    assert record["evidence_refs"][0]["snapshot_sha256"] == "a" * 64
+    ref = record["evidence_refs"][0]
+    assert ref["entity_id"] == "Os01g0000099"
+    assert ref["source_ref"] == "domain_expert_review"
+    assert "model_raw_rank" not in ref
+    assert ref["snapshot_sha256"] == "a" * 64
+    assert record["created_at"] == addition["added_ts"]
 
-    with pytest.raises(ValueError, match="non-empty"):
-        build_manual_candidate_addition(" ", source="s", rationale="r")
-    with pytest.raises(ValueError, match="added_at"):
+    with pytest.raises(ValueError, match="entity_id"):
         build_manual_candidate_addition(
-            "Os01g1", source="s", rationale="r", added_at="   "
+            " ", source_ref="s", reason="r", step_seq=1
         )
-    with pytest.raises(ValueError, match="model_raw_rank"):
-        manual_addition_decision_event_record(
-            {**addition, "model_raw_rank": 1}
+    with pytest.raises(ValueError, match="added_ts"):
+        build_manual_candidate_addition(
+            "Os01g1",
+            source_ref="s",
+            reason="r",
+            step_seq=1,
+            added_ts="   ",
         )
     with pytest.raises(ValueError, match="incomplete"):
-        manual_addition_decision_event_record({"gene_id": "Os01g1"})
+        manual_addition_decision_event_record({"entity_id": "Os01g1"})
     with pytest.raises(ValueError, match="revision"):
         manual_addition_decision_event_record(
             addition, context=ManualDecisionContext(revision=0)
@@ -529,7 +545,6 @@ def test_parse_edge_cases_and_missing_header_errors(tmp_path: Path) -> None:
                 "gene_id": "Os01g1",
                 "raw_rank": "not-an-int",
                 "source_row_index": "-5",
-                "score": "nan",
             },
             {
                 "gene_id": "Os01g2",
@@ -539,10 +554,12 @@ def test_parse_edge_cases_and_missing_header_errors(tmp_path: Path) -> None:
             },
         ]
     )
-    assert len(edge_snapshot["raw_candidates"]) == 2
-    assert edge_snapshot["raw_candidates"][0]["raw_rank"] == 1
-    assert edge_snapshot["raw_candidates"][0]["score"] is None
-    assert edge_snapshot["raw_candidates"][1]["raw_rank"] == 2
+    validate_candidate_snapshot(edge_snapshot)
+    assert len(edge_snapshot["candidates"]) == 2
+    assert edge_snapshot["candidates"][0]["initial_rank"] is None
+    assert edge_snapshot["candidates"][0]["score"] is None
+    assert edge_snapshot["candidates"][1]["initial_rank"] is None
+    assert edge_snapshot["candidates"][1]["score"] is None
 
 
 def _build_v2_target_read_app(db_path: str) -> FastAPI:
@@ -688,11 +705,12 @@ async def test_v2_inline_artifact_end_to_end_round_trip(
         capture_candidate_snapshot(
             _write_22_row_csv(tmp_path / "TO_0000207_top20_gene.csv")
         ),
-        gene_id="Os01g0000099",
-        source="domain_expert_review",
-        rationale="Orthogonal mutant phenotype.",
-        added_at="2026-12-17T12:00:00Z",
+        entity_id="Os01g0000099",
+        source_ref="domain_expert_review",
+        reason="Orthogonal mutant phenotype.",
+        added_ts="2026-12-17T12:00:00.000Z",
     )
+    validate_candidate_snapshot(enriched)
     attached = attach_network_snapshot_artifact({"status": "ok"}, enriched)
     descriptor = attached["execution"]["artifacts"][0]
     target_id = descriptor["id"]
@@ -757,18 +775,153 @@ def test_replay_keeps_canonical_on_duplicate_alias_exclude() -> None:
             },
         ]
     )
-    selected_from_rows = [
-        row["gene_id"]
-        for row in snapshot["raw_candidates"]
-        if row["selection_status"] == "selected_top20"
-    ]
-    assert selected_from_rows == ["Os01g0100100", "Os02g0200200"]
+    validate_candidate_snapshot(snapshot)
+    assert snapshot["top20_gene_ids"] == ["Os01g0100100", "Os02g0200200"]
 
-    replayed = replay_filter_events(snapshot["filter_events"])
-    assert replayed["selected_gene_ids"] == ["Os01g0100100", "Os02g0200200"]
-    assert replayed["excluded_gene_ids"] == ["Os01t0100100"]
-    assert replayed["exclusion_reasons"]["Os01t0100100"] == "duplicate_alias"
-    assert replayed["alias_dedup_map"] == {
+    shuffled = list(snapshot["filter_events"])
+    random.Random(7).shuffle(shuffled)
+    replayed = replay_candidate_snapshot(
+        {**snapshot, "filter_events": shuffled}
+    )
+    assert replayed == ["Os01g0100100", "Os02g0200200"]
+    dedup = [
+        e
+        for e in snapshot["filter_events"]
+        if e["action"] == "deduplicate_alias"
+    ]
+    assert len(dedup) == 1
+    assert dedup[0]["source_row_index"] == 1
+    assert dedup[0]["entity_id"] == "Os01g0100100"
+    assert dedup[0]["reason"] == "duplicate_alias"
+    assert snapshot["alias_dedup_map"] == {
         "LOC_Os01g01000": "Os01g0100100",
         "Os01t0100100": "Os01g0100100",
     }
+
+
+def _ids(numbers: range | list[int]) -> list[str]:
+    return [f"Os01g{n:07d}" for n in numbers]
+
+
+def test_full_flag_snapshot_validates_and_cuts_at_twenty(
+    tmp_path: Path,
+) -> None:
+    """Explicit full table: 22 rows, keep 1..20, exclude 21 and 22."""
+    csv_path = _write_22_row_csv(tmp_path / "TO_0000207_top20_gene.csv")
+    snap = capture_candidate_snapshot(
+        csv_path, options=CandidateSnapshotOptions(full_table=True)
+    )
+    validate_candidate_snapshot(snap)
+    assert snap["scope_flag"] == "full_snapshot"
+    assert snap["pre_truncation_total"] == 22
+    assert snap["source_ref"] == "TO_0000207_top20_gene.csv"
+    assert snap["top20_gene_ids"] == _ids(range(1, 21))
+    excluded = [
+        e["entity_id"]
+        for e in snap["filter_events"]
+        if e["action"] == "exclude"
+    ]
+    assert excluded == _ids([21, 22])
+
+
+def test_alias_duplicate_row_is_deduplicated_by_row(tmp_path: Path) -> None:
+    """Row 4 repeats entity 2; it is removed and entity 22 is cut."""
+    csv_path = _write_22_row_csv(
+        tmp_path / "TO_0000207_top20_gene.csv", with_duplicate_row=True
+    )
+    snap = capture_candidate_snapshot(
+        csv_path, options=CandidateSnapshotOptions(full_table=True)
+    )
+    validate_candidate_snapshot(snap)
+    dedup = [
+        e for e in snap["filter_events"] if e["action"] == "deduplicate_alias"
+    ]
+    assert [(e["source_row_index"], e["entity_id"]) for e in dedup] == [
+        (4, "Os01g0000002")
+    ]
+    assert snap["top20_gene_ids"] == _ids([1, 2, 3, 4, *range(6, 22)])
+
+
+def test_row_count_alone_never_proves_full_snapshot(tmp_path: Path) -> None:
+    """22 rows without a full marker stay truncated_only."""
+    csv_path = _write_22_row_csv(tmp_path / "TO_0000207_top20_gene.csv")
+    snap = capture_candidate_snapshot(csv_path)
+    validate_candidate_snapshot(snap)
+    assert snap["scope_flag"] == "truncated_only"
+    assert snap["pre_truncation_total"] is None
+    assert snap["missing_scope_note"]
+
+
+def test_missing_rank_column_keeps_null_initial_rank() -> None:
+    """No rank column: ranks stay null and order follows the rows."""
+    rows = [{"gene_id": g} for g in ("Os01g0000003", "Os01g0000001")]
+    snap = build_candidate_snapshot_from_rows(rows)
+    validate_candidate_snapshot(snap)
+    assert [c["initial_rank"] for c in snap["candidates"]] == [None, None]
+    assert snap["top20_gene_ids"] == ["Os01g0000003", "Os01g0000001"]
+
+
+def test_manual_addition_inserts_at_target_and_is_cut(tmp_path: Path) -> None:
+    """Manual entity at rank 1 pushes entity 20 below the cutoff."""
+    csv_path = _write_22_row_csv(tmp_path / "TO_0000207_top20_gene.csv")
+    manual = {
+        "entity_id": "Os09g0999999",
+        "source_ref": "curator-note-1",
+        "reason": "known regulator",
+        "added_ts": "2026-12-18T00:00:00.000Z",
+        "target_rank": 1,
+    }
+    snap = capture_candidate_snapshot(
+        csv_path,
+        options=CandidateSnapshotOptions(
+            full_table=True, manual_additions=[manual]
+        ),
+    )
+    validate_candidate_snapshot(snap)
+    assert snap["top20_gene_ids"] == ["Os09g0999999", *_ids(range(1, 20))]
+    record = snap["manual_additions"][0]
+    assert "initial_rank" not in record
+    assert record["step_seq"] < min(
+        e["step_seq"]
+        for e in snap["filter_events"]
+        if e["stage"] == "top20_cutoff"
+    )
+
+
+def test_manual_addition_of_existing_entity_is_rejected() -> None:
+    """A manual entry must name an entity absent from the rows."""
+    rows = [{"gene_id": "Os01g0000001"}]
+    manual = {
+        "entity_id": "Os01g0000001",
+        "source_ref": "n",
+        "reason": "r",
+        "added_ts": "2026-12-18T00:00:00.000Z",
+    }
+    with pytest.raises(ValueError, match="manual_entity_exists"):
+        build_candidate_snapshot_from_rows(
+            rows,
+            options=CandidateSnapshotOptions(manual_additions=[manual]),
+        )
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "-inf"])
+def test_non_finite_score_is_rejected(bad: str) -> None:
+    """Non-finite scores fail loudly instead of becoming null."""
+    rows = [{"gene_id": "Os01g0000001", "score": bad}]
+    with pytest.raises(ValueError, match="non-finite score"):
+        build_candidate_snapshot_from_rows(rows)
+
+
+def test_full_snapshot_without_source_ref_is_rejected() -> None:
+    """Rows-only full snapshots need an explicit source reference."""
+    with pytest.raises(ValueError, match="source_ref"):
+        build_candidate_snapshot_from_rows(
+            [{"gene_id": "Os01g0000001"}],
+            options=CandidateSnapshotOptions(full_table=True),
+        )
+
+
+def test_rows_without_file_have_null_source_digest() -> None:
+    """No original file means no file digest, never a re-export digest."""
+    snap = build_candidate_snapshot_from_rows([{"gene_id": "Os01g0000001"}])
+    assert snap["source_file_sha256"] is None

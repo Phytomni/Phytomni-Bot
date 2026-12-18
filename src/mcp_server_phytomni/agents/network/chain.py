@@ -22,12 +22,22 @@ import hashlib
 import io
 import json
 import logging
+import math
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
 from ...config.defaults import DeepGenomeConfig, GeneNetworkConfig
+from ...contracts.candidate_snapshot import (
+    SCOPE_FULL_SNAPSHOT,
+    SCOPE_TRUNCATED_ONLY,
+    SnapshotContractError,
+    finalize_candidate_snapshot,
+    initial_order,
+    replay_candidate_snapshot,
+    replay_items,
+)
 from ...runtime.outbound import ObsProfileName, current_outbound_runtime
 from ...storage.downloads import download_obs_file
 from ...storage.obs_relay_ops import ObsAccessOptions, list_object_keys_page
@@ -45,14 +55,12 @@ from .agent import (
     add_manual_candidate,
     attach_network_snapshot_artifact,
     build_manual_candidate_addition,
-    compute_snapshot_sha256,
+    cutoff_event,
     first_present,
     manual_addition_decision_event_record,
     network_analysis,
-    order_filter_events,
     parse_optional_float,
     parse_optional_int,
-    replay_filter_events,
     resolve_canonical_gene_id,
     split_aliases,
 )
@@ -71,8 +79,6 @@ __all__ = [
     "capture_candidate_snapshot",
     "manual_addition_decision_event_record",
     "network_to_deep_genome_chain",
-    "order_filter_events",
-    "replay_filter_events",
 ]
 
 logger = logging.getLogger(__name__)
@@ -85,14 +91,11 @@ TOP20_GLOB: Final[str] = "*top20_gene.csv"
 TOP20_MAX_ROWS: Final[int] = DEFAULT_TOP20_MAX_ROWS
 SNAPSHOT_SCHEMA_VERSION: Final[int] = 1
 _PARTIAL_SCOPE_NOTE: Final[str] = (
-    "Upstream service returned at most 20 rows without a full-table "
-    "indicator; ranks beyond 20 cannot be reconstructed."
+    "Upstream did not prove a full pre-truncation table; ranks outside "
+    "the captured rows cannot be reconstructed."
 )
 _FULL_SCOPE_MARKERS: Final[frozenset[str]] = frozenset(
     {"full", "true", "yes", "1"}
-)
-_PARTIAL_SCOPE_MARKERS: Final[frozenset[str]] = frozenset(
-    {"partial", "false", "no", "0"}
 )
 
 # Column headers the parser will try, in priority order. Keep this list
@@ -243,7 +246,6 @@ def _parse_single_row(
     row_index: int,
     row: Mapping[str, Any],
     opts: CandidateSnapshotOptions,
-    position: int,
 ) -> tuple[dict[str, Any], dict[str, str], str | None, str | None] | None:
     """Parse one non-blank candidate row and its alias/scope metadata."""
     raw_id = str(row.get(opts.gene_id_key) or "").strip()
@@ -267,13 +269,15 @@ def _parse_single_row(
     rank = parse_optional_int(
         first_present(row, _RAW_RANK_CANDIDATES), minimum=1
     )
+    score = parse_optional_float(first_present(row, _SCORE_CANDIDATES))
+    if score is not None and not math.isfinite(score):
+        raise ValueError(f"non-finite score at source_row_index {row_index}")
     entry = {
-        "raw_id": raw_id,
         "source_row_index": row_index if row_idx is None else row_idx,
-        "raw_rank": position if rank is None else rank,
-        "entity_id": entity_id,
-        "gene_id": canonical_id,
-        "score": parse_optional_float(first_present(row, _SCORE_CANDIDATES)),
+        "raw_id": raw_id,
+        "entity_id": canonical_id,
+        "initial_rank": rank,
+        "score": score,
         "network_evidence": first_present(row, _EVIDENCE_CANDIDATES),
     }
     return (
@@ -291,22 +295,17 @@ def _parse_candidate_rows(
     """Parse raw candidate rows and alias maps before applying any cutoff."""
     state: dict[str, Any] = {
         "entries": [],
-        "legacy_top_ids": [],
         "alias_dedup_map": {},
         "data_version": (
             opts.data_version.strip() if opts.data_version else None
         ),
         "explicit_full": False,
-        "explicit_partial": False,
     }
     for row_index, row in enumerate(rows):
-        parsed = _parse_single_row(
-            row_index, row, opts, len(state["entries"]) + 1
-        )
+        parsed = _parse_single_row(row_index, row, opts)
         if parsed is None:
             continue
         entry, aliases, row_ver, scope_token = parsed
-        raw_id = entry.pop("raw_id")
         state["alias_dedup_map"].update(aliases)
         if state["data_version"] is None and row_ver is not None:
             state["data_version"] = row_ver
@@ -315,146 +314,79 @@ def _parse_candidate_rows(
             state["explicit_full"] = (
                 state["explicit_full"] or lowered in _FULL_SCOPE_MARKERS
             )
-            state["explicit_partial"] = (
-                state["explicit_partial"] or lowered in _PARTIAL_SCOPE_MARKERS
-            )
-        if len(state["legacy_top_ids"]) < opts.max_rows:
-            state["legacy_top_ids"].append(raw_id)
         state["entries"].append(entry)
     return state
 
 
-def _classify_candidates(
-    parsed: Mapping[str, Any],
-    max_rows: int,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
-    """Build candidate selection rows and ordered filter events."""
-    score_counts = Counter(
-        e["score"] for e in parsed["entries"] if e["score"] is not None
-    )
-    raw_candidates: list[dict[str, Any]] = []
-    events: list[dict[str, Any]] = [
+def _with_tie_groups(
+    entries: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Attach ``tie_group`` to rows whose score is shared."""
+    counts = Counter(e["score"] for e in entries if e["score"] is not None)
+    return [
         {
-            "step_seq": idx,
-            "stage": "alias_dedup",
-            "action": "deduplicate_alias",
-            "entity_id": alias_key,
-            "gene_id": target_gene,
-            "reason": "duplicate_alias",
+            **entry,
+            "tie_group": (
+                f"tie-{entry['score']:g}"
+                if entry["score"] is not None and counts[entry["score"]] >= 2
+                else None
+            ),
         }
-        for idx, (alias_key, target_gene) in enumerate(
-            sorted(parsed["alias_dedup_map"].items()), start=1
-        )
+        for entry in entries
     ]
+
+
+def _dedup_events(
+    candidates: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Remove later rows of an entity already seen in initial order."""
+    events: list[dict[str, Any]] = []
     seen: set[str] = set()
-    selected = 0
-    for entry in parsed["entries"]:
-        score = entry["score"]
-        tie_group = (
-            f"tie-{score:g}"
-            if score is not None and score_counts[score] >= 2
-            else None
-        )
-        if tie_group is not None:
-            events.append(
-                {
-                    "step_seq": len(events) + 1,
-                    "stage": "tie_grouping",
-                    "action": "mark_tie_group",
-                    "gene_id": entry["gene_id"],
-                    "entity_id": entry["entity_id"],
-                    "tie_group": tie_group,
-                    "reason": tie_group,
-                }
-            )
-        gid = entry["gene_id"]
-        if gid in seen:
-            status, reason, action = (
-                "excluded_duplicate_alias",
-                "duplicate_alias",
-                "exclude",
-            )
-        elif selected < max_rows:
-            seen.add(gid)
-            selected += 1
-            status, reason, action = "selected_top20", None, "select"
-        else:
-            seen.add(gid)
-            status, reason, action = (
-                "excluded_after_cutoff",
-                "below_top20_cutoff",
-                "exclude",
-            )
+    for item in initial_order(candidates):
+        if item.entity_id not in seen:
+            seen.add(item.entity_id)
+            continue
         events.append(
             {
                 "step_seq": len(events) + 1,
-                "stage": "top20_cutoff",
-                "action": action,
-                "gene_id": gid,
-                "entity_id": entry["entity_id"],
-                "reason": reason,
+                "stage": "alias_dedup",
+                "source_row_index": item.source_row_index,
+                "entity_id": item.entity_id,
+                "action": "deduplicate_alias",
+                "reason": "duplicate_alias",
+                "new_rank": None,
+                "new_score": None,
             }
         )
-        raw_candidates.append(
-            {
-                **entry,
-                "tie_group": tie_group,
-                "selection_status": status,
-                "exclusion_reason": reason,
-            }
-        )
-    return raw_candidates, events, len(events)
+    return events
 
 
-def _append_manual_events(
-    filter_events: list[dict[str, Any]],
-    manual_additions: Sequence[Mapping[str, Any]] | None,
-    step_seq: int,
+def _manual_records(
+    items: Sequence[Mapping[str, Any]] | None, *, start: int
 ) -> list[dict[str, Any]]:
-    """Normalize manual additions and append their filter events."""
-    normalized: list[dict[str, Any]] = []
-    for offset, item in enumerate(manual_additions or (), start=1):
-        manual = build_manual_candidate_addition(
-            str(item.get("gene_id") or ""),
-            source=str(item.get("source") or ""),
-            rationale=str(item.get("rationale") or ""),
-            added_at=(
-                str(item["added_at"])
-                if item.get("added_at") is not None
-                else None
-            ),
+    """Normalize caller manual additions onto consecutive step_seq."""
+    return [
+        build_manual_candidate_addition(
+            str(item.get("entity_id") or ""),
+            source_ref=str(item.get("source_ref") or ""),
+            reason=str(item.get("reason") or ""),
+            step_seq=start + offset,
+            added_ts=item.get("added_ts"),
+            target_rank=item.get("target_rank"),
         )
-        normalized.append(manual)
-        filter_events.append(
-            {
-                "step_seq": step_seq + offset,
-                "stage": "manual_addition",
-                "action": "add_manual_candidate",
-                "gene_id": manual["gene_id"],
-                "entity_id": manual["gene_id"],
-                "reason": manual["rationale"],
-                "source": manual["source"],
-            }
-        )
-    return normalized
+        for offset, item in enumerate(items or ())
+    ]
 
 
-def _resolve_coverage_scope(
-    raw_count: int,
-    max_rows: int,
-    parsed: Mapping[str, Any],
-    full_table: bool | None,
+def _resolve_scope(
+    parsed: Mapping[str, Any], full_table: bool | None
 ) -> tuple[str, str | None]:
-    """Return ``(coverage, missing_scope_note)`` without fabricating ranks."""
+    """Full only on explicit proof; row counts never prove it."""
     if full_table is True or (
         parsed["explicit_full"] and full_table is not False
     ):
-        return "full", None
-    if full_table is False or parsed["explicit_partial"]:
-        return "partial", _PARTIAL_SCOPE_NOTE
-    if raw_count > max_rows:
-        return "full", None
-    return "partial", _PARTIAL_SCOPE_NOTE
+        return SCOPE_FULL_SNAPSHOT, None
+    return SCOPE_TRUNCATED_ONLY, _PARTIAL_SCOPE_NOTE
 
 
 def build_candidate_snapshot_from_rows(
@@ -462,41 +394,41 @@ def build_candidate_snapshot_from_rows(
     *,
     options: CandidateSnapshotOptions | None = None,
 ) -> dict[str, Any]:
-    """Capture a full pre-cutoff candidate snapshot from parsed row dicts."""
+    """Build a contract candidate snapshot before the top-20 cutoff."""
     opts = options or CandidateSnapshotOptions()
     parsed = _parse_candidate_rows(rows, opts)
-    raw_candidates, events, step_seq = _classify_candidates(
-        parsed, opts.max_rows
-    )
-    manuals = _append_manual_events(events, opts.manual_additions, step_seq)
-    coverage, missing_note = _resolve_coverage_scope(
-        len(raw_candidates), opts.max_rows, parsed, opts.full_table
-    )
-    source_digest = opts.source_file_sha256
-    if source_digest is None:
-        source_bytes = json.dumps(
-            [dict(row) for row in rows],
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        source_digest = hashlib.sha256(source_bytes).hexdigest()
-
-    snapshot: dict[str, Any] = {
+    candidates = _with_tie_groups(parsed["entries"])
+    scope, note = _resolve_scope(parsed, opts.full_table)
+    if scope == SCOPE_FULL_SNAPSHOT and not opts.source_ref:
+        raise ValueError("full_snapshot requires source_ref")
+    events = _dedup_events(candidates)
+    manuals = _manual_records(opts.manual_additions, start=len(events) + 1)
+    body: dict[str, Any] = {
         "schema_version": SNAPSHOT_SCHEMA_VERSION,
-        "coverage": coverage,
-        "scope_flag": coverage,
+        "scope_flag": scope,
+        "pre_truncation_total": (
+            len(candidates) if scope == SCOPE_FULL_SNAPSHOT else None
+        ),
         "data_version": parsed["data_version"],
-        "source_file_sha256": source_digest,
-        "missing_scope_note": missing_note,
+        "source_file_sha256": opts.source_file_sha256,
+        "source_ref": opts.source_ref,
+        "missing_scope_note": note,
         "alias_dedup_map": parsed["alias_dedup_map"],
-        "raw_candidates": raw_candidates,
+        "candidates": candidates,
         "filter_events": events,
-        "top20_gene_ids": parsed["legacy_top_ids"],
         "manual_additions": manuals,
+        "top20_gene_ids": [],
     }
-    snapshot["snapshot_sha256"] = compute_snapshot_sha256(snapshot)
-    return snapshot
+    try:
+        order = replay_items(body)
+    except SnapshotContractError as exc:
+        raise ValueError(exc.code) from exc
+    seq = len(events) + len(manuals)
+    for position, item in enumerate(order, start=1):
+        seq += 1
+        events.append(cutoff_event(seq, item, keep=position <= opts.max_rows))
+    body["top20_gene_ids"] = replay_candidate_snapshot(body)
+    return finalize_candidate_snapshot(body)
 
 
 def capture_candidate_snapshot(
@@ -531,6 +463,7 @@ def capture_candidate_snapshot(
         alias_map=opts.alias_map,
         manual_additions=opts.manual_additions,
         max_rows=opts.max_rows,
+        source_ref=opts.source_ref or csv_path.name,
     )
     return build_candidate_snapshot_from_rows(
         list(reader), options=resolved_opts
