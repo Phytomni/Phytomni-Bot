@@ -11,7 +11,7 @@ import logging
 import re
 import sqlite3
 import time
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
@@ -44,6 +44,7 @@ __all__ = [
     "CallLedgerWrite",
     "CallOutcome",
     "OUTBOUND_CALL_ID_HEADER",
+    "OutboundCallRecorder",
     "RecordedCallOptions",
     "RouteMode",
     "StreamCallRecorder",
@@ -60,7 +61,6 @@ __all__ = [
     "current_web_request_id",
     "elapsed_ms_since",
     "ensure_call_ledger_schema",
-    "execute_recorded_call",
     "extract_reported_model",
     "list_call_entries",
     "new_call_id",
@@ -69,6 +69,7 @@ __all__ = [
     "record_cache_hit",
     "record_call_entry",
     "record_call_entry_best_effort",
+    "recorded_outbound_call",
     "reset_call_correlation",
     "utc_now_iso",
     "web_request_context",
@@ -230,13 +231,12 @@ class CallLedgerQuery(TypedDict):
 
 
 class RecordedCallOptions(TypedDict):
-    """Keyword contract for ``execute_recorded_call``."""
+    """Keyword contract for ``recorded_outbound_call``."""
 
     attempt: int
     caller: CallCaller
     cache_state: CacheState
     requested_model: str
-    reported_model_ref: NotRequired[list[str] | None]
 
 
 class CacheHitOptions(TypedDict):
@@ -622,45 +622,65 @@ def _current_route_mode() -> RouteMode:
     return "relay" if relay_mode_enabled() else "direct"
 
 
-async def execute_recorded_call[T](
-    call: Callable[[], Awaitable[T]],
-    **options: Unpack[RecordedCallOptions],
-) -> T:
-    """Execute one upstream call attempt and persist its ledger entry."""
-    call_id = new_call_id()
-    started_at = utc_now_iso()
-    started_ns = time.monotonic_ns()
-    reported_ref = options.get("reported_model_ref")
-    reported_model = "unknown"
-    outcome: CallOutcome = "succeeded"
-    error_code: str | None = None
-    try:
-        with outbound_call_context(call_id):
-            result = await call()
-        reported_model = extract_reported_model(result)
-        return result
-    except BaseException as exc:
-        outcome, error_code = classify_call_exception(exc)
-        if reported_ref and reported_ref[0] != "unknown":
-            reported_model = reported_ref[0]
-        raise
-    finally:
+class OutboundCallRecorder:
+    """Mutable per-attempt state yielded by ``recorded_outbound_call``."""
+
+    def __init__(self, spec: RecordedCallOptions) -> None:
+        """Initialize timing and correlation for one upstream call."""
+        self.call_id = new_call_id()
+        self.started_at = utc_now_iso()
+        self.started_ns = time.monotonic_ns()
+        self.reported_model = "unknown"
+        self._spec = spec
+
+    def observe_model(self, payload: Any) -> None:
+        """Capture an observable reported model name when present."""
+        model = extract_reported_model(payload)
+        if model != "unknown":
+            self.reported_model = model
+
+    def record(self, exc: BaseException | None) -> None:
+        """Persist the terminal ledger entry for this call attempt."""
+        if exc is None:
+            outcome: CallOutcome = "succeeded"
+            error_code: str | None = None
+        else:
+            outcome, error_code = classify_call_exception(exc)
         record_call_entry_best_effort(
             build_call_ledger_entry(
-                call_id=call_id,
-                attempt=options["attempt"],
-                caller=options["caller"],
-                cache_state=options["cache_state"],
-                requested_model=options["requested_model"],
-                reported_model=reported_model,
+                call_id=self.call_id,
+                attempt=self._spec["attempt"],
+                caller=self._spec["caller"],
+                cache_state=self._spec["cache_state"],
+                requested_model=self._spec["requested_model"],
+                reported_model=self.reported_model,
                 route_mode=_current_route_mode(),
                 outcome=outcome,
                 error_code=error_code,
-                started_at=started_at,
+                started_at=self.started_at,
                 ended_at=utc_now_iso(),
-                duration_ms=elapsed_ms_since(started_ns),
+                duration_ms=elapsed_ms_since(self.started_ns),
             )
         )
+
+
+@contextmanager
+def recorded_outbound_call(
+    **options: Unpack[RecordedCallOptions],
+) -> Iterator[OutboundCallRecorder]:
+    """Bind ``current_outbound_call_id`` and record the call on exit."""
+    recorder = OutboundCallRecorder(options)
+    exc_seen: BaseException | None = None
+    token = current_outbound_call_id.set(recorder.call_id)
+    try:
+        yield recorder
+    except BaseException as exc:
+        exc_seen = exc
+        raise
+    finally:
+        with suppress(ValueError):
+            current_outbound_call_id.reset(token)
+        recorder.record(exc_seen)
 
 
 def record_cache_hit(**options: Unpack[CacheHitOptions]) -> None:

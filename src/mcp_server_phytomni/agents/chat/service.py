@@ -45,10 +45,9 @@ from ...func_cache import LONG_TTL_SECONDS, func_cache
 from ...func_cache.core import observe_cache_resolution
 from ...runtime.call_ledger import (
     StreamCallRecorder,
-    execute_recorded_call,
-    extract_reported_model,
     outbound_call_context,
     record_cache_hit,
+    recorded_outbound_call,
     utc_now_iso,
 )
 from ...runtime.execution_instrumentation_v2 import (
@@ -480,9 +479,12 @@ async def _run_chat_completion_cached(
         params["reasoning_effort"] = cache_key.reasoning_effort
     if extra_headers := _relay_timeout_headers(request.relay_timeout_profile):
         params["extra_headers"] = extra_headers
-    reported_ref = ["unknown"]
-
-    async def invoke() -> dict[str, Any]:
+    with recorded_outbound_call(
+        attempt=_CURRENT_CHAT_ATTEMPT.get(),
+        caller="chat_service",
+        cache_state="bypassed" if _CURRENT_CHAT_BYPASS.get() else "computed",
+        requested_model=cache_key.model,
+    ) as call_recorder:
         async with runtime.pools.lease(OutboundPoolName.LLM):
             chat_completions = await runtime.openai.chat.completions.create(
                 **params
@@ -492,17 +494,8 @@ async def _run_chat_completion_cached(
             else:
                 payload = chat_completions.model_dump()
         normalized = normalize_chat_completion_dict(payload)
-        reported_ref[0] = extract_reported_model(normalized)
+        call_recorder.observe_model(normalized)
         return require_successful_chat_completion(normalized)
-
-    return await execute_recorded_call(
-        invoke,
-        attempt=_CURRENT_CHAT_ATTEMPT.get(),
-        caller="chat_service",
-        cache_state="bypassed" if _CURRENT_CHAT_BYPASS.get() else "computed",
-        requested_model=cache_key.model,
-        reported_model_ref=reported_ref,
-    )
 
 
 async def run_phyto_chat_cached(

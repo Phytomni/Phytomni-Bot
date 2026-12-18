@@ -306,6 +306,8 @@ def memory_revision(value: str | None, *, required: bool) -> int | None:
 
 def _extract_web_request_id(scope: Scope) -> str | None:
     """Read a single inbound Web request header without leaking it."""
+    if "headers" not in scope:
+        return None
     values = Headers(scope=scope).getlist(WEB_REQUEST_ID_HEADER)
     if len(values) != 1:
         return None

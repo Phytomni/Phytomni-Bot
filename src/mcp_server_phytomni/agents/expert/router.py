@@ -33,7 +33,7 @@ from openai import (
 
 from ...config.settings import get_sensitive_config
 from ...mcp.schemas import agent_openai_tool_specs
-from ...runtime.call_ledger import execute_recorded_call
+from ...runtime.call_ledger import recorded_outbound_call
 from ...runtime.locale import (
     SupportedLocale,
     current_effective_locale,
@@ -633,22 +633,21 @@ async def complete_expert_routing(
     attempt_counter = count(1)
 
     async def _create(choice: Any) -> Any:
-        async def invoke() -> Any:
+        with recorded_outbound_call(
+            attempt=next(attempt_counter),
+            caller="expert_router",
+            cache_state="router",
+            requested_model=sensitive.MODEL_ID,
+        ) as call_recorder:
             async with runtime.pools.lease(OutboundPoolName.LLM):
-                return await runtime.openai.chat.completions.create(
+                result = await runtime.openai.chat.completions.create(
                     model=sensitive.MODEL_ID,
                     messages=cast(Any, messages),
                     tools=cast(Any, tools),
                     tool_choice=choice,
                 )
-
-        return await execute_recorded_call(
-            invoke,
-            attempt=next(attempt_counter),
-            caller="expert_router",
-            cache_state="router",
-            requested_model=sensitive.MODEL_ID,
-        )
+            call_recorder.observe_model(result)
+            return result
 
     try:
         return await _create_with_retries(_create, effective_choice)
