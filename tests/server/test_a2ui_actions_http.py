@@ -872,6 +872,7 @@ def _install_decision_resume_mock(monkeypatch: pytest.MonkeyPatch) -> None:
     async def _fmt(*_a: Any, **_kw: Any) -> dict[str, Any]:
         return {"formatted": {"answer": "OK"}, "raw": None}
 
+    monkeypatch.setattr(api_app_module, "_review_stream_app", object)
     monkeypatch.setattr(api_app_module, "_resume_paused_run", _fake)
     monkeypatch.setattr(api_app_module, "_format_review_result", _fmt)
 
