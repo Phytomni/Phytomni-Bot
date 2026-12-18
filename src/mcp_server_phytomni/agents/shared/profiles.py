@@ -284,7 +284,7 @@ DEFAULT_WORKFLOW_PROFILES: dict[str, WorkflowProfile] = {
             agent_name="KnowledgeAgent",
             evidence_mode="retrieval_hybrid",
             with_follow_up=False,
-            prompt_path="system/knowledge",
+            prompt_path="system/ai4ps",
             subgraph_id="knowledge",
         ),
         retrieval=WorkflowRetrievalPolicy(
