@@ -115,8 +115,9 @@ _RULES = {
     "docs/contracts/claim-evidence/*": (
         "tests/server/test_claim_evidence_contract_fixtures.py",
     ),
-    "docs/contracts/network-candidate-snapshot/*": (
-        "tests/unit/test_network_candidate_snapshot_contract_fixtures.py",
+    "docs/contracts/candidate-snapshot/*": (
+        "tests/unit/test_candidate_snapshot_contract.py",
+        "tests/unit/test_contract_packs.py",
     ),
     f"{_SERVER}/api/*.py": _HTTP + _CAPABILITIES,
     f"{_SERVER}/api/agent_runs.py": _OWNERSHIP + _RESEARCH,
@@ -193,6 +194,13 @@ _RULES = {
     "scripts/validate_local.sh": _PUSH,
     "scripts/validate_commit_messages.py": _PUSH
     + ("tests/unit/scripts/test_validate_commit_messages.py",),
+    "scripts/contract_manifest.py": (
+        "tests/unit/scripts/test_contract_manifest.py",
+        "tests/unit/test_contract_packs.py",
+    ),
+    "scripts/export_contract_schemas.py": (
+        "tests/unit/test_contract_packs.py",
+    ),
     "scripts/scoped_tests.py": _SKILLS
     + ("tests/unit/scripts/test_scoped_tests.py",),
     "skills/*": _SKILLS,

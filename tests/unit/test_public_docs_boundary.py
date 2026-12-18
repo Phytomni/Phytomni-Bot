@@ -24,7 +24,7 @@ PUBLIC_DOCS = tuple(
         "docs/contracts/deep-genome/README.md",
         "docs/contracts/execution-provenance-export/v1/README.md",
         "docs/contracts/expert-intent-routing/v1/README.md",
-        "docs/contracts/network-candidate-snapshot/v1/README.md",
+        "docs/contracts/candidate-snapshot/v1/README.md",
         "docs/contracts/rice-gene-ids/v1/README.md",
         "docs/explanation/architecture.md",
         "docs/guides/deployment.md",

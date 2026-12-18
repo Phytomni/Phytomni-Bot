@@ -167,6 +167,12 @@ SERVER = "src/mcp_server_phytomni"
             "skills/phytomni-agent-development/SKILL.md",
             "server/test_tool_dispatch",
         ),
+        (
+            "scripts/contract_manifest.py",
+            "unit/scripts/test_contract_manifest",
+        ),
+        ("scripts/contract_manifest.py", "unit/test_contract_packs"),
+        ("scripts/export_contract_schemas.py", "unit/test_contract_packs"),
     ],
 )
 def test_public_input_selects_its_consumer(path: str, check: str) -> None:
@@ -216,10 +222,8 @@ def test_public_input_selects_its_consumer(path: str, check: str) -> None:
             "unit/test_execution_provenance_contract_fixtures",
         ),
         ("claim-evidence", "server/test_claim_evidence_contract_fixtures"),
-        (
-            "network-candidate-snapshot",
-            "unit/test_network_candidate_snapshot_contract_fixtures",
-        ),
+        ("candidate-snapshot", "unit/test_candidate_snapshot_contract"),
+        ("candidate-snapshot", "unit/test_contract_packs"),
     ],
 )
 def test_fixture_selects_its_contract(family: str, check: str) -> None:

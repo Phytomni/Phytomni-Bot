@@ -7,16 +7,27 @@
 from __future__ import annotations
 
 import copy
+import json
+from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.support.contract_fixtures import assert_public_contract_readme_safe
 
+from mcp_server_phytomni.agents.network.chain import (
+    CandidateSnapshotOptions,
+    capture_candidate_snapshot,
+)
 from mcp_server_phytomni.contracts.candidate_snapshot import (
     SnapshotContractError,
     compute_candidate_snapshot_sha256,
     finalize_candidate_snapshot,
     replay_candidate_snapshot,
     validate_candidate_snapshot,
+)
+from mcp_server_phytomni.contracts.canonical_json import (
+    CanonicalJsonError,
+    load_strict_json_bytes,
 )
 
 pytestmark = pytest.mark.unit
@@ -360,3 +371,92 @@ def test_validation_order_matches_contract() -> None:
     with pytest.raises(SnapshotContractError) as info:
         validate_candidate_snapshot(doc)
     assert info.value.code == "schema"
+
+
+_PACK = (
+    Path(__file__).resolve().parents[2]
+    / "docs"
+    / "contracts"
+    / "candidate-snapshot"
+    / "v1"
+)
+_MANUAL = {
+    "entity_id": "Os09g0999999",
+    "source_ref": "curator-note-1",
+    "reason": "known regulator",
+    "added_ts": "2026-12-18T00:00:00.000Z",
+    "target_rank": 3,
+}
+
+
+def _expected(name: str) -> dict[str, Any]:
+    return json.loads(
+        (_PACK / "expected" / f"{name}.json").read_text(encoding="utf-8")
+    )
+
+
+def _outcome(path: Path) -> tuple[str | None, list[str] | None]:
+    try:
+        doc = load_strict_json_bytes(path.read_bytes())
+    except CanonicalJsonError as exc:
+        code = (
+            "duplicate_key" if "duplicate key" in str(exc) else "invalid_json"
+        )
+        return code, None
+    try:
+        validate_candidate_snapshot(doc)
+    except SnapshotContractError as exc:
+        return exc.code, None
+    return None, doc["top20_gene_ids"]
+
+
+@pytest.mark.parametrize(
+    "path",
+    sorted((_PACK / "fixtures").glob("*/*.json")),
+    ids=lambda p: f"{p.parent.name}/{p.stem}",
+)
+def test_fixture_matches_expected(path: Path) -> None:
+    """Every fixture yields exactly its reviewed outcome."""
+    expected = _expected(path.stem)
+    code, top20 = _outcome(path)
+    assert code == expected["error_code"]
+    assert top20 == expected["top20_gene_ids"]
+
+
+@pytest.mark.parametrize(
+    ("name", "csv_name", "options"),
+    [
+        (
+            "full_snapshot",
+            "rows_22_dup_manual.csv",
+            CandidateSnapshotOptions(
+                full_table=True, manual_additions=[_MANUAL]
+            ),
+        ),
+        (
+            "truncated_only",
+            "rows_20_truncated.csv",
+            CandidateSnapshotOptions(),
+        ),
+    ],
+)
+def test_producer_output_equals_valid_fixture(
+    name: str, csv_name: str, options: CandidateSnapshotOptions
+) -> None:
+    """The real builder reproduces the frozen fixture byte for byte."""
+    produced = capture_candidate_snapshot(
+        _PACK / "fixtures" / "producer" / csv_name, options=options
+    )
+    frozen = json.loads(
+        (_PACK / "fixtures" / "valid" / f"{name}.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert produced == frozen
+
+
+def test_readme_is_public_safe() -> None:
+    """No internal markers leak into the public pack README."""
+    assert_public_contract_readme_safe(
+        "candidate-snapshot", ("schema.json", "semantics.md")
+    )
