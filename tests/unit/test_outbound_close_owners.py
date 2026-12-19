@@ -171,6 +171,9 @@ _EXPECTED_CLOSE_OWNERS: dict[str, Counter[str]] = {
     "mcp_server_phytomni/common/reasoning_content.py": Counter(
         {"normalize_message_fields": 1}
     ),
+    "mcp_server_phytomni/experiments/export.py": Counter(
+        {"_fsync_directory": 1}
+    ),
     "mcp_server_phytomni/func_cache/core.py": Counter(
         {
             "CacheRuntime.__init__": 1,
@@ -382,6 +385,7 @@ _EXPECTED_CLOSE_PATH_DISPOSITIONS: dict[str, _CloseDisposition] = {
     "mcp_server_phytomni/api/run_lifecycle.py": "local_not_outbound",
     "mcp_server_phytomni/api/streaming.py": "downstream_iterator",
     "mcp_server_phytomni/common/reasoning_content.py": "local_not_outbound",
+    "mcp_server_phytomni/experiments/export.py": "local_not_outbound",
     "mcp_server_phytomni/func_cache/core.py": "local_not_outbound",
     "mcp_server_phytomni/func_cache/storage.py": "local_not_outbound",
     "mcp_server_phytomni/interop/a2a_client.py": "server_outbound_owner",
