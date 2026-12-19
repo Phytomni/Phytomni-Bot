@@ -9,22 +9,27 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import textwrap
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel
 
+from mcp_server_phytomni.contracts.bot_run_config import RunPackSchema
 from mcp_server_phytomni.contracts.candidate_snapshot import (
     CandidateSnapshotV1,
 )
 
 CONTRACTS = Path(__file__).resolve().parents[1] / "docs" / "contracts"
 REGISTRY: dict[str, type[BaseModel]] = {
+    "bot-run-config/v1": RunPackSchema,
     "candidate-snapshot/v1": CandidateSnapshotV1,
 }
 _START = "<!-- fields:start -->"
 _END = "<!-- fields:end -->"
+_MAX_MD_LINE = 80
+_TABLE_FRAMING = 7
 
 
 def schema_text(model: type[BaseModel]) -> str:
@@ -33,20 +38,49 @@ def schema_text(model: type[BaseModel]) -> str:
     return json.dumps(schema, ensure_ascii=False, indent=2, sort_keys=True)
 
 
-def _type_of(prop: dict[str, Any]) -> str:
+def _type_of(prop: dict[str, Any], *, compact_enum: bool = False) -> str:
     """Format one JSON Schema property into a compact table type string."""
-    if "anyOf" in prop:
-        kinds = [_type_of(item) for item in prop["anyOf"]]
-        return " \\| ".join(kinds)
+    for union_key in ("anyOf", "oneOf"):
+        if union_key in prop:
+            kinds = [
+                _type_of(item, compact_enum=compact_enum)
+                for item in prop[union_key]
+            ]
+            return " \\| ".join(kinds)
     if "$ref" in prop:
         return str(prop["$ref"]).rsplit("/", maxsplit=1)[-1]
     if "enum" in prop:
-        return "enum " + ", ".join(str(v) for v in prop["enum"])
+        return (
+            f"enum ({len(prop['enum'])} values)"
+            if compact_enum
+            else "enum " + ", ".join(str(v) for v in prop["enum"])
+        )
     if "const" in prop:
         return f"const {prop['const']}"
     if prop.get("type") == "array":
-        return f"array of {_type_of(prop.get('items', {}))}"
+        items = prop.get("items")
+        return (
+            f"array of {_type_of(items, compact_enum=compact_enum)}"
+            if isinstance(items, dict)
+            else "array"
+        )
     return str(prop.get("type", "any"))
+
+
+def _enum_values(prop: dict[str, Any]) -> list[str]:
+    """Return enum literals referenced by ``prop``, if any."""
+    if "enum" in prop:
+        return [str(v) for v in prop["enum"]]
+    for union_key in ("anyOf", "oneOf"):
+        if union_key in prop:
+            values: list[str] = []
+            for item in prop[union_key]:
+                if isinstance(item, dict):
+                    values.extend(_enum_values(item))
+            return values
+    if prop.get("type") == "array" and isinstance(prop.get("items"), dict):
+        return _enum_values(prop["items"])
+    return []
 
 
 def _format_table(rows: Sequence[tuple[str, str]]) -> list[str]:
@@ -64,18 +98,60 @@ def _format_table(rows: Sequence[tuple[str, str]]) -> list[str]:
     return lines
 
 
+def _wrap_enum_note(field: str, values: Sequence[str]) -> list[str]:
+    """Render a Markdown bullet listing compacted enum values within 80 col."""
+    joined = ", ".join(f"`{v}`" for v in values)
+    body = f"`{field}` values: {joined}."
+    return textwrap.wrap(
+        body,
+        width=_MAX_MD_LINE,
+        initial_indent="- ",
+        subsequent_indent="  ",
+        break_long_words=False,
+        break_on_hyphens=False,
+    )
+
+
+def _render_section(name: str, defn: dict[str, Any]) -> list[str]:
+    """Render one schema definition section (object table or non-object)."""
+    props = defn.get("properties")
+    if not isinstance(props, dict) or not props:
+        summary = _type_of(defn)
+        wrapped = textwrap.wrap(
+            summary,
+            width=_MAX_MD_LINE,
+            break_long_words=False,
+            break_on_hyphens=False,
+        )
+        return [f"\n### {name}\n", *wrapped]
+
+    field_width = max(len("Field"), *(len(f"`{field}`") for field in props))
+    max_type = _MAX_MD_LINE - field_width - _TABLE_FRAMING
+    rows: list[tuple[str, str]] = []
+    notes: list[tuple[str, list[str]]] = []
+    for field, prop in props.items():
+        kind = _type_of(prop)
+        vals = _enum_values(prop)
+        if len(kind) > max_type and vals:
+            kind = _type_of(prop, compact_enum=True)
+            notes.append((field, vals))
+        rows.append((f"`{field}`", kind))
+
+    lines = [f"\n### {name}\n", *_format_table(rows)]
+    if notes:
+        lines.append("")
+        for field, vals in notes:
+            lines.extend(_wrap_enum_note(field, vals))
+    return lines
+
+
 def field_table(model: type[BaseModel]) -> str:
-    """Render one Markdown table per object in the schema."""
+    """Render one Markdown section per object or definition in the schema."""
     schema = model.model_json_schema()
     objects = {model.__name__: schema, **schema.get("$defs", {})}
     parts: list[str] = []
     for name in sorted(objects):
-        rows = [
-            (f"`{field}`", _type_of(prop))
-            for field, prop in objects[name]["properties"].items()
-        ]
-        parts.append(f"\n### {name}\n")
-        parts.extend(_format_table(rows))
+        parts.extend(_render_section(name, objects[name]))
     return "\n".join(parts) + "\n\n"
 
 
