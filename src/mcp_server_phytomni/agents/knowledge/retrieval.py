@@ -19,11 +19,36 @@ from .css_retrieval import (
     clear_css_retrieval_cache,
     retrieve_css,
 )
+from .css_retrieval import (
+    rerank_frozen_candidates as _rerank_frozen_candidates_css,
+)
 from .retrieval_options import (
     build_css_retrieve_options,
     normalize_retrieve_overrides,
 )
 from .retrieval_result import RetrievalResult
+
+
+async def rerank_frozen_candidates(
+    user_query: str,
+    candidates: list[dict[str, Any]],
+    *,
+    config: KnowledgeConfig | None = None,
+    **options: Any,
+) -> RetrievalResult:
+    """Rerank frozen pre-rerank candidates with normalized CSS options."""
+    cfg = config if config is not None else KNOWLEDGE_CONFIG
+    overrides = normalize_retrieve_overrides(options)
+    resolved_options = build_css_retrieve_options(
+        config=cfg,
+        **overrides,
+    )
+    return await _rerank_frozen_candidates_css(
+        user_query,
+        candidates,
+        config=cfg,
+        options=resolved_options,
+    )
 
 
 async def retrieve(
@@ -67,5 +92,6 @@ __all__ = [
     "CssRetrieveOptions",
     "KNOWLEDGE_CONFIG",
     "clear_retrieval_caches",
+    "rerank_frozen_candidates",
     "retrieve",
 ]

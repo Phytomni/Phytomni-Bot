@@ -374,8 +374,7 @@ async def test_rerank_flags_direct_and_relay(
     assert search_payloads[0]["rerank_enable"] is rerank_enable
     assert result.get("internal_rerank_policy") is rerank_enable
     assert result.get("external_rerank_policy") == external_policy
-    expected_internal = "unknown" if rerank_enable else "disabled"
-    assert result.get("internal_rerank_effective") == expected_internal
+    assert result.get("internal_rerank_effective") == "unknown"
 
     if external_policy == "off":
         assert not rerank_calls

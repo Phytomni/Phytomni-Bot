@@ -10,6 +10,10 @@ from collections.abc import Mapping
 from typing import Any
 
 from ...config.defaults import KnowledgeConfig
+from ..shared.profiles import (
+    current_controlled_hook,
+    current_private_external_rerank_policy,
+)
 from .css_retrieval import (
     KNOWLEDGE_CONFIG,
     CssRetrieveOptions,
@@ -88,6 +92,13 @@ def build_css_retrieve_options(
 ) -> CssRetrieveOptions:
     """Resolve ``CssRetrieveOptions`` from config plus normalized overrides."""
     overrides = normalize_retrieve_overrides(kwargs)
+    private_ext = current_private_external_rerank_policy()
+    if private_ext is not None:
+        hook = current_controlled_hook()
+        if (
+            hook is not None and hook.execution_mode == "controlled_experiment"
+        ) or "external_rerank_policy" not in overrides:
+            overrides["external_rerank_policy"] = private_ext
     return resolve_css_retrieve_options(config=config, **overrides)
 
 

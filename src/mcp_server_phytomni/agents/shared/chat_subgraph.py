@@ -14,7 +14,7 @@ parent graph's ``compile()`` time.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from typing import Any, TypedDict, Unpack
 
 from langgraph.graph import StateGraph
@@ -30,6 +30,9 @@ from .graph_routing import make_after_router
 CHAT_APP: CompiledStateGraph = _cached_chat_app()
 
 type ChatInvokeContextFactory = Callable[[], AbstractAsyncContextManager[None]]
+type ChatStateContextFactory = Callable[
+    [Any], AbstractAsyncContextManager[None]
+]
 type ChatOperationResolver = Callable[
     [Any], tuple[str, Mapping[str, Any]] | None
 ]
@@ -39,6 +42,7 @@ class _ChatMountRuntimeOptions(TypedDict, total=False):
     """Optional invocation behavior accepted by :func:`mount_chat_node`."""
 
     invoke_context_factory: ChatInvokeContextFactory | None
+    state_context_factory: ChatStateContextFactory | None
     operation_resolver: ChatOperationResolver | None
 
 
@@ -57,8 +61,7 @@ def make_chat_node_wrapper(
     build_input_fn: Callable[[Any], dict[str, Any]],
     extract_output_fn: Callable[[dict[str, Any]], Any],
     response_key: str,
-    invoke_context_factory: ChatInvokeContextFactory | None = None,
-    operation_resolver: ChatOperationResolver | None = None,
+    **runtime_options: Unpack[_ChatMountRuntimeOptions],
 ) -> Callable[..., Awaitable[dict[str, Any]]]:
     """Return an async node body that adapts consumer state to chat IO.
 
@@ -85,15 +88,27 @@ def make_chat_node_wrapper(
         so the same wrapper unifies with each consumer's typed state
         TypedDict at registration time.
     """
+    invoke_context_factory = runtime_options.get("invoke_context_factory")
+    state_context_factory = runtime_options.get("state_context_factory")
+    operation_resolver = runtime_options.get("operation_resolver")
 
     async def _chat_node(state: Any) -> dict[str, Any]:
         chat_app = CHAT_APP
         chat_input = build_input_fn(state)
 
         async def invoke() -> dict[str, Any]:
-            if invoke_context_factory is None:
+            if (
+                state_context_factory is None
+                and invoke_context_factory is None
+            ):
                 return await invoke_graph(chat_app, chat_input)
-            async with invoke_context_factory():
+            async with AsyncExitStack() as stack:
+                if state_context_factory is not None:
+                    await stack.enter_async_context(
+                        state_context_factory(state)
+                    )
+                if invoke_context_factory is not None:
+                    await stack.enter_async_context(invoke_context_factory())
                 return await invoke_graph(chat_app, chat_input)
 
         operation = (
@@ -139,11 +154,17 @@ def mount_chat_node(
             Defaults to ``chat_response``.
         invoke_context_factory: Optional async context factory wrapping the
             shared chat invocation. Defaults to no additional context.
+        state_context_factory: Optional state-aware async context factory
+            wrapping the shared chat invocation. Defaults to no context.
         operation_resolver: Optional projection of consumer state into an
             instrumented operation name and detail mapping.
     """
     unknown = set(runtime_options).difference(
-        {"invoke_context_factory", "operation_resolver"}
+        {
+            "invoke_context_factory",
+            "state_context_factory",
+            "operation_resolver",
+        }
     )
     if unknown:
         raise TypeError(f"unexpected keyword argument '{sorted(unknown)[0]}'")
@@ -156,6 +177,7 @@ def mount_chat_node(
             invoke_context_factory=runtime_options.get(
                 "invoke_context_factory"
             ),
+            state_context_factory=runtime_options.get("state_context_factory"),
             operation_resolver=runtime_options.get("operation_resolver"),
         ),
     )

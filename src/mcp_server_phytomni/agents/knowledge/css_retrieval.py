@@ -5,20 +5,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, cast
 
 from httpx import ConnectError, HTTPStatusError, RequestError, TimeoutException
 from mcp.shared.exceptions import McpError
 
 from ...common.css import (
-    DEFAULT_CSS_RERANK_MODEL,
     CssProtocolError,
-    CssQueryType,
-    CssRole,
     CssSearchRequest,
     finalize_css_documents,
     normalize_css_query,
@@ -37,6 +35,32 @@ from ...config.relay_mode import relay_mode_enabled
 from ...config.settings import get_sensitive_config
 from ...func_cache import LONG_TTL_SECONDS, func_cache
 from ...runtime.outbound import OutboundPoolName
+from ._c5_evidence import (
+    ExternalRerankCallObs,
+    ResolvedPrivatePolicies,
+    SearchCallObs,
+    SearchFailureObs,
+    aggregate_internal_rerank_effective,
+    apply_private_retrieval_policies,
+    current_live_search_count,
+    extract_doc_rerank_text,
+    guard_live_search,
+    note_live_search_executed,
+    note_retrieve_cache_hit,
+    pack_frozen_rerank_result,
+    record_css_search_call,
+    record_css_search_failure,
+    record_external_rerank_call,
+    record_external_rerank_cancelled,
+)
+from ._css_types import (
+    CssBehaviorConfig,
+    CssCorpusConfig,
+    CssEndpointConfig,
+    CssQueryConfig,
+    CssRetrieveOptions,
+    CssTransportConfig,
+)
 from .retrieval_result import (
     ExternalRerankEffective,
     ExternalRerankPolicy,
@@ -57,73 +81,6 @@ KNOWLEDGE_CONFIG = KnowledgeConfig()
 
 _CACHE_KEY_VERSION = 3
 _EXTERNAL_RERANK_POLICIES = frozenset({"auto", "on", "off"})
-
-
-@dataclass(frozen=True, slots=True)
-class CssCorpusConfig:
-    """Logical CSS corpus selection settings."""
-
-    role: CssRole = "general"
-    kb_id: tuple[str, ...] | None = None
-    extra_kb_ids: tuple[str, ...] | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class CssQueryConfig:
-    """CSS SearchKnowledgeBases query and filtering controls."""
-
-    image: str | None = None
-    limit: int = 32
-    window_size: int | None = None
-    filter: dict[str, Any] | None = None
-    doc_id_list: tuple[str, ...] | None = None
-    query_type: CssQueryType = "hybrid"
-    rerank_enable: bool = True
-
-
-@dataclass(frozen=True, slots=True)
-class CssBehaviorConfig:
-    """Search presentation flags and post-rerank slicing bounds."""
-
-    profile: bool = False
-    llm_summary: bool = False
-    score_explain: bool = False
-    system_prompt: str | None = None
-    top_n: int = 32
-    score_threshold: float | None = None
-    external_rerank_policy: ExternalRerankPolicy = "auto"
-
-
-@dataclass(frozen=True, slots=True)
-class CssEndpointConfig:
-    """CSS search and optional external rerank service settings."""
-
-    css_url: str = ""
-    css_username: str = ""
-    rerank_url: str = ""
-    rerank_model: str = DEFAULT_CSS_RERANK_MODEL
-    rerank_version: str | None = None
-    rerank_batch_size: int = 128
-
-
-@dataclass(frozen=True, slots=True)
-class CssTransportConfig:
-    """Bounded retry and timeout knobs for CSS requests."""
-
-    timeout: float = 15000.0
-    max_retries: int = 5
-    retriable_codes: tuple[int, ...] = (429, 500, 502, 503, 504)
-
-
-@dataclass(frozen=True, slots=True)
-class CssRetrieveOptions:
-    """Normalized CSS search + Route-2 optional external rerank options."""
-
-    corpus: CssCorpusConfig = field(default_factory=CssCorpusConfig)
-    query: CssQueryConfig = field(default_factory=CssQueryConfig)
-    behavior: CssBehaviorConfig = field(default_factory=CssBehaviorConfig)
-    endpoints: CssEndpointConfig = field(default_factory=CssEndpointConfig)
-    transport: CssTransportConfig = field(default_factory=CssTransportConfig)
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,8 +136,17 @@ def resolve_css_retrieve_options(
     raw_extra = overrides.get("extra_kb_ids", cfg.CSS_EXTRA_KB_IDS)
     raw_doc_ids = overrides.get("doc_id_list", cfg.CSS_DOC_ID_LIST)
     default_policy = getattr(cfg, "CSS_EXTERNAL_RERANK_POLICY", "auto")
+    private_pol = apply_private_retrieval_policies(
+        overrides,
+        ResolvedPrivatePolicies(
+            query_type=cfg.CSS_QUERY_TYPE,
+            rerank_enable=cfg.CSS_RERANK_ENABLE,
+            external_rerank_policy=default_policy,
+            top_n=cfg.TOP_N,
+        ),
+    )
     external_rerank_policy = _normalize_external_rerank_policy(
-        _pick("external_rerank_policy", default_policy)
+        private_pol.external_rerank_policy
     )
     rerank_version = _normalize_rerank_version(
         overrides.get(
@@ -202,8 +168,8 @@ def resolve_css_retrieve_options(
             doc_id_list=(
                 tuple(raw_doc_ids) if raw_doc_ids is not None else None
             ),
-            query_type=_pick("query_type", cfg.CSS_QUERY_TYPE),
-            rerank_enable=_pick("rerank_enable", cfg.CSS_RERANK_ENABLE),
+            query_type=private_pol.query_type,
+            rerank_enable=private_pol.rerank_enable,
         ),
         behavior=CssBehaviorConfig(
             profile=_pick("profile", cfg.CSS_PROFILE),
@@ -212,7 +178,7 @@ def resolve_css_retrieve_options(
             system_prompt=overrides.get(
                 "system_prompt", cfg.CSS_SYSTEM_PROMPT
             ),
-            top_n=_pick("top_n", cfg.TOP_N),
+            top_n=private_pol.top_n,
             score_threshold=overrides.get(
                 "score_threshold", cfg.CSS_SCORE_THRESHOLD
             ),
@@ -402,31 +368,9 @@ class _RerankExecution:
 
 def _extract_internal_rerank_effective(
     payloads: Sequence[Mapping[str, Any]],
-    *,
-    requested: bool,
 ) -> InternalRerankEffective:
     """Derive observable internal CSS rerank state from search payloads."""
-    if not requested:
-        return "disabled"
-    if not payloads:
-        return "unknown"
-    saw_enabled = True
-    for item in payloads:
-        explicit = item.get("internal_rerank_effective")
-        if explicit in ("enabled", "disabled", "unknown"):
-            if explicit == "disabled":
-                return "disabled"
-            if explicit != "enabled":
-                saw_enabled = False
-            continue
-        applied = item.get(
-            "rerank_applied", item.get("internal_rerank_enabled")
-        )
-        if applied is False:
-            return "disabled"
-        if applied is not True:
-            saw_enabled = False
-    return "enabled" if saw_enabled else "unknown"
+    return aggregate_internal_rerank_effective(payloads)
 
 
 async def _apply_optional_rerank(
@@ -438,6 +382,48 @@ async def _apply_optional_rerank(
     relay_rerank_available: bool,
 ) -> _RerankExecution:
     """Run external Route-2 reranking by policy; separate availability."""
+    execution = await _run_optional_rerank_core(
+        normalized_query,
+        docs,
+        options,
+        is_relay=is_relay,
+        relay_rerank_available=relay_rerank_available,
+    )
+    if not execution.docs and execution.failures:
+        fallback_docs = finalize_css_documents(
+            docs,
+            top_n=options.behavior.top_n,
+            score_threshold=None,
+        )
+        execution = _RerankExecution(
+            docs=fallback_docs,
+            failures=execution.failures,
+            external_rerank_effective=execution.external_rerank_effective,
+            rerank_degraded_reason=execution.rerank_degraded_reason,
+            external_rerank_calls=execution.external_rerank_calls,
+        )
+    record_external_rerank_call(
+        ExternalRerankCallObs(
+            normalized_query=normalized_query,
+            input_docs=docs,
+            options=options,
+            execution=execution,
+            is_relay=is_relay,
+            output_docs_override=execution.docs,
+        )
+    )
+    return execution
+
+
+async def _run_optional_rerank_core(
+    normalized_query: str,
+    docs: list[dict[str, Any]],
+    options: CssRetrieveOptions,
+    *,
+    is_relay: bool,
+    relay_rerank_available: bool,
+) -> _RerankExecution:
+    """Execute Route-2 external rerank logic prior to C5 observation."""
     policy = options.behavior.external_rerank_policy
     external_available = (
         relay_rerank_available
@@ -515,7 +501,7 @@ async def _apply_optional_rerank(
     try:
         scores = await rerank_documents_with_bisection(
             normalized_query,
-            [doc["content"] for doc in docs],
+            [extract_doc_rerank_text(doc) for doc in docs],
             batch_size=options.endpoints.rerank_batch_size,
             score_batch=score_batch,
         )
@@ -526,6 +512,15 @@ async def _apply_optional_rerank(
             rerank_degraded_reason=None,
             external_rerank_calls=rerank_calls,
         )
+    except asyncio.CancelledError:
+        record_external_rerank_cancelled(
+            normalized_query=normalized_query,
+            input_docs=docs,
+            options=options,
+            is_relay=is_relay,
+            rerank_calls=rerank_calls,
+        )
+        raise
     except (
         McpError,
         CssProtocolError,
@@ -555,6 +550,33 @@ async def _apply_optional_rerank(
         )
 
 
+def _record_search_exc(
+    exc: BaseException,
+    normalized_query: str,
+    options: CssRetrieveOptions,
+    *,
+    is_relay: bool,
+    kb_id: str | None,
+) -> None:
+    is_cancel = isinstance(exc, asyncio.CancelledError)
+    if is_cancel:
+        err_code = "cancelled"
+    elif isinstance(exc, Exception):
+        err_code = _classify_exception(exc, source="css_search")["kind"]
+    else:
+        err_code = "unknown"
+    record_css_search_failure(
+        SearchFailureObs(
+            normalized_query=normalized_query,
+            options=options,
+            is_relay=is_relay,
+            kb_id=kb_id,
+            outcome="cancelled" if is_cancel else "failed",
+            error_code=err_code,
+        )
+    )
+
+
 async def _search_direct_css_kbs(
     normalized_query: str,
     kb_ids: tuple[str, ...],
@@ -572,16 +594,40 @@ async def _search_direct_css_kbs(
     raw_payloads: list[Mapping[str, Any]] = []
     seen_chunks: set[tuple[str, str]] = set()
     for single_kb_id in kb_ids:
-        payload = await direct_css_search(
-            _build_css_search_request(normalized_query, single_kb_id, options),
-            css_url=options.endpoints.css_url,
-            username=options.endpoints.css_username,
-            password=password,
-            retry=retry,
-        )
+        note_live_search_executed(query_type=str(options.query.query_type))
+        try:
+            payload = await direct_css_search(
+                _build_css_search_request(
+                    normalized_query, single_kb_id, options
+                ),
+                css_url=options.endpoints.css_url,
+                username=options.endpoints.css_username,
+                password=password,
+                retry=retry,
+            )
+            kb_docs = parse_css_search_response(payload)
+        except BaseException as exc:
+            _record_search_exc(
+                exc,
+                normalized_query,
+                options,
+                is_relay=False,
+                kb_id=single_kb_id,
+            )
+            raise
         if isinstance(payload, Mapping):
             raw_payloads.append(payload)
-        for doc in parse_css_search_response(payload):
+        record_css_search_call(
+            SearchCallObs(
+                normalized_query=normalized_query,
+                options=options,
+                is_relay=False,
+                kb_id=single_kb_id,
+                payload=payload,
+                docs=kb_docs,
+            )
+        )
+        for doc in kb_docs:
             dedup_key = (str(doc.get("doc_id", "")), str(doc["chunk_id"]))
             if dedup_key not in seen_chunks:
                 seen_chunks.add(dedup_key)
@@ -597,29 +643,56 @@ async def _perform_css_search(
     resolved_kb_ids: tuple[str, ...] | None,
 ) -> tuple[list[dict[str, Any]], bool, InternalRerankEffective]:
     """Execute primary CSS search call and validate returned chunks."""
+    guard_live_search()
     try:
         if is_relay:
-            payload = await current_relay_client().post_json(
-                "css/search",
-                _build_relay_search_payload(
-                    normalized_query, resolved_kb_ids, options
-                ),
-                pool=OutboundPoolName.CSS_SEARCH,
-                options=RelayRequestOptions(
-                    message="CSS search relay request failed",
-                    request_timeout=options.transport.timeout,
-                ),
+            note_live_search_executed(query_type=str(options.query.query_type))
+            kb_label = (
+                ",".join(resolved_kb_ids)
+                if resolved_kb_ids
+                else options.corpus.role
             )
+            try:
+                payload = await current_relay_client().post_json(
+                    "css/search",
+                    _build_relay_search_payload(
+                        normalized_query, resolved_kb_ids, options
+                    ),
+                    pool=OutboundPoolName.CSS_SEARCH,
+                    options=RelayRequestOptions(
+                        message="CSS search relay request failed",
+                        request_timeout=options.transport.timeout,
+                    ),
+                )
+                parsed_docs = parse_css_search_response(payload)
+            except BaseException as exc:
+                _record_search_exc(
+                    exc,
+                    normalized_query,
+                    options,
+                    is_relay=True,
+                    kb_id=kb_label,
+                )
+                raise
             relay_rerank_available = bool(
                 isinstance(payload, dict)
                 and payload.get("external_rerank_available") is True
             )
             internal_effective = _extract_internal_rerank_effective(
                 [payload] if isinstance(payload, Mapping) else [],
-                requested=options.query.rerank_enable,
+            )
+            record_css_search_call(
+                SearchCallObs(
+                    normalized_query=normalized_query,
+                    options=options,
+                    is_relay=True,
+                    kb_id=kb_label,
+                    payload=payload,
+                    docs=parsed_docs,
+                )
             )
             return (
-                parse_css_search_response(payload),
+                parsed_docs,
                 relay_rerank_available,
                 internal_effective,
             )
@@ -628,10 +701,7 @@ async def _perform_css_search(
         docs, raw_payloads = await _search_direct_css_kbs(
             normalized_query, resolved_kb_ids, options
         )
-        internal_effective = _extract_internal_rerank_effective(
-            raw_payloads,
-            requested=options.query.rerank_enable,
-        )
+        internal_effective = _extract_internal_rerank_effective(raw_payloads)
         return docs, False, internal_effective
     except (
         McpError,
@@ -682,6 +752,21 @@ async def _execute_css_retrieval(
             if options.behavior.external_rerank_policy == "off"
             else "skipped_empty"
         )
+        record_external_rerank_call(
+            ExternalRerankCallObs(
+                normalized_query=normalized_query,
+                input_docs=[],
+                options=options,
+                execution=_RerankExecution(
+                    docs=[],
+                    failures=[],
+                    external_rerank_effective=empty_eff,
+                    rerank_degraded_reason=None,
+                    external_rerank_calls=0,
+                ),
+                is_relay=is_relay,
+            )
+        )
         return empty_retrieval_result(**_provenance(empty_eff, None, 0, []))
 
     rerank_exec = await _apply_optional_rerank(
@@ -692,26 +777,6 @@ async def _execute_css_retrieval(
         relay_rerank_available=relay_rerank_available,
     )
     if not rerank_exec.docs:
-        if rerank_exec.failures:
-            fallback_docs = finalize_css_documents(
-                docs,
-                top_n=options.behavior.top_n,
-                score_threshold=None,
-            )
-            return require_retrieval_result(
-                {
-                    "doc_list": fallback_docs,
-                    "total": len(fallback_docs),
-                    "outcome": "partial",
-                    "failures": rerank_exec.failures,
-                    **_provenance(
-                        rerank_exec.external_rerank_effective,
-                        rerank_exec.rerank_degraded_reason,
-                        rerank_exec.external_rerank_calls,
-                        fallback_docs,
-                    ),
-                }
-            )
         return empty_retrieval_result(
             **_provenance(
                 rerank_exec.external_rerank_effective,
@@ -809,6 +874,7 @@ async def retrieve_css(
         is_relay=is_relay,
         resolved_kb_ids=resolved_kb_ids,
     )
+    live_before = current_live_search_count()
     result = await _retrieve_css_cached(
         cache_key,
         normalized_query=normalized_query,
@@ -816,7 +882,48 @@ async def retrieve_css(
         is_relay=is_relay,
         resolved_kb_ids=resolved_kb_ids,
     )
+    if current_live_search_count() == live_before:
+        note_retrieve_cache_hit(
+            query_type=str(resolved_options.query.query_type)
+        )
     return require_retrieval_result(result)
+
+
+async def rerank_frozen_candidates(
+    user_query: str,
+    candidates: list[dict[str, Any]],
+    *,
+    config: KnowledgeConfig | None = None,
+    options: CssRetrieveOptions | None = None,
+) -> RetrievalResult:
+    """Rerank frozen pre-rerank candidates with zero live CSS search."""
+    normalized_query = (
+        normalize_css_query(user_query)
+        if isinstance(user_query, str) and user_query.strip()
+        else ""
+    )
+    cfg = config if config is not None else KNOWLEDGE_CONFIG
+    resolved_options = (
+        options if options is not None else resolve_css_retrieve_options(cfg)
+    )
+    is_relay = relay_mode_enabled()
+    rerank_exec = await _run_optional_rerank_core(
+        normalized_query,
+        [dict(item) for item in candidates],
+        resolved_options,
+        is_relay=is_relay,
+        relay_rerank_available=is_relay,
+    )
+    return pack_frozen_rerank_result(
+        ExternalRerankCallObs(
+            normalized_query=normalized_query,
+            input_docs=candidates,
+            options=resolved_options,
+            execution=rerank_exec,
+            is_relay=is_relay,
+            evidence_boundary="frozen_candidates",
+        )
+    )
 
 
 def clear_css_retrieval_cache() -> None:
@@ -828,6 +935,7 @@ __all__ = [
     "CssRetrieveOptions",
     "KNOWLEDGE_CONFIG",
     "clear_css_retrieval_cache",
+    "rerank_frozen_candidates",
     "resolve_css_retrieve_options",
     "retrieve_css",
 ]

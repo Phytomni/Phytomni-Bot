@@ -10,8 +10,6 @@ Functions: multi_retrieve, multi_retrieve_generate, rerank, retrieve,
     retrieve_generate.
 """
 
-import html
-import re
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar, Token
 from typing import Any, Literal
@@ -64,8 +62,27 @@ from ..shared.conversation_messages import normalize_conversation_messages
 from ..shared.intermediate_state import merge_intermediate_state
 from ..shared.memory_context import memory_context_for_graph
 from ..shared.options import resolve_agent_locale
-from ..shared.rice_gene_ids import normalize_rice_gene_id, resolve_many
-from .retrieval import retrieve
+from ..shared.profiles import (
+    should_skip_follow_up_in_scope,
+    stage_role_scope,
+)
+from ..shared.rice_gene_ids import resolve_many
+from ._c5_evidence import (
+    knowledge_chat_stage_context,
+    live_search_counter_scope,
+    maybe_inject_controlled_evidence,
+    record_knowledge_retrieve_failure,
+    record_knowledge_retrieve_stage,
+    record_knowledge_skipped_follow_up,
+)
+from ._dual_id_table import (
+    REF_HEADING_RE,
+    append_dual_id_markdown,
+    build_dual_id_rows,
+    extract_rice_mentions,
+    find_dual_id_table,
+)
+from .retrieval import rerank_frozen_candidates, retrieve
 from .retrieval_result import (
     RetrievalProtocolError,
     require_retrieval_result,
@@ -83,233 +100,6 @@ RETRIEVE_CACHE_TTL = 300
 _private_conversation_messages: ContextVar[tuple[dict[str, str], ...]] = (
     ContextVar("knowledge_private_conversation_messages", default=())
 )
-_RICE_ID_SCAN_RE = re.compile(
-    r"(?<![A-Za-z0-9_])"
-    r"(LOC_Os\d{2}g\d{5,7}(?:\.\d+)?|Os\d{2}g\d{7}(?:\.\d+)?)"
-    r"(?![A-Za-z0-9_])",
-    re.IGNORECASE,
-)
-_REF_HEADING_RE = re.compile(
-    r"^\s*(?:#{1,6}\s*)?(?:references?|bibliography|参考文献)\s*[:：]?\s*$",
-    re.IGNORECASE,
-)
-_REF_LINE_RE = re.compile(r"^\s*\[\d+\]\s+\S")
-_SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
-_SYM_BEFORE_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])[*`]*([A-Za-z][A-Za-z0-9_-]{1,19})[*`]*\s*\(\s*[*`]*"
-    r"(LOC_Os\d{2}g\d{5,7}(?:\.\d+)?|Os\d{2}g\d{7}(?:\.\d+)?)"
-    r"[*`]*(?:\s*[,;/)]|\s*\))",
-    re.IGNORECASE,
-)
-_SYM_AFTER_RE = re.compile(
-    r"[*`]*(LOC_Os\d{2}g\d{5,7}(?:\.\d+)?|Os\d{2}g\d{7}(?:\.\d+)?)[*`]*"
-    r"\s*\(\s*[*`]*([A-Za-z][A-Za-z0-9_-]{1,19})[*`]*\s*\)",
-    re.IGNORECASE,
-)
-_SYM_STOP = frozenset(
-    {
-        "chr",
-        "dna",
-        "fig",
-        "figure",
-        "gene",
-        "genes",
-        "id",
-        "ids",
-        "locus",
-        "mrna",
-        "msu",
-        "oryza",
-        "rap",
-        "rgap",
-        "rice",
-        "rna",
-        "see",
-        "table",
-    }
-)
-
-
-def _escape_md_cell(value: str) -> str:
-    cleaned = _CONTROL_CHARS_RE.sub(" ", value).strip()
-    if not cleaned:
-        return "-"
-    return html.escape(cleaned, quote=False).replace("|", "\\|")
-
-
-def _md_cells(line: str) -> list[str] | None:
-    stripped = line.strip()
-    if "|" not in stripped:
-        return None
-    cells = [cell.strip() for cell in stripped.strip("|").split("|")]
-    return cells if len(cells) >= 2 else None
-
-
-def _find_dual_id_table(
-    lines: list[str],
-) -> tuple[int, tuple[int | None, int, int, int | None], set[str]] | None:
-    idx = 0
-    while idx + 1 < len(lines):
-        hdr, sep = _md_cells(lines[idx]), _md_cells(lines[idx + 1])
-        if (
-            not hdr
-            or not sep
-            or len(hdr) != len(sep)
-            or not all(_SEP_CELL_RE.fullmatch(cell) for cell in sep)
-        ):
-            idx += 1
-            continue
-        rap = next(
-            (
-                i
-                for i, h in enumerate(hdr)
-                if re.search(r"rap[-_ ]?db|rap_id", h, re.I)
-            ),
-            None,
-        )
-        msu = next(
-            (i for i, h in enumerate(hdr) if re.search(r"rgap|msu", h, re.I)),
-            None,
-        )
-        sym = next(
-            (
-                i
-                for i, h in enumerate(hdr)
-                if re.search(r"\bsymbol\b", h, re.I)
-            ),
-            None,
-        )
-        sts = next(
-            (
-                i
-                for i, h in enumerate(hdr)
-                if re.search(r"\b(?:mapping[_\s]*)?status\b", h, re.I)
-            ),
-            None,
-        )
-        end, covered = idx + 2, set()
-        while end < len(lines) and _md_cells(lines[end]) is not None:
-            if rap is not None and msu is not None and rap != msu:
-                for match in _RICE_ID_SCAN_RE.finditer(lines[end]):
-                    covered.add(
-                        normalize_rice_gene_id(match.group(1)).casefold()
-                    )
-            end += 1
-        if rap is not None and msu is not None and rap != msu:
-            return end, (sym, rap, msu, sts), covered
-        idx = end
-    return None
-
-
-def _extract_rice_mentions(body: str) -> tuple[list[str], dict[str, str]]:
-    ordered: list[str] = []
-    seen: set[str] = set()
-    symbols: dict[str, str] = {}
-    for line in body.splitlines():
-        if _REF_LINE_RE.match(line):
-            continue
-        for match in _RICE_ID_SCAN_RE.finditer(line):
-            norm = normalize_rice_gene_id(match.group(1))
-            if (key := norm.casefold()) not in seen:
-                seen.add(key)
-                ordered.append(norm)
-        for pat, s_idx, g_idx in (
-            (_SYM_BEFORE_RE, 1, 2),
-            (_SYM_AFTER_RE, 2, 1),
-        ):
-            for match in pat.finditer(line):
-                sym = match.group(s_idx)
-                if (
-                    _RICE_ID_SCAN_RE.fullmatch(sym) is None
-                    and sym.casefold() not in _SYM_STOP
-                    and not re.fullmatch(r"chr\d+", sym, re.I)
-                    and any(ch.isupper() or ch.isdigit() for ch in sym)
-                ):
-                    symbols.setdefault(
-                        normalize_rice_gene_id(match.group(g_idx)).casefold(),
-                        sym,
-                    )
-    return ordered, symbols
-
-
-def _build_dual_id_rows(
-    rows: Sequence[Any], symbols: Mapping[str, str]
-) -> list[tuple[str, str, str, str]]:
-    seen_pairs: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
-    out: list[tuple[str, str, str, str]] = []
-    for row in rows:
-        pair = (row.rap_db_ids, row.rgap_msu_ids)
-        if row.mapping_status == "matched" and all(pair):
-            if pair in seen_pairs:
-                continue
-            seen_pairs.add(pair)
-        sym = next(
-            (
-                symbols[k]
-                for cand in (row.input_id, *row.rap_db_ids, *row.rgap_msu_ids)
-                if (k := cand.casefold()) in symbols
-            ),
-            "",
-        )
-        out.append(
-            (
-                _escape_md_cell(sym),
-                _escape_md_cell("; ".join(row.rap_db_ids)),
-                _escape_md_cell("; ".join(row.rgap_msu_ids)),
-                _escape_md_cell(row.mapping_status),
-            )
-        )
-    return out
-
-
-def _format_existing_row(
-    cols: tuple[int | None, int, int, int | None],
-    col_n: int,
-    cells_tuple: tuple[str, str, str, str],
-) -> str:
-    sym_c, rap_c, msu_c, sts_c = cols
-    cells = ["-"] * col_n
-    if sym_c is not None and sym_c < col_n:
-        cells[sym_c] = cells_tuple[0]
-    cells[rap_c], cells[msu_c] = cells_tuple[1], cells_tuple[2]
-    if sts_c is not None and sts_c < col_n:
-        cells[sts_c] = cells_tuple[3]
-    return "| " + " | ".join(cells) + " |"
-
-
-def _append_dual_id_markdown(
-    content: str,
-    body: str,
-    refs_tail: str,
-    existing: (
-        tuple[int, tuple[int | None, int, int, int | None], set[str]] | None
-    ),
-    rows: Sequence[tuple[str, str, str, str]],
-) -> str:
-    if not rows:
-        return content
-    if existing is not None:
-        end_line, cols, _ = existing
-        lines = body.splitlines()
-        col_n = len(_md_cells(lines[end_line - 1]) or ())
-        added = [_format_existing_row(cols, col_n, row) for row in rows]
-        merged = "\n".join(
-            lines[:end_line] + added + lines[slice(end_line, None)]
-        )
-        if refs_tail:
-            return f"{merged.rstrip()}\n\n{refs_tail.lstrip()}"
-        return merged + ("\n" if content.endswith("\n") else "")
-    table = "\n".join(
-        [
-            "| Symbol | RAP-DB ID | RGAP/MSU ID | Mapping Status |",
-            "| --- | --- | --- | --- |",
-            *(f"| {s} | {r} | {m} | {st} |" for s, r, m, st in rows),
-        ]
-    )
-    if refs_tail:
-        return f"{body.rstrip()}\n\n{table}\n\n{refs_tail.lstrip()}"
-    return f"{body.rstrip()}\n\n{table}\n"
 
 
 KNOWLEDGE_CONFIG_FIELD_MAP = {
@@ -399,7 +189,10 @@ class KnowledgeAgent:
         workflow.add_node("generate_post_node", self.generate_post_node)
         workflow.add_node("follow_up_prep_node", self.follow_up_prep_node)
         workflow.add_node("follow_up_post_node", self.follow_up_post_node)
-        mount_chat_node(workflow)
+        mount_chat_node(
+            workflow,
+            state_context_factory=knowledge_chat_stage_context,
+        )
         workflow.add_conditional_edges(
             START,
             make_async_router(self.route_start),
@@ -472,6 +265,27 @@ class KnowledgeAgent:
         limit = state.get("retrieval_limit")
         upload_context = state.get("upload_context", "")
 
+        try:
+            injected = await maybe_inject_controlled_evidence(
+                retrieval_query=retrieval_query,
+                config=self.knowledge_config,
+                upload_context=upload_context,
+                rerank_candidates_fn=(
+                    lambda q, docs, cfg: rerank_frozen_candidates(
+                        q, docs, config=cfg
+                    )
+                ),
+            )
+            if injected is not None:
+                return injected
+        except BaseException as exc:
+            record_knowledge_retrieve_failure(
+                exc=exc,
+                live_searches=0,
+                max_context_chars=self.knowledge_config.MAX_CONTEXT_CHARS,
+            )
+            raise
+
         retrieve_options: dict[str, Any] = {
             "user_query": retrieval_query,
             "role": role,
@@ -480,19 +294,37 @@ class KnowledgeAgent:
         }
         if limit is not None and role in ("data", "protocol"):
             retrieve_options["top_n"] = limit
-        retrieve_response = await retrieve(**retrieve_options)
+        with live_search_counter_scope() as search_obs:
+            try:
+                retrieve_response = await retrieve(**retrieve_options)
+                try:
+                    validated_response = require_retrieval_result(
+                        retrieve_response
+                    )
+                except RetrievalProtocolError as exc:
+                    raise retrieval_unavailable_error() from exc
+                docs = validated_response["doc_list"]
+                retrieval_outcome = validated_response["outcome"]
+                retrieve_context, _ = format_retrieved_doc_context(
+                    docs,
+                    max_tokens=self.knowledge_config.MAX_CONTEXT_CHARS,
+                    initial_length=len(upload_context),
+                )
+            except BaseException as exc:
+                record_knowledge_retrieve_failure(
+                    exc=exc,
+                    live_searches=search_obs.live_searches,
+                    max_context_chars=self.knowledge_config.MAX_CONTEXT_CHARS,
+                    observed_query_types=search_obs.observed_query_types,
+                )
+                raise
 
-        try:
-            validated_response = require_retrieval_result(retrieve_response)
-        except RetrievalProtocolError as exc:
-            raise retrieval_unavailable_error() from exc
-
-        docs = validated_response["doc_list"]
-        retrieval_outcome = validated_response["outcome"]
-        retrieve_context, _ = format_retrieved_doc_context(
-            docs,
-            max_tokens=self.knowledge_config.MAX_CONTEXT_CHARS,
-            initial_length=len(upload_context),
+        record_knowledge_retrieve_stage(
+            validated_response=validated_response,
+            live_searches=search_obs.live_searches,
+            max_context_chars=self.knowledge_config.MAX_CONTEXT_CHARS,
+            observed_query_types=search_obs.observed_query_types,
+            cache_hit=search_obs.cache_hit,
         )
 
         return {
@@ -547,12 +379,13 @@ class KnowledgeAgent:
         if memory_context:
             chat_query = f"{memory_context}\n\n{chat_query}"
 
-        chat_kwargs = build_chat_kwargs_for(
-            self.knowledge_config,
-            self.sensitive_config,
-            with_follow_up=False,
-            locale=state.get("locale"),
-        )
+        with stage_role_scope("generate", "generator"):
+            chat_kwargs = build_chat_kwargs_for(
+                self.knowledge_config,
+                self.sensitive_config,
+                with_follow_up=False,
+                locale=state.get("locale"),
+            )
         chat_payload = build_chat_input(
             user_query=chat_query,
             chat_kwargs=chat_kwargs,
@@ -567,14 +400,14 @@ class KnowledgeAgent:
         """Append one dual-ID table for reliable rice genes in the answer."""
         lines = content.splitlines(keepends=True)
         split_at = next(
-            (i for i, ln in enumerate(lines) if _REF_HEADING_RE.match(ln)),
+            (i for i, ln in enumerate(lines) if REF_HEADING_RE.match(ln)),
             len(lines),
         )
         body, refs_tail = "".join(lines[:split_at]), "".join(lines[split_at:])
-        ordered_ids, symbols = _extract_rice_mentions(body)
+        ordered_ids, symbols = extract_rice_mentions(body)
         if not ordered_ids:
             return content
-        existing = _find_dual_id_table(body.splitlines())
+        existing = find_dual_id_table(body.splitlines())
         target_ids = (
             [g for g in ordered_ids if g.casefold() not in existing[2]]
             if existing is not None
@@ -595,12 +428,12 @@ class KnowledgeAgent:
             message="BI rice gene id lookup failed",
         )
         batch = await resolve_many(list(enumerate(target_ids)), retry=retry)
-        return _append_dual_id_markdown(
+        return append_dual_id_markdown(
             content,
             body,
             refs_tail,
             existing,
-            _build_dual_id_rows(batch.rows, symbols),
+            build_dual_id_rows(batch.rows, symbols),
         )
 
     async def _verify_claims_chat(self, prompt: str) -> dict[str, Any] | None:
@@ -713,12 +546,13 @@ class KnowledgeAgent:
         if memory_context:
             follow_up_query = f"{memory_context}\n\n{follow_up_query}"
 
-        chat_kwargs = build_chat_kwargs_for(
-            self.knowledge_config,
-            self.sensitive_config,
-            with_follow_up=False,
-            locale=state.get("locale"),
-        )
+        with stage_role_scope("follow_up", "follow_up_generator"):
+            chat_kwargs = build_chat_kwargs_for(
+                self.knowledge_config,
+                self.sensitive_config,
+                with_follow_up=False,
+                locale=state.get("locale"),
+            )
         chat_payload = build_chat_input(
             user_query=follow_up_query,
             chat_kwargs=chat_kwargs,
@@ -768,6 +602,9 @@ class KnowledgeAgent:
         self, state: KnowledgeAgentState
     ) -> Literal["follow_up_node", "__end__"]:
         """Route to follow-up generation when ``is_follow_up`` is True."""
+        if should_skip_follow_up_in_scope():
+            record_knowledge_skipped_follow_up()
+            return "__end__"
         return "follow_up_node" if state["is_follow_up"] else "__end__"
 
     def initial_state(

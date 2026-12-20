@@ -415,6 +415,39 @@ def finalize_css_documents(
     return ranked[:top_n]
 
 
+def extract_verified_internal_rerank(
+    payload: Mapping[str, Any] | None,
+) -> Literal["enabled", "disabled", "unknown"]:
+    """Inspect one upstream CSS payload for internal rerank confirmation."""
+    if not isinstance(payload, Mapping):
+        return "unknown"
+    applied = payload.get("rerank_applied")
+    if applied is None:
+        applied = payload.get("internal_rerank_enabled")
+    if applied is True:
+        return "enabled"
+    if applied is False:
+        return "disabled"
+    explicit = payload.get("internal_rerank_effective")
+    if explicit in ("enabled", "disabled", "unknown"):
+        return explicit
+    return "unknown"
+
+
+def aggregate_internal_rerank_effective(
+    payloads: Sequence[Mapping[str, Any]],
+) -> Literal["enabled", "disabled", "unknown"]:
+    """Aggregate observed internal rerank state across KB search payloads."""
+    if not payloads:
+        return "unknown"
+    states = [extract_verified_internal_rerank(item) for item in payloads]
+    if all(state == "enabled" for state in states):
+        return "enabled"
+    if all(state == "disabled" for state in states):
+        return "disabled"
+    return "unknown"
+
+
 __all__ = [
     "CSS_MAX_QUERY_CHARS",
     "CssProtocolError",
@@ -423,10 +456,12 @@ __all__ = [
     "CssSearchRequest",
     "CssSearchRequestBase",
     "DEFAULT_CSS_RERANK_MODEL",
+    "aggregate_internal_rerank_effective",
     "build_css_rerank_payload",
     "css_basic_auth_headers",
     "css_rerank_url",
     "css_search_url",
+    "extract_verified_internal_rerank",
     "finalize_css_documents",
     "normalize_css_query",
     "parse_context_length_overflow",

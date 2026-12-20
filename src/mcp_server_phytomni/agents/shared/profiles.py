@@ -30,8 +30,11 @@ __all__ = [
     "DEFAULT_WORKFLOW_PROFILES",
     "EVALUATION_PROFILE_OVERRIDE_FIELDS",
     "FORBIDDEN_CONTROLLED_OVERRIDE_KEYS",
+    "FORBIDDEN_RETRIEVAL_OVERRIDE_KEYS",
+    "ControlledEvidenceBinding",
     "ControlledExecutionHook",
     "ControlledHookCallbacks",
+    "ControlledRetrievalControls",
     "EvaluationProfile",
     "ModelGenerationConfig",
     "ModelProfile",
@@ -44,9 +47,12 @@ __all__ = [
     "apply_evaluation_profile_to_retrieve_kwargs",
     "apply_role_to_chat_kwargs",
     "compute_workflow_signature",
+    "controlled_evidence_scope",
     "controlled_execution_hook_scope",
+    "current_controlled_evidence",
     "current_controlled_hook",
     "current_evaluation_profile",
+    "current_private_external_rerank_policy",
     "current_stage_role",
     "current_template_meta",
     "evaluation_profile_scope",
@@ -68,7 +74,9 @@ FORBIDDEN_CONTROLLED_OVERRIDE_KEYS: frozenset[str] = frozenset(
         "api_key",
         "base_url",
         "credentials",
+        "css_external_rerank_policy",
         "endpoint",
+        "external_rerank_policy",
         "headers",
         "model",
         "model_profile",
@@ -78,6 +86,16 @@ FORBIDDEN_CONTROLLED_OVERRIDE_KEYS: frozenset[str] = frozenset(
         "secret",
         "seed",
         "token",
+        "workflow_profile",
+    }
+)
+FORBIDDEN_RETRIEVAL_OVERRIDE_KEYS: frozenset[str] = frozenset(
+    {
+        "css_external_rerank_policy",
+        "css_rerank_enable",
+        "external_rerank_policy",
+        "internal_rerank_policy",
+        "model_profile",
         "workflow_profile",
     }
 )
@@ -434,6 +452,52 @@ class ControlledExecutionHook:
         self.callbacks.validate_constraints(point, payload)
 
 
+@dataclass(frozen=True, slots=True)
+class ControlledRetrievalControls:
+    """Private task-local retrieval and rerank policies for a C5 cell."""
+
+    internal_rerank_policy: bool | None = None
+    external_rerank_policy: ExternalRerankPolicy | None = None
+    query_type: Literal["keyword", "vector", "hybrid"] | None = None
+    top_n: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ControlledEvidenceBinding:
+    """Task-local evidence boundary and frozen-document carrier for a cell."""
+
+    evidence_mode: Literal[
+        "none", "fixed_evidence", "matched_retrieval_autonomous"
+    ]
+    evidence_boundary: Literal[
+        "none", "fixed_final", "frozen_candidates", "autonomous"
+    ]
+    retrieval: ControlledRetrievalControls = field(
+        default_factory=ControlledRetrievalControls
+    )
+    frozen_documents: tuple[Mapping[str, Any], ...] = ()
+    digests: Mapping[str, str | None] = field(default_factory=dict)
+    truncation_boundary: Mapping[str, Any] | None = None
+    corpus_metadata: Mapping[str, Any] | None = None
+
+    @property
+    def corpus_comparable(self) -> bool:
+        """Return whether corpus comparability is verified for this cell."""
+        if self.evidence_mode != "matched_retrieval_autonomous":
+            return True
+        return bool(
+            self.digests.get("evidence_access_digest")
+            and isinstance(self.corpus_metadata, Mapping)
+            and self.corpus_metadata
+        )
+
+
+_CONTROLLED_EVIDENCE: ContextVar[ControlledEvidenceBinding | None] = (
+    ContextVar(
+        "phytomni_controlled_evidence_binding",
+        default=None,
+    )
+)
 _CONTROLLED_HOOK: ContextVar[ControlledExecutionHook | None] = ContextVar(
     "phytomni_controlled_execution_hook",
     default=None,
@@ -446,6 +510,40 @@ _ACTIVE_TEMPLATE_META: ContextVar[Mapping[str, Any] | None] = ContextVar(
     "phytomni_active_template_meta",
     default=None,
 )
+
+
+def current_controlled_evidence() -> ControlledEvidenceBinding | None:
+    """Return the active task-local controlled evidence binding, if any."""
+    return _CONTROLLED_EVIDENCE.get()
+
+
+@contextmanager
+def controlled_evidence_scope(
+    binding: ControlledEvidenceBinding | None,
+) -> Iterator[ControlledEvidenceBinding | None]:
+    """Bind a task-local controlled evidence context with guaranteed reset."""
+    token = _CONTROLLED_EVIDENCE.set(binding)
+    try:
+        yield binding
+    finally:
+        _CONTROLLED_EVIDENCE.reset(token)
+
+
+def current_private_external_rerank_policy() -> ExternalRerankPolicy | None:
+    """Return private-scope ``external_rerank_policy``, or None outside it."""
+    hook = _CONTROLLED_HOOK.get()
+    if hook is not None and hook.execution_mode == "product_baseline":
+        return None
+    evidence = _CONTROLLED_EVIDENCE.get()
+    if (
+        evidence is not None
+        and evidence.retrieval.external_rerank_policy is not None
+    ):
+        return evidence.retrieval.external_rerank_policy
+    active = _EVALUATION_PROFILE.get()
+    if active is not None:
+        return active.workflow.external_rerank_policy
+    return None
 
 
 def current_controlled_hook() -> ControlledExecutionHook | None:

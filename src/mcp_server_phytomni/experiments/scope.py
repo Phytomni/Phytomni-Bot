@@ -21,11 +21,14 @@ from dataclasses import dataclass
 from typing import Any, Literal, TypedDict, Unpack
 
 from mcp_server_phytomni.agents.shared.profiles import (
+    ControlledEvidenceBinding,
     ControlledExecutionHook,
     ControlledHookCallbacks,
+    ControlledRetrievalControls,
     ModelProfile,
     ProfileRegistry,
     WorkflowProfile,
+    controlled_evidence_scope,
     controlled_execution_hook_scope,
     evaluation_profile_scope,
     suspend_evaluation_profile_scope,
@@ -45,6 +48,7 @@ from mcp_server_phytomni.runtime.agent_registry import (
 from mcp_server_phytomni.runtime.outbound import task_pool_lease_counter_scope
 
 from . import _scope_ops as ops
+from . import evidence as ev_mod
 from . import recording as rec
 from .recording import RunContext, fail, word_set
 
@@ -66,7 +70,8 @@ __all__ = [
 ExecutionMode = Literal["controlled_experiment", "product_baseline"]
 RandomnessProtocol = Literal["seed_controlled", "natural_random"]
 _SCOPE_OPTION_KEYS = word_set(
-    "cell stage_input_digest policy_version observer registry hard_constraints"
+    "cell stage_input_digest policy_version observer registry "
+    "hard_constraints evidence"
 )
 _ISO_COORD_KEYS = (
     "experiment_id",
@@ -86,6 +91,7 @@ class ScopeOptions(TypedDict, total=False):
     observer: CellObserver | None
     registry: ProfileRegistry | None
     hard_constraints: Mapping[str, Any] | None
+    evidence: Row | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -418,6 +424,7 @@ class _PreparedScope:
     model_prof: ModelProfile
     wf_prof: WorkflowProfile
     registry: ProfileRegistry | None
+    evidence: ControlledEvidenceBinding | None
 
 
 _ACTIVE_CELL_SCOPE: ContextVar[_ActiveScopeState | None] = ContextVar(
@@ -558,6 +565,65 @@ def _resolve_scope_observer(options: Mapping[str, Any]) -> CellObserver:
     fail("invalid_type", "scope.observer")
 
 
+def _build_scope_evidence(
+    exec_ctx: rec.CellExec,
+    wf_prof: WorkflowProfile,
+    execution_mode: ExecutionMode,
+    raw_evidence: Any,
+) -> ControlledEvidenceBinding | None:
+    if execution_mode != "controlled_experiment":
+        if raw_evidence is not None:
+            fail("unsatisfiable_constraint", "scope.evidence")
+        return None
+    arm_mode = str(exec_ctx.arm["evidence_mode"])
+    if raw_evidence is not None:
+        if not isinstance(raw_evidence, Mapping):
+            fail("invalid_type", "scope.evidence")
+        if raw_evidence.get("evidence_mode") != arm_mode:
+            fail("evidence_mode_mismatch", "scope.evidence")
+        return ev_mod.build_evidence_binding(
+            raw_evidence,
+            internal_rerank_policy=wf_prof.internal_rerank_policy,
+            external_rerank_policy=wf_prof.external_rerank_policy,
+            query_type=wf_prof.query_type,
+            top_n=wf_prof.top_n,
+        )
+    boundary: Literal["none", "fixed_final", "frozen_candidates", "autonomous"]
+    ev_mode: Literal["none", "fixed_evidence", "matched_retrieval_autonomous"]
+    if arm_mode == "none":
+        ev_mode, boundary = "none", "none"
+    elif arm_mode == "fixed_evidence":
+        fail("missing_evidence", "scope.evidence")
+    else:
+        ev_mode, boundary = "matched_retrieval_autonomous", "autonomous"
+    return ControlledEvidenceBinding(
+        evidence_mode=ev_mode,
+        evidence_boundary=boundary,
+        retrieval=ControlledRetrievalControls(
+            internal_rerank_policy=wf_prof.internal_rerank_policy,
+            external_rerank_policy=wf_prof.external_rerank_policy,
+            query_type=wf_prof.query_type,
+            top_n=wf_prof.top_n,
+        ),
+    )
+
+
+def _scope_modes(
+    exec_ctx: rec.CellExec,
+) -> tuple[ExecutionMode, RandomnessProtocol]:
+    execution_mode: ExecutionMode = (
+        "product_baseline"
+        if exec_ctx.arm["execution_mode"] == "product_baseline"
+        else "controlled_experiment"
+    )
+    randomness: RandomnessProtocol = (
+        "seed_controlled"
+        if exec_ctx.arm["randomness_protocol"] == "seed_controlled"
+        else "natural_random"
+    )
+    return execution_mode, randomness
+
+
 def _prepare_scope(
     context: RunContext, options: Mapping[str, Any]
 ) -> _PreparedScope:
@@ -576,16 +642,7 @@ def _prepare_scope(
         fail("invalid_type", "scope.registry")
     obs = _resolve_scope_observer(options)
     model_prof, wf_prof = ops.build_profile_objects(exec_ctx, registry)
-    execution_mode: ExecutionMode = (
-        "product_baseline"
-        if exec_ctx.arm["execution_mode"] == "product_baseline"
-        else "controlled_experiment"
-    )
-    randomness: RandomnessProtocol = (
-        "seed_controlled"
-        if exec_ctx.arm["randomness_protocol"] == "seed_controlled"
-        else "natural_random"
-    )
+    execution_mode, randomness = _scope_modes(exec_ctx)
     policy = ops.ConstraintPolicy(
         constraints=constraints,
         execution_mode=execution_mode,
@@ -597,13 +654,12 @@ def _prepare_scope(
     isolation = _build_scope_isolation(
         context, exec_ctx, (model_prof, wf_prof), execution_mode, options
     )
-    iso_row = isolation.to_row()
     roles = ops.build_role_table(
         ops.RoleBuildContext(
             exec_ctx=exec_ctx,
             model_prof=model_prof,
             wf_prof=wf_prof,
-            isolation_row=iso_row,
+            isolation_row=isolation.to_row(),
             constraints=constraints,
             context=context,
         )
@@ -619,12 +675,25 @@ def _prepare_scope(
         isolation=isolation,
         observer=obs,
     )
+    evidence = _build_scope_evidence(
+        exec_ctx, wf_prof, execution_mode, options.get("evidence")
+    )
+    ops.validate_constraints_at_point(
+        "corpus_check",
+        {
+            "corpus_comparable": bool(
+                evidence is not None and evidence.corpus_comparable
+            )
+        },
+        policy,
+    )
     return _PreparedScope(
         state=_ActiveScopeState(info=info, roles=roles, policy=policy),
-        hook=_build_scope_hook(info, wf_prof, policy, iso_row),
+        hook=_build_scope_hook(info, wf_prof, policy, isolation.to_row()),
         model_prof=model_prof,
         wf_prof=wf_prof,
         registry=registry,
+        evidence=evidence,
     )
 
 
@@ -634,6 +703,7 @@ def _enter_controlled_layers(
     info = prepared.state.info
     iso = info.isolation
     obs = info.observer
+    stack.enter_context(controlled_evidence_scope(prepared.evidence))
     stack.enter_context(
         evaluation_profile_scope(
             model_profile=prepared.model_prof,
@@ -698,6 +768,7 @@ def cell_scope(
             if prepared.state.info.execution_mode == "controlled_experiment":
                 _enter_controlled_layers(stack, prepared)
             else:
+                stack.enter_context(controlled_evidence_scope(None))
                 stack.enter_context(suspend_evaluation_profile_scope())
                 stack.enter_context(suspend_isolated_agent_registry_scope())
                 stack.enter_context(cache_isolation_scope(None))

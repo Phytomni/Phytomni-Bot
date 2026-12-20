@@ -201,8 +201,11 @@ async def test_css_search_route_separates_availability_from_rerank_policies(
     recorded_audit: list[Any] = []
     upstream_flags: list[dict[str, Any]] = [
         {},
+        {"rerank_applied": False},
         {"rerank_applied": True},
         {"rerank_applied": True},
+        {"rerank_applied": True},
+        {"rerank_applied": False},
     ]
 
     async def fake_direct_search(
@@ -253,11 +256,24 @@ async def test_css_search_route_separates_availability_from_rerank_policies(
     assert resp_off.status_code == 200
     body_off = resp_off.json()
     assert body_off["external_rerank_available"] is True
-    assert body_off["internal_rerank_effective"] == "disabled"
+    assert body_off["internal_rerank_effective"] == "unknown"
     audit_off = json.loads(recorded_audit[0].request_body)
     assert audit_off["rerank_enable"] is False
     assert audit_off["external_rerank_policy"] == "off"
     assert audit_off["external_rerank_available"] is True
+
+    resp_confirmed_off = await client.post(
+        "/v1/relay/css/search",
+        headers={"Authorization": f"Bearer {relay_key('css-search')}"},
+        json={
+            "role": "general",
+            "query": "q1b",
+            "rerank_enable": False,
+            "external_rerank_policy": "off",
+        },
+    )
+    assert resp_confirmed_off.status_code == 200
+    assert resp_confirmed_off.json()["internal_rerank_effective"] == "disabled"
 
     resp_multi_obs = await client.post(
         "/v1/relay/css/search",
@@ -271,6 +287,19 @@ async def test_css_search_route_separates_availability_from_rerank_policies(
     )
     assert resp_multi_obs.status_code == 200
     assert resp_multi_obs.json()["internal_rerank_effective"] == "enabled"
+
+    resp_multi_conflict = await client.post(
+        "/v1/relay/css/search",
+        headers={"Authorization": f"Bearer {relay_key('css-search')}"},
+        json={
+            "kb_id": ["kb-1", "kb-2"],
+            "query": "q2-conflict",
+            "rerank_enable": True,
+            "external_rerank_policy": "off",
+        },
+    )
+    assert resp_multi_conflict.status_code == 200
+    assert resp_multi_conflict.json()["internal_rerank_effective"] == "unknown"
 
     bad_policy = await client.post(
         "/v1/relay/css/search",

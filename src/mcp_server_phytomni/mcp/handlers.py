@@ -27,6 +27,7 @@ from ..agents.network.agent import network_analysis
 from ..agents.research.agent import in_silico_research
 from ..agents.review.agent import review_agent_function
 from ..agents.review.conversation import review_clarification_result
+from ..agents.shared.profiles import FORBIDDEN_RETRIEVAL_OVERRIDE_KEYS
 from ..config.defaults import (
     AnalystConfig,
     BriefGeneConfig,
@@ -215,6 +216,16 @@ async def handle_knowledge_agent(args: KnowledgeAgent) -> HandlerResult:
     knowledge_config = KnowledgeConfig()
     runtime = load_handler_runtime()
     private_state = private_agent_state()
+    forbidden = sorted(
+        FORBIDDEN_RETRIEVAL_OVERRIDE_KEYS.intersection(
+            str(key).lower() for key in private_state
+        )
+    )
+    if forbidden:
+        raise TypeError(
+            "Controlled retrieval override fields are server-owned: "
+            + ", ".join(forbidden)
+        )
     thread_kwargs: dict[str, Any] = {}
     if (thread_id := private_agent_thread_id()) is not None:
         thread_kwargs["thread_id"] = thread_id

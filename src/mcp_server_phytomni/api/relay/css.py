@@ -22,6 +22,7 @@ from ...common.css import (
     CssRole,
     CssSearchRequest,
     CssSearchRequestBase,
+    aggregate_internal_rerank_effective,
     normalize_css_query,
     parse_context_length_overflow,
     parse_css_rerank_response,
@@ -150,35 +151,11 @@ async def _parse_relay_json[ModelT: BaseModel](
     return config, started, payload
 
 
-def _single_response_rerank_state(
-    resp: Mapping[str, Any],
-) -> Literal["enabled", "disabled", "unknown"]:
-    """Inspect one upstream CSS payload for internal rerank confirmation."""
-    explicit = resp.get("internal_rerank_effective")
-    if explicit in ("enabled", "disabled", "unknown"):
-        return explicit
-    applied = resp.get("rerank_applied", resp.get("internal_rerank_enabled"))
-    if applied is True:
-        return "enabled"
-    if applied is False:
-        return "disabled"
-    return "unknown"
-
-
 def _derive_internal_rerank_effective(
     responses: Sequence[Mapping[str, Any]],
-    *,
-    requested: bool,
 ) -> Literal["enabled", "disabled", "unknown"]:
     """Derive observable internal CSS rerank state from upstream payloads."""
-    if not requested:
-        return "disabled"
-    states = [_single_response_rerank_state(resp) for resp in responses]
-    if "disabled" in states:
-        return "disabled"
-    if states and all(state == "enabled" for state in states):
-        return "enabled"
-    return "unknown"
+    return aggregate_internal_rerank_effective(responses)
 
 
 def _merge_css_responses(
@@ -244,9 +221,7 @@ async def _run_upstream_css_search(
         responses.append(dict(upstream_payload))
     return _merge_css_responses(
         responses,
-        internal_effective=_derive_internal_rerank_effective(
-            responses, requested=payload.rerank_enable
-        ),
+        internal_effective=_derive_internal_rerank_effective(responses),
     )
 
 

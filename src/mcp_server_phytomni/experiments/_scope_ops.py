@@ -9,10 +9,11 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any, Final, Literal, cast
 
 from mcp_server_phytomni.agents.shared.profiles import (
     DEFAULT_PROFILE_REGISTRY,
+    ExternalRerankPolicy,
     ModelGenerationConfig,
     ModelProfile,
     ProfileRegistry,
@@ -38,6 +39,7 @@ __all__ = [
     "build_role_table",
     "derive_default_stage_input_digest",
     "parse_hard_constraints",
+    "require_finite_number",
     "resolve_target_cell",
     "validate_constraints_at_point",
 ]
@@ -49,7 +51,8 @@ FORBIDDEN_PROFILE_KEYS: Final[frozenset[str]] = word_set(
 ALLOWED_CONSTRAINT_KEYS: Final[frozenset[str]] = word_set(
     "forbid_retrieval require_seed_enforcement require_verified_deployment "
     "forbid_implicit_retries max_attempts require_cache_isolation "
-    "require_follow_up_disabled"
+    "require_follow_up_disabled require_external_rerank_satisfied "
+    "require_corpus_comparability"
 )
 _ROLE_OVERRIDE_KEYS: Final[frozenset[str]] = word_set(
     "model_profile requested_model bound_model deployment_verified_version "
@@ -222,7 +225,8 @@ def parse_hard_constraints(
     return {
         "forbid_retrieval": _flag(
             "forbid_retrieval",
-            is_controlled and exec_ctx.arm["evidence_mode"] == "none",
+            is_controlled
+            and exec_ctx.arm["evidence_mode"] in ("none", "fixed_evidence"),
         ),
         "require_seed_enforcement": _flag("require_seed_enforcement", False),
         "require_verified_deployment": _flag(
@@ -236,10 +240,17 @@ def parse_hard_constraints(
         "require_follow_up_disabled": _flag(
             "require_follow_up_disabled", False
         ),
+        "require_external_rerank_satisfied": _flag(
+            "require_external_rerank_satisfied", False
+        ),
+        "require_corpus_comparability": _flag(
+            "require_corpus_comparability", False
+        ),
     }
 
 
-def _require_finite_number(value: Any, path: str) -> float:
+def require_finite_number(value: Any, path: str) -> float:
+    """Require a finite non-boolean numeric value and return it as float."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         fail("invalid_type", path)
     num = float(value)
@@ -259,7 +270,7 @@ def _validate_gen_mapping(
         "presence_penalty",
     ):
         if raw_gen.get(key) is not None:
-            validated[key] = _require_finite_number(
+            validated[key] = require_finite_number(
                 raw_gen[key], f"{prefix}.{key}"
             )
     if raw_gen.get("max_tokens") is not None:
@@ -349,6 +360,60 @@ def _build_model_profile(
     )
 
 
+def _build_retrieval_policy(
+    prof: Mapping[str, Any],
+    arm: Mapping[str, Any],
+    base_wf: WorkflowProfile | None,
+) -> WorkflowRetrievalPolicy:
+    ev_mode = arm["evidence_mode"]
+    if "use_retrieval" in prof:
+        use_ret = rec.require_bool(
+            prof["use_retrieval"], "profile.use_retrieval"
+        )
+    elif ev_mode == "matched_retrieval_autonomous":
+        use_ret = True
+    elif ev_mode in ("none", "fixed_evidence"):
+        use_ret = False
+    else:
+        use_ret = base_wf.use_retrieval if base_wf is not None else False
+    int_pol = (
+        rec.require_bool(
+            prof["internal_rerank_policy"], "profile.internal_rerank_policy"
+        )
+        if "internal_rerank_policy" in prof
+        else (base_wf.internal_rerank_policy if base_wf is not None else False)
+    )
+    raw_ext = prof.get(
+        "external_rerank_policy",
+        base_wf.external_rerank_policy if base_wf is not None else "off",
+    )
+    if not isinstance(raw_ext, str) or raw_ext not in ("auto", "on", "off"):
+        fail("invalid_value", "profile.external_rerank_policy")
+    raw_qt = prof.get(
+        "query_type",
+        base_wf.query_type if base_wf is not None else "hybrid",
+    )
+    if not isinstance(raw_qt, str) or raw_qt not in (
+        "keyword",
+        "vector",
+        "hybrid",
+    ):
+        fail("invalid_value", "profile.query_type")
+    raw_top = prof.get("top_n", base_wf.top_n if base_wf is not None else None)
+    top_n = (
+        None
+        if raw_top is None
+        else rec.require_int(raw_top, "profile.top_n", minimum=1)
+    )
+    return WorkflowRetrievalPolicy(
+        use_retrieval=use_ret,
+        internal_rerank_policy=int_pol,
+        external_rerank_policy=cast(ExternalRerankPolicy, raw_ext),
+        query_type=cast(Literal["keyword", "vector", "hybrid"], raw_qt),
+        top_n=top_n,
+    )
+
+
 def _build_workflow_profile(
     exec_ctx: rec.CellExec, reg: ProfileRegistry
 ) -> WorkflowProfile:
@@ -360,25 +425,23 @@ def _build_workflow_profile(
         if "with_follow_up" in prof
         else (base_wf.with_follow_up if base_wf is not None else False)
     )
-    use_retrieval = (
-        rec.require_bool(prof["use_retrieval"], "profile.use_retrieval")
-        if "use_retrieval" in prof
-        else (
-            base_wf.use_retrieval
-            if base_wf is not None
-            else arm["evidence_mode"] != "none"
-        )
-    )
     prompt_path = (
         str(prof["prompt_path"])
         if prof.get("prompt_path") is not None
         else (base_wf.prompt_path if base_wf is not None else "system/ai4ps")
     )
-    agent_name = (
-        "ChatAgent"
-        if prof.get("selected_agent") == "chat" or wf_name.startswith("chat")
-        else (base_wf.agent_name if base_wf is not None else "ChatAgent")
+    is_knowledge = prof.get("selected_agent") == "knowledge" or (
+        wf_name.startswith("knowledge")
     )
+    if is_knowledge:
+        agent_name = "KnowledgeAgent"
+        subgraph_id: str | None = "knowledge"
+    elif prof.get("selected_agent") == "chat" or wf_name.startswith("chat"):
+        agent_name = "ChatAgent"
+        subgraph_id = "chat"
+    else:
+        agent_name = base_wf.agent_name if base_wf is not None else "ChatAgent"
+        subgraph_id = base_wf.subgraph_id if base_wf is not None else "chat"
     return WorkflowProfile(
         name=wf_name,
         workflow_version=str(
@@ -390,27 +453,9 @@ def _build_workflow_profile(
             evidence_mode=str(arm["evidence_mode"]),
             with_follow_up=with_follow_up,
             prompt_path=prompt_path,
-            subgraph_id=(
-                base_wf.subgraph_id if base_wf is not None else "chat"
-            ),
+            subgraph_id=subgraph_id,
         ),
-        retrieval=WorkflowRetrievalPolicy(
-            use_retrieval=use_retrieval,
-            internal_rerank_policy=(
-                base_wf.internal_rerank_policy
-                if base_wf is not None
-                else False
-            ),
-            external_rerank_policy=(
-                base_wf.external_rerank_policy
-                if base_wf is not None
-                else "off"
-            ),
-            query_type=(
-                base_wf.query_type if base_wf is not None else "hybrid"
-            ),
-            top_n=base_wf.top_n if base_wf is not None else None,
-        ),
+        retrieval=_build_retrieval_policy(prof, arm, base_wf),
     )
 
 
@@ -603,6 +648,19 @@ def build_role_table(ctx: RoleBuildContext) -> dict[tuple[str, str], Row]:
     overrides = _parse_role_overrides(prof.get("roles"))
     pairs: set[tuple[str, str]] = set(overrides)
     if (
+        ctx.wf_prof.agent_name == "KnowledgeAgent"
+        or prof.get("selected_agent") == "knowledge"
+    ):
+        pairs.update(
+            (
+                ("prepare", "context_preparer"),
+                ("retrieve", "retriever"),
+                ("external_rerank", "reranker"),
+                ("generate", "generator"),
+                ("follow_up", "follow_up_generator"),
+            )
+        )
+    elif (
         ctx.wf_prof.agent_name == "ChatAgent"
         or prof.get("selected_agent") == "chat"
     ):
@@ -669,10 +727,31 @@ def _has_explicit_baseline_constraint(constraints: Mapping[str, Any]) -> bool:
                 "forbid_implicit_retries",
                 "require_cache_isolation",
                 "require_follow_up_disabled",
+                "require_external_rerank_satisfied",
+                "require_corpus_comparability",
             )
         )
         or constraints["max_attempts"] is not None
     )
+
+
+def _validate_knowledge_point(
+    point: str, payload: Mapping[str, Any], constraints: Mapping[str, Any]
+) -> None:
+    if point == "retrieve_pre_live" and constraints["forbid_retrieval"]:
+        fail("unsatisfiable_constraint", "knowledge.live_retrieval")
+    if (
+        point == "external_rerank_post"
+        and constraints["require_external_rerank_satisfied"]
+        and payload.get("raw_status") == "unmet_unavailable"
+    ):
+        fail("unsatisfiable_constraint", "knowledge.external_rerank")
+    if (
+        point == "corpus_check"
+        and constraints["require_corpus_comparability"]
+        and not payload.get("corpus_comparable")
+    ):
+        fail("unsatisfiable_constraint", "knowledge.corpus_comparability")
 
 
 def validate_constraints_at_point(
@@ -710,6 +789,9 @@ def validate_constraints_at_point(
         fail("unsatisfiable_constraint", "chat.follow_up")
     if point == "attempt_pre_send":
         _validate_pre_send(payload, constraints)
+        return
+    if point in ("retrieve_pre_live", "external_rerank_post", "corpus_check"):
+        _validate_knowledge_point(point, payload, constraints)
         return
     if point == "attempt_post_send" and constraints["forbid_retrieval"]:
         raw_rc = payload.get("retrieval_calls")
