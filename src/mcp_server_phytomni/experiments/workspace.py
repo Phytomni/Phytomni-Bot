@@ -33,6 +33,7 @@ from ._workspace_ops import (
     WORKSPACE_FORMAT_VERSION,
     CommitMaterialCfg,
     atomic_exec,
+    atomic_read,
     insert_event_row,
     is_busy_error,
     open_and_init_db,
@@ -47,6 +48,19 @@ from ._workspace_schema import (
     TABLE_ORDER,
     KeyConflictError,
     RowWriteCtx,
+)
+from .budget import (
+    BudgetStore,
+    register_budget_store,
+)
+from .budget import (
+    consume as budget_consume,
+)
+from .budget import (
+    reserve as budget_reserve,
+)
+from .budget import (
+    settle as budget_settle,
 )
 from .materials import (
     DEFAULT_MAX_MATERIAL_BYTES,
@@ -78,7 +92,8 @@ __all__ = [
 
 _DEFAULT_BUSY_TIMEOUT_MS: Final[int] = 5000
 _WS_OPT_KEYS: Final[frozenset[str]] = word_set(
-    "mount_checker busy_timeout_ms max_material_bytes max_workspace_bytes"
+    "mount_checker busy_timeout_ms max_material_bytes max_workspace_bytes "
+    "authority"
 )
 _COMMIT_ERRORS: Final[tuple[type[Exception], ...]] = (
     sqlite3.Error,
@@ -97,7 +112,7 @@ class _WorkspaceConfig:
 
     root: Path
     materials_root: Path
-    experiment_id: str
+    partition: tuple[str, str]
     scope_mode: str
     allowed_stages: frozenset[str]
     byte_caps: tuple[int, int]
@@ -124,6 +139,7 @@ class WorkspaceOptions(TypedDict, total=False):
     busy_timeout_ms: int
     max_material_bytes: int
     max_workspace_bytes: int
+    authority: tuple[Row, Row] | None
 
 
 def _validate_checkpoint_events(
@@ -184,10 +200,23 @@ class Workspace:
         conn: sqlite3.Connection,
         *,
         halted: bool = False,
+        authority: tuple[Row, Row] | None = None,
     ) -> None:
         self._config = config
         self._conn: sqlite3.Connection | None = conn
         self._halted = halted
+        grant, scope = (None, None) if authority is None else authority
+        register_budget_store(
+            self,
+            BudgetStore(
+                partition=config.partition,
+                run_write_tx=self._run_write_tx,
+                run_read_tx=self._run_read_tx,
+                fetch_one=self._fetch_one,
+                fetch_all=self._fetch_all,
+                authority=(grant, scope),
+            ),
+        )
 
     @property
     def root(self) -> Path:
@@ -202,7 +231,7 @@ class Workspace:
     @property
     def experiment_id(self) -> str:
         """Return the frozen experiment identifier bound to this workspace."""
-        return self._config.experiment_id
+        return self._config.partition[0]
 
     @property
     def scope_mode(self) -> str:
@@ -224,7 +253,7 @@ class Workspace:
     def _row_ctx(self) -> RowWriteCtx:
         """Build the immutable row-write domain context for this workspace."""
         return RowWriteCtx(
-            experiment_id=self._config.experiment_id,
+            experiment_id=self.experiment_id,
             scope_mode=self._config.scope_mode,
             allowed_stages=self._config.allowed_stages,
         )
@@ -303,13 +332,32 @@ class Workspace:
                 conflict.table_name,
             )
 
-    def _run_write_tx(
-        self, body: Callable[[sqlite3.Connection], Any], *, err_path: str
-    ) -> None:
+    def _run_read_tx[T](
+        self, body: Callable[[sqlite3.Connection], T], *, err_path: str
+    ) -> T:
+        """Execute ``body`` inside one ``BEGIN DEFERRED`` read snapshot."""
+        conn = self._require_open_conn()
+        try:
+            return atomic_read(conn, body)
+        except ExperimentError:
+            raise
+        except sqlite3.Error as exc:
+            fail(
+                (
+                    "workspace_busy"
+                    if is_busy_error(exc)
+                    else "workspace_read_failed"
+                ),
+                err_path,
+            )
+
+    def _run_write_tx[T](
+        self, body: Callable[[sqlite3.Connection], T], *, err_path: str
+    ) -> T:
         """Execute ``body`` inside one short ``BEGIN IMMEDIATE`` write tx."""
         conn = self._require_open_conn(for_write=True)
 
-        def _guarded(tx: sqlite3.Connection) -> None:
+        def _guarded(tx: sqlite3.Connection) -> T:
             row = tx.execute(
                 "SELECT intake_halted FROM workspace_meta WHERE meta_key=?",
                 (META_KEY,),
@@ -317,10 +365,10 @@ class Workspace:
             if row is not None and bool(row["intake_halted"]):
                 self._halted = True
                 fail("workspace_halted", "workspace")
-            body(tx)
+            return body(tx)
 
         try:
-            atomic_exec(conn, _guarded)
+            return atomic_exec(conn, _guarded)
         except KeyConflictError as conflict:
             self._quarantine_conflict(conflict)
             fail("key_conflict", conflict.table_name)
@@ -380,7 +428,7 @@ class Workspace:
         max_mat, max_ws = self._config.byte_caps
         mat_cfg = CommitMaterialCfg(
             materials_root=self._config.materials_root,
-            experiment_id=self._config.experiment_id,
+            experiment_id=self.experiment_id,
             scope_mode=self._config.scope_mode,
             stage_key=stage_key,
             max_material_bytes=max_mat,
@@ -600,6 +648,37 @@ class Workspace:
             mount_checker=self._config.mount_checker,
         )
 
+    def reserve(
+        self,
+        attempt: Row,
+        *,
+        grant: Row | None = None,
+        scope: Row | None = None,
+    ) -> Row:
+        """Reserve a single-use dispatch permit within this workspace."""
+        return budget_reserve(self, attempt, grant=grant, scope=scope)
+
+    def consume(
+        self,
+        permit: Row,
+        *,
+        grant: Row | None = None,
+        scope: Row | None = None,
+        now_ts: str | None = None,
+    ) -> None:
+        """Consume a reserved permit at the final outbound release gate."""
+        budget_consume(self, permit, grant=grant, scope=scope, now_ts=now_ts)
+
+    def settle(
+        self,
+        receipt: Row,
+        *,
+        grant: Row | None = None,
+        scope: Row | None = None,
+    ) -> Row:
+        """Settle a dispatch permit using independent sent/unsent evidence."""
+        return budget_settle(self, receipt, grant=grant, scope=scope)
+
     def halt_intake(self, reason: str = "rollback_halted") -> None:
         """Rollback control: halt all new writes while preserving this copy."""
         clean_reason = require_token(reason, "reason", "workspace.halt_reason")
@@ -645,6 +724,20 @@ class Workspace:
         self.close()
 
 
+def _parse_authority_option(raw_auth: Any) -> tuple[Row, Row] | None:
+    """Validate optional ``(grant, scope)`` authority pair for a workspace."""
+    if raw_auth is None:
+        return None
+    if (
+        not is_sequence(raw_auth)
+        or len(raw_auth) != 2
+        or not isinstance(raw_auth[0], Mapping)
+        or not isinstance(raw_auth[1], Mapping)
+    ):
+        fail("invalid_type", "workspace.authority")
+    return raw_auth[0], raw_auth[1]
+
+
 def open_workspace(
     root: Path, plan: Row, **options: Unpack[WorkspaceOptions]
 ) -> Workspace:
@@ -675,6 +768,7 @@ def open_workspace(
     mount_checker = options.get("mount_checker")
     if mount_checker is not None and not callable(mount_checker):
         fail("invalid_type", "workspace.mount_checker")
+    authority = _parse_authority_option(options.get("authority"))
     safe_root = validate_local_root(
         root, err_path="root", mount_checker=mount_checker
     )
@@ -690,10 +784,10 @@ def open_workspace(
     cfg = _WorkspaceConfig(
         root=safe_root,
         materials_root=materials_root,
-        experiment_id=parsed_plan.experiment_id,
+        partition=(parsed_plan.experiment_id, parsed_plan.executor_repo),
         scope_mode=parsed_plan.scope_mode,
         allowed_stages=parsed_plan.allowed_stages,
         byte_caps=(mat_cap, ws_cap),
         mount_checker=mount_checker,
     )
-    return Workspace(cfg, conn, halted=halted)
+    return Workspace(cfg, conn, halted=halted, authority=authority)

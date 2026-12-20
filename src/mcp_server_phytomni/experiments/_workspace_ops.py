@@ -57,6 +57,7 @@ __all__ = [
     "WORKSPACE_FORMAT_VERSION",
     "WorkspacePlan",
     "atomic_exec",
+    "atomic_read",
     "canonical_text_and_sha",
     "insert_event_row",
     "is_busy_error",
@@ -136,18 +137,35 @@ def is_busy_error(exc: sqlite3.Error) -> bool:
     return "locked" in msg or "busy" in msg
 
 
-def atomic_exec(
-    conn: sqlite3.Connection, body: Callable[[sqlite3.Connection], Any]
-) -> None:
-    """Run ``body`` inside one ``BEGIN IMMEDIATE`` SQLite transaction."""
-    conn.execute("BEGIN IMMEDIATE")
+def _run_sqlite_tx[T](
+    conn: sqlite3.Connection,
+    begin_sql: str,
+    body: Callable[[sqlite3.Connection], T],
+) -> T:
+    """Execute ``body`` inside ``begin_sql`` with deterministic rollback."""
+    conn.execute(begin_sql)
     try:
-        body(conn)
+        result = body(conn)
         conn.execute("COMMIT")
+        return result
     except BaseException:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
         raise
+
+
+def atomic_exec[T](
+    conn: sqlite3.Connection, body: Callable[[sqlite3.Connection], T]
+) -> T:
+    """Run ``body`` inside one ``BEGIN IMMEDIATE`` SQLite transaction."""
+    return _run_sqlite_tx(conn, "BEGIN IMMEDIATE", body)
+
+
+def atomic_read[T](
+    conn: sqlite3.Connection, body: Callable[[sqlite3.Connection], T]
+) -> T:
+    """Run ``body`` inside one ``BEGIN DEFERRED`` consistent read snapshot."""
+    return _run_sqlite_tx(conn, "BEGIN DEFERRED", body)
 
 
 def _scan_forbidden_plan_keys(node: Any) -> None:

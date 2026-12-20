@@ -33,7 +33,8 @@ __all__ = [
 TABLE_ORDER: Final[dict[str, int]] = {k: i for i, k in enumerate(TABLE_KINDS)}
 COUNTABLE_TABLES: Final[frozenset[str]] = frozenset(TABLE_KINDS) | word_set(
     "planned_assignments material_refs checkpoints stream_watermarks "
-    "conflict_quarantine"
+    "conflict_quarantine budget_policies budget_permits usage_ledger "
+    "cell_halts"
 )
 _P_TAIL = "payload_json TEXT NOT NULL, payload_sha256 TEXT NOT NULL"
 _U_KEY = "cell_id, run_id, stage_id, work_unit_id"
@@ -194,6 +195,63 @@ def _build_schema_ddl() -> tuple[str, ...]:
         f"conflict_id INTEGER PRIMARY KEY AUTOINCREMENT, "
         f"{_nn('experiment_id table_name key_digest existing_sha256')}, "
         f"{_nn('incoming_sha256 reason_code detected_at')})",
+        tbl(
+            "budget_policies",
+            f"{_nn('cell_id')}, {chk('turn_tool_cap', 0)}, "
+            f"{chk('scenario_tool_cap', 0)}, {chk('max_turns', 1)}, "
+            "deadline_ts TEXT",
+            "cell_id",
+        ),
+        tbl(
+            "budget_permits",
+            f"{_nn('cell_id turn_id')}, {chk('turn_seq', 1)}, "
+            f"{_nn('call_id')}, {chk('attempt_no', 1)}, "
+            f"{_nn('dispatch_id permit_id')}, parent_call_id TEXT, "
+            f"{_nn('call_category')}, "
+            "counts_against_tool_budget INTEGER NOT NULL "
+            "CHECK (counts_against_tool_budget IN (0, 1)), "
+            f"{chk('generation', 1)}, {chk('halt_version', 0)}, "
+            f"{_nn('holder_ref process_identity')}, "
+            "state TEXT NOT NULL CHECK (state IN ("
+            "'reserved','consumed','settled_consumed','settled_released',"
+            "'pending_unknown','revoked','expired')), "
+            "deadline_ts TEXT, "
+            f"{_nn('request_digest reserved_ts')}, "
+            f"{_opt('consumed_ts settled_ts settlement_reason')}, "
+            "overrun_violation INTEGER NOT NULL DEFAULT 0 "
+            "CHECK (overrun_violation IN (0, 1))",
+            "cell_id, call_id, attempt_no",
+            f"{uq('dispatch_id')}, {uq('permit_id')}",
+        ),
+        "CREATE INDEX IF NOT EXISTS idx_budget_permits_cell_turn "
+        "ON budget_permits(experiment_id, cell_id, turn_id, state)",
+        "CREATE INDEX IF NOT EXISTS idx_budget_permits_gen "
+        "ON budget_permits(experiment_id, generation, state)",
+        tbl(
+            "usage_ledger",
+            f"{_nn('cell_id turn_id dispatch_id call_category')}, "
+            "model TEXT, "
+            "prompt_tokens INTEGER CHECK ("
+            "prompt_tokens IS NULL OR prompt_tokens>=0), "
+            "completion_tokens INTEGER CHECK ("
+            "completion_tokens IS NULL OR completion_tokens>=0), "
+            "total_tokens INTEGER CHECK ("
+            "total_tokens IS NULL OR total_tokens>=0), "
+            "elapsed_ms INTEGER CHECK ("
+            "elapsed_ms IS NULL OR elapsed_ms>=0), "
+            "cost_usd REAL CHECK (cost_usd IS NULL OR cost_usd>=0.0), "
+            "is_lower_bound INTEGER NOT NULL "
+            "CHECK (is_lower_bound IN (0, 1)), "
+            f"{_nn('unknown_fields_json recorded_ts')}",
+            "dispatch_id",
+        ),
+        "CREATE INDEX IF NOT EXISTS idx_usage_ledger_cell "
+        "ON usage_ledger(experiment_id, cell_id, recorded_ts)",
+        f"CREATE TABLE IF NOT EXISTS cell_halts ("
+        f"{_nn('experiment_id cell_id')}, "
+        "halted INTEGER NOT NULL CHECK (halted IN (0, 1)), "
+        f"{_nn('reason_code')}, dispatch_id TEXT, {_nn('updated_ts')}, "
+        "PRIMARY KEY (experiment_id, cell_id))",
     )
 
 
