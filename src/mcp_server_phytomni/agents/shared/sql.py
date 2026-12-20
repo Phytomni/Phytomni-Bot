@@ -22,6 +22,7 @@ from ...common.http import JsonPostRetry
 from ...common.relay_client import RelayRequestOptions, current_relay_client
 from ...config.relay_mode import relay_mode_enabled
 from ...runtime.outbound import OutboundPoolName
+from ...runtime.outbound._egress_gate import direct_db_boundary_scope
 from .gauss import gauss_query
 
 __all__ = ["bi_query", "relay_bi_query", "sql_literal"]
@@ -97,7 +98,8 @@ async def bi_query(sql: str, *, retry: JsonPostRetry) -> Any:
             message=retry.message,
             request_timeout=retry.timeout,
         )
-    return await gauss_query(sql, request_timeout=retry.timeout)
+    with direct_db_boundary_scope("bi_query", only_if_unset=True):
+        return await gauss_query(sql, request_timeout=retry.timeout)
 
 
 def sql_literal(value: str) -> str:

@@ -35,6 +35,10 @@ from ...runtime.outbound import OutboundPoolName
 from ...runtime.outbound.lifecycle import resolve_deployment_manifest_summary
 from ...runtime.request_context import current_request_id
 from ..auth import ApiPrincipal, relay_scope_satisfied
+from ._c5_dispatch import (
+    RelayLeafSpec,
+    relay_leaf_scope,
+)
 from .audit import RelayAuditRecord, get_audit_store
 from .css import add_css_routes
 from .deps import (
@@ -683,7 +687,16 @@ def _bi_query_handler() -> Callable[..., Awaitable[Response]]:
         if not isinstance(sql, str) or not sql.strip():
             raise HTTPException(status_code=400, detail="invalid sql")
         try:
-            payload = await gauss_query(sql)
+            with relay_leaf_scope(
+                RelayLeafSpec(
+                    metering_boundary="relay_bi",
+                    call_category="database",
+                    counts_against_tool_budget=True,
+                    service="bi",
+                    operation="bi_query",
+                )
+            ):
+                payload = await gauss_query(sql)
         except McpError:
             payload = {"message": "sql error", "data": []}
         entry = RelayAuditRecord(

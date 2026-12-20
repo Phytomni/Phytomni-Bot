@@ -50,6 +50,13 @@ from ._dispatch_ops import (
     validate_call_options,
     validate_witness_handle,
 )
+from ._egress_auth import sample_egress_ts
+from ._egress_ops import (
+    EgressController,
+    authorize_send_impl,
+    confirm_in_flight_cleared_for_workspace,
+    egress_control_scope,
+)
 from .budget import consume as budget_consume
 from .budget import reserve as budget_reserve
 from .budget import settle as budget_settle
@@ -63,13 +70,17 @@ from .recording import (
 )
 
 __all__ = [
-    "DispatchCallOptions",
-    "DispatchOptions",
-    "Dispatcher",
-    "DispatcherOptions",
+    "authorize_send",
+    "confirm_in_flight_cleared_for_workspace",
     "current_dispatcher",
     "dispatch",
     "dispatch_context",
+    "egress_control_scope",
+    "Dispatcher",
+    "DispatcherOptions",
+    "DispatchCallOptions",
+    "DispatchOptions",
+    "EgressController",
 ]
 
 _CURRENT_DISPATCHER: ContextVar[Dispatcher | None] = ContextVar(
@@ -99,11 +110,9 @@ def _tick_ts(
     explicit: str | None,
     err_path: str,
 ) -> str:
-    if explicit is not None:
-        return explicit
-    if clock is not None:
-        return require_token(clock(), "ts", err_path)
-    return utc_now_ms()
+    return sample_egress_ts(
+        clock, explicit, err_path, default_clock=utc_now_ms
+    )
 
 
 def _sample_end_ts(runtime: SendRuntime) -> str:
@@ -725,3 +734,16 @@ async def dispatch[T](
         init_opts["on_halt"] = on_halt
     dispatcher = Dispatcher(workspace=ws, witness=wit, **init_opts)
     return await dispatcher.dispatch(attempt, send)
+
+
+def authorize_send(boundary: Row, attempt: Row) -> Row:
+    """Authorize one boundary send over Task 09 authority and dual budgets.
+
+    Enforces fail-closed preflight for untrusted remote relay or uncontrolled
+    retry paths, observes non-leaf ``relay_gateway`` hops without charging
+    tool budget, and reserves/consumes/binds witness permits only at leaf
+    boundaries.
+    """
+    return authorize_send_impl(
+        boundary, attempt, active_dispatcher=_CURRENT_DISPATCHER.get()
+    )

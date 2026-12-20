@@ -38,6 +38,11 @@ from ...config.defaults import ApiConfig, DeepGenomeConfig, ServerConfig
 from ...config.settings import get_sensitive_config
 from ...runtime.request_context import current_request_id
 from ..auth import ApiPrincipal
+from ._c5_dispatch import (
+    RelayLeafSpec,
+    capture_relay_leaf_error,
+    relay_leaf_scope,
+)
 from .audit import RelayAuditRecord, get_audit_store
 from .deps import read_relay_body, require_relay_access
 
@@ -219,13 +224,22 @@ async def _run_upstream_css_search(
     responses: list[dict[str, Any]] = []
     for single_kb_id in kb_ids:
         css_request = CssSearchRequest(kb_id=single_kb_id, **base_fields)
-        upstream_payload = await direct_css_search(
-            css_request,
-            css_url=platform.CSS_URL,
-            username=platform.CSS_USERNAME,
-            password=password,
-            retry=retry,
-        )
+        with relay_leaf_scope(
+            RelayLeafSpec(
+                metering_boundary="relay_css",
+                call_category="retrieval",
+                counts_against_tool_budget=True,
+                service="css",
+                operation="css_search",
+            )
+        ):
+            upstream_payload = await direct_css_search(
+                css_request,
+                css_url=platform.CSS_URL,
+                username=platform.CSS_USERNAME,
+                password=password,
+                retry=retry,
+            )
         parse_css_search_response(upstream_payload)
         responses.append(dict(upstream_payload))
     return _merge_css_responses(
@@ -277,6 +291,8 @@ def _css_search_handler() -> RouteHandler:
                 platform, payload, kb_ids
             )
         except (McpError, CssProtocolError, ValueError) as exc:
+            if capture_relay_leaf_error(exc):
+                raise
             _record_audit(
                 config,
                 principal,
@@ -327,18 +343,28 @@ def _css_rerank_handler() -> RouteHandler:
             "model": effective_model,
         }
         try:
-            upstream_payload = await direct_css_rerank_batch(
-                payload.text_1,
-                payload.text_2,
-                rerank_url=rerank_url,
-                model=effective_model,
-                retry=JsonPostRetry(
-                    timeout=platform.TIMEOUT,
-                    max_retries=platform.MAX_RETRIES,
-                    retriable_codes=tuple(platform.RETRIABLE_CODES),
-                    message="CSS external rerank request failed",
-                ),
-            )
+            with relay_leaf_scope(
+                RelayLeafSpec(
+                    metering_boundary="relay_css",
+                    call_category="external_rerank",
+                    counts_against_tool_budget=True,
+                    service="css",
+                    operation="css_rerank",
+                    bound_model=effective_model,
+                )
+            ):
+                upstream_payload = await direct_css_rerank_batch(
+                    payload.text_1,
+                    payload.text_2,
+                    rerank_url=rerank_url,
+                    model=effective_model,
+                    retry=JsonPostRetry(
+                        timeout=platform.TIMEOUT,
+                        max_retries=platform.MAX_RETRIES,
+                        retriable_codes=tuple(platform.RETRIABLE_CODES),
+                        message="CSS external rerank request failed",
+                    ),
+                )
             parse_css_rerank_response(
                 upstream_payload, expected_count=len(payload.text_2)
             )
@@ -370,6 +396,8 @@ def _css_rerank_handler() -> RouteHandler:
                 status_code=502, detail="upstream css rerank failed"
             ) from exc
         except (CssProtocolError, ValueError) as exc:
+            if capture_relay_leaf_error(exc):
+                raise
             _record_audit(
                 config,
                 principal,

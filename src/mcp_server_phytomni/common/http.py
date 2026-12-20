@@ -13,6 +13,7 @@ Functions: retry_http_status_or_raise, retry_network_or_raise,
 import asyncio
 import logging
 from collections.abc import Iterable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from random import uniform
 from typing import Any, Protocol
@@ -29,6 +30,20 @@ from mcp.shared.exceptions import McpError
 from mcp.types import INTERNAL_ERROR, ErrorData
 from openai import APIConnectionError, APIStatusError, APITimeoutError
 
+from ..runtime.outbound._egress_gate import (
+    EgressLease,
+    HttpLeafRequest,
+    check_client_implicit_retries,
+    current_boundary_hint,
+    current_egress_gate,
+    current_gateway_token,
+    current_http_attempt,
+    egress_leaf_lease_scope,
+    finish_http_response,
+    http_attempt_scope,
+    reserve_http_boundary_leaf,
+    settle_http_leaf_error,
+)
 from ..runtime.provider_instrumentation_v2 import record_provider_retry
 
 logger = logging.getLogger(__name__)
@@ -128,15 +143,47 @@ async def _send_retry_request(
     else:
         content = None
         form_data = raw
-    return await client.request(
-        method,
-        request.url,
-        json=request.json_body,
-        content=content,
-        data=form_data,
-        headers=headers,
-        timeout=request_timeout,
-    )
+    gate = current_egress_gate()
+    lease: EgressLease | None = None
+    if gate is not None:
+        check_client_implicit_retries(gate, client)
+        lease, _ = reserve_http_boundary_leaf(
+            gate,
+            HttpLeafRequest(
+                method=method,
+                url=request.url,
+                payload_extra={"json_body": request.json_body},
+            ),
+        )
+    deferred = bool(getattr(client, "_c5_deferred_egress_admit", False))
+    try:
+        if gate is not None and lease is not None and not deferred:
+            gate.admit_leaf(lease)
+        scope_cm = (
+            egress_leaf_lease_scope(lease)
+            if gate is not None and lease is not None and deferred
+            else nullcontext()
+        )
+        with scope_cm:
+            response = await client.request(
+                method,
+                request.url,
+                json=request.json_body,
+                content=content,
+                data=form_data,
+                headers=headers,
+                timeout=request_timeout,
+            )
+    except BaseException as exc:
+        if gate is not None and lease is not None:
+            conf = settle_http_leaf_error(gate, lease, exc)
+            if conf == "send_unknown" and not isinstance(
+                exc, asyncio.CancelledError
+            ):
+                gate.raise_send_unknown()
+        raise
+    finish_http_response(gate, lease, status_code=response.status_code)
+    return response
 
 
 async def retry_http_status_or_raise(
@@ -176,10 +223,32 @@ async def retry_http_status_or_raise(
     ):
         delay = (2**attempt) + uniform(0, 1)
         status_code = exc.response.status_code
+        delay_ms = max(0, int(delay * 1000))
         record_provider_retry(
-            delay_ms=max(0, int(delay * 1000)),
+            delay_ms=delay_ms,
             code=f"provider_http_{status_code}",
         )
+        gate = current_egress_gate()
+        if gate is not None:
+            pair = current_http_attempt()
+            gw = current_gateway_token()
+            is_gw = pair is None and gw is not None
+            gate.record_retry_backoff(
+                {
+                    "retry_kind": (
+                        "gateway_http_status" if is_gw else "outer_http_status"
+                    ),
+                    "call_id": (
+                        pair[0]
+                        if pair is not None
+                        else (gw.call_id if gw is not None else None)
+                    ),
+                    "attempt_no": attempt + 1,
+                    "delay_ms": delay_ms,
+                    "status_code": status_code,
+                    "error_code": f"http_{status_code}",
+                }
+            )
         await asyncio.sleep(delay)
         return True
     status_code = exc.response.status_code if exc.response is not None else 0
@@ -224,10 +293,34 @@ async def retry_network_or_raise(
     """
     if attempt < max_retries:
         delay = 1.5**attempt
+        delay_ms = max(0, int(delay * 1000))
         record_provider_retry(
-            delay_ms=max(0, int(delay * 1000)),
+            delay_ms=delay_ms,
             code="provider_transport_error",
         )
+        gate = current_egress_gate()
+        if gate is not None:
+            pair = current_http_attempt()
+            gw = current_gateway_token()
+            is_gw = pair is None and gw is not None
+            gate.record_retry_backoff(
+                {
+                    "retry_kind": (
+                        "gateway_connection_transport"
+                        if is_gw
+                        else "connection_transport"
+                    ),
+                    "call_id": (
+                        pair[0]
+                        if pair is not None
+                        else (gw.call_id if gw is not None else None)
+                    ),
+                    "attempt_no": attempt + 1,
+                    "delay_ms": delay_ms,
+                    "status_code": None,
+                    "error_code": type(exc).__name__,
+                }
+            )
         await asyncio.sleep(delay)
         return True
     logger.error(
@@ -275,14 +368,31 @@ async def request_response_with_retries(
             an empty retry loop (defensive — every retry helper raises
             on exhaustion in production).
     """
+    gate = current_egress_gate()
+    hint = current_boundary_hint() if gate is not None else None
+    track_call_id = (
+        gate.next_call_id("http")
+        if gate is not None
+        and (hint is None or hint.metering_boundary != "relay_gateway")
+        else None
+    )
     attempt = 0
     while attempt <= retry.max_retries:
+        attempt_cm = (
+            http_attempt_scope(track_call_id, attempt + 1)
+            if track_call_id is not None
+            else nullcontext()
+        )
         try:
-            response = await _send_retry_request(
-                client, request, retry.timeout
-            )
+            with attempt_cm:
+                response = await _send_retry_request(
+                    client, request, retry.timeout
+                )
             return response
         except HTTPStatusError as exc:
+            gw_token = current_gateway_token()
+            if gw_token is not None and gw_token.leaf_error is not None:
+                raise gw_token.leaf_error from None
             if await retry_http_status_or_raise(
                 exc,
                 attempt=attempt,
@@ -293,6 +403,9 @@ async def request_response_with_retries(
                 attempt += 1
                 continue
         except _RETRIABLE_TRANSPORT_ERRORS as exc:
+            gw_token = current_gateway_token()
+            if gw_token is not None and gw_token.leaf_error is not None:
+                raise gw_token.leaf_error from None
             retry_network = await retry_network_or_raise(
                 exc,
                 attempt=attempt,

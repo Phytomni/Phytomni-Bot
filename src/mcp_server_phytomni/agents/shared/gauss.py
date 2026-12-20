@@ -23,6 +23,19 @@ from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, ErrorData
 
 from ...config.defaults import ServerConfig
 from ...config.settings import get_sensitive_config
+from ...runtime.outbound._egress_gate import (
+    EgressGate,
+    EgressLease,
+    EgressOutcome,
+    EgressRouteMeta,
+    canonical_payload_digest,
+    current_boundary_hint,
+    current_egress_gate,
+    finish_leaf_succeeded,
+    is_egress_control_error,
+    notify_leaf_lease_created,
+    settle_unadmitted_leaf,
+)
 from ...runtime.request_context import current_request_id
 from .sql_policy import ReadOnlySqlError, validate_read_only_sql
 
@@ -84,6 +97,122 @@ async def _gauss_pool() -> asyncpg.Pool:
     return pool
 
 
+def _is_real_asyncpg_pool(pool: Any) -> bool:
+    """Return True when ``pool`` belongs to the real asyncpg driver."""
+    if type(pool).__module__.startswith("asyncpg"):
+        return True
+    pool_cls: Any = getattr(asyncpg, "Pool", None)
+    return isinstance(pool_cls, type) and isinstance(pool, pool_cls)
+
+
+def _reject_uncontrolled_db(gate: EgressGate, boundary_name: str) -> None:
+    gate.preflight_boundary(
+        {
+            "metering_boundary": boundary_name,
+            "supported_control_path": False,
+            "operation": "gauss_query",
+        }
+    )
+
+
+def _reserve_gauss_leaf(gate: EgressGate, sql: str) -> EgressLease:
+    """Preflight synthetic DB guard and reserve one leaf BI permit."""
+    hint = current_boundary_hint()
+    in_relay = hint is not None and hint.metering_boundary == "relay_bi"
+    route = hint.route if hint is not None else EgressRouteMeta()
+    boundary_name = "relay_bi" if in_relay else "direct_db"
+    loop = asyncio.get_running_loop()
+    if gate.require_synthetic_db_pool:
+        if loop in _GAUSS_POOL_STATE:
+            if _is_real_asyncpg_pool(_GAUSS_POOL_STATE[loop]):
+                _reject_uncontrolled_db(gate, boundary_name)
+        elif getattr(asyncpg.create_pool, "__module__", "").startswith(
+            "asyncpg"
+        ):
+            _reject_uncontrolled_db(gate, boundary_name)
+    boundary: dict[str, Any] = {
+        "metering_boundary": boundary_name,
+        "transport_mode": "relay_in_process" if in_relay else "direct",
+        "supported_control_path": True,
+        "trusted_authority_channel": route.transport_mode != "relay_remote",
+        "retry_layer": route.retry_layer,
+        "service": "bi",
+        "operation": route.operation or "gauss_query",
+    }
+    meta: dict[str, Any] = {
+        "call_id": gate.next_call_id("bi"),
+        "attempt_no": 1,
+        "call_category": "database",
+        "counts_against_tool_budget": True,
+        "parent_call_id": route.parent_call_id,
+        "service": "bi",
+        "operation": boundary["operation"],
+        "request_digest": canonical_payload_digest({"sql": sql}),
+    }
+    lease = gate.reserve_leaf(boundary, meta)
+    notify_leaf_lease_created(lease)
+    return lease
+
+
+def _settle_gauss_error(
+    gate: EgressGate, lease: EgressLease, exc: BaseException
+) -> str:
+    """Settle a GaussDB leaf lease on pre- or post-fetch failure."""
+    if not lease.admitted:
+        settle_unadmitted_leaf(gate, lease, exc)
+        return "proved_unsent"
+    if isinstance(exc, asyncpg.PostgresError):
+        gate.finish_leaf(
+            lease,
+            EgressOutcome(
+                dispatch_confirmation="confirmed_sent",
+                outcome="failed",
+                error_code="postgres_error",
+            ),
+        )
+        return "confirmed_sent"
+    code = (
+        "send_cancelled"
+        if isinstance(exc, asyncio.CancelledError)
+        else "db_outcome_unknown"
+    )
+    gate.finish_leaf(
+        lease,
+        EgressOutcome(
+            dispatch_confirmation="send_unknown",
+            outcome="unknown",
+            error_code=code,
+        ),
+    )
+    return "send_unknown"
+
+
+async def _fetch_gauss_rows(
+    sql: str,
+    *,
+    request_timeout: float | None,
+    gate: EgressGate | None,
+    lease: EgressLease | None,
+) -> list[Any]:
+    """Acquire connection, run final-gate admission, then execute fetch."""
+    pool = await _gauss_pool()
+    if (
+        gate is not None
+        and gate.require_synthetic_db_pool
+        and _is_real_asyncpg_pool(pool)
+    ):
+        _reject_uncontrolled_db(
+            gate,
+            lease.metering_boundary if lease is not None else "direct_db",
+        )
+    async with pool.acquire() as conn, conn.transaction(readonly=True):
+        if gate is not None and lease is not None:
+            gate.admit_leaf(lease)
+        if request_timeout is None:
+            return list(await conn.fetch(sql))
+        return list(await conn.fetch(sql, timeout=request_timeout))
+
+
 async def gauss_query(
     sql: str,
     *,
@@ -116,31 +245,48 @@ async def gauss_query(
             ErrorData(code=INVALID_PARAMS, message=str(exc))
         ) from exc
 
+    gate = current_egress_gate()
+    lease = _reserve_gauss_leaf(gate, sql) if gate is not None else None
     try:
         if request_timeout is None:
-            pool = await _gauss_pool()
-            async with pool.acquire() as conn, conn.transaction(readonly=True):
-                rows = await conn.fetch(sql)
+            rows = await _fetch_gauss_rows(
+                sql, request_timeout=None, gate=gate, lease=lease
+            )
         else:
             async with asyncio.timeout(request_timeout):
-                pool = await _gauss_pool()
-                async with (
-                    pool.acquire() as conn,
-                    conn.transaction(readonly=True),
-                ):
-                    rows = await conn.fetch(sql, timeout=request_timeout)
-    except _GAUSS_OPERATION_ERRORS as exc:
-        _LOGGER.error(
-            "GaussDB query failed request_id=%s exception_type=%s",
-            current_request_id() or "unknown",
-            type(exc).__name__,
-        )
-        raise McpError(
-            ErrorData(
-                code=INTERNAL_ERROR,
-                message="GaussDB query failed",
+                rows = await _fetch_gauss_rows(
+                    sql,
+                    request_timeout=request_timeout,
+                    gate=gate,
+                    lease=lease,
+                )
+    except BaseException as exc:
+        if gate is not None and lease is not None:
+            conf = _settle_gauss_error(gate, lease, exc)
+            if conf == "send_unknown" and not isinstance(
+                exc, asyncio.CancelledError
+            ):
+                gate.raise_send_unknown()
+        if is_egress_control_error(exc):
+            raise
+        if isinstance(exc, _GAUSS_OPERATION_ERRORS):
+            _LOGGER.error(
+                "GaussDB query failed request_id=%s exception_type=%s",
+                current_request_id() or "unknown",
+                type(exc).__name__,
             )
-        ) from exc
+            raise McpError(
+                ErrorData(
+                    code=INTERNAL_ERROR,
+                    message="GaussDB query failed",
+                )
+            ) from exc
+        raise
+    finish_leaf_succeeded(
+        gate,
+        lease,
+        response_digest=canonical_payload_digest({"row_count": len(rows)}),
+    )
     return {"message": "ok", "data": [dict(row) for row in rows]}
 
 

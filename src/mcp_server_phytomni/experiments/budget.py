@@ -186,6 +186,28 @@ def _verify_store_authority(store: BudgetStore, grant: Row, scope: Row) -> Row:
     return live
 
 
+def verify_gateway_authority(
+    workspace: Any,
+    cell_id: str,
+    *,
+    grant: Row | None = None,
+    scope: Row | None = None,
+    now_ts: str,
+) -> Row:
+    """Verify workspace-bound authority and cell halt status for a gateway."""
+    store = _resolve_store(workspace)
+    eff_grant, eff_scope = _resolve_authority(
+        store, (grant, scope), (None, None), now_ts=now_ts
+    )
+    live = _verify_store_authority(store, eff_grant, eff_scope)
+
+    def _read(conn: sqlite3.Connection) -> None:
+        check_cell_not_halted(conn, store.experiment_id, cell_id)
+
+    store.run_read_tx(_read, err_path="budget.gateway_halt")
+    return live
+
+
 def configure_budget(workspace: Any, policy: Row) -> Row:
     """Freeze or idempotently verify per-cell dual-budget policy in DB."""
     store = _resolve_store(workspace)

@@ -18,6 +18,15 @@ import httpx
 from ...config.defaults import ServerConfig
 from ..async_utils import log_task_failure
 from ..cleanup import run_bounded_cleanup
+from ._egress_gate import (
+    EgressLease,
+    HttpLeafRequest,
+    check_client_implicit_retries,
+    current_egress_gate,
+    finish_http_response,
+    reserve_http_boundary_leaf,
+    settle_http_leaf_error,
+)
 from .models import OutboundHttpProfile, OutboundPoolName
 from .registry import OutboundPoolRegistry
 
@@ -55,6 +64,8 @@ class OutboundHttpFactories:
 class BoundAsyncRequestClient:
     """Bind every buffered or streamed attempt to one logical pool."""
 
+    _c5_deferred_egress_admit = True
+
     def __init__(
         self,
         pools: OutboundPoolRegistry,
@@ -77,21 +88,67 @@ class BoundAsyncRequestClient:
         **kwargs: Any,
     ) -> httpx.Response:
         """Run one fully buffered, status-classified leased attempt."""
-        request = self._profile_client.build_request(method, url, **kwargs)
-        async with self._pools.lease(self._pool):
-            response = await self._profile_client.send(
-                request,
-                stream=True,
+        gate = current_egress_gate()
+        lease: EgressLease | None = None
+        owned = False
+        if gate is not None:
+            check_client_implicit_retries(
+                gate,
+                self._profile_client,
+                request_kwargs=kwargs,
+                pool_capacity=self._pools.snapshot(self._pool).capacity,
             )
-            try:
-                await response.aread()
-                response.raise_for_status()
-                return response
-            finally:
-                await run_bounded_cleanup(
-                    response.aclose(),
-                    operation="response_close",
+            lease, owned = reserve_http_boundary_leaf(
+                gate,
+                HttpLeafRequest(
+                    method=method,
+                    url=url,
+                    default_service=self._pool.value,
+                    payload_extra={"pool": self._pool.value},
+                    reuse_active=True,
+                ),
+            )
+        headers_received = False
+        status_code: int | None = None
+        try:
+            request = self._profile_client.build_request(method, url, **kwargs)
+            async with self._pools.lease(self._pool):
+                if gate is not None and lease is not None:
+                    gate.admit_leaf(lease)
+                response = await self._profile_client.send(
+                    request,
+                    stream=True,
                 )
+                headers_received = True
+                status_code = response.status_code
+                try:
+                    await response.aread()
+                    response.raise_for_status()
+                finally:
+                    await run_bounded_cleanup(
+                        response.aclose(),
+                        operation="response_close",
+                    )
+        except BaseException as exc:
+            if gate is not None and lease is not None:
+                if owned:
+                    conf = settle_http_leaf_error(
+                        gate,
+                        lease,
+                        exc,
+                        headers_received=headers_received,
+                        status_code=status_code,
+                    )
+                    if conf == "send_unknown" and not isinstance(
+                        exc, asyncio.CancelledError
+                    ):
+                        gate.raise_send_unknown()
+                elif headers_received:
+                    lease.mark_headers_received(status_code)
+            raise
+        if owned:
+            finish_http_response(gate, lease, status_code=response.status_code)
+        return response
 
 
 class OutboundHttpRuntime:
@@ -148,15 +205,53 @@ class OutboundHttpRuntime:
         **kwargs: Any,
     ) -> AsyncIterator[httpx.Response]:
         """Hold one typed lease through a streaming response lifetime."""
-        response_context = self._profile_client(profile).stream(
-            method,
-            url,
-            **kwargs,
-        )
-        async with AsyncExitStack() as stack:
-            await stack.enter_async_context(self._pools.lease(pool))
-            response = await stack.enter_async_context(response_context)
-            yield response
+        gate = current_egress_gate()
+        lease: EgressLease | None = None
+        if gate is not None:
+            check_client_implicit_retries(
+                gate,
+                self._profile_client(profile),
+                request_kwargs=kwargs,
+                pool_capacity=self._pools.snapshot(pool).capacity,
+            )
+            lease, _ = reserve_http_boundary_leaf(
+                gate,
+                HttpLeafRequest(
+                    method=method,
+                    url=url,
+                    default_service=pool.value,
+                    payload_extra={"pool": pool.value},
+                ),
+            )
+        stream_state: list[int | None] = [None]
+        try:
+            response_context = self._profile_client(profile).stream(
+                method,
+                url,
+                **kwargs,
+            )
+            async with AsyncExitStack() as stack:
+                await stack.enter_async_context(self._pools.lease(pool))
+                if gate is not None and lease is not None:
+                    gate.admit_leaf(lease)
+                response = await stack.enter_async_context(response_context)
+                stream_state[0] = response.status_code
+                yield response
+        except BaseException as exc:
+            if gate is not None and lease is not None:
+                conf = settle_http_leaf_error(
+                    gate,
+                    lease,
+                    exc,
+                    headers_received=stream_state[0] is not None,
+                    status_code=stream_state[0],
+                )
+                if conf == "send_unknown" and not isinstance(
+                    exc, asyncio.CancelledError
+                ):
+                    gate.raise_send_unknown()
+            raise
+        finish_http_response(gate, lease, status_code=stream_state[0])
 
     async def _close_resources(self) -> None:
         """Close fixed profiles in reverse construction order."""

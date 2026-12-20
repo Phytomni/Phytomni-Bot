@@ -10,12 +10,18 @@ import hashlib
 import json
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from mcp.shared.exceptions import McpError
 
 from ...common.http import JsonPostRetry
+from ...runtime.outbound._egress_gate import (
+    current_egress_gate,
+    direct_db_boundary_scope,
+    is_egress_control_error,
+)
 from .sql import bi_query, sql_literal
 
 DEFAULT_RICE_ID_MAPPING_VERSION = "rice-id-map-2026.01"
@@ -449,6 +455,28 @@ async def _fetch_chunk_mappings(
     return observed_version
 
 
+def _controlled_rice_chunk_cm(query_fn: Any) -> Any:
+    """Validate controlled BI wiring and return chunk boundary scope."""
+    gate = current_egress_gate()
+    if gate is None:
+        return nullcontext()
+    if query_fn is not None and not bool(
+        getattr(query_fn, "_c5_egress_wired", False)
+    ):
+        gate.preflight_boundary(
+            {
+                "metering_boundary": "direct_db",
+                "supported_control_path": False,
+                "operation": "rice_gene_id_resolve",
+            }
+        )
+    return direct_db_boundary_scope(
+        "rice_gene_id_chunk",
+        parent_call_id=gate.next_call_id("rice_ids"),
+        retry_layer="chunk",
+    )
+
+
 async def resolve_many(
     inputs: Sequence[tuple[int, str]],
     *,
@@ -462,10 +490,9 @@ async def resolve_many(
     """Resolve rice RAP-DB and RGAP/MSU IDs in bounded batches."""
     if chunk_size < 1:
         raise ValueError("chunk_size must be positive")
-    effective_version = mapping_version or DEFAULT_RICE_ID_MAPPING_VERSION
     if not inputs:
         return RiceGeneIdBatch(
-            mapping_version=effective_version,
+            mapping_version=mapping_version or DEFAULT_RICE_ID_MAPPING_VERSION,
             rows=(),
             service_error=False,
         )
@@ -481,16 +508,19 @@ async def resolve_many(
     observed_version: str | None = None
     execute = _make_query_executor(query_fn, retry)
     try:
-        for start in range(0, len(unique_ids), chunk_size):
-            chunk_version = await _fetch_chunk_mappings(
-                unique_ids[slice(start, start + chunk_size)],
-                execute=execute,
-                rap_to_msu=rap_to_msu,
-                msu_to_rap=msu_to_rap,
-            )
-            if observed_version is None:
-                observed_version = chunk_version
-    except _BACKEND_ERRORS:
+        with _controlled_rice_chunk_cm(query_fn):
+            for start in range(0, len(unique_ids), chunk_size):
+                chunk_version = await _fetch_chunk_mappings(
+                    unique_ids[slice(start, start + chunk_size)],
+                    execute=execute,
+                    rap_to_msu=rap_to_msu,
+                    msu_to_rap=msu_to_rap,
+                )
+                if observed_version is None:
+                    observed_version = chunk_version
+    except _BACKEND_ERRORS as exc:
+        if is_egress_control_error(exc):
+            raise
         return RiceGeneIdBatch(
             mapping_version=None,
             rows=tuple(
@@ -502,7 +532,11 @@ async def resolve_many(
     lookup = _MappingLookup(
         rap_to_msu=rap_to_msu,
         msu_to_rap=msu_to_rap,
-        mapping_version=observed_version or effective_version,
+        mapping_version=(
+            observed_version
+            or mapping_version
+            or DEFAULT_RICE_ID_MAPPING_VERSION
+        ),
     )
     return RiceGeneIdBatch(
         mapping_version=lookup.mapping_version,

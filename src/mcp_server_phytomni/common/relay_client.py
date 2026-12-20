@@ -34,6 +34,7 @@ from ..api.research_capabilities import (
 from ..config.defaults import ServerConfig
 from ..config.settings import SensitiveConfig, get_sensitive_config
 from ..runtime.outbound import OutboundPoolName, current_outbound_runtime
+from ..runtime.outbound._egress_gate import relay_gateway_hop
 from ..storage.research_objects import (
     RESEARCH_OBJECT_SNAPSHOT_FIELDS,
     ResearchObjectAuthority,
@@ -176,11 +177,20 @@ class RelayClient:
             self.timeout if request_timeout is None else request_timeout
         )
         client = current_outbound_runtime().http.for_pool(pool)
-        return await post_json_with_retries(
-            client,
-            request,
-            self._retry(message, timeout=effective_timeout),
+        relay_path = request.url.removeprefix(
+            f"{self.base_url}/{_RELAY_PREFIX}/"
         )
+        with relay_gateway_hop(
+            base_url=self.base_url,
+            relay_path=relay_path,
+            target_client=client,
+            method=request.method,
+        ):
+            return await post_json_with_retries(
+                client,
+                request,
+                self._retry(message, timeout=effective_timeout),
+            )
 
     async def post_json(
         self,
@@ -414,10 +424,19 @@ class RelayClient:
         non-retriable status / exhaustion to a key-free ``McpError``.
         """
         client = current_outbound_runtime().http.for_pool(OutboundPoolName.OBS)
-        response = await request_response_with_retries(
-            client, request, self._retry(message)
+        relay_path = request.url.removeprefix(
+            f"{self.base_url}/{_RELAY_PREFIX}/"
         )
-        return response.content
+        with relay_gateway_hop(
+            base_url=self.base_url,
+            relay_path=relay_path,
+            target_client=client,
+            method=request.method,
+        ):
+            response = await request_response_with_retries(
+                client, request, self._retry(message)
+            )
+            return response.content
 
     async def get_obs_object(self, obs_path: str, *, message: str) -> bytes:
         """GET one object's raw bytes from the OBS download relay.
@@ -444,27 +463,35 @@ class RelayClient:
         """
         url = self.relay_url("obs/object", {"path": obs_path})
         http_runtime = current_outbound_runtime().http
-        async with http_runtime.stream(
-            OutboundPoolName.OBS,
-            "GET",
-            url,
-            headers=self._auth_headers(),
-            timeout=self.timeout,
-        ) as response:
-            if response.status_code >= 400:
-                raise McpError(ErrorData(code=INTERNAL_ERROR, message=message))
-            destination_opened = False
-            download_complete = False
-            try:
-                with destination.open("wb") as sink:
-                    destination_opened = True
-                    async for chunk in response.aiter_bytes():
-                        sink.write(chunk)
-                download_complete = True
-            finally:
-                if destination_opened and not download_complete:
-                    with suppress(OSError):
-                        os.unlink(destination)
+        with relay_gateway_hop(
+            base_url=self.base_url,
+            relay_path="obs/object",
+            target_client=getattr(http_runtime, "trusted", http_runtime),
+            method="GET",
+        ):
+            async with http_runtime.stream(
+                OutboundPoolName.OBS,
+                "GET",
+                url,
+                headers=self._auth_headers(),
+                timeout=self.timeout,
+            ) as response:
+                if response.status_code >= 400:
+                    raise McpError(
+                        ErrorData(code=INTERNAL_ERROR, message=message)
+                    )
+                destination_opened = False
+                download_complete = False
+                try:
+                    with destination.open("wb") as sink:
+                        destination_opened = True
+                        async for chunk in response.aiter_bytes():
+                            sink.write(chunk)
+                    download_complete = True
+                finally:
+                    if destination_opened and not download_complete:
+                        with suppress(OSError):
+                            os.unlink(destination)
 
     async def get_obs_list(
         self, obs_prefix: str, *, message: str

@@ -59,6 +59,7 @@ from ...runtime.outbound import (
 from ...runtime.outbound.lifecycle import resolve_deployment_manifest_summary
 from ...runtime.request_context import current_request_id
 from ..auth import ApiPrincipal
+from . import _c5_dispatch as _c5
 from .audit import RelayAuditRecord, RelayAuditStore
 from .audit_filter import (
     CREDENTIAL_HEADERS,
@@ -570,6 +571,7 @@ class _RelayForwardPlan:
     timeout_seconds: float
     response_audit_cap: int
     call_id: str | None = None
+    c5_carrier: _c5.RelayForwardCarrier | None = None
 
 
 def _relay_timeout_seconds(
@@ -783,6 +785,22 @@ def _acquire_key_slot(
     stack.push_async_callback(_release)
 
 
+def _raise_upstream_unavailable(
+    record: Callable[..., None], call_id: str | None, exc: BaseException
+) -> HTTPException:
+    record(
+        status_code=None,
+        response_body=None,
+        error_type=type(exc).__name__,
+        upstream_reported_model="unknown",
+    )
+    return HTTPException(
+        status_code=502,
+        detail="relay upstream unavailable",
+        headers=_call_id_headers(call_id),
+    )
+
+
 async def _open_relay_upstream(
     *,
     request: Request,
@@ -792,20 +810,13 @@ async def _open_relay_upstream(
 ) -> tuple[httpx.Response, list[str]]:
     """Mint the operator credential and open the upstream stream."""
     try:
-        injected = await plan.upstream.inject_headers()
+        with _c5.relay_credential_scope(plan.upstream):
+            injected = await plan.upstream.inject_headers()
     except Exception as exc:  # fail closed on any credential-mint failure
         await stack.aclose()
-        record(
-            status_code=None,
-            response_body=None,
-            error_type=type(exc).__name__,
-            upstream_reported_model="unknown",
-        )
-        raise HTTPException(
-            status_code=502,
-            detail="relay upstream unavailable",
-            headers=_call_id_headers(plan.call_id),
-        ) from exc
+        if _c5.capture_relay_leaf_error(exc):
+            raise
+        raise _raise_upstream_unavailable(record, plan.call_id, exc) from exc
 
     forward_headers = {**prepare_forward_headers(request.headers), **injected}
     timeout = httpx.Timeout(plan.timeout_seconds, connect=plan.timeout_seconds)
@@ -816,30 +827,25 @@ async def _open_relay_upstream(
         else OutboundHttpProfile.DIRECT_UPSTREAM
     )
     try:
-        upstream_resp = await stack.enter_async_context(
-            http_runtime.stream(
-                plan.upstream.pool,
-                request.method,
-                plan.upstream.url,
-                profile=profile,
-                headers=forward_headers,
-                content=plan.body,
-                timeout=timeout,
+        with _c5.relay_forward_scope(plan.upstream, plan.c5_carrier):
+            upstream_resp = await stack.enter_async_context(
+                http_runtime.stream(
+                    plan.upstream.pool,
+                    request.method,
+                    plan.upstream.url,
+                    profile=profile,
+                    headers=forward_headers,
+                    content=plan.body,
+                    timeout=timeout,
+                )
             )
-        )
-    except (httpx.HTTPError, OSError) as exc:
+    except BaseException as exc:
         await stack.aclose()
-        record(
-            status_code=None,
-            response_body=None,
-            error_type=type(exc).__name__,
-            upstream_reported_model="unknown",
-        )
-        raise HTTPException(
-            status_code=502,
-            detail="relay upstream unavailable",
-            headers=_call_id_headers(plan.call_id),
-        ) from exc
+        if _c5.capture_relay_leaf_error(exc) or not isinstance(
+            exc, (httpx.HTTPError, OSError)
+        ):
+            raise
+        raise _raise_upstream_unavailable(record, plan.call_id, exc) from exc
     return upstream_resp, list(injected.values())
 
 
@@ -898,6 +904,7 @@ async def forward_relay_request(
         call_id=parse_outbound_call_id(
             request.headers.get(OUTBOUND_CALL_ID_HEADER)
         ),
+        c5_carrier=_c5.RelayForwardCarrier(provenance=provenance),
     )
 
     def record(
@@ -942,6 +949,9 @@ async def forward_relay_request(
             _LOGGER.exception(
                 "relay audit write failed for request %s", request_id
             )
+        _c5.record_relay_reported_model(
+            plan.c5_carrier, upstream_reported_model
+        )
 
     stack = AsyncExitStack()
     _acquire_key_slot(
@@ -951,10 +961,7 @@ async def forward_relay_request(
         call_id=plan.call_id,
     )
     upstream_resp, secrets = await _open_relay_upstream(
-        request=request,
-        plan=plan,
-        stack=stack,
-        record=record,
+        request=request, plan=plan, stack=stack, record=record
     )
     if upstream.error_mode is RelayErrorMode.TRANSPARENT and (
         200 <= upstream_resp.status_code < 300
