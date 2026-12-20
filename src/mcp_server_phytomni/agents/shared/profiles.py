@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -29,6 +29,9 @@ __all__ = [
     "DEFAULT_PROFILE_REGISTRY",
     "DEFAULT_WORKFLOW_PROFILES",
     "EVALUATION_PROFILE_OVERRIDE_FIELDS",
+    "FORBIDDEN_CONTROLLED_OVERRIDE_KEYS",
+    "ControlledExecutionHook",
+    "ControlledHookCallbacks",
     "EvaluationProfile",
     "ModelGenerationConfig",
     "ModelProfile",
@@ -39,15 +42,44 @@ __all__ = [
     "WorkflowRetrievalPolicy",
     "apply_evaluation_profile_to_chat_kwargs",
     "apply_evaluation_profile_to_retrieve_kwargs",
+    "apply_role_to_chat_kwargs",
     "compute_workflow_signature",
+    "controlled_execution_hook_scope",
+    "current_controlled_hook",
     "current_evaluation_profile",
+    "current_stage_role",
+    "current_template_meta",
     "evaluation_profile_scope",
     "extract_workflow_behavior_values",
     "should_filter_behavior_fields",
+    "should_skip_follow_up_in_scope",
+    "stage_role_scope",
+    "suspend_evaluation_profile_scope",
+    "suspend_stage_and_template_scope",
+    "template_meta_scope",
 ]
 
 EVALUATION_PROFILE_OVERRIDE_FIELDS: frozenset[str] = frozenset(
     {"model_profile", "workflow_profile"}
+)
+FORBIDDEN_CONTROLLED_OVERRIDE_KEYS: frozenset[str] = frozenset(
+    {
+        "api_base",
+        "api_key",
+        "base_url",
+        "credentials",
+        "endpoint",
+        "headers",
+        "model",
+        "model_profile",
+        "model_url",
+        "observation_mode",
+        "provider",
+        "secret",
+        "seed",
+        "token",
+        "workflow_profile",
+    }
 )
 
 NON_BEHAVIOR_WORKFLOW_FIELDS: frozenset[str] = frozenset(
@@ -356,6 +388,212 @@ _EVALUATION_PROFILE: ContextVar[EvaluationProfile | None] = ContextVar(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class ControlledHookCallbacks:
+    """Callback bundle attached to a task-local ``ControlledExecutionHook``."""
+
+    resolve_role: Callable[[str, str], Mapping[str, Any]]
+    record_stage: Callable[[str, Mapping[str, Any]], None]
+    record_attempt: Callable[[Mapping[str, Any]], None]
+    record_event: Callable[[Mapping[str, Any]], None]
+    validate_constraints: Callable[[str, Mapping[str, Any]], None]
+
+
+@dataclass(frozen=True, slots=True)
+class ControlledExecutionHook:
+    """Narrow task-local hook bridging business stages to a C5 cell scope."""
+
+    execution_mode: Literal["controlled_experiment", "product_baseline"]
+    observation_mode: Literal["synthetic", "observed"]
+    with_follow_up: bool
+    randomness_protocol: Literal["seed_controlled", "natural_random"]
+    seed_requested: int | None
+    callbacks: ControlledHookCallbacks
+    isolation_metadata: Mapping[str, Any]
+
+    def resolve_role(self, stage: str, role: str) -> Mapping[str, Any]:
+        """Resolve an approved ``(stage, role)`` configuration."""
+        return self.callbacks.resolve_role(stage, role)
+
+    def record_stage(self, stage_key: str, payload: Mapping[str, Any]) -> None:
+        """Record one sanitized stage observation."""
+        self.callbacks.record_stage(stage_key, payload)
+
+    def record_attempt(self, payload: Mapping[str, Any]) -> None:
+        """Record one sanitized outbound attempt observation."""
+        self.callbacks.record_attempt(payload)
+
+    def record_event(self, payload: Mapping[str, Any]) -> None:
+        """Record one sanitized scope or cache event."""
+        self.callbacks.record_event(payload)
+
+    def validate_constraints(
+        self, point: str, payload: Mapping[str, Any]
+    ) -> None:
+        """Validate controlled hard constraints at ``point``."""
+        self.callbacks.validate_constraints(point, payload)
+
+
+_CONTROLLED_HOOK: ContextVar[ControlledExecutionHook | None] = ContextVar(
+    "phytomni_controlled_execution_hook",
+    default=None,
+)
+_ACTIVE_STAGE_ROLE: ContextVar[tuple[str, str] | None] = ContextVar(
+    "phytomni_active_stage_role",
+    default=None,
+)
+_ACTIVE_TEMPLATE_META: ContextVar[Mapping[str, Any] | None] = ContextVar(
+    "phytomni_active_template_meta",
+    default=None,
+)
+
+
+def current_controlled_hook() -> ControlledExecutionHook | None:
+    """Return the active task-local controlled execution hook, if any."""
+    return _CONTROLLED_HOOK.get()
+
+
+@contextmanager
+def controlled_execution_hook_scope(
+    hook: ControlledExecutionHook | None,
+) -> Iterator[ControlledExecutionHook | None]:
+    """Bind a task-local controlled execution hook with guaranteed reset."""
+    token = _CONTROLLED_HOOK.set(hook)
+    try:
+        yield hook
+    finally:
+        _CONTROLLED_HOOK.reset(token)
+
+
+def current_stage_role() -> tuple[str, str] | None:
+    """Return the active ``(stage_key, role_key)`` pair for the task."""
+    return _ACTIVE_STAGE_ROLE.get()
+
+
+@contextmanager
+def stage_role_scope(stage: str, role: str) -> Iterator[tuple[str, str]]:
+    """Bind ``(stage, role)`` in task-local context for nested calls."""
+    pair = (stage, role)
+    token = _ACTIVE_STAGE_ROLE.set(pair)
+    try:
+        yield pair
+    finally:
+        _ACTIVE_STAGE_ROLE.reset(token)
+
+
+def current_template_meta() -> Mapping[str, Any] | None:
+    """Return sanitized template and visible-input metadata for this stage."""
+    return _ACTIVE_TEMPLATE_META.get()
+
+
+@contextmanager
+def template_meta_scope(
+    meta: Mapping[str, Any] | None,
+) -> Iterator[Mapping[str, Any] | None]:
+    """Bind sanitized stage template/input digest metadata for this task."""
+    token = _ACTIVE_TEMPLATE_META.set(meta)
+    try:
+        yield meta
+    finally:
+        _ACTIVE_TEMPLATE_META.reset(token)
+
+
+@contextmanager
+def suspend_stage_and_template_scope() -> Iterator[None]:
+    """Temporarily suspend outer stage-role and template-meta bindings."""
+    role_token = _ACTIVE_STAGE_ROLE.set(None)
+    tpl_token = _ACTIVE_TEMPLATE_META.set(None)
+    try:
+        yield
+    finally:
+        _ACTIVE_TEMPLATE_META.reset(tpl_token)
+        _ACTIVE_STAGE_ROLE.reset(role_token)
+
+
+@contextmanager
+def suspend_evaluation_profile_scope() -> Iterator[None]:
+    """Temporarily suspend any outer evaluation profile binding."""
+    token = _EVALUATION_PROFILE.set(None)
+    try:
+        yield
+    finally:
+        _EVALUATION_PROFILE.reset(token)
+
+
+def should_skip_follow_up_in_scope() -> bool:
+    """Return True when the active controlled profile disables follow-up."""
+    hook = _CONTROLLED_HOOK.get()
+    if hook is not None:
+        if hook.execution_mode == "product_baseline":
+            return False
+        return not hook.with_follow_up
+    active = _EVALUATION_PROFILE.get()
+    if active is not None:
+        return not active.workflow.with_follow_up
+    return False
+
+
+def _overlay_role_generation(
+    updated: dict[str, Any], role_cfg: Mapping[str, Any]
+) -> None:
+    gen = role_cfg.get("generation_params")
+    if isinstance(gen, Mapping):
+        role_gen_fields = (
+            "reasoning_effort",
+            "max_tokens",
+            "n",
+            "presence_penalty",
+            "frequency_penalty",
+            "top_p",
+            "temperature",
+        )
+        for key in role_gen_fields:
+            if gen.get(key) is not None:
+                updated[key] = gen[key]
+        rf_type = gen.get("response_format_type")
+        if isinstance(rf_type, str) and rf_type:
+            updated["response_format"] = {"type": rf_type}
+    retry_policy = role_cfg.get("retry_policy")
+    if isinstance(retry_policy, Mapping):
+        max_attempts = retry_policy.get("max_attempts")
+        if (
+            isinstance(max_attempts, int)
+            and not isinstance(max_attempts, bool)
+            and max_attempts >= 1
+        ):
+            updated["max_retries"] = max_attempts - 1
+
+
+def apply_role_to_chat_kwargs(
+    kwargs: dict[str, Any],
+    role_cfg: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Overlay whitelisted server-registered role fields on chat kwargs."""
+    updated = dict(kwargs)
+    bound_model = role_cfg.get("bound_model") or role_cfg.get(
+        "requested_model"
+    )
+    if isinstance(bound_model, str) and bound_model:
+        updated["model"] = bound_model
+    dep_ver = role_cfg.get("deployment_verified_version")
+    if isinstance(dep_ver, str) and dep_ver:
+        updated["deployment_version"] = dep_ver
+    else:
+        updated.pop("deployment_version", None)
+    prompt_path = role_cfg.get("prompt_path")
+    if isinstance(prompt_path, str) and prompt_path:
+        updated["prompt_path"] = prompt_path
+    if isinstance(role_cfg.get("with_follow_up"), bool):
+        updated["with_follow_up"] = role_cfg["with_follow_up"]
+    raw_bypass = role_cfg.get("bypass_cache")
+    if isinstance(raw_bypass, bool):
+        updated["bypass_cache"] = raw_bypass
+    else:
+        updated.pop("bypass_cache", None)
+    _overlay_role_generation(updated, role_cfg)
+    return updated
+
+
 def current_evaluation_profile() -> EvaluationProfile | None:
     """Return the active in-process evaluation profile, if any."""
     return _EVALUATION_PROFILE.get()
@@ -398,6 +636,9 @@ def apply_evaluation_profile_to_chat_kwargs(
     kwargs: dict[str, Any],
 ) -> dict[str, Any]:
     """Overlay active in-process evaluation profile fields on chat kwargs."""
+    hook = current_controlled_hook()
+    if hook is not None and hook.execution_mode == "product_baseline":
+        return kwargs
     active = current_evaluation_profile()
     if active is None:
         return kwargs
@@ -406,6 +647,10 @@ def apply_evaluation_profile_to_chat_kwargs(
     if active.workflow.prompt_path is not None:
         updated["prompt_path"] = active.workflow.prompt_path
     updated["with_follow_up"] = active.workflow.with_follow_up
+    if hook is not None and hook.execution_mode == "controlled_experiment":
+        stage, role = current_stage_role() or ("generate", "generator")
+        role_cfg = hook.resolve_role(stage, role)
+        updated = apply_role_to_chat_kwargs(updated, role_cfg)
     return updated
 
 
@@ -413,6 +658,9 @@ def apply_evaluation_profile_to_retrieve_kwargs(
     kwargs: dict[str, Any],
 ) -> dict[str, Any]:
     """Overlay active in-process workflow profile fields on retrieve kwargs."""
+    hook = current_controlled_hook()
+    if hook is not None and hook.execution_mode == "product_baseline":
+        return kwargs
     active = current_evaluation_profile()
     if active is None:
         return kwargs

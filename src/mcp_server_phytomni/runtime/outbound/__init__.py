@@ -36,7 +36,11 @@ from .obs import (
     ObsClientRuntime,
     ObsProfileName,
 )
-from .registry import OutboundPoolRegistry
+from .registry import (
+    OutboundPoolRegistry,
+    current_task_pool_lease_counts,
+    task_pool_lease_counter_scope,
+)
 
 __all__ = [
     "BoundAsyncRequestClient",
@@ -58,5 +62,7 @@ __all__ = [
     "current_obs_runtime",
     "current_outbound_http_client",
     "current_outbound_runtime",
+    "current_task_pool_lease_counts",
     "init_outbound_runtime",
+    "task_pool_lease_counter_scope",
 ]

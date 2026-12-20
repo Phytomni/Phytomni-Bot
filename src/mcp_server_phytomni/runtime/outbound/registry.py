@@ -10,8 +10,9 @@ import logging
 import math
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum, auto
 
@@ -24,6 +25,25 @@ from .models import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+_TASK_POOL_LEASE_COUNTS: ContextVar[dict[OutboundPoolName, int] | None] = (
+    ContextVar("phytomni_task_pool_lease_counts", default=None)
+)
+
+
+def current_task_pool_lease_counts() -> Mapping[OutboundPoolName, int] | None:
+    """Return active task-local outbound pool lease counts, if tracked."""
+    return _TASK_POOL_LEASE_COUNTS.get()
+
+
+@contextmanager
+def task_pool_lease_counter_scope() -> Iterator[dict[OutboundPoolName, int]]:
+    """Track outbound pool acquisitions for the current asyncio task only."""
+    counts: dict[OutboundPoolName, int] = {}
+    token = _TASK_POOL_LEASE_COUNTS.set(counts)
+    try:
+        yield counts
+    finally:
+        _TASK_POOL_LEASE_COUNTS.reset(token)
 
 
 class _TerminalOutcome(Enum):
@@ -198,6 +218,9 @@ class OutboundPoolRegistry:
                 )
                 self._warn_if_waited(name, waited_seconds, state)
             state.counters.started += 1
+            task_counts = _TASK_POOL_LEASE_COUNTS.get()
+            if task_counts is not None:
+                task_counts[name] = task_counts.get(name, 0) + 1
             state.activity.max_in_use = max(
                 state.activity.max_in_use, state.activity.in_use
             )

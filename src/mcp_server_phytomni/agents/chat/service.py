@@ -43,6 +43,10 @@ from ...config.relay_mode import (
 from ...config.settings import get_sensitive_config
 from ...func_cache import LONG_TTL_SECONDS, func_cache
 from ...func_cache.core import observe_cache_resolution
+from ...runtime.agent_registry import (
+    current_isolated_agent_registry,
+    get_cached_agent,
+)
 from ...runtime.call_ledger import (
     StreamCallRecorder,
     outbound_call_context,
@@ -68,6 +72,18 @@ from ..shared.conversation_messages import (
     normalize_conversation_messages,
 )
 from ..shared.options import reject_chat_provider_overrides
+from ..shared.profiles import (
+    current_controlled_hook,
+    should_skip_follow_up_in_scope,
+    stage_role_scope,
+)
+from ._c5_observe import (
+    observed_chat_send,
+    record_cache_bypass_event,
+    record_cache_hit_event,
+    record_retry_event,
+    record_skipped_follow_up,
+)
 from .completion_validation import (
     InvalidChatCompletionError,
     is_cacheable_chat_completion,
@@ -181,14 +197,19 @@ async def phyto_chat_with_follow(
         key: value for key, value in kwargs.items() if key != "thread_id"
     }
 
-    phyto_response = await phyto_chat(
-        user_query=user_query,
-        obs_file_list=obs_file_list,
-        semaphore=semaphore,
-        locale=effective_locale,
-        thread_id=graph_thread_id,
-        **base_kwargs,
-    )
+    with stage_role_scope("generate", "generator"):
+        phyto_response = await phyto_chat(
+            user_query=user_query,
+            obs_file_list=obs_file_list,
+            semaphore=semaphore,
+            locale=effective_locale,
+            thread_id=graph_thread_id,
+            **base_kwargs,
+        )
+
+    if should_skip_follow_up_in_scope():
+        record_skipped_follow_up(current_controlled_hook())
+        return phyto_response
 
     system_response_content = message_content(phyto_response)
 
@@ -203,18 +224,19 @@ async def phyto_chat_with_follow(
         follow_kwargs["max_tokens"] = CHAT_CONFIG.MAX_TOKENS
     if "n" in base_kwargs:
         follow_kwargs["n"] = CHAT_CONFIG.N
-    follow_up_response = await phyto_chat(
-        user_query=get_prompt(
-            prompt_file,
-            "system/follow_up_questions",
-            {
-                "user_query": user_query,
-                "system_response": system_response_content,
-            },
-        ),
-        semaphore=semaphore,
-        **follow_kwargs,
-    )
+    with stage_role_scope("follow_up", "follow_up_generator"):
+        follow_up_response = await phyto_chat(
+            user_query=get_prompt(
+                prompt_file,
+                "system/follow_up_questions",
+                {
+                    "user_query": user_query,
+                    "system_response": system_response_content,
+                },
+            ),
+            semaphore=semaphore,
+            **follow_kwargs,
+        )
 
     follow_up_list = parse_follow_up_questions(
         message_content(follow_up_response)
@@ -279,11 +301,24 @@ async def phyto_chat(
     if conversation_messages:
         initial_state["conversation_messages"] = conversation_messages
     final_state = await ainvoke_graph(
-        _cached_chat_app(),
+        _chat_app_for_call(),
         initial_state,
         thread_id=graph_thread_id,
     )
     return final_state.get("response")
+
+
+def _build_fresh_chat_app() -> Any:
+    """Compile a fresh chat subgraph instance for isolated scope runs."""
+    builder_module = importlib.import_module(".builder", package=__package__)
+    return builder_module.build_chat_graph()
+
+
+def _chat_app_for_call() -> Any:
+    """Return isolated chat graph inside controlled scope, else singleton."""
+    if current_isolated_agent_registry() is not None:
+        return get_cached_agent("chat_graph", _build_fresh_chat_app)
+    return _cached_chat_app()
 
 
 @lru_cache(maxsize=1)
@@ -300,8 +335,7 @@ def _cached_chat_app() -> Any:
     makes the compile happen at most once and gives tests a
     ``cache_clear()`` hook.
     """
-    builder_module = importlib.import_module(".builder", package=__package__)
-    return builder_module.build_chat_graph()
+    return _build_fresh_chat_app()
 
 
 def _chat_options(values: dict[str, Any]) -> dict[str, Any]:
@@ -485,21 +519,33 @@ async def _run_chat_completion_cached(
         params["reasoning_effort"] = cache_key.reasoning_effort
     if extra_headers := _relay_timeout_headers(request.relay_timeout_profile):
         params["extra_headers"] = extra_headers
-    with recorded_outbound_call(
-        attempt=_CURRENT_CHAT_ATTEMPT.get(),
-        caller="chat_service",
-        cache_state="bypassed" if _CURRENT_CHAT_BYPASS.get() else "computed",
-        requested_model=cache_key.model,
-    ) as call_recorder:
+    with (
+        observed_chat_send(
+            runtime,
+            params,
+            attempt_no=_CURRENT_CHAT_ATTEMPT.get(),
+            bypassed=_CURRENT_CHAT_BYPASS.get(),
+        ) as obs_slot,
+        recorded_outbound_call(
+            attempt=_CURRENT_CHAT_ATTEMPT.get(),
+            caller="chat_service",
+            cache_state=(
+                "bypassed" if _CURRENT_CHAT_BYPASS.get() else "computed"
+            ),
+            requested_model=cache_key.model,
+        ) as call_recorder,
+    ):
         async with runtime.pools.lease(OutboundPoolName.LLM):
             chat_completions = await runtime.openai.chat.completions.create(
                 **params
             )
-            if request.stream:
-                payload = await _stream_response_to_dict(chat_completions)
-            else:
-                payload = chat_completions.model_dump()
+            payload = (
+                await _stream_response_to_dict(chat_completions)
+                if request.stream
+                else chat_completions.model_dump()
+            )
         normalized = normalize_chat_completion_dict(payload)
+        obs_slot.normalized = normalized
         call_recorder.observe_model(normalized)
         return require_successful_chat_completion(normalized)
 
@@ -517,6 +563,9 @@ async def run_phyto_chat_cached(
     reject_chat_provider_overrides(call)
     cache_key, request = _build_chat_cache_inputs(call)
     if call.get("bypass_cache"):
+        record_cache_bypass_event(
+            current_controlled_hook(), bound_model=cache_key.model
+        )
         uncached = getattr(
             _run_chat_completion_cached,
             "__wrapped__",
@@ -538,6 +587,11 @@ async def run_phyto_chat_cached(
             request=request,
         )
     if slot.state in ("direct_hit", "wait_hit"):
+        record_cache_hit_event(
+            current_controlled_hook(),
+            cache_state=slot.state,
+            bound_model=cache_key.model,
+        )
         record_cache_hit(
             cache_state=slot.state,
             requested_model=cache_key.model,
@@ -565,6 +619,16 @@ async def _run_phyto_chat(
     return await instrument_model_invocation(
         run_attempts,
         max_attempts=options["max_retries"] + 1,
+    )
+
+
+def _note_chat_retry(attempt: int, code: str, options: dict[str, Any]) -> None:
+    record_model_retry(delay_ms=0, code=code)
+    record_retry_event(
+        current_controlled_hook(),
+        attempt_no=attempt + 1,
+        retry_code=code,
+        max_retries=options["max_retries"],
     )
 
 
@@ -613,10 +677,7 @@ async def _run_phyto_chat_attempts(
                 retriable_codes=options["retriable_codes"],
                 message="Failed to generate from Phyto",
             ):
-                record_model_retry(
-                    delay_ms=0,
-                    code="model_rate_limited",
-                )
+                _note_chat_retry(attempt, "model_rate_limited", options)
                 continue
         except (ConnectError, TimeoutException, APIConnectionError) as exc:
             if await retry_network_or_raise(
@@ -624,10 +685,7 @@ async def _run_phyto_chat_attempts(
                 attempt=attempt,
                 max_retries=options["max_retries"],
             ):
-                record_model_retry(
-                    delay_ms=0,
-                    code="model_transport_retry",
-                )
+                _note_chat_retry(attempt, "model_transport_retry", options)
                 continue
         except InvalidChatCompletionError as exc:
             if await retry_network_or_raise(
@@ -636,10 +694,7 @@ async def _run_phyto_chat_attempts(
                 max_retries=options["max_retries"],
                 message="Failed to generate from Phyto",
             ):
-                record_model_retry(
-                    delay_ms=0,
-                    code="model_invalid_response",
-                )
+                _note_chat_retry(attempt, "model_invalid_response", options)
                 continue
         finally:
             _CURRENT_CHAT_ATTEMPT.reset(attempt_token)

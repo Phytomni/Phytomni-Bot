@@ -40,6 +40,7 @@ from mcp_server_phytomni.contracts.run_digests import (
 from . import recording as rec
 from .export import record_cell_facts
 from .recording import RunContext, fail, word_set
+from .scope import cell_scope
 
 __all__ = [
     "ProjectionOptions",
@@ -924,7 +925,10 @@ async def _dispatch_cell(
         else None
     )
     try:
-        raw: Any = await context.executor(cell_input, context)
+        with cell_scope(
+            context, cell=exec_ctx.cell, stage_input_digest=in_dig
+        ):
+            raw: Any = await context.executor(cell_input, context)
     except rec.ExecutionFailedError as exc:
         raw = {
             "outcome": "failed",

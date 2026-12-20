@@ -18,8 +18,10 @@ from typing import Any, Final, NamedTuple
 
 from ..agents.shared.options import build_chat_kwargs
 from ..agents.shared.profiles import (
+    FORBIDDEN_CONTROLLED_OVERRIDE_KEYS,
     apply_evaluation_profile_to_chat_kwargs,
     apply_evaluation_profile_to_retrieve_kwargs,
+    current_controlled_hook,
 )
 from ..config.defaults import (
     AnalystConfig,
@@ -128,11 +130,23 @@ def chat_kwargs(
     kwargs["response_format"] = config.RESPONSE_FORMAT
     kwargs["max_tokens"] = config.MAX_TOKENS
     if generation_overrides:
-        for key, value in generation_overrides.items():
-            if key in CHAT_GENERATION_OVERRIDE_KEYS and value is not None:
-                kwargs[key] = (
-                    dict(value) if key == "response_format" else value
-                )
+        forbidden = sorted(
+            FORBIDDEN_CONTROLLED_OVERRIDE_KEYS.intersection(
+                str(key).lower() for key in generation_overrides
+            )
+        )
+        if forbidden:
+            raise TypeError(
+                "Controlled chat override fields are server-owned: "
+                + ", ".join(forbidden)
+            )
+        hook = current_controlled_hook()
+        if hook is None or hook.execution_mode != "controlled_experiment":
+            for key, value in generation_overrides.items():
+                if key in CHAT_GENERATION_OVERRIDE_KEYS and value is not None:
+                    kwargs[key] = (
+                        dict(value) if key == "response_format" else value
+                    )
     return apply_evaluation_profile_to_chat_kwargs(kwargs)
 
 

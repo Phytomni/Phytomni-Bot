@@ -20,7 +20,7 @@ from types import TracebackType
 from typing import Any, Literal
 
 from .exceptions import CacheError
-from .key_builder import KeyBuilder
+from .key_builder import KeyBuilder, current_cache_isolation_scope
 from .lifecycle import (
     _check_and_update_meta,
     _register_storage_close,
@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 _CACHE_MISS = object()
 
-CacheResolution = Literal["direct_hit", "wait_hit", "computed"]
+CacheResolution = Literal["direct_hit", "wait_hit", "computed", "bypassed"]
 
 
 @dataclass(slots=True)
@@ -65,10 +65,31 @@ def observe_cache_resolution() -> Iterator[_CacheResolutionObserver]:
         _CACHE_RESOLUTION_OBSERVER.reset(token)
 
 
-def _record_cache_resolution(state: CacheResolution) -> None:
+def _record_cache_resolution(
+    state: CacheResolution,
+    *,
+    cache_key: str | None = None,
+    inflight_key: str | None = None,
+) -> None:
     observer = _CACHE_RESOLUTION_OBSERVER.get()
     if observer is not None:
         observer.state = state
+    iso = current_cache_isolation_scope()
+    if iso is not None and iso.on_resolution is not None:
+        iso.on_resolution(
+            {
+                "state": state,
+                "cache_key": cache_key,
+                "inflight_key": inflight_key,
+                "cache_identity": iso.cache_identity,
+                "inflight_identity": iso.inflight_identity,
+                "dedup_identity": iso.dedup_identity,
+                "cache_policy": iso.cache_policy,
+                "inflight_policy": iso.inflight_policy,
+                "dedup_policy": iso.dedup_policy,
+                "bypass_cache": iso.bypass_cache,
+            }
+        )
 
 
 def _log_warning(message: str) -> None:
@@ -86,6 +107,14 @@ def _suppress_admission_error(
         return False
     _log_warning(f"Cache admission policy failed: {exc_type.__name__}")
     return True
+
+
+@dataclass(slots=True)
+class _AsyncLockEntry:
+    """Reference-counted event-loop-local async lock for one cache key."""
+
+    lock: asyncio.Lock
+    refs: int = 0
 
 
 @dataclass
@@ -130,7 +159,7 @@ class CacheRuntime:
             options.lock_expire,
         )
         self.stats = CacheStats()
-        self._async_locks: dict[tuple[int, str], asyncio.Lock] = {}
+        self._async_locks: dict[tuple[int, str], _AsyncLockEntry] = {}
         _register_storage_close(db_path, self.storage)
         _check_and_update_meta(
             self.storage,
@@ -149,16 +178,30 @@ class CacheRuntime:
         Returns:
             Cached or newly computed function result.
         """
-        cache_key = self.build_cache_key(args, kwargs)
-        if cache_key is None:
+        iso = current_cache_isolation_scope()
+        if iso is not None and iso.bypass_cache:
+            _record_cache_resolution("bypassed")
             return self.func(*args, **kwargs)
 
+        cache_key = self.build_cache_key(args, kwargs)
+        if cache_key is None:
+            _record_cache_resolution("computed")
+            return self.func(*args, **kwargs)
+
+        inflight_key = self._build_inflight_key(args, kwargs) or cache_key
         cached = self.read_cached(cache_key)
         if cached is not _CACHE_MISS:
             self.stats.hits += 1
+            _record_cache_resolution(
+                "direct_hit",
+                cache_key=cache_key,
+                inflight_key=inflight_key,
+            )
             return cached
 
-        return self.compute_locked(cache_key, args, kwargs)
+        return self.compute_locked(
+            cache_key, args, kwargs, lock_key=inflight_key
+        )
 
     async def call_async(self, args: tuple[Any, ...], kwargs: dict[str, Any]):
         """Return a cached async result or execute the wrapped coroutine.
@@ -170,18 +213,30 @@ class CacheRuntime:
         Returns:
             Cached or newly computed coroutine result.
         """
+        iso = current_cache_isolation_scope()
+        if iso is not None and iso.bypass_cache:
+            _record_cache_resolution("bypassed")
+            return await self.func(*args, **kwargs)
+
         cache_key = self.build_cache_key(args, kwargs)
         if cache_key is None:
             _record_cache_resolution("computed")
             return await self.func(*args, **kwargs)
 
+        inflight_key = self._build_inflight_key(args, kwargs) or cache_key
         cached = await self.read_cached_async(cache_key)
         if cached is not _CACHE_MISS:
             self.stats.hits += 1
-            _record_cache_resolution("direct_hit")
+            _record_cache_resolution(
+                "direct_hit",
+                cache_key=cache_key,
+                inflight_key=inflight_key,
+            )
             return cached
 
-        return await self.compute_locked_async(cache_key, args, kwargs)
+        return await self.compute_locked_async(
+            cache_key, args, kwargs, lock_key=inflight_key
+        )
 
     def build_cache_key(self, args: tuple[Any, ...], kwargs: dict[str, Any]):
         """Build a cache key or return None when caching is unsafe.
@@ -197,6 +252,16 @@ class CacheRuntime:
             return self.key_builder.build_key(args, kwargs)
         except CacheError as exc:
             _log_warning(f"Cache key build failed, falling back: {exc}")
+            return None
+
+    def _build_inflight_key(
+        self, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> str | None:
+        """Build an in-flight coalescing key or return None on error."""
+        try:
+            return self.key_builder.build_inflight_key(args, kwargs)
+        except CacheError as exc:
+            _log_warning(f"Inflight key build failed, falling back: {exc}")
             return None
 
     def read_cached(self, cache_key: str):
@@ -318,6 +383,8 @@ class CacheRuntime:
         cache_key: str,
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
+        *,
+        lock_key: str | None = None,
     ):
         """Compute a sync cache miss under a database lock.
 
@@ -325,24 +392,35 @@ class CacheRuntime:
             cache_key: Cache key for the wrapped callable invocation.
             args: Positional arguments for the wrapped callable.
             kwargs: Keyword arguments for the wrapped callable.
+            lock_key: Optional distinct in-flight coalescing lock key.
 
         Returns:
             Cached value produced by another process, or newly computed
             value.
         """
-        if not self.acquire_lock(cache_key):
+        effective_lock = lock_key or cache_key
+        if not self.acquire_lock(effective_lock):
             self.stats.misses += 1
+            _record_cache_resolution(
+                "computed",
+                cache_key=cache_key,
+                inflight_key=effective_lock,
+            )
             return self.func(*args, **kwargs)
         try:
-            return self.compute_after_lock(cache_key, args, kwargs)
+            return self.compute_after_lock(
+                cache_key, args, kwargs, inflight_key=effective_lock
+            )
         finally:
-            self.release_lock(cache_key)
+            self.release_lock(effective_lock)
 
     async def compute_locked_async(
         self,
         cache_key: str,
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
+        *,
+        lock_key: str | None = None,
     ):
         """Compute an async cache miss under a database lock.
 
@@ -350,25 +428,65 @@ class CacheRuntime:
             cache_key: Cache key for the wrapped coroutine invocation.
             args: Positional arguments for the wrapped coroutine.
             kwargs: Keyword arguments for the wrapped coroutine.
+            lock_key: Optional distinct in-flight coalescing lock key.
 
         Returns:
             Cached value produced by another process, or newly computed
             value.
         """
-        async with self.async_lock_for_key(cache_key):
-            owner = self.lock_manager.owner(
-                f"async:{id(asyncio.current_task())}"
-            )
-            if not await self.acquire_lock_async(cache_key, owner):
-                self.stats.misses += 1
-                _record_cache_resolution("computed")
-                return await self.func(*args, **kwargs)
-            try:
-                return await self.compute_after_lock_async(
-                    cache_key, args, kwargs
+        effective_lock = lock_key or cache_key
+        isolated = current_cache_isolation_scope() is not None
+        loop_key = (id(asyncio.get_running_loop()), effective_lock)
+        entry = self._acquire_async_lock_entry(loop_key)
+        try:
+            async with entry.lock:
+                owner = self.lock_manager.owner(
+                    f"async:{id(asyncio.current_task())}"
                 )
-            finally:
-                await self.release_lock_async(cache_key, owner)
+                if not await self.acquire_lock_async(effective_lock, owner):
+                    self.stats.misses += 1
+                    _record_cache_resolution(
+                        "computed",
+                        cache_key=cache_key,
+                        inflight_key=effective_lock,
+                    )
+                    return await self.func(*args, **kwargs)
+                try:
+                    return await self.compute_after_lock_async(
+                        cache_key,
+                        args,
+                        kwargs,
+                        inflight_key=effective_lock,
+                    )
+                finally:
+                    await self.release_lock_async(effective_lock, owner)
+        finally:
+            self._release_async_lock_ref(loop_key, entry, prune=isolated)
+
+    def _acquire_async_lock_entry(
+        self, loop_key: tuple[int, str]
+    ) -> _AsyncLockEntry:
+        """Return and ref-increment the loop-local lock entry synchronously."""
+        entry = self._async_locks.get(loop_key)
+        if entry is None:
+            entry = _AsyncLockEntry(lock=asyncio.Lock(), refs=0)
+            self._async_locks[loop_key] = entry
+        entry.refs += 1
+        return entry
+
+    def _release_async_lock_ref(
+        self,
+        loop_key: tuple[int, str],
+        entry: _AsyncLockEntry,
+        *,
+        prune: bool,
+    ) -> None:
+        """Decrement waiter count and prune scoped lock only once idle."""
+        entry.refs -= 1
+        if entry.refs > 0:
+            return
+        if prune and self._async_locks.get(loop_key) is entry:
+            self._async_locks.pop(loop_key, None)
 
     def async_lock_for_key(self, cache_key: str) -> asyncio.Lock:
         """Return the event-loop-local lock for one async cache key.
@@ -381,17 +499,19 @@ class CacheRuntime:
             Event-loop-local lock for the cache key.
         """
         loop_key = (id(asyncio.get_running_loop()), cache_key)
-        lock = self._async_locks.get(loop_key)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._async_locks[loop_key] = lock
-        return lock
+        entry = self._async_locks.get(loop_key)
+        if entry is None:
+            entry = _AsyncLockEntry(lock=asyncio.Lock(), refs=0)
+            self._async_locks[loop_key] = entry
+        return entry.lock
 
     def compute_after_lock(
         self,
         cache_key: str,
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
+        *,
+        inflight_key: str | None = None,
     ):
         """Double-check cache after lock, then compute and store.
 
@@ -399,16 +519,28 @@ class CacheRuntime:
             cache_key: Cache key for the wrapped callable invocation.
             args: Positional arguments for the wrapped callable.
             kwargs: Keyword arguments for the wrapped callable.
+            inflight_key: Optional distinct in-flight lock key for telemetry.
 
         Returns:
             Cached value after lock acquisition, or newly computed value.
         """
+        effective_inflight = inflight_key or cache_key
         cached = self.read_cached(cache_key)
         if cached is not _CACHE_MISS:
             self.stats.hits += 1
+            _record_cache_resolution(
+                "wait_hit",
+                cache_key=cache_key,
+                inflight_key=effective_inflight,
+            )
             return cached
 
         self.stats.misses += 1
+        _record_cache_resolution(
+            "computed",
+            cache_key=cache_key,
+            inflight_key=effective_inflight,
+        )
         result = self.func(*args, **kwargs)
         self.write_cached(cache_key, result)
         return result
@@ -418,6 +550,8 @@ class CacheRuntime:
         cache_key: str,
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
+        *,
+        inflight_key: str | None = None,
     ):
         """Double-check async cache after lock, then compute and store.
 
@@ -425,18 +559,28 @@ class CacheRuntime:
             cache_key: Cache key for the wrapped coroutine invocation.
             args: Positional arguments for the wrapped coroutine.
             kwargs: Keyword arguments for the wrapped coroutine.
+            inflight_key: Optional distinct in-flight lock key for telemetry.
 
         Returns:
             Cached value after lock acquisition, or newly computed value.
         """
+        effective_inflight = inflight_key or cache_key
         cached = await self.read_cached_async(cache_key)
         if cached is not _CACHE_MISS:
             self.stats.hits += 1
-            _record_cache_resolution("wait_hit")
+            _record_cache_resolution(
+                "wait_hit",
+                cache_key=cache_key,
+                inflight_key=effective_inflight,
+            )
             return cached
 
         self.stats.misses += 1
-        _record_cache_resolution("computed")
+        _record_cache_resolution(
+            "computed",
+            cache_key=cache_key,
+            inflight_key=effective_inflight,
+        )
         result = await self.func(*args, **kwargs)
         await self.write_cached_async(cache_key, result)
         return result

@@ -4,11 +4,18 @@
 #         guxiaofeng (guxiaofeng@caas.cn)
 """Shared registry for reusable agent instances.
 
-Classes: GraphRegistry (via langgraph_runner).
-Functions: get_cached_agent, clear_agent_registry, agent_fingerprint_values.
+Classes: AgentRegistryIsolationScope, GraphRegistry (via langgraph_runner).
+Functions: get_cached_agent, clear_agent_registry, agent_fingerprint_values,
+    isolated_agent_registry_scope, current_isolated_agent_registry.
 """
 
-from collections.abc import Callable, Mapping
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 from pydantic import BaseModel
@@ -22,6 +29,76 @@ from ..agents.shared.profiles import (
 from .langgraph_runner import GraphRegistry
 
 _AGENT_REGISTRY: GraphRegistry[Any] = GraphRegistry()
+
+
+@dataclass(frozen=True, slots=True)
+class AgentRegistryIsolationScope:
+    """Task-local isolated registry scope for one controlled C5 cell."""
+
+    registry_identity: str
+    registry: GraphRegistry[Any]
+    scope_binding: Mapping[str, str]
+    on_access: Callable[[Mapping[str, Any]], None] | None = None
+
+    def scope_fingerprint(self) -> dict[str, str]:
+        """Return the deterministic isolation key bound to this registry."""
+        return {
+            **self.scope_binding,
+            "registry_identity": self.registry_identity,
+        }
+
+
+_ISOLATED_AGENT_REGISTRY: ContextVar[AgentRegistryIsolationScope | None] = (
+    ContextVar("phytomni_isolated_agent_registry", default=None)
+)
+
+
+def current_isolated_agent_registry() -> AgentRegistryIsolationScope | None:
+    """Return the active isolated agent registry scope, if any."""
+    return _ISOLATED_AGENT_REGISTRY.get()
+
+
+@contextmanager
+def isolated_agent_registry_scope(
+    *,
+    scope_binding: Mapping[str, str],
+    registry_identity: str,
+    on_access: Callable[[Mapping[str, Any]], None] | None = None,
+) -> Iterator[AgentRegistryIsolationScope]:
+    """Bind a task-local private agent registry and release handles on exit."""
+    scope = AgentRegistryIsolationScope(
+        registry_identity=registry_identity,
+        registry=GraphRegistry(),
+        scope_binding=MappingProxyType(
+            {str(k): str(v) for k, v in scope_binding.items()}
+        ),
+        on_access=on_access,
+    )
+    token = _ISOLATED_AGENT_REGISTRY.set(scope)
+    try:
+        yield scope
+    finally:
+        released = scope.registry.count()
+        scope.registry.clear()
+        _ISOLATED_AGENT_REGISTRY.reset(token)
+        if scope.on_access is not None:
+            scope.on_access(
+                {
+                    "action": "cleanup",
+                    "registry_identity": scope.registry_identity,
+                    "released_count": released,
+                }
+            )
+
+
+@contextmanager
+def suspend_isolated_agent_registry_scope() -> Iterator[None]:
+    """Temporarily suspend any outer isolated agent registry scope."""
+    token = _ISOLATED_AGENT_REGISTRY.set(None)
+    try:
+        yield
+    finally:
+        _ISOLATED_AGENT_REGISTRY.reset(token)
 
 
 def get_cached_agent[AgentT](
@@ -55,11 +132,31 @@ def get_cached_agent[AgentT](
             fingerprint_values,
             workflow_profile=workflow_profile,
         )
+    isolated = _ISOLATED_AGENT_REGISTRY.get()
+    if isolated is not None:
+        scoped_fp: dict[str, Any] = dict(resolved) if resolved else {}
+        scoped_fp["__c5_registry_scope__"] = isolated.scope_fingerprint()
+        instance: AgentT = isolated.registry.get_or_create(
+            name, factory, scoped_fp
+        )
+        if isolated.on_access is not None:
+            isolated.on_access(
+                {
+                    "action": "get_or_create",
+                    "agent_name": name,
+                    "registry_identity": isolated.registry_identity,
+                    "active_count": isolated.registry.count(),
+                }
+            )
+        return instance
     return _AGENT_REGISTRY.get_or_create(name, factory, resolved)
 
 
 def clear_agent_registry(name: str | None = None) -> None:
     """Clear cached agents, optionally only one agent name.
+
+    Inside an isolated experiment registry scope, clears only that scope's
+    private registry and never alters the shared business registry.
 
     Args:
         name: Optional agent name to clear (clears all if None).
@@ -67,6 +164,10 @@ def clear_agent_registry(name: str | None = None) -> None:
     Returns:
         None. Matching cached agents are removed from the registry.
     """
+    isolated = _ISOLATED_AGENT_REGISTRY.get()
+    if isolated is not None:
+        isolated.registry.clear(name)
+        return
     _AGENT_REGISTRY.clear(name)
 
 
