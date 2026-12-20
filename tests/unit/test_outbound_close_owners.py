@@ -171,6 +171,17 @@ _EXPECTED_CLOSE_OWNERS: dict[str, Counter[str]] = {
     "mcp_server_phytomni/common/reasoning_content.py": Counter(
         {"normalize_message_fields": 1}
     ),
+    "mcp_server_phytomni/experiments/_witness_io.py": Counter(
+        {
+            "_fsync_dir": 1,
+            "_open_anchored_dir": 1,
+            "_read_regular_at": 1,
+            "_write_exclusive_at": 1,
+        }
+    ),
+    "mcp_server_phytomni/experiments/_witness_reconcile.py": Counter(
+        {"_query_call_ledger_readonly": 1}
+    ),
     "mcp_server_phytomni/experiments/_workspace_ops.py": Counter(
         {
             "open_and_init_db": 1,
@@ -404,6 +415,10 @@ _EXPECTED_CLOSE_PATH_DISPOSITIONS: dict[str, _CloseDisposition] = {
     "mcp_server_phytomni/api/run_lifecycle.py": "local_not_outbound",
     "mcp_server_phytomni/api/streaming.py": "downstream_iterator",
     "mcp_server_phytomni/common/reasoning_content.py": "local_not_outbound",
+    "mcp_server_phytomni/experiments/_witness_io.py": "local_not_outbound",
+    "mcp_server_phytomni/experiments/_witness_reconcile.py": (
+        "local_not_outbound"
+    ),
     "mcp_server_phytomni/experiments/_workspace_ops.py": "local_not_outbound",
     "mcp_server_phytomni/experiments/export.py": "local_not_outbound",
     "mcp_server_phytomni/experiments/materials.py": "local_not_outbound",
