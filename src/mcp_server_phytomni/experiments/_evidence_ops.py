@@ -113,18 +113,28 @@ def opt_bool_field(
     return rec.require_bool(raw, path)
 
 
-def scan_forbidden_keys(node: Any, prefix: str) -> None:
+def scan_forbidden_keys(
+    node: Any,
+    prefix: str,
+    *,
+    extra_forbidden: frozenset[str] = frozenset(),
+) -> None:
     """Recursively reject forbidden evaluation/secret keys in ``node``."""
+    blocked = (
+        _FORBIDDEN_KEYS | extra_forbidden
+        if extra_forbidden
+        else _FORBIDDEN_KEYS
+    )
     if isinstance(node, Mapping):
         for raw_key, value in node.items():
             if not isinstance(raw_key, str):
                 fail("invalid_type", f"{prefix}.<key>")
-            if raw_key.lower() in _FORBIDDEN_KEYS:
+            if raw_key.lower() in blocked:
                 fail("forbidden_field", f"{prefix}.<key>")
-            scan_forbidden_keys(value, prefix)
+            scan_forbidden_keys(value, prefix, extra_forbidden=extra_forbidden)
     elif rec.is_sequence(node):
         for item in node:
-            scan_forbidden_keys(item, prefix)
+            scan_forbidden_keys(item, prefix, extra_forbidden=extra_forbidden)
 
 
 def validate_strict_mapping(
@@ -132,9 +142,10 @@ def validate_strict_mapping(
     *,
     allowed: frozenset[str],
     prefix: str,
+    extra_forbidden: frozenset[str] = frozenset(),
 ) -> None:
     """Reject forbidden keys recursively and unknown top-level keys."""
-    scan_forbidden_keys(raw, prefix)
+    scan_forbidden_keys(raw, prefix, extra_forbidden=extra_forbidden)
     rec.validate_option_keys(
         raw,
         required=frozenset(),

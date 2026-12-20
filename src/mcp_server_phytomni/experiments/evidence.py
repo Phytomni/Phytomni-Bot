@@ -24,6 +24,7 @@ from mcp_server_phytomni.contracts.bot_run_config import Row, freeze_row
 
 from . import _evidence_ops as ops
 from . import recording as rec
+from ._data_evidence import data_service_fact
 from .recording import fail, word_set
 
 __all__ = [
@@ -36,6 +37,7 @@ __all__ = [
     "classify_rerank",
     "compute_documents_digest",
     "compute_evidence_access_digest",
+    "data_service_fact",
     "map_retrieval_mode",
     "resolve_evidence",
 ]

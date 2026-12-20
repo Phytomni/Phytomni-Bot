@@ -101,6 +101,7 @@ SAMPLE_RICE_ROWS: tuple[dict[str, str], ...] = (
 BOUNDARY_STREAMS: tuple[tuple[str, str], ...] = (
     ("s-http", "direct_http"),
     ("s-css", "direct_css"),
+    ("s-nl2sql", "direct_nl2sql"),
     ("s-db", "direct_db"),
     ("s-rcss", "relay_css"),
     ("s-rfwd", "relay_forward"),

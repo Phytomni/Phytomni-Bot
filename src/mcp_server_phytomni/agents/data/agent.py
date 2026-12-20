@@ -68,6 +68,18 @@ from ..shared.rice_gene_ids import (
     detect_rice_gene_column,
     resolve_many,
 )
+from ._c5_data import (
+    DataSearchStageObs,
+    classify_data_failure,
+    data_rewrite_chat_context,
+    data_run_obs_scope,
+    nl2sql_exec_obs_scope,
+    record_data_retrieve_post,
+    record_data_rewrite_failure,
+    record_data_rewrite_post,
+    record_data_search_stage,
+    resolve_nl2sql_max_retries,
+)
 from .nl2sql import (
     Nl2SqlRequest,
     _default_dialog_id,
@@ -391,6 +403,7 @@ class DataAgent:
                 DataStage.DATA_REWRITE,
                 dependency="llm",
             ),
+            state_context_factory=data_rewrite_chat_context,
         )
         workflow.add_conditional_edges(
             START,
@@ -534,6 +547,13 @@ class DataAgent:
             "user/database",
             {"scenario_prompts": retrieve_context, "user_query": user_query},
         )
+        record_data_retrieve_post(
+            user_query=user_query,
+            docs=docs,
+            included_count=len(retrieve_results),
+            retrieve_context=retrieve_context,
+            retrieve_prompt=retrieve_prompt,
+        )
 
         return {"retrieve_prompt": retrieve_prompt}
 
@@ -592,6 +612,11 @@ class DataAgent:
             or "choices" not in phyto_response
             or not phyto_response["choices"]
         ):
+            record_data_rewrite_failure(
+                user_query=str(state.get("user_query") or ""),
+                retrieve_prompt=state.get("retrieve_prompt"),
+                error_code="rewrite_empty_response",
+            )
             raise McpError(
                 ErrorData(
                     code=INTERNAL_ERROR,
@@ -599,6 +624,12 @@ class DataAgent:
                 )
             )
         rewrite_query = phyto_response["choices"][0]["message"]["content"]
+        record_data_rewrite_post(
+            user_query=str(state.get("user_query") or ""),
+            retrieve_prompt=state.get("retrieve_prompt"),
+            phyto_response=phyto_response,
+            rewrite_query=rewrite_query,
+        )
         return {"rewrite_query": rewrite_query}
 
     async def search_node(self, state: DataAgentState):
@@ -639,22 +670,56 @@ class DataAgent:
                     "simplify_response": self.data_config.SIMPLIFY_RESPONSE,
                     "timeout": self.data_config.TIMEOUT,
                     "retriable_codes": self.data_config.RETRIABLE_CODES,
-                    "max_retries": self.data_config.MAX_RETRIES,
+                    "max_retries": resolve_nl2sql_max_retries(
+                        self.data_config.MAX_RETRIES
+                    ),
                 },
             )
-        async with trace_data_stage(
-            DataStage.DATABASE_QUERY,
-            dependency="database",
-        ):
-            result = await execute_nl2sql_request(request)
-            if result is None:
-                raise McpError(
-                    ErrorData(
-                        code=INTERNAL_ERROR,
-                        message="No response received from SQL database",
+        with nl2sql_exec_obs_scope() as exec_obs:
+            try:
+                async with trace_data_stage(
+                    DataStage.DATABASE_QUERY,
+                    dependency="database",
+                ):
+                    result = await execute_nl2sql_request(request)
+                    if result is None:
+                        raise McpError(
+                            ErrorData(
+                                code=INTERNAL_ERROR,
+                                message=(
+                                    "No response received from SQL database"
+                                ),
+                            )
+                        )
+            except BaseException as exc:
+                err_status, err_code = classify_data_failure(exc)
+                record_data_search_stage(
+                    DataSearchStageObs(
+                        user_query=state["user_query"],
+                        actual_query=query,
+                        is_rewrite=bool(state["is_rewrite"]),
+                        request=request,
+                        result=None,
+                        exec_obs=exec_obs,
+                        status=err_status,
+                    ),
+                    error_code=err_code,
+                )
+                raise
+            try:
+                result = await self._enrich_rice_gene_ids(result)
+            finally:
+                record_data_search_stage(
+                    DataSearchStageObs(
+                        user_query=state["user_query"],
+                        actual_query=query,
+                        is_rewrite=bool(state["is_rewrite"]),
+                        request=request,
+                        result=result,
+                        exec_obs=exec_obs,
+                        status="succeeded",
                     )
                 )
-        result = await self._enrich_rice_gene_ids(result)
         logger.debug(
             "DataAgent result received",
             extra={
@@ -719,8 +784,9 @@ class DataAgent:
             "final_response": None,
         }
 
-        final_state = await ainvoke_graph(
-            self.app, initial_state, thread_id=options["thread_id"]
-        )
+        with data_run_obs_scope():
+            final_state = await ainvoke_graph(
+                self.app, initial_state, thread_id=options["thread_id"]
+            )
 
         return merge_intermediate_state(final_state)

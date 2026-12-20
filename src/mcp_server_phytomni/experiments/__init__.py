@@ -59,6 +59,7 @@ from .evidence import (
     classify_rerank,
     compute_documents_digest,
     compute_evidence_access_digest,
+    data_service_fact,
     map_retrieval_mode,
     resolve_evidence,
 )
@@ -89,6 +90,7 @@ from .runner import (
     ProjectionOptions,
     read_projection,
     run_cell,
+    run_controlled_data_agent,
     run_projection,
 )
 from .scope import (
@@ -205,6 +207,7 @@ __all__ = [
     "current_dispatcher",
     "current_isolation_keys",
     "current_process_identity",
+    "data_service_fact",
     "dispatch",
     "dispatch_context",
     "egress_control_scope",
@@ -227,6 +230,7 @@ __all__ = [
     "resolve_role",
     "revoke_generation_permits",
     "run_cell",
+    "run_controlled_data_agent",
     "run_projection",
     "seal_batch",
     "settle",

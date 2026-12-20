@@ -27,11 +27,23 @@ from ...common.relay_client import RelayRequestOptions, current_relay_client
 from ...config.defaults import DataConfig
 from ...config.relay_mode import relay_mode_enabled
 from ...func_cache import LONG_TTL_SECONDS, func_cache
+from ...func_cache.core import observe_cache_resolution
 from ...runtime.operation_instrumentation_v2 import (
     instrument_operation_invocation,
 )
 from ...runtime.outbound import OutboundPoolName, current_outbound_runtime
 from ...storage.path_policy import IdFactory
+from ..shared.profiles import current_controlled_hook
+from ._c5_data import (
+    current_nl2sql_exec_obs,
+    nl2sql_direct_boundary_scope,
+    nl2sql_exec_obs_scope,
+    nl2sql_iam_boundary_scope,
+    note_nl2sql_cache_hit,
+    record_nl2sql_attempt_failure,
+    record_nl2sql_attempt_success,
+    record_nl2sql_rotation,
+)
 
 DATA_CONFIG = DataConfig()
 
@@ -215,24 +227,27 @@ async def _post_one_conversation(
     Raises:
         McpError: On any HTTP/transport failure for this conversation.
     """
-    return await post_json_with_retries(
-        client,
-        JsonPostRequest(
-            url=request.database_url,
-            headers={
-                "X-Auth-Token": token,
-                "X-Workspace-Id": request.workspace_id,
-                "Content-Type": "application/json",
-            },
-            json_body=body,
-        ),
-        JsonPostRetry(
-            timeout=request.timeout,
-            max_retries=0,
-            retriable_codes=request.retriable_codes,
-            message=_NL2SQL_FAIL,
-        ),
-    )
+    obs = current_nl2sql_exec_obs()
+    attempt_idx = obs.current_attempt if obs is not None else 0
+    with nl2sql_direct_boundary_scope(attempt=attempt_idx):
+        return await post_json_with_retries(
+            client,
+            JsonPostRequest(
+                url=request.database_url,
+                headers={
+                    "X-Auth-Token": token,
+                    "X-Workspace-Id": request.workspace_id,
+                    "Content-Type": "application/json",
+                },
+                json_body=body,
+            ),
+            JsonPostRetry(
+                timeout=request.timeout,
+                max_retries=0,
+                retriable_codes=request.retriable_codes,
+                message=_NL2SQL_FAIL,
+            ),
+        )
 
 
 async def _execute_nl2sql_uncached(request: Nl2SqlRequest) -> Any:
@@ -258,33 +273,63 @@ async def _execute_nl2sql_uncached(request: Nl2SqlRequest) -> Any:
     """
     if relay_mode_enabled():
         return await _execute_nl2sql_via_relay(request)
-    token = await get_token(request_timeout=request.timeout)
+    with nl2sql_iam_boundary_scope():
+        token = await get_token(request_timeout=request.timeout)
     runtime = current_outbound_runtime()
     client = runtime.http.for_pool(OutboundPoolName.NL2SQL)
+    obs = current_nl2sql_exec_obs()
     last_attempt = request.max_retries
     for attempt in range(last_attempt + 1):
         # Attempt 0 keeps the caller's conversation (honors an
         # explicit dialog_id); every retry is a brand-new
         # conversation so a poisoned server-side cache slot left
         # by the failed attempt is bypassed.
+        if obs is not None:
+            obs.current_attempt = attempt
         body = (
             request.payload()
             if attempt == 0
             else request.payload_with_fresh_dialog()
         )
+        msg = str(body.get("message_content", ""))
         try:
             # The lease covers exactly one target-bound network attempt.
             # The bound client acquires it around the network attempt. IAM is
             # fetched before that call, and rotation backoff runs after it
             # returns, so neither unrelated work nor sleep consumes the slot.
-            return await _post_one_conversation(client, request, body, token)
-        except McpError:
+            result = await _post_one_conversation(client, request, body, token)
+        except McpError as exc:
+            record_nl2sql_attempt_failure(
+                message_content=msg,
+                transport_mode="direct",
+                attempt=attempt,
+                exc=exc,
+            )
             # Rotate to a fresh conversation on the next attempt;
             # on the final attempt surface the real error so the
             # caller never sees a silent None.
             if attempt == last_attempt:
                 raise
+            record_nl2sql_rotation(
+                transport_mode="direct", attempt=attempt, exc=exc
+            )
             await _rotation_backoff(attempt)
+        except BaseException as exc:
+            record_nl2sql_attempt_failure(
+                message_content=msg,
+                transport_mode="direct",
+                attempt=attempt,
+                exc=exc,
+            )
+            raise
+        else:
+            record_nl2sql_attempt_success(
+                message_content=msg,
+                transport_mode="direct",
+                attempt=attempt,
+                result=result,
+            )
+            return result
     # Reached only if max_retries is negative (empty attempt range);
     # never silently return None into the NL2SQL caller.
     raise McpError(
@@ -321,15 +366,19 @@ async def _execute_nl2sql_via_relay(request: Nl2SqlRequest) -> Any:
         retriable_codes=tuple(request.retriable_codes),
     )
     extra_headers = {"X-Workspace-Id": request.workspace_id}
+    obs = current_nl2sql_exec_obs()
     last_attempt = request.max_retries
     for attempt in range(last_attempt + 1):
+        if obs is not None:
+            obs.current_attempt = attempt
         body = (
             request.payload()
             if attempt == 0
             else request.payload_with_fresh_dialog()
         )
+        msg = str(body.get("message_content", ""))
         try:
-            return await relay.post_json(
+            result = await relay.post_json(
                 "database/nl2sql",
                 body,
                 pool=OutboundPoolName.NL2SQL,
@@ -338,10 +387,35 @@ async def _execute_nl2sql_via_relay(request: Nl2SqlRequest) -> Any:
                     extra_headers=extra_headers,
                 ),
             )
-        except McpError:
+        except McpError as exc:
+            record_nl2sql_attempt_failure(
+                message_content=msg,
+                transport_mode="relay",
+                attempt=attempt,
+                exc=exc,
+            )
             if attempt == last_attempt:
                 raise
+            record_nl2sql_rotation(
+                transport_mode="relay", attempt=attempt, exc=exc
+            )
             await _rotation_backoff(attempt)
+        except BaseException as exc:
+            record_nl2sql_attempt_failure(
+                message_content=msg,
+                transport_mode="relay",
+                attempt=attempt,
+                exc=exc,
+            )
+            raise
+        else:
+            record_nl2sql_attempt_success(
+                message_content=msg,
+                transport_mode="relay",
+                attempt=attempt,
+                result=result,
+            )
+            return result
     raise McpError(
         ErrorData(
             code=INTERNAL_ERROR,
@@ -397,10 +471,19 @@ async def execute_nl2sql_request(request: Nl2SqlRequest) -> Any:
     )
 
     async def execute_cached() -> Any:
-        return await _execute_nl2sql_cached(
-            cache_key=cache_key,
-            request=request,
-        )
+        if current_controlled_hook() is None:
+            return await _execute_nl2sql_cached(
+                cache_key=cache_key,
+                request=request,
+            )
+        with nl2sql_exec_obs_scope(), observe_cache_resolution() as res_obs:
+            result = await _execute_nl2sql_cached(
+                cache_key=cache_key,
+                request=request,
+            )
+            if res_obs.state in ("direct_hit", "wait_hit"):
+                note_nl2sql_cache_hit(payload["message_content"])
+            return result
 
     return await instrument_operation_invocation(
         "data.query",

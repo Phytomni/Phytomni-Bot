@@ -436,6 +436,9 @@ def _build_workflow_profile(
     if is_knowledge:
         agent_name = "KnowledgeAgent"
         subgraph_id: str | None = "knowledge"
+    elif prof.get("selected_agent") == "data" or wf_name.startswith("data"):
+        agent_name = "DataAgent"
+        subgraph_id = "data"
     elif prof.get("selected_agent") == "chat" or wf_name.startswith("chat"):
         agent_name = "ChatAgent"
         subgraph_id = "chat"
@@ -658,6 +661,19 @@ def build_role_table(ctx: RoleBuildContext) -> dict[tuple[str, str], Row]:
                 ("external_rerank", "reranker"),
                 ("generate", "generator"),
                 ("follow_up", "follow_up_generator"),
+            )
+        )
+    elif (
+        ctx.wf_prof.agent_name == "DataAgent"
+        or prof.get("selected_agent") == "data"
+    ):
+        pairs.update(
+            (
+                ("prepare", "context_preparer"),
+                ("retrieve", "retriever"),
+                ("external_rerank", "reranker"),
+                ("rewrite", "rewriter"),
+                ("nl2sql", "nl2sql_service"),
             )
         )
     elif (

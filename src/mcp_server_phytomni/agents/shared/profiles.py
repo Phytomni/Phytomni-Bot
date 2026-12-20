@@ -746,7 +746,12 @@ def apply_evaluation_profile_to_chat_kwargs(
         updated["prompt_path"] = active.workflow.prompt_path
     updated["with_follow_up"] = active.workflow.with_follow_up
     if hook is not None and hook.execution_mode == "controlled_experiment":
-        stage, role = current_stage_role() or ("generate", "generator")
+        default_pair = (
+            ("rewrite", "rewriter")
+            if active.workflow.agent_name == "DataAgent"
+            else ("generate", "generator")
+        )
+        stage, role = current_stage_role() or default_pair
         role_cfg = hook.resolve_role(stage, role)
         updated = apply_role_to_chat_kwargs(updated, role_cfg)
     return updated
