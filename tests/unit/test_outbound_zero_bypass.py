@@ -188,6 +188,16 @@ _RESOURCE_CONSTRUCTOR_NAMES = frozenset(
 _EXPECTED_LOCAL_SQLITE_CALLS: Counter[_CallSite] = Counter(
     {
         (
+            "mcp_server_phytomni/experiments/_workspace_ops.py",
+            "open_and_init_db",
+            "sqlite3.connect",
+        ): 1,
+        (
+            "mcp_server_phytomni/experiments/_workspace_ops.py",
+            "verify_existing_db_readonly",
+            "sqlite3.connect",
+        ): 1,
+        (
             "mcp_server_phytomni/func_cache/storage.py",
             "Storage._get_conn",
             "sqlite3.connect",

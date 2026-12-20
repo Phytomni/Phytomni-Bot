@@ -60,6 +60,7 @@ __all__ = [
     "RunContext",
     "SnapshotOptions",
     "WitnessSink",
+    "WorkspaceSink",
 ]
 
 PROJECTION_PROTOCOL_VERSION: Final[str] = "c5-plan-v1"
@@ -277,15 +278,15 @@ def _valid_stream(cid: Any, pid: Any, sid: Any) -> tuple[str, str, str]:
 
 
 def _claim_owner(
-    owners: dict[tuple[str, str], str],
+    owners: dict[str, tuple[str, str]],
     key: tuple[str, str, str],
     path: str,
 ) -> None:
     cid, pid, sid = key
-    owner = owners.get((pid, sid))
-    if owner is not None and owner != cid:
+    owner = owners.get(sid)
+    if owner is not None and owner != (cid, pid):
         fail("cross_cell_stream", path)
-    owners[(pid, sid)] = cid
+    owners[sid] = (cid, pid)
 
 
 def _ev_stream_key(row: Row) -> tuple[str, str, str]:
@@ -342,6 +343,29 @@ class WitnessSink(Protocol):
         ...
 
 
+class WorkspaceSink(Protocol):
+    """Narrow persistence protocol binding ``Recorder`` facts to Workspace."""
+
+    def record_facts(
+        self,
+        facts: Sequence[tuple[str, Row]],
+        *,
+        streams: Sequence[tuple[str, str, str]] = (),
+    ) -> None:
+        """Atomically persist validated C5 table facts and streams."""
+        ...
+
+    def commit_unit(
+        self,
+        unit: Row,
+        checkpoint: Row,
+        *,
+        material_grant: Row | None = None,
+    ) -> None:
+        """Atomically commit a verified work unit and checkpoint."""
+        ...
+
+
 class SnapshotOptions(TypedDict):
     """Keyword arguments accepted by ``Recorder.snapshot``."""
 
@@ -358,14 +382,118 @@ class SnapshotOptions(TypedDict):
     changed_cell_ids: NotRequired[Sequence[str]]
 
 
-class Recorder:
-    """In-memory strict C5 fact recorder with immutable snapshot exports."""
+MATERIAL_REF_RE: Final[re.Pattern[str]] = re.compile(r"^mat-[a-f0-9]{32}$")
+_OPAQUE_MATERIAL_REF_KEYS: Final[frozenset[str]] = word_set(
+    "material_ref sha256 size_bytes owner_id purpose scope_mode stage_key "
+    "experiment_id valid_from_ts expires_at"
+)
+_RECORDER_SCOPES: Final[frozenset[str]] = word_set(
+    "formal exploratory business"
+)
 
-    def __init__(self) -> None:
+
+def parse_opaque_material_ref(raw: Any) -> dict[str, Any]:
+    """Strictly validate an opaque material reference mapping."""
+    if not isinstance(raw, Mapping):
+        fail("invalid_type", "material")
+    validate_option_keys(
+        raw,
+        required=_OPAQUE_MATERIAL_REF_KEYS,
+        allowed=_OPAQUE_MATERIAL_REF_KEYS,
+        prefix="material",
+    )
+    mat_ref = raw["material_ref"]
+    if not isinstance(mat_ref, str) or not MATERIAL_REF_RE.fullmatch(mat_ref):
+        fail("invalid_id", "material.material_ref")
+    scope_mode = raw["scope_mode"]
+    if not isinstance(scope_mode, str) or scope_mode not in (
+        "formal",
+        "exploratory",
+    ):
+        fail("invalid_scope_mode", "material.scope_mode")
+    valid_from = require_token(
+        raw["valid_from_ts"], "ts", "material.valid_from_ts"
+    )
+    expires_at = require_token(raw["expires_at"], "ts", "material.expires_at")
+    if valid_from >= expires_at:
+        fail("invalid_validity_window", "material.expires_at")
+    return {
+        "material_ref": mat_ref,
+        "sha256": require_token(raw["sha256"], "sha256", "material.sha256"),
+        "size_bytes": require_int(
+            raw["size_bytes"], "material.size_bytes", minimum=0
+        ),
+        "owner_id": require_token(raw["owner_id"], "id", "material.owner_id"),
+        "purpose": require_token(raw["purpose"], "id", "material.purpose"),
+        "scope_mode": scope_mode,
+        "stage_key": require_token(
+            raw["stage_key"], "id", "material.stage_key"
+        ),
+        "experiment_id": opt_token(
+            raw["experiment_id"], "id", "material.experiment_id"
+        ),
+        "valid_from_ts": valid_from,
+        "expires_at": expires_at,
+    }
+
+
+@dataclass(slots=True)
+class _RecorderBindings:
+    """Optional workspace, scope boundary, and opaque material bindings."""
+
+    workspace: WorkspaceSink | None
+    scope_mode: Literal["formal", "exploratory", "business"]
+    allowed_stages: frozenset[str]
+    materials: dict[str, Row]
+    stage_keys: dict[tuple[str, str, str], str]
+
+
+class Recorder:
+    """Strict C5 fact recorder with optional workspace persistence."""
+
+    def __init__(
+        self,
+        *,
+        workspace: WorkspaceSink | None = None,
+        scope_mode: Literal["formal", "exploratory", "business"] = "formal",
+        allowed_stages: Collection[str] | None = None,
+    ) -> None:
+        if scope_mode not in _RECORDER_SCOPES:
+            fail("invalid_scope_mode", "recorder.scope_mode")
+        if scope_mode == "business" and workspace is not None:
+            fail("business_write_forbidden", "recorder.workspace")
+        stages: frozenset[str] = frozenset()
+        if allowed_stages is not None:
+            if not is_collection(allowed_stages):
+                fail("invalid_type", "recorder.allowed_stages")
+            stages = frozenset(
+                require_token(item, "id", f"recorder.allowed_stages[{idx}]")
+                for idx, item in enumerate(allowed_stages)
+            )
+        if scope_mode == "exploratory" and not stages:
+            fail("missing_field", "recorder.allowed_stages")
         self._records: dict[str, list[Row]] = {k: [] for k in TABLE_KINDS}
-        self._stream_owner: dict[tuple[str, str], str] = {}
+        self._stream_owner: dict[str, tuple[str, str]] = {}
         self._stream_watermarks: dict[tuple[str, str, str], int] = {}
         self._stream_issued: dict[tuple[str, str, str], int] = {}
+        self._bindings = _RecorderBindings(
+            workspace=workspace,
+            scope_mode=scope_mode,
+            allowed_stages=stages,
+            materials={},
+            stage_keys={},
+        )
+
+    def _require_writable_scope(self, stage_key: str | None = None) -> None:
+        """Block experimental writes in business scope or unlisted stages."""
+        if self._bindings.scope_mode == "business":
+            fail("business_write_forbidden", "recorder.scope_mode")
+        if (
+            stage_key is not None
+            and self._bindings.scope_mode == "exploratory"
+            and stage_key not in self._bindings.allowed_stages
+        ):
+            fail("stage_not_authorized", "recorder.stage_key")
 
     def _update_stream(
         self, key: tuple[str, str, str], seq: int, path: str
@@ -381,6 +509,15 @@ class Recorder:
             fail("invalid_format", "fact.kind")
         if not isinstance(raw_record, Mapping):
             fail("invalid_format", f"fact.{raw_kind}")
+        if (
+            self._bindings.scope_mode == "exploratory"
+            and raw_kind == "stages"
+            and "stage_key" in raw_record
+        ):
+            stage_key = require_token(
+                raw_record["stage_key"], "id", "stages.stage_key"
+            )
+            self._require_writable_scope(stage_key)
         encoded = encode_canonical_json(
             thaw_strict_json(raw_record, raw_kind), raw_kind
         )
@@ -388,6 +525,36 @@ class Recorder:
             return raw_kind, parse_record(raw_kind, encoded)
         except RunConfigContractError as exc:
             fail(exc.code, exc.path)
+
+    def _verify_exploratory_stages(
+        self, parsed_rows: Sequence[tuple[str, Row]]
+    ) -> dict[tuple[str, str, str], str]:
+        """Enforce exploratory stage allowlist across staged fact batches."""
+        stage_keys = dict(self._bindings.stage_keys)
+        for kind, parsed in parsed_rows:
+            if kind == "stages":
+                stage_key = str(parsed["stage_key"])
+                self._require_writable_scope(stage_key)
+                s_ref = (
+                    str(parsed["cell_id"]),
+                    str(parsed["run_id"]),
+                    str(parsed["stage_id"]),
+                )
+                stage_keys[s_ref] = stage_key
+        if self._bindings.scope_mode == "exploratory":
+            for kind, parsed in parsed_rows:
+                if kind in ("work_units", "attempts"):
+                    s_ref = (
+                        str(parsed["cell_id"]),
+                        str(parsed["run_id"]),
+                        str(parsed["stage_id"]),
+                    )
+                    resolved = stage_keys.get(s_ref)
+                    if resolved is not None:
+                        self._require_writable_scope(resolved)
+                    elif self._bindings.workspace is None:
+                        fail("stage_not_authorized", "recorder.stage_key")
+        return stage_keys
 
     def register_stream(
         self,
@@ -398,6 +565,7 @@ class Recorder:
         last_seq: int = 0,
     ) -> None:
         """Register a cell-scoped stream and advance its watermark."""
+        self._require_writable_scope()
         self._update_stream(
             _valid_stream(cell_id, producer_id, stream_id),
             require_int(last_seq, "stream_watermarks.last_seq", minimum=0),
@@ -418,6 +586,7 @@ class Recorder:
         self, *, cell_id: str, producer_id: str, stream_id: str
     ) -> int:
         """Issue the next contiguous 1-based sequence number for a stream."""
+        self._require_writable_scope()
         self.register_stream(
             cell_id=cell_id, producer_id=producer_id, stream_id=stream_id
         )
@@ -433,18 +602,33 @@ class Recorder:
         streams: Sequence[tuple[str, str, str]] = (),
     ) -> None:
         """Validate all facts and streams first, then commit atomically."""
+        self._require_writable_scope()
+        if not is_sequence(facts):
+            fail("invalid_type", "facts")
+        if not is_sequence(streams):
+            fail("invalid_type", "streams")
         owners = dict(self._stream_owner)
-        checked = [_valid_stream(*item) for item in streams]
-        for skey in checked:
+        checked: list[tuple[str, str, str]] = []
+        for item in streams:
+            if not is_sequence(item) or len(item) != 3:
+                fail("invalid_type", "streams")
+            skey = _valid_stream(item[0], item[1], item[2])
             _claim_owner(owners, skey, "stream_watermarks.stream_id")
+            checked.append(skey)
         parsed_rows: list[tuple[str, Row]] = []
-        for raw_kind, raw_record in facts:
-            kind, parsed = self._parse_fact(raw_kind, raw_record)
+        for item in facts:
+            if not is_sequence(item) or len(item) != 2:
+                fail("invalid_type", "facts")
+            kind, parsed = self._parse_fact(item[0], item[1])
             if kind == "events":
                 _claim_owner(
                     owners, _ev_stream_key(parsed), "events.stream_id"
                 )
             parsed_rows.append((kind, parsed))
+        stage_keys = self._verify_exploratory_stages(parsed_rows)
+        if self._bindings.workspace is not None:
+            self._bindings.workspace.record_facts(parsed_rows, streams=checked)
+        self._bindings.stage_keys.update(stage_keys)
         for skey in checked:
             self._update_stream(skey, 0, "stream_watermarks.stream_id")
         for kind, parsed in parsed_rows:
@@ -455,6 +639,55 @@ class Recorder:
                     "events.stream_id",
                 )
             self._records[kind].append(parsed)
+
+    def attach_material(self, ref: Row) -> Row:
+        """Validate and bind one opaque material reference to this recorder."""
+        self._require_writable_scope()
+        parsed = parse_opaque_material_ref(ref)
+        if parsed["scope_mode"] != self._bindings.scope_mode:
+            fail("material_scope_mismatch", "material.scope_mode")
+        self._require_writable_scope(str(parsed["stage_key"]))
+        mat_id = str(parsed["material_ref"])
+        frozen = freeze_row(parsed)
+        existing = self._bindings.materials.get(mat_id)
+        if existing is not None:
+            if encode_canonical_json(
+                thaw_strict_json(existing, "material"), "material"
+            ) != encode_canonical_json(
+                thaw_strict_json(frozen, "material"), "material"
+            ):
+                fail("key_conflict", "material.material_ref")
+            return existing
+        self._bindings.materials[mat_id] = frozen
+        return frozen
+
+    def material_refs(self) -> Rows:
+        """Return immutable tuple of opaque material refs bound here."""
+        return tuple(
+            self._bindings.materials[key]
+            for key in sorted(self._bindings.materials)
+        )
+
+    def commit_unit(
+        self,
+        unit: Row,
+        checkpoint: Row,
+        *,
+        material_grant: Row | None = None,
+    ) -> None:
+        """Commit one verified work unit and checkpoint via bound workspace."""
+        self._require_writable_scope()
+        if not isinstance(unit, Mapping):
+            fail("invalid_type", "unit")
+        stage_key = require_token(
+            unit.get("stage_key"), "id", "unit.stage_key"
+        )
+        self._require_writable_scope(stage_key)
+        if self._bindings.workspace is None:
+            fail("workspace_required", "recorder.workspace")
+        self._bindings.workspace.commit_unit(
+            unit, checkpoint, material_grant=material_grant
+        )
 
     def append(self, fact: Row, *, kind: str | None = None) -> None:
         """Strictly validate and store one C5 table record in memory."""

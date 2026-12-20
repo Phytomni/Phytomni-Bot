@@ -171,8 +171,27 @@ _EXPECTED_CLOSE_OWNERS: dict[str, Counter[str]] = {
     "mcp_server_phytomni/common/reasoning_content.py": Counter(
         {"normalize_message_fields": 1}
     ),
+    "mcp_server_phytomni/experiments/_workspace_ops.py": Counter(
+        {
+            "open_and_init_db": 1,
+            "verify_existing_db_readonly": 1,
+        }
+    ),
     "mcp_server_phytomni/experiments/export.py": Counter(
         {"_fsync_directory": 1}
+    ),
+    "mcp_server_phytomni/experiments/materials.py": Counter(
+        {
+            "_fsync_dir": 1,
+            "_read_bounded_blob": 1,
+            "_write_atomic_blob": 1,
+        }
+    ),
+    "mcp_server_phytomni/experiments/workspace.py": Counter(
+        {
+            "Workspace.__exit__": 1,
+            "Workspace.close": 1,
+        }
     ),
     "mcp_server_phytomni/func_cache/core.py": Counter(
         {
@@ -385,7 +404,10 @@ _EXPECTED_CLOSE_PATH_DISPOSITIONS: dict[str, _CloseDisposition] = {
     "mcp_server_phytomni/api/run_lifecycle.py": "local_not_outbound",
     "mcp_server_phytomni/api/streaming.py": "downstream_iterator",
     "mcp_server_phytomni/common/reasoning_content.py": "local_not_outbound",
+    "mcp_server_phytomni/experiments/_workspace_ops.py": "local_not_outbound",
     "mcp_server_phytomni/experiments/export.py": "local_not_outbound",
+    "mcp_server_phytomni/experiments/materials.py": "local_not_outbound",
+    "mcp_server_phytomni/experiments/workspace.py": "local_not_outbound",
     "mcp_server_phytomni/func_cache/core.py": "local_not_outbound",
     "mcp_server_phytomni/func_cache/storage.py": "local_not_outbound",
     "mcp_server_phytomni/interop/a2a_client.py": "server_outbound_owner",
