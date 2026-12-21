@@ -278,14 +278,15 @@ def _resolve_bound_parent(
     return p_claim, None
 
 
-def _binding_drift_reason(
+def check_binding_drift(
     s_claim: ClaimInventoryItem,
     p_claim: ClaimInventoryItem,
-    ctx: _PairingContext,
+    p_occs: Sequence[ClaimOccurrence],
+    s_occs: Sequence[ClaimOccurrence],
 ) -> str | None:
+    """Return the first drift reason between bound parent and supplement."""
     binding = s_claim.parent_binding
     assert binding is not None
-    p_occs = ctx.parent.selected[p_claim.claim_id]
     p_occ_ids = frozenset(occ.occurrence_id for occ in p_occs)
     checks = (
         (
@@ -299,12 +300,24 @@ def _binding_drift_reason(
         ),
         (s_claim.text != p_claim.text, "claim_text_mismatch"),
         (
-            _occurrence_signatures(ctx.supp.selected[s_claim.claim_id])
-            != _occurrence_signatures(p_occs),
+            _occurrence_signatures(s_occs) != _occurrence_signatures(p_occs),
             "occurrence_span_mismatch",
         ),
     )
     return next((reason for failed, reason in checks if failed), None)
+
+
+def _binding_drift_reason(
+    s_claim: ClaimInventoryItem,
+    p_claim: ClaimInventoryItem,
+    ctx: _PairingContext,
+) -> str | None:
+    return check_binding_drift(
+        s_claim,
+        p_claim,
+        ctx.parent.selected[p_claim.claim_id],
+        ctx.supp.selected[s_claim.claim_id],
+    )
 
 
 def _pair_one_claim(

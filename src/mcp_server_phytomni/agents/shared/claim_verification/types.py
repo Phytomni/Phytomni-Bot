@@ -18,6 +18,7 @@ from ....contracts.claim_evidence import (
     ClaimInventoryItem,
     ClaimOccurrence,
     EvidenceBundle,
+    EvidenceRelation,
     MaterialSummaryEntry,
     OriginalCitationCheck,
     SourceChannel,
@@ -690,6 +691,19 @@ class Delivery:
 
 
 @dataclass(frozen=True, slots=True)
+class DuplicateEvidenceRecord:
+    """Supplemental evidence item duplicating parent-round material."""
+
+    claim_id: str
+    parent_claim_id: str
+    doc_id: str
+    version: str
+    locator: str
+    relation: EvidenceRelation
+    reason: str = "duplicate_parent_evidence"
+
+
+@dataclass(frozen=True, slots=True)
 class VerificationOutputs:
     """Pipeline stage outputs collected during one verification run."""
 
@@ -699,6 +713,7 @@ class VerificationOutputs:
     summary: Summary | None = None
     delivery: Delivery | None = None
     bundle: EvidenceBundle | None = None
+    duplicate_evidence: tuple[DuplicateEvidenceRecord, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -750,6 +765,11 @@ class VerificationRun:
     def bundle(self) -> EvidenceBundle | None:
         """Return serialized v2 evidence bundle, if constructed."""
         return self.outputs.bundle
+
+    @property
+    def duplicate_evidence(self) -> tuple[DuplicateEvidenceRecord, ...]:
+        """Return duplicate parent evidence excluded during supplement."""
+        return self.outputs.duplicate_evidence
 
     @property
     def verification_id(self) -> str | None:
