@@ -12,8 +12,8 @@
   "parent_verification_id": null,
   "scope_summary": "S5, D32, E1, conflict, and out-of-scope claims.",
   "inventory_status": "complete",
-  "verification_status": "complete",
-  "incomplete_reason": null,
+  "verification_status": "incomplete",
+  "incomplete_reason": "timed_out",
   "claim_count": 6,
   "row_count": 4,
   "material_summary": [

@@ -86,15 +86,21 @@ Execution V2 forbids `inline` in both `ClaimEvidenceDeliveryEnvelope` and
 - **S20 (cross-revision order):** Older `output_revision` frames arriving after
   a newer revision are archived and must not overwrite the active revision.
 - **S19 (size boundary):** Bundles exceeding the 16,384-byte V2 event limit
-  must travel as `EvidenceRef` without dropping `contradicts` rows. The offline
-  recipe builds a deterministic bundle whose `contradicts` rows start past byte
-  16,384 so naive prefix truncation is detected without committing large files.
+  must travel as `EvidenceRef` without dropping `contradicts` rows.
+  `s19_size_boundary_recipe.json` is self-contained inside this pack: it carries
+  all bundle, `claim_defaults`, `occurrence_defaults`, and `row_defaults`
+  fields, `pad_char`, `snippet_pad_length`, and `row_groups` using literal
+  `{index}` (zero-padded to `index_width`), `{locator_index}`, and `{pad}`
+  placeholders. Reconstructing it puts `contradicts` rows past byte 16,384 so
+  prefix truncation is caught without committing large files.
 
 ## 5. Canonical JSON (S21) and Web JSONL export
 
 - Canonical bytes are UTF-8, no BOM, no trailing newline, compact separators
   `(",", ":")`, `ensure_ascii = false`, keys sorted by Unicode code point, no
-  HTML escaping, and no Unicode normalization.
+  HTML escaping, and no Unicode normalization. Strings use RFC 8259 shorthand
+  escapes (`\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`) and lowercase `\u00xx` for
+  other `0x00..0x1f` controls, with no escaping of `<`, `>`, `&`, or `/`.
 - Strict decoding rejects duplicate keys, BOM, `NaN`, `Infinity`, `-Infinity`,
   overflowing floats, malformed UTF-8, and unpaired surrogates.
 - Float-typed values retain float spelling (e.g. `1.0`, `600.0`, `-0.0`) while

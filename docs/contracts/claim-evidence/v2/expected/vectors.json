@@ -318,7 +318,7 @@
       ],
       "expected_valid": false,
       "expected_reason_code": "invalid_format",
-      "expected_field_path": "claim_inventory[0].text"
+      "expected_field_path": "claim_inventory[0].claim_text"
     },
     {
       "id": "invalid_bundle_half_version_pair",

@@ -261,100 +261,96 @@ def _validate_export_jsonl(raw: bytes) -> list[list[Any]]:
     return ordered
 
 
+def _expand_s19_template(
+    template: str, index: str, locator_index: str, pad: str
+) -> str:
+    return (
+        template.replace("{index}", index)
+        .replace("{locator_index}", locator_index)
+        .replace("{pad}", pad)
+    )
+
+
+def _build_s19_rows(recipe: Mapping[str, Any]) -> list[dict[str, Any]]:
+    claim_cfg = recipe["claim_defaults"]
+    occ_id = recipe["occurrence_defaults"]["occurrence_id"]
+    row_cfg = recipe["row_defaults"]
+    pad = recipe["pad_char"] * int(recipe["snippet_pad_length"])
+    rows: list[dict[str, Any]] = []
+    for group in recipe["row_groups"]:
+        base = int(group["index_base"])
+        width = int(group["index_width"])
+        loc_offset = int(group["locator_index_offset"])
+        for step in range(int(group["count"])):
+            idx = str(base + step).zfill(width)
+            loc_idx = str(base + step + loc_offset)
+            rows.append(
+                {
+                    "claim_id": claim_cfg["claim_id"],
+                    "text": claim_cfg["text"],
+                    "doc_id": _expand_s19_template(
+                        group["doc_id_template"], idx, loc_idx, pad
+                    ),
+                    "version": row_cfg["version"],
+                    "version_source": row_cfg["version_source"],
+                    "version_byte_length": row_cfg["version_byte_length"],
+                    "locator": _expand_s19_template(
+                        group["locator_template"], idx, loc_idx, pad
+                    ),
+                    "relation": group["relation"],
+                    "snippet": _expand_s19_template(
+                        group["snippet_template"], idx, loc_idx, pad
+                    ),
+                    "doc_title": _expand_s19_template(
+                        group["doc_title_template"], idx, loc_idx, pad
+                    ),
+                    "verification_origin": row_cfg["verification_origin"],
+                    "associations": [
+                        {
+                            "occurrence_id": occ_id,
+                            "source_scope": row_cfg["source_scope"],
+                        }
+                    ],
+                }
+            )
+    return rows
+
+
 def _reconstruct_s19_bundle(recipe: Mapping[str, Any]) -> tuple[bytes, Any]:
     answer_text = recipe["answer_text"]
-    answer_sha = hashlib.sha256(answer_text.encode("utf-8")).hexdigest()
-    quote = recipe["quote"]
-    start = answer_text.index(quote)
-    end = start + len(quote)
-    support_n = int(recipe["supports_count"])
-    contra_n = int(recipe["contradicts_count"])
-    pad = "x" * int(recipe["snippet_pad_length"])
-    rows: list[dict[str, Any]] = []
-    for idx in range(support_n):
-        rows.append(
-            {
-                "claim_id": recipe["claim_id"],
-                "text": recipe["claim_text"],
-                "doc_id": f"doc-s19-sup-{idx:03d}",
-                "version": "v1",
-                "version_source": "upstream",
-                "version_byte_length": None,
-                "locator": f"section:results#p{idx + 1}",
-                "relation": "supports",
-                "snippet": f"Support {idx:03d}: {pad}",
-                "doc_title": f"Synthetic Support Study {idx:03d}",
-                "verification_origin": "auto_suggested",
-                "associations": [
-                    {
-                        "occurrence_id": recipe["occurrence_id"],
-                        "source_scope": "same_round_other",
-                    }
-                ],
-            }
-        )
-    for idx in range(contra_n):
-        rows.append(
-            {
-                "claim_id": recipe["claim_id"],
-                "text": recipe["claim_text"],
-                "doc_id": f"doc-s19-con-{idx:03d}",
-                "version": "v1",
-                "version_source": "upstream",
-                "version_byte_length": None,
-                "locator": f"section:results#c{idx + 1}",
-                "relation": "contradicts",
-                "snippet": f"Contradict {idx:03d}: {pad}",
-                "doc_title": f"Synthetic Contradict Study {idx:03d}",
-                "verification_origin": "auto_suggested",
-                "associations": [
-                    {
-                        "occurrence_id": recipe["occurrence_id"],
-                        "source_scope": "same_round_other",
-                    }
-                ],
-            }
-        )
+    occ_cfg = recipe["occurrence_defaults"]
+    start = answer_text.index(occ_cfg["quote"])
+    rows = _build_s19_rows(recipe)
     payload = {
-        "schema_version": 2,
+        "schema_version": recipe["schema_version"],
         "answer_identity": {
-            "kind": "v2",
+            "kind": recipe["answer_identity_kind"],
             "execution_id": recipe["execution_id"],
             "message_id": recipe["message_id"],
             "output_revision": recipe["output_revision"],
-            "answer_sha256": answer_sha,
+            "answer_sha256": hashlib.sha256(
+                answer_text.encode("utf-8")
+            ).hexdigest(),
         },
         "verification_id": recipe["verification_id"],
-        "record_kind": "initial",
-        "parent_verification_id": None,
+        "record_kind": recipe["record_kind"],
+        "parent_verification_id": recipe["parent_verification_id"],
         "scope_summary": recipe["scope_summary"],
-        "inventory_status": "complete",
-        "verification_status": "complete",
-        "incomplete_reason": None,
+        "inventory_status": recipe["inventory_status"],
+        "verification_status": recipe["verification_status"],
+        "incomplete_reason": recipe["incomplete_reason"],
         "claim_count": 1,
         "row_count": len(rows),
-        "material_summary": [],
+        "material_summary": recipe["material_summary"],
         "claim_inventory": [
             {
-                "claim_id": recipe["claim_id"],
-                "text": recipe["claim_text"],
-                "qualifiers": [],
-                "in_target_scope": True,
-                "scope_status": "in_scope",
-                "check_status": "complete",
-                "has_conflict": True,
-                "incomplete_reason": None,
-                "parent_binding": None,
+                **recipe["claim_defaults"],
                 "occurrences": [
                     {
-                        "occurrence_id": recipe["occurrence_id"],
-                        "quote": quote,
+                        **occ_cfg,
                         "context": answer_text,
                         "start": start,
-                        "end": end,
-                        "section_id": "sec-results",
-                        "candidate_locators": [],
-                        "original_citations": [],
+                        "end": start + len(occ_cfg["quote"]),
                     }
                 ],
             }

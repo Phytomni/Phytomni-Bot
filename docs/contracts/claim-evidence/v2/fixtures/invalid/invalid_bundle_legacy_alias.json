@@ -30,6 +30,7 @@
   "claim_inventory": [
     {
       "claim_id": "claim-s4-001",
+      "text": "OsSYN1 promotes elongation.",
       "qualifiers": [
         "drought"
       ],
