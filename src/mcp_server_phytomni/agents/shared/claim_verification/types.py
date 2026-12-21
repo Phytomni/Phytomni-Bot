@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Final, Literal
 
@@ -15,6 +15,7 @@ from ....contracts.claim_evidence import (
     AnswerIdentity,
     ClaimEvidenceRow,
     ClaimInventoryItem,
+    ClaimOccurrence,
     EvidenceBundle,
     MaterialSummaryEntry,
     OriginalCitationCheck,
@@ -34,6 +35,7 @@ InternalVerificationStatus = Literal[
 ]
 InternalRecordKind = Literal["initial", "supplement", "recheck"]
 InternalDeliveryState = Literal["inline", "reference", "unavailable"]
+SegmentStatus = Literal["completed", "failed"]
 ClarificationReasonCode = Literal[
     "conflicting_scope",
     "ambiguous_scope",
@@ -204,13 +206,187 @@ class FrozenAnswer:
 
 
 @dataclass(frozen=True, slots=True)
+class TextSpan:
+    """Half-open Unicode code-point span ``[start, end)`` in raw text."""
+
+    start: int
+    end: int
+    section_id: str | None = None
+
+    def __post_init__(self) -> None:
+        valid_ints = all(
+            isinstance(v, int) and not isinstance(v, bool)
+            for v in (self.start, self.end)
+        )
+        if not valid_ints or self.start < 0 or self.end < self.start:
+            raise ValueError("segment bounds must satisfy 0 <= start <= end")
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractionSegment:
+    """One contiguous code-point slice of a frozen answer with context."""
+
+    segment_id: str
+    text: str
+    context: str
+    span: TextSpan
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.segment_id, str) or not self.segment_id.strip():
+            raise ValueError("segment_id must be a non-blank string")
+        if len(self.text) != self.span.end - self.span.start:
+            raise ValueError("segment text length must match end - start")
+
+    @property
+    def start(self) -> int:
+        """Return inclusive start code-point offset."""
+        return self.span.start
+
+    @property
+    def end(self) -> int:
+        """Return exclusive end code-point offset."""
+        return self.span.end
+
+    @property
+    def section_id(self) -> str | None:
+        """Return enclosing section ID, if assigned."""
+        return self.span.section_id
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimProposal:
+    """Unvalidated atomic claim proposed by a segment extractor."""
+
+    text: str
+    quote: str
+    span: TextSpan
+    context: str | None = None
+    qualifiers: tuple[str, ...] = ()
+    citation_refs: tuple[str, ...] | None = None
+
+    @property
+    def start(self) -> int:
+        """Return inclusive start code-point offset."""
+        return self.span.start
+
+    @property
+    def end(self) -> int:
+        """Return exclusive end code-point offset."""
+        return self.span.end
+
+    @property
+    def section_id(self) -> str | None:
+        """Return claimed section ID, if specified."""
+        return self.span.section_id
+
+
+type SegmentClaimExtractor = Callable[
+    [ExtractionSegment, FrozenAnswer], Awaitable[Sequence[ClaimProposal]]
+]
+
+
+@dataclass(frozen=True, slots=True)
+class SegmentResult:
+    """Processing outcome for one contiguous answer segment."""
+
+    segment_id: str
+    status: SegmentStatus
+    span: TextSpan
+    claim_count: int = 0
+    failure_reason: str | None = None
+    unmapped_citation_refs: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.status == "failed" and not (
+            self.failure_reason and self.failure_reason.strip()
+        ):
+            raise ValueError("failed segment requires a failure_reason")
+        if self.status == "completed" and self.failure_reason is not None:
+            raise ValueError("completed segment forbids failure_reason")
+
+    @property
+    def start(self) -> int:
+        """Return inclusive start code-point offset."""
+        return self.span.start
+
+    @property
+    def end(self) -> int:
+        """Return exclusive end code-point offset."""
+        return self.span.end
+
+    @property
+    def section_id(self) -> str | None:
+        """Return enclosing section ID, if assigned."""
+        return self.span.section_id
+
+
+@dataclass(frozen=True, slots=True)
 class Inventory:
-    """Extracted claim inventory and per-segment completeness state."""
+    """Extracted claim inventory and per-segment completeness state.
+
+    ``inventory_status == "complete"`` certifies that every segment was
+    traversed and validated without processing failures. It does not prove
+    100% semantic recall against an independent human-annotated gold list.
+    """
 
     inventory_status: InternalInventoryStatus
     claims: tuple[ClaimInventoryItem, ...] = ()
-    segment_results: tuple[Mapping[str, object], ...] = ()
+    segment_results: tuple[SegmentResult, ...] = ()
     incomplete_reason: str | None = None
+    selected_occurrence_ids: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.inventory_status == "incomplete" and not (
+            self.incomplete_reason and self.incomplete_reason.strip()
+        ):
+            raise ValueError(
+                "incomplete inventory requires an incomplete_reason"
+            )
+        if self.inventory_status == "complete" and any(
+            seg.status == "failed" for seg in self.segment_results
+        ):
+            raise ValueError(
+                "complete inventory cannot contain a failed segment"
+            )
+        known_occs = {
+            occ.occurrence_id
+            for claim in self.claims
+            for occ in claim.occurrences
+        }
+        seen_selected: set[str] = set()
+        for occ_id in self.selected_occurrence_ids:
+            if occ_id not in known_occs or occ_id in seen_selected:
+                raise ValueError(
+                    "selected_occurrence_ids must be unique known IDs"
+                )
+            seen_selected.add(occ_id)
+
+    @property
+    def in_scope_claims(self) -> tuple[ClaimInventoryItem, ...]:
+        """Return claims marked ``in_target_scope``."""
+        return tuple(claim for claim in self.claims if claim.in_target_scope)
+
+    @property
+    def selected_occurrences(self) -> tuple[ClaimOccurrence, ...]:
+        """Return occurrences selected by E3 scope filtering."""
+        selected = set(self.selected_occurrence_ids)
+        return tuple(
+            occ
+            for claim in self.claims
+            for occ in claim.occurrences
+            if occ.occurrence_id in selected
+        )
+
+    @property
+    def selected_original_citations(
+        self,
+    ) -> tuple[OriginalCitationCheck, ...]:
+        """Return original citations attached to selected occurrences."""
+        return tuple(
+            cit
+            for occ in self.selected_occurrences
+            for cit in occ.original_citations
+        )
 
 
 @dataclass(frozen=True, slots=True)
