@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
 from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -386,32 +387,19 @@ async def _run_awaitable[T](awaitable: Awaitable[T]) -> T:
     return await awaitable
 
 
-async def await_with_controls[T](
+def _close_unstarted_coroutine(coro: Awaitable[object]) -> None:
+    if (
+        inspect.iscoroutine(coro)
+        and inspect.getcoroutinestate(coro) == inspect.CORO_CREATED
+    ):
+        coro.close()
+
+
+async def _await_with_cancel[T](
     coro: Awaitable[T],
-    cancel_event: asyncio.Event | None,
-    deadline: float | None,
+    cancel_event: asyncio.Event,
+    remaining: float | None,
 ) -> T:
-    """Await ``coro`` with cooperative cancel and deadline enforcement.
-
-    Raises ``CallInterruptedError`` only on cancellation or deadline expiry.
-    Internal ``TimeoutError`` and custom ``Exception`` subclasses from
-    ``coro`` propagate unwrapped with their original type preserved.
-    """
-    remaining = _remaining_seconds(deadline)
-    if remaining is not None and remaining <= 0:
-        raise CallInterruptedError("timed_out")
-    if cancel_event is None:
-        if remaining is None:
-            return await coro
-        timer = asyncio.timeout(remaining)
-        try:
-            async with timer:
-                return await coro
-        except TimeoutError:
-            if timer.expired():
-                raise CallInterruptedError("timed_out") from None
-            raise
-
     interrupted: Literal["cancelled", "timed_out"] | None = None
     result: list[T] = []
     try:
@@ -435,8 +423,41 @@ async def await_with_controls[T](
         if interrupted is None:
             raise group_exc.exceptions[0] from None
     if interrupted is not None:
+        _close_unstarted_coroutine(coro)
         raise CallInterruptedError(interrupted)
     return result[0]
+
+
+async def await_with_controls[T](
+    coro: Awaitable[T],
+    cancel_event: asyncio.Event | None,
+    deadline: float | None,
+) -> T:
+    """Await ``coro`` with cooperative cancel and deadline enforcement.
+
+    Raises ``CallInterruptedError`` only on cancellation or deadline expiry.
+    Internal ``TimeoutError`` and custom ``Exception`` subclasses from
+    ``coro`` propagate unwrapped with their original type preserved.
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        _close_unstarted_coroutine(coro)
+        raise CallInterruptedError("cancelled")
+    remaining = _remaining_seconds(deadline)
+    if remaining is not None and remaining <= 0:
+        _close_unstarted_coroutine(coro)
+        raise CallInterruptedError("timed_out")
+    if cancel_event is not None:
+        return await _await_with_cancel(coro, cancel_event, remaining)
+    if remaining is None:
+        return await coro
+    timer = asyncio.timeout(remaining)
+    try:
+        async with timer:
+            return await coro
+    except TimeoutError:
+        if timer.expired():
+            raise CallInterruptedError("timed_out") from None
+        raise
 
 
 def _normalize_interrupted_inventory(

@@ -206,6 +206,7 @@ def _schedule_citation(
         return
     passages: list[PassageContext] = []
     inacc: list[str] = []
+    inacc_handles: list[str] = []
     trans: list[str] = []
     attempts = 0
     for handle in record.channel_handles:
@@ -218,6 +219,7 @@ def _schedule_citation(
             passages.extend(loaded.passages)
         elif loaded.state == "inaccessible" and loaded.reason:
             inacc.append(loaded.reason)
+            inacc_handles.append(handle.handle_id)
         elif loaded.state == "transient_failure" and loaded.reason:
             trans.append(loaded.reason)
     if trans:
@@ -227,12 +229,19 @@ def _schedule_citation(
         return
     if not passages:
         if inacc:
-            _append_citation_plan(
-                target,
-                record,
-                "inaccessible",
-                (inacc[0], max(attempts, 1), ()),
-                ctx,
+            single_handle = (
+                inacc_handles[0] if len(inacc_handles) == 1 else None
+            )
+            ctx.schedule.citation_plans.append(
+                CitationPlan(
+                    target[0].claim_id,
+                    target[1].occurrence_id,
+                    target[2],
+                    record,
+                    "inaccessible",
+                    (inacc[0], max(attempts, 1), ()),
+                    handle_id=single_handle,
+                )
             )
         else:
             _append_citation_plan(

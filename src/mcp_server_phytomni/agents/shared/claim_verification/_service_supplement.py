@@ -19,12 +19,15 @@ from ....contracts.claim_evidence import (
     EvidenceAssociation,
     ParentClaimBinding,
 )
+from ._check_types import MaterialInaccessibleError
 from ._outcomes_round import check_binding_drift
 from .inventory import select_occurrence_ids
-from .materials import classify_doc_identity
+from .materials import MaterialAccess, classify_doc_identity
 from .types import (
     AccessContext,
+    ChannelMaterialHandle,
     CheckResult,
+    Corpus,
     DuplicateEvidenceRecord,
     VerificationPlan,
     VerificationRun,
@@ -289,33 +292,124 @@ def normalize_supplement_docs(
     return normalized
 
 
-def _parent_task_sets(
-    parent_run: VerificationRun,
-) -> tuple[set[tuple[str, str | None]], set[tuple[str, str, str]]]:
-    inaccessible: set[tuple[str, str | None]] = set()
+@dataclass(frozen=True, slots=True)
+class _ParentTaskSets:
+    inaccessible_handles: set[str]
+    inaccessible_docs: set[tuple[str, str | None]]
+    completed_locs: set[tuple[str, str, str]]
+
+
+@dataclass(frozen=True, slots=True)
+class _CheckabilityIndex:
+    non_checkable_docs: set[str]
+    non_checkable_versions: set[tuple[str, str | None]]
+    checkable_versions: set[tuple[str, str | None]]
+
+    def is_non_checkable(self, doc_id: str, version: str | None) -> bool:
+        """Return True when ``(doc_id, version)`` is non-checkable."""
+        if (doc_id, version) in self.checkable_versions:
+            return False
+        return (
+            doc_id in self.non_checkable_docs
+            or (doc_id, version) in self.non_checkable_versions
+        )
+
+
+def _parent_task_sets(parent_run: VerificationRun) -> _ParentTaskSets:
+    inaccessible_handles: set[str] = set()
+    inaccessible_docs: set[tuple[str, str | None]] = set()
     completed_locs: set[tuple[str, str, str]] = set()
     if parent_run.checks is None:
-        return inaccessible, completed_locs
+        return _ParentTaskSets(
+            inaccessible_handles, inaccessible_docs, completed_locs
+        )
     for rec in parent_run.checks.accounting.task_records:
         if rec.state == "inaccessible":
-            inaccessible.add((rec.doc_id, rec.version))
+            if rec.detail.handle_id is not None:
+                inaccessible_handles.add(rec.detail.handle_id)
+            else:
+                inaccessible_docs.add((rec.doc_id, rec.version))
         elif (
             rec.state == "completed"
             and rec.version is not None
             and rec.locator is not None
         ):
             completed_locs.add((rec.doc_id, rec.version, rec.locator))
-    return inaccessible, completed_locs
+    return _ParentTaskSets(
+        inaccessible_handles, inaccessible_docs, completed_locs
+    )
+
+
+def _corpus_checkability(corpus: Corpus | None) -> _CheckabilityIndex:
+    bad_docs: set[str] = set()
+    bad_versions: set[tuple[str, str | None]] = set()
+    good_versions: set[tuple[str, str | None]] = set()
+    if corpus is None:
+        return _CheckabilityIndex(bad_docs, bad_versions, good_versions)
+    for mrec in corpus.records:
+        is_bad = (
+            not mrec.is_checkable_literature
+            or mrec.entry.material_type == "database_annotation"
+        )
+        if not mrec.channel_handles:
+            if is_bad:
+                bad_docs.add(mrec.entry.doc_id)
+            continue
+        for handle in mrec.channel_handles:
+            if is_bad:
+                bad_versions.add((handle.doc_id, handle.version))
+                if handle.version is None:
+                    bad_docs.add(handle.doc_id)
+            else:
+                good_versions.add((handle.doc_id, handle.version))
+    good_doc_ids = {doc_id for doc_id, _ in good_versions}
+    for entry in corpus.materials:
+        if (
+            entry.material_type == "database_annotation"
+            and entry.doc_id not in good_doc_ids
+        ):
+            bad_docs.add(entry.doc_id)
+    return _CheckabilityIndex(bad_docs, bad_versions, good_versions)
+
+
+def _handle_is_accessible(
+    handle: ChannelMaterialHandle,
+    task_sets: _ParentTaskSets,
+    access: MaterialAccess | None,
+) -> bool:
+    if handle.handle_id in task_sets.inaccessible_handles:
+        return False
+    if (handle.doc_id, handle.version) not in task_sets.inaccessible_docs:
+        return True
+    if access is None:
+        return False
+    try:
+        return bool(access.can_access(handle))
+    except (
+        MaterialInaccessibleError,
+        PermissionError,
+        TimeoutError,
+        OSError,
+        RuntimeError,
+        LookupError,
+    ):
+        return False
 
 
 def _parent_evidence_keys(
     parent_run: VerificationRun,
+    access: MaterialAccess | None = None,
 ) -> tuple[
     set[tuple[str, str, str]],
     set[tuple[str, str, str, str]],
 ]:
-    inaccessible, completed_locs = _parent_task_sets(parent_run)
-    corpus_keys: set[tuple[str, str, str]] = set(completed_locs)
+    task_sets = _parent_task_sets(parent_run)
+    checkability = _corpus_checkability(parent_run.corpus)
+    corpus_keys: set[tuple[str, str, str]] = {
+        loc
+        for loc in task_sets.completed_locs
+        if not checkability.is_non_checkable(loc[0], loc[1])
+    }
     row_keys: set[tuple[str, str, str, str]] = set()
     if parent_run.corpus is not None:
         for mrec in parent_run.corpus.records:
@@ -328,7 +422,7 @@ def _parent_evidence_keys(
                 if (
                     handle.version is None
                     or handle.acquisition_scope == "metadata_only"
-                    or (handle.doc_id, handle.version) in inaccessible
+                    or not _handle_is_accessible(handle, task_sets, access)
                 ):
                     continue
                 for loc in handle.locator_ids:
@@ -360,6 +454,7 @@ def deduplicate_supplement_rows(
     bound_claims: Sequence[ClaimInventoryItem],
     checks: CheckResult,
     parent_run: VerificationRun,
+    access: MaterialAccess | None = None,
 ) -> tuple[
     tuple[ClaimInventoryItem, ...],
     tuple[ClaimEvidenceRow, ...],
@@ -371,7 +466,7 @@ def deduplicate_supplement_rows(
         for c in bound_claims
         if c.parent_binding is not None
     }
-    corpus_keys, row_keys = _parent_evidence_keys(parent_run)
+    corpus_keys, row_keys = _parent_evidence_keys(parent_run, access=access)
     kept: list[ClaimEvidenceRow] = []
     dups: list[DuplicateEvidenceRecord] = []
     rels_by_claim: dict[str, set[str]] = {}

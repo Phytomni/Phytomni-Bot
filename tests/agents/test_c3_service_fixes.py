@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import re
+import warnings
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -31,10 +33,18 @@ from mcp_server_phytomni.agents.shared.claim_verification import (
 from mcp_server_phytomni.agents.shared.claim_verification import (
     _service_supplement as supp_mod,
 )
+from mcp_server_phytomni.agents.shared.claim_verification import (
+    _service_support as support_mod,
+)
+from mcp_server_phytomni.agents.shared.claim_verification import (
+    service as service_mod,
+)
 from mcp_server_phytomni.contracts.claim_evidence import (
     ID_PATTERN,
+    ClaimEvidenceRow,
     ClaimInventoryItem,
     ClaimOccurrence,
+    EvidenceAssociation,
     ParentClaimBinding,
     VerificationTargets,
 )
@@ -366,23 +376,7 @@ async def test_parent_keys_skip_db_and_keep_accessible_sibling() -> None:
             ),
         ),
     )
-    parent_checks = CheckResult(
-        claim_outcomes=base_parent.checks.claim_outcomes,
-        evidence_rows=(),
-        verification_status="complete",
-        accounting=CheckAccounting(task_records=extra_tasks),
-    )
-    parent = VerificationRun(
-        plan=base_parent.plan,
-        answer=base_parent.answer,
-        outputs=VerificationOutputs(
-            inventory=base_parent.inventory,
-            corpus=base_parent.corpus,
-            checks=parent_checks,
-            bundle=base_parent.bundle,
-        ),
-        meta=base_parent.meta,
-    )
+    parent = _parent_with_tasks(base_parent, extra_tasks)
     supp_segs = {
         "h-s-p1": (("p1", P1_OSNAC1_TEXT),),
         "h-s-p2": (("p2", P1_OSNAC1_TEXT),),
@@ -693,3 +687,264 @@ async def test_mixed_split_parent_preserves_corpus_and_duplicates() -> None:
     assert {m.doc_id for m in supp_run.corpus.materials} == {"doc-2"}
     assert len(supp_run.duplicate_evidence) == 1
     assert supp_run.duplicate_evidence[0].doc_id == "doc-2"
+
+
+def _parent_with_tasks(
+    base_parent: VerificationRun,
+    tasks: tuple[CheckTaskRecord, ...],
+) -> VerificationRun:
+    assert base_parent.checks is not None
+    return VerificationRun(
+        plan=base_parent.plan,
+        answer=base_parent.answer,
+        outputs=VerificationOutputs(
+            inventory=base_parent.inventory,
+            corpus=base_parent.corpus,
+            checks=CheckResult(
+                claim_outcomes=base_parent.checks.claim_outcomes,
+                evidence_rows=(),
+                verification_status="complete",
+                accounting=CheckAccounting(task_records=tasks),
+            ),
+            bundle=base_parent.bundle,
+        ),
+        meta=base_parent.meta,
+    )
+
+
+def _dup_check_result(
+    claim: ClaimInventoryItem,
+) -> CheckResult:
+    occ_id = claim.occurrences[0].occurrence_id
+    rows = tuple(
+        ClaimEvidenceRow(
+            claim_id=claim.claim_id,
+            text=claim.text,
+            doc_id="doc-1",
+            version="v1",
+            version_source="upstream",
+            version_byte_length=None,
+            locator=loc,
+            relation="supports",
+            associations=(
+                EvidenceAssociation(
+                    occurrence_id=occ_id, source_scope="original_citation"
+                ),
+            ),
+        )
+        for loc in ("p1", "p2")
+    )
+    return CheckResult(
+        claim_outcomes=(claim,),
+        evidence_rows=rows,
+        verification_status="complete",
+    )
+
+
+@pytest.mark.asyncio
+async def test_parent_keys_per_handle_and_completed_db_excluded() -> None:
+    """Keep accessible sibling without task record and drop completed DB."""
+    owner_ctx = AccessContext(owner_id="user-1", supplement_authorized=True)
+    answer = make_answer(
+        ORDINARY_EN, agent="review", raw_citation_map=(("[1]", "doc-1"),)
+    )
+    segs = {
+        "h-ret": (("p1", P1_OSNAC1_TEXT),),
+        "h-upl": (("p2", P1_OSNAC1_TEXT),),
+        "h-db": (("d1", P1_OSNAC1_TEXT),),
+    }
+    access = StubMaterialAccess(segs, denied={"h-upl"})
+    corpus = build_corpus(
+        answer,
+        [
+            raw_doc("doc-1", "h-ret", segs["h-ret"], version="v1"),
+            raw_doc(
+                "doc-1",
+                "h-upl",
+                segs["h-upl"],
+                version="v1",
+                channel="upload",
+            ),
+            raw_doc(
+                "doc-db",
+                "h-db",
+                segs["h-db"],
+                version="v1",
+                material_type="database_annotation",
+                channel="database",
+            ),
+        ],
+        access,
+        access_scope=owner_ctx,
+    )
+    plan = make_auth_supp_plan("review", owner_ctx)
+    base_parent = await verify_answer(
+        answer,
+        corpus,
+        plan,
+        access=access,
+        verifier=RecordingVerifier(default_relation="supports"),
+        access_context=owner_ctx,
+    )
+    assert base_parent.checks is not None
+    # No completed task record exists for ("doc-1", "v1", "p1"); an
+    # inaccessible task exists for (doc-1, v1) and a completed task on doc-db.
+    parent = _parent_with_tasks(
+        base_parent,
+        (
+            CheckTaskRecord(
+                task_id="t-upl-denied",
+                batch_id="access-check",
+                claim_id="claim-001",
+                task_kind="original_citation",
+                state="inaccessible",
+                attempts=1,
+                detail=CheckTaskDetail(
+                    target=("doc-1", "v1", None),
+                    occurrence_id="occ-001",
+                    source_scope="original_citation",
+                    reason="permission_denied",
+                ),
+            ),
+            CheckTaskRecord(
+                task_id="t-db-done",
+                batch_id="b-1",
+                claim_id="claim-001",
+                task_kind="screened_passage",
+                state="completed",
+                attempts=1,
+                detail=CheckTaskDetail(
+                    target=("doc-db", "v1", "d1"),
+                    occurrence_id="occ-001",
+                    source_scope="same_round_other",
+                ),
+            ),
+        ),
+    )
+    supp_segs = {
+        "h-s-p1": (("p1", P1_OSNAC1_TEXT),),
+        "h-s-p2": (("p2", P1_OSNAC1_TEXT),),
+        "h-s-db": (("d1", P1_OSNAC1_TEXT),),
+    }
+    access.extend_segments(supp_segs)
+    retriever = StubSupplementRetriever(
+        [
+            raw_doc("doc-1", "h-s-p1", supp_segs["h-s-p1"], version="v1"),
+            raw_doc("doc-1", "h-s-p2", supp_segs["h-s-p2"], version="v1"),
+            raw_doc("doc-db", "h-s-db", supp_segs["h-s-db"], version="v1"),
+        ]
+    )
+    supp_run = await run_supp_check(
+        parent, plan, retriever, access, access_context=owner_ctx
+    )
+    dup_keys = {
+        (d.doc_id, d.version, d.locator) for d in supp_run.duplicate_evidence
+    }
+    assert ("doc-1", "v1", "p1") in dup_keys
+    assert ("doc-1", "v1", "p2") not in dup_keys
+    assert ("doc-db", "v1", "d1") not in dup_keys
+
+    # Explicit handle_id scopes exclusion even when access is omitted.
+    scoped_parent = _parent_with_tasks(
+        base_parent,
+        (
+            CheckTaskRecord(
+                task_id="t-upl-scoped",
+                batch_id="access-check",
+                claim_id="claim-001",
+                task_kind="original_citation",
+                state="inaccessible",
+                attempts=1,
+                detail=CheckTaskDetail(
+                    target=("doc-1", "v1", None),
+                    occurrence_id="occ-001",
+                    source_scope="original_citation",
+                    reason="permission_denied",
+                    handle_id="h-upl",
+                ),
+            ),
+        ),
+    )
+    assert scoped_parent.inventory is not None
+    bound = supp_mod.build_initial_supplement_claims(scoped_parent, plan)
+    scoped_dups = supp_mod.deduplicate_supplement_rows(
+        bound, _dup_check_result(bound[0]), scoped_parent
+    )[2]
+    assert {(d.doc_id, d.version, d.locator) for d in scoped_dups} == {
+        ("doc-1", "v1", "p1")
+    }
+
+
+@pytest.mark.asyncio
+async def test_checks_records_single_inaccessible_handle_id() -> None:
+    """Populate handle_id on single-handle inaccessible citation tasks."""
+    owner_ctx = AccessContext(owner_id="user-1", supplement_authorized=True)
+    answer = make_answer(
+        ORDINARY_EN, agent="review", raw_citation_map=(("[1]", "doc-1"),)
+    )
+    segs = {"h-only": (("p1", P1_OSNAC1_TEXT),)}
+    access = StubMaterialAccess(segs, denied={"h-only"})
+    corpus = build_corpus(
+        answer,
+        [raw_doc("doc-1", "h-only", segs["h-only"], version="v1")],
+        access,
+        access_scope=owner_ctx,
+    )
+    run, _ = await run_auth_review(answer, corpus, access, owner_ctx)
+    assert run.checks is not None
+    inacc = [
+        rec
+        for rec in run.checks.accounting.task_records
+        if rec.state == "inaccessible"
+    ]
+    assert len(inacc) == 1
+    assert inacc[0].detail.handle_id == "h-only"
+
+
+@pytest.mark.asyncio
+async def test_expired_deadline_skips_retriever_and_closes_coros(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skip retriever when expired and close unawaited coroutines cleanly."""
+    owner_ctx = AccessContext(owner_id="user-1", supplement_authorized=True)
+    _, init_run, plan, access = await setup_quant_parent(owner_ctx)
+    retriever = StubSupplementRetriever(
+        [raw_doc("doc-x", "h-x", (("p1", P1_OSNAC1_TEXT),), version="v1")]
+    )
+    expired = asyncio.get_running_loop().time() - 1.0
+    monkeypatch.setattr(service_mod, "_make_deadline", lambda _: expired)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        supp_run = await run_supp_check(
+            init_run, plan, retriever, access, access_context=owner_ctx
+        )
+
+        async def _never_run() -> str:
+            return "ok"
+
+        with pytest.raises(
+            support_mod.CallInterruptedError, match="timed_out"
+        ):
+            await support_mod.await_with_controls(_never_run(), None, expired)
+
+        cancel_ev = asyncio.Event()
+        cancel_ev.set()
+        with pytest.raises(
+            support_mod.CallInterruptedError, match="cancelled"
+        ):
+            await support_mod.await_with_controls(
+                _never_run(), cancel_ev, None
+            )
+        gc.collect()
+
+    assert supp_run.checks is not None
+    assert supp_run.checks.verification_status == "incomplete"
+    assert supp_run.checks.incomplete_reason == "timed_out"
+    assert retriever.calls == 0
+    unawaited = [
+        str(w.message)
+        for w in caught
+        if issubclass(w.category, RuntimeWarning)
+        and "was never awaited" in str(w.message)
+    ]
+    assert not unawaited

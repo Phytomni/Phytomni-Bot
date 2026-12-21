@@ -491,10 +491,55 @@ def _build_blocked_supplement_run(
     )
 
 
+def _resolve_supplement_checks(
+    binding_result: BindingCheckResult,
+    checked: CheckResult | None,
+    parent_run: VerificationRun,
+    reject_reason: str | None,
+    access: MaterialAccess | None,
+) -> tuple[CheckResult, tuple[DuplicateEvidenceRecord, ...]]:
+    if checked is None:
+        return (
+            CheckResult(
+                claim_outcomes=binding_result.all_claims,
+                verification_status="incomplete",
+                incomplete_reason=reject_reason or "no_bound_claims",
+            ),
+            (),
+        )
+    dedup_claims, dedup_rows, dups = deduplicate_supplement_rows(
+        binding_result.valid_claims, checked, parent_run, access=access
+    )
+    by_id = {c.claim_id: c for c in dedup_claims}
+    merged = tuple(by_id.get(c.claim_id, c) for c in binding_result.all_claims)
+    v_status: InternalVerificationStatus = (
+        "incomplete"
+        if reject_reason is not None
+        else checked.verification_status
+    )
+    inc_reason = (
+        reject_reason
+        if reject_reason is not None
+        else checked.incomplete_reason
+    )
+    return (
+        CheckResult(
+            claim_outcomes=merged,
+            evidence_rows=dedup_rows,
+            citation_attempts=checked.citation_attempts,
+            verification_status=v_status,
+            incomplete_reason=inc_reason,
+            accounting=checked.accounting,
+        ),
+        dups,
+    )
+
+
 def _merge_supplement_outcomes(
     binding_result: BindingCheckResult,
     checked: CheckResult | None,
     parent_run: VerificationRun,
+    access: MaterialAccess | None = None,
 ) -> tuple[
     Inventory,
     CheckResult,
@@ -509,43 +554,9 @@ def _merge_supplement_outcomes(
         if binding_result.rejected_reasons
         else None
     )
-    v_status: InternalVerificationStatus
-    inc_reason: str | None
-    dups: tuple[DuplicateEvidenceRecord, ...] = ()
-    if checked is None:
-        v_status = "incomplete"
-        inc_reason = reject_reason or "no_bound_claims"
-        checks = CheckResult(
-            claim_outcomes=binding_result.all_claims,
-            verification_status=v_status,
-            incomplete_reason=inc_reason,
-        )
-    else:
-        dedup_claims, dedup_rows, dups = deduplicate_supplement_rows(
-            binding_result.valid_claims, checked, parent_run
-        )
-        by_id = {c.claim_id: c for c in dedup_claims}
-        merged = tuple(
-            by_id.get(c.claim_id, c) for c in binding_result.all_claims
-        )
-        v_status = (
-            "incomplete"
-            if reject_reason is not None
-            else checked.verification_status
-        )
-        inc_reason = (
-            reject_reason
-            if reject_reason is not None
-            else checked.incomplete_reason
-        )
-        checks = CheckResult(
-            claim_outcomes=merged,
-            evidence_rows=dedup_rows,
-            citation_attempts=checked.citation_attempts,
-            verification_status=v_status,
-            incomplete_reason=inc_reason,
-            accounting=checked.accounting,
-        )
+    checks, dups = _resolve_supplement_checks(
+        binding_result, checked, parent_run, reject_reason, access
+    )
     inv_status: InternalInventoryStatus = (
         "incomplete" if reject_reason is not None else "complete"
     )
@@ -585,14 +596,25 @@ def _incomplete_valid_check(
     )
 
 
+def _interrupted_reason(controls: _ExecControls) -> str | None:
+    if controls.cancel_event is not None and controls.cancel_event.is_set():
+        return "cancelled"
+    if (
+        controls.deadline is not None
+        and asyncio.get_running_loop().time() >= controls.deadline
+    ):
+        return "timed_out"
+    return None
+
+
 async def _fetch_raw_supplement_docs(
     ctx: _SupplementContext,
     valid_claims: Sequence[ClaimInventoryItem],
     retriever: SupplementRetriever,
     controls: _ExecControls,
 ) -> tuple[Sequence[Mapping[str, Any]] | None, str | None]:
-    if controls.cancel_event is not None and controls.cancel_event.is_set():
-        return None, "cancelled"
+    if (pre_err := _interrupted_reason(controls)) is not None:
+        return None, pre_err
     try:
         docs = await await_with_controls(
             retriever(
@@ -612,13 +634,8 @@ async def _fetch_raw_supplement_docs(
         LookupError,
     ) as exc:
         return None, f"supplement_retriever_error:{type(exc).__name__}"
-    if controls.cancel_event is not None and controls.cancel_event.is_set():
-        return None, "cancelled"
-    if (
-        controls.deadline is not None
-        and asyncio.get_running_loop().time() >= controls.deadline
-    ):
-        return None, "timed_out"
+    if (post_err := _interrupted_reason(controls)) is not None:
+        return None, post_err
     return docs, None
 
 
@@ -683,11 +700,12 @@ def _finalize_supplement_run(
     supp_corpus: Corpus,
     binding_result: BindingCheckResult,
     checked: CheckResult | None,
+    access: MaterialAccess | None = None,
 ) -> VerificationRun:
     assert ctx.parent_run.answer is not None
     assert ctx.parent_run.verification_id is not None
     inventory, checks, summary, dups = _merge_supplement_outcomes(
-        binding_result, checked, ctx.parent_run
+        binding_result, checked, ctx.parent_run, access=access
     )
     if binding_result.has_duplicate_occ_ids:
         reason = (
@@ -820,7 +838,9 @@ async def _execute_authorized_supplement(
         supp_corpus, checked = await _execute_supplement_fetch(
             ctx, binding_result, retriever, controls
         )
-    return _finalize_supplement_run(ctx, supp_corpus, binding_result, checked)
+    return _finalize_supplement_run(
+        ctx, supp_corpus, binding_result, checked, access=kwargs.get("access")
+    )
 
 
 async def run_supplement_verification(

@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import math
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from ....contracts.claim_evidence import (
     EvidenceRelation,
@@ -252,8 +252,7 @@ class CheckResponseCounts:
     invalid: int = 0
 
 
-@dataclass(frozen=True, slots=True)
-class CheckTaskDetail:
+class CheckTaskDetail(NamedTuple):
     """Target identity, outcome details, and anomaly counts for one task."""
 
     target: tuple[str, str | None, str | None]
@@ -263,6 +262,7 @@ class CheckTaskDetail:
     relation: EvidenceRelation | None = None
     reason: str | None = None
     response_counts: tuple[int, int, int] = (0, 0, 0)
+    handle_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

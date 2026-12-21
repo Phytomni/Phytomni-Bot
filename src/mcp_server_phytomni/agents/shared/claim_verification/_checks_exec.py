@@ -70,6 +70,7 @@ class CitationPlan:
         "scheduled", "inaccessible", "transient_failure", "non_literature"
     ]
     meta: tuple[str | None, int, tuple[str, ...]] = (None, 1, ())
+    handle_id: str | None = None
 
     @property
     def reason(self) -> str | None:
@@ -776,6 +777,7 @@ def _non_scheduled_citation_record(
                 source_scope="original_citation",
                 citation_ref=cplan.citation.citation_ref,
                 reason=cplan.reason,
+                handle_id=cplan.handle_id,
             ),
         ),
         bucket,
