@@ -399,6 +399,7 @@ class DeepGenomeAgents(
         self._agents = self._agents._replace(
             brief_gene_app=BriefGeneAgent(
                 knowledge_agent=self._agents.knowledge_agent,
+                is_primary=False,
             ).app,
             knowledge_app=knowledge_app,
             evolution_app=build_evolution_graph(),

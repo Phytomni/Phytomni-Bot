@@ -58,6 +58,12 @@ from ..shared.chat_subgraph import (
     make_chat_after_router,
     mount_chat_node,
 )
+from ..shared.claim_verification._primary_hooks import (
+    PrimaryRunRequest,
+    extract_raw_citation_bindings,
+    is_nested_verification_scope,
+    run_primary_verification,
+)
 from ..shared.conversation_messages import normalize_conversation_messages
 from ..shared.intermediate_state import merge_intermediate_state
 from ..shared.memory_context import memory_context_for_graph
@@ -168,10 +174,13 @@ class KnowledgeAgent:
         checkpointer: BaseCheckpointSaver | None = None,
         knowledge_config=KNOWLEDGE_CONFIG,
         sensitive_config: SensitiveConfig | None = None,
+        *,
+        is_primary: bool = True,
     ):
         """Initialize the KnowledgeAgent and build the graph."""
         self.knowledge_config = knowledge_config
         self.sensitive_config = sensitive_config or get_sensitive_config()
+        self.is_primary = is_primary
         self.checkpointer = ensure_checkpointer(checkpointer)
         self.app = self._build_graph()
 
@@ -471,21 +480,43 @@ class KnowledgeAgent:
             phyto_response["choices"] = [{"message": doc_list_payload}]
         phyto_response = normalize_chat_completion_dict(phyto_response)
         first_msg = phyto_response["choices"][0].get("message")
+        pre_renumber_docs = [
+            dict(doc) for doc in (state.get("retrieved_docs") or ())
+        ]
+        delta: dict[str, Any] = {
+            "main_response": phyto_response,
+            "final_response": phyto_response,
+            "_c3_pre_renumber_docs": pre_renumber_docs,
+            "_c3_raw_citation_bindings": [],
+        }
         if isinstance(first_msg, dict):
             raw_content = first_msg.get("content")
             if isinstance(raw_content, str) and raw_content.strip():
                 enriched = await self._enrich_answer_dual_ids(raw_content)
                 first_msg["content"] = enriched
+                raw_bindings = extract_raw_citation_bindings(
+                    enriched, pre_renumber_docs
+                )
+                delta["_c3_raw_citation_bindings"] = list(raw_bindings)
+                if self.is_primary and not is_nested_verification_scope():
+                    delta["_c3_verification_run"] = (
+                        await run_primary_verification(
+                            PrimaryRunRequest(
+                                agent="knowledge",
+                                user_query=state.get("user_query", ""),
+                                answer_text=enriched,
+                                docs=pre_renumber_docs,
+                                raw_citation_bindings=raw_bindings,
+                            )
+                        )
+                    )
                 await self._attach_claim_evidence(
                     phyto_response,
                     first_msg,
                     enriched,
                     state.get("retrieved_docs") or (),
                 )
-        return {
-            "main_response": phyto_response,
-            "final_response": phyto_response,
-        }
+        return delta
 
     async def _attach_claim_evidence(
         self,

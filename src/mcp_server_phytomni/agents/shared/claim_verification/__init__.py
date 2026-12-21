@@ -51,6 +51,7 @@ from .service import (
     evaluate_auto_trigger,
     run_supplement_verification,
     verify_answer,
+    verify_primary_answer,
 )
 from .types import (
     DEFAULT_VERIFICATION_RULE_VERSION,
@@ -192,4 +193,5 @@ __all__ = [
     "sanitize_brief_gene_identifier",
     "summarize",
     "verify_answer",
+    "verify_primary_answer",
 ]

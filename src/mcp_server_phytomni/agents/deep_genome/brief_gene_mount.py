@@ -21,20 +21,23 @@ from langgraph.graph.state import CompiledStateGraph
 
 from ...common.responses import message_content
 from ...runtime.langgraph_runner import invoke_graph
+from ..shared.claim_verification._service_support import (
+    nested_verification_scope,
+)
 
 if TYPE_CHECKING:
     from .agent import DeepGenomeState
 else:
     DeepGenomeState = dict[str, Any]
 
-
 logger = logging.getLogger(__name__)
-
-_BRIEF_TITLE_PREFIX = "# Brief Gene Analysis of"
 
 
 class RequiredBriefGeneError(RuntimeError):
     """Raised when the mandatory BriefGene profile cannot be produced."""
+
+
+_BRIEF_TITLE_PREFIX = "# Brief Gene Analysis of"
 
 
 def _deep_genome_preamble(brief_output: dict[str, Any], gene_id: str) -> str:
@@ -157,7 +160,8 @@ def make_brief_gene_mount_node(
             "locale": state.get("locale"),
         }
         try:
-            brief_output = await invoke_graph(brief_gene_app, brief_input)
+            with nested_verification_scope():
+                brief_output = await invoke_graph(brief_gene_app, brief_input)
             if not isinstance(brief_output, dict):
                 raise TypeError("BriefGene output is not an object")
             projected = _project_brief_gene_output(brief_output, gene_id)

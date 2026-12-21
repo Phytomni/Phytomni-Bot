@@ -171,6 +171,10 @@ class BriefGeneState(TypedDict):
     evidence_refs: NotRequired[list[str]]
     report_artifact_id: NotRequired[str]
     report_revision: NotRequired[int]
+    # Internal C3 verification scratch; excluded from public IO/phytomni_state.
+    _c3_pre_renumber_docs: NotRequired[list[dict[str, Any]]]
+    _c3_raw_citation_bindings: NotRequired[list[tuple[str, str]]]
+    _c3_verification_run: NotRequired[Any]
 
 
 BriefGeneAgentState = BriefGeneState

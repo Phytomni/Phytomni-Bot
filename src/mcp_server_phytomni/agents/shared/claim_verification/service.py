@@ -37,6 +37,7 @@ from ._service_support import (
     evaluate_auto_trigger,
     extract_with_controls,
     is_cacheable_run,
+    is_nested_verification_scope,
     resolve_access_context,
     resolve_verification_id,
     scope_summary_for,
@@ -417,6 +418,20 @@ async def verify_answer(
         )
     )
     return _store_if_cacheable(cache, cache_key, run, retrievable=retrievable)
+
+
+async def verify_primary_answer(
+    answer: FrozenAnswer,
+    corpus: Corpus,
+    plan: VerificationPlan,
+    **kwargs: Unpack[VerifyAnswerKwargs],
+) -> VerificationRun:
+    """Verify a top-level primary answer once, rejecting nested invocations."""
+    if is_nested_verification_scope():
+        raise RuntimeError(
+            "verify_primary_answer cannot run inside a nested subgraph"
+        )
+    return await verify_answer(answer, corpus, plan, **kwargs)
 
 
 def _build_blocked_supplement_run(
@@ -889,4 +904,5 @@ __all__ = [
     "evaluate_auto_trigger",
     "run_supplement_verification",
     "verify_answer",
+    "verify_primary_answer",
 ]

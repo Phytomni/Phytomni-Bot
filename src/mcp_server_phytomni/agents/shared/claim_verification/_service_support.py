@@ -9,8 +9,15 @@ from __future__ import annotations
 import asyncio
 import inspect
 import re
-from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Final, Literal
 
@@ -52,6 +59,25 @@ from .types import (
 
 _ID_RE: Final[re.Pattern[str]] = re.compile(ID_PATTERN)
 _ID_FACTORY: Final[IdFactory] = IdFactory()
+_IN_NESTED_SUBGRAPH: ContextVar[bool] = ContextVar(
+    "phytomni_c3_nested_subgraph", default=False
+)
+
+
+@contextmanager
+def nested_verification_scope() -> Iterator[None]:
+    """Mark execution inside a nested subgraph to suppress primary runs."""
+    token = _IN_NESTED_SUBGRAPH.set(True)
+    try:
+        yield
+    finally:
+        _IN_NESTED_SUBGRAPH.reset(token)
+
+
+def is_nested_verification_scope() -> bool:
+    """Return True when executing inside a nested subgraph invocation."""
+    return _IN_NESTED_SUBGRAPH.get()
+
 
 _QUANT_COMPARISON_RE: Final[re.Pattern[str]] = re.compile(
     r"\b[pq]\s*[<>≤≥=]\s*0?\.\d+(?:e[+-]?\d+)?(?![A-Za-z])"

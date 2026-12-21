@@ -36,6 +36,14 @@ from ..shared.chat_subgraph import (
     make_chat_after_router,
     mount_chat_node,
 )
+from ..shared.claim_verification._primary_hooks import (
+    PrimaryRunRequest,
+    build_brief_gene_db_docs,
+    build_brief_gene_section_spans,
+    extract_raw_citation_bindings,
+    is_nested_verification_scope,
+    run_primary_verification,
+)
 from ..shared.intermediate_state import merge_intermediate_state
 from ..shared.knowledge_subgraph import KnowledgeApp, build_knowledge_app
 from ..shared.options import resolve_agent_locale
@@ -60,7 +68,7 @@ from .pipeline import (
     _split_symbols,
     run_bi_api,
 )
-from .render import _render_preamble_node
+from .render import _render_basic_genomic_information, _render_preamble_node
 from .state import (
     BriefGeneAgentState,
     BriefGeneInput,
@@ -172,12 +180,16 @@ class BriefGeneAgent(BriefGeneKnowledgeSubgraphMixin):
         brief_config: BriefGeneConfig = BRIEF_CONFIG,
         sensitive_config: SensitiveConfig | None = None,
         knowledge_agent: KnowledgeAgent | None = None,
+        *,
+        is_primary: bool = True,
     ):
         self.brief_config = brief_config
         self.sensitive_config = sensitive_config or get_sensitive_config()
+        self.is_primary = is_primary
         self.ka = knowledge_agent or KnowledgeAgent(
             knowledge_config=brief_config,
             sensitive_config=self.sensitive_config,
+            is_primary=False,
         )
         self._knowledge_app: KnowledgeApp = build_knowledge_app(
             knowledge_config=self.brief_config,
@@ -252,7 +264,7 @@ class BriefGeneAgent(BriefGeneKnowledgeSubgraphMixin):
             "section_application_node", _run_section_application_node
         )
         workflow.add_node("introduction_node", _run_introduction_node)
-        workflow.add_node("render_node", _render_preamble_async_node)
+        workflow.add_node("render_node", self.render_node)
         workflow.add_node("follow_up_prep_node", self.follow_up_prep_node)
         workflow.add_node("follow_up_post_node", self.follow_up_post_node)
         mount_chat_node(workflow)
@@ -472,6 +484,40 @@ class BriefGeneAgent(BriefGeneKnowledgeSubgraphMixin):
             **_annotation_strings_delta(annotation_rows, structure_row),
             "annotation_failed_indices": failed_indices,
         }
+
+    async def render_node(self, state: BriefGeneAgentState) -> dict[str, Any]:
+        """Assemble full report and run primary C3 verification once."""
+        delta = _render_preamble_node(state)
+        content = message_content(delta["final_response"])
+        raw_lit = (
+            state.get("_c3_pre_renumber_docs")
+            or state.get("retrieved_docs")
+            or ()
+        )
+        lit_docs = [dict(doc) for doc in raw_lit]
+        raw_bindings = extract_raw_citation_bindings(content, lit_docs)
+        delta["_c3_pre_renumber_docs"] = lit_docs
+        delta["_c3_raw_citation_bindings"] = list(raw_bindings)
+        if (
+            self.is_primary
+            and not is_nested_verification_scope()
+            and content.strip()
+        ):
+            db_docs = build_brief_gene_db_docs(state)
+            spans = build_brief_gene_section_spans(
+                content, state, _render_basic_genomic_information(state)
+            )
+            delta["_c3_verification_run"] = await run_primary_verification(
+                PrimaryRunRequest(
+                    agent="brief_gene",
+                    user_query=state.get("user_query", ""),
+                    answer_text=content,
+                    docs=[*lit_docs, *db_docs],
+                    raw_citation_bindings=raw_bindings,
+                    section_spans=spans,
+                )
+            )
+        return delta
 
     async def follow_up_prep_node(
         self, state: BriefGeneAgentState

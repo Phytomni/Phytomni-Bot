@@ -9,7 +9,7 @@ here. Pydantic / LangGraph schema inspection evaluates ``Required`` and
 field annotations cleanly on live types.
 """
 
-from typing import Any, Required
+from typing import Any, NotRequired, Required
 
 from typing_extensions import TypedDict
 
@@ -85,6 +85,9 @@ class KnowledgeState(TypedDict):
     pending_post: str | None
     chat_payload: dict[str, Any] | None
     chat_response: dict[str, Any] | None
+    _c3_pre_renumber_docs: NotRequired[list[dict[str, Any]]]
+    _c3_raw_citation_bindings: NotRequired[list[tuple[str, str]]]
+    _c3_verification_run: NotRequired[Any]
 
 
 KnowledgeAgentState = KnowledgeState

@@ -32,6 +32,9 @@ from ..knowledge.retrieval_result import (
     RetrievalProtocolError,
     retrieval_unavailable_error,
 )
+from ..shared.claim_verification._service_support import (
+    nested_verification_scope,
+)
 from ..shared.parallel_dispatch import DegradedRecord
 from .pipeline import _dedupe, _format_docs
 
@@ -337,11 +340,12 @@ class BriefGeneKnowledgeSubgraphMixin:
                 knowledge_output: Any = None
                 try:
                     try:
-                        knowledge_output = await ainvoke_graph(
-                            knowledge_app,
-                            knowledge_input,
-                            thread_id=thread_id,
-                        )
+                        with nested_verification_scope():
+                            knowledge_output = await ainvoke_graph(
+                                knowledge_app,
+                                knowledge_input,
+                                thread_id=thread_id,
+                            )
                     except asyncio.CancelledError:
                         cancelled = True
                 finally:
@@ -467,4 +471,5 @@ class BriefGeneKnowledgeSubgraphMixin:
             "retrieve_context": _format_docs(
                 sorted_docs, self.brief_config.MAX_CONTEXT_CHARS
             ),
+            "_c3_pre_renumber_docs": [dict(doc) for doc in sorted_docs],
         }

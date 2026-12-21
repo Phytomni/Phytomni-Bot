@@ -23,6 +23,7 @@ from ...runtime.langgraph_runner import invoke_graph
 from ...runtime.memory import MemoryGraphContext
 from ..knowledge.agent import KnowledgeAgent
 from ..knowledge.state import KnowledgeInput, KnowledgeOutput, KnowledgeState
+from .claim_verification._service_support import nested_verification_scope
 from .graph_routing import make_after_router
 
 type KnowledgeApp = CompiledStateGraph[
@@ -46,6 +47,7 @@ def build_knowledge_app(
     return KnowledgeAgent(
         knowledge_config=knowledge_config,
         sensitive_config=sensitive_config,
+        is_primary=False,
     ).app
 
 
@@ -80,7 +82,8 @@ def make_knowledge_node_wrapper(
 
     async def _knowledge_node(state: Any) -> dict[str, Any]:
         ki = cast(KnowledgeInput, build_input_fn(state))
-        ko = await invoke_graph(knowledge_app, ki)
+        with nested_verification_scope():
+            ko = await invoke_graph(knowledge_app, ki)
         return {response_key: extract_output_fn(ko)}
 
     return _knowledge_node

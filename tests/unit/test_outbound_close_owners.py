@@ -119,6 +119,14 @@ _EXPECTED_CLOSE_OWNERS: dict[str, Counter[str]] = {
             "stream_phyto_chat_chunks": 1,
         }
     ),
+    "mcp_server_phytomni/agents/shared/claim_verification/"
+    "_service_support.py": Counter(
+        {
+            "_await_with_cancel": 1,
+            "_close_unstarted_coroutine": 1,
+            "await_with_controls": 2,
+        }
+    ),
     "mcp_server_phytomni/agents/shared/citation_database.py": Counter(
         {
             "_connect_read_only": 1,
@@ -401,6 +409,8 @@ _EXPECTED_CLOSE_PATH_DISPOSITIONS: dict[str, _CloseDisposition] = {
     "mcp_client_phytomni/client.py": "separate_client_process",
     "mcp_client_phytomni/http_client.py": "separate_client_process",
     "mcp_server_phytomni/agents/chat/service.py": "server_outbound_owner",
+    "mcp_server_phytomni/agents/shared/claim_verification/"
+    "_service_support.py": "local_not_outbound",
     "mcp_server_phytomni/agents/shared/citation_database.py": (
         "local_not_outbound"
     ),

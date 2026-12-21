@@ -146,6 +146,7 @@ def _cached_brief_gene_agent(runtime: _BriefGeneRuntime) -> BriefGeneAgent:
             knowledge_agent=KnowledgeAgent(
                 knowledge_config=runtime.brief_config,
                 sensitive_config=runtime.sensitive_config,
+                is_primary=False,
             ),
         ),
         agent_fingerprint_values(
@@ -299,6 +300,7 @@ def brief_gene_stream_seed(
             knowledge_agent=KnowledgeAgent(
                 knowledge_config=brief_config,
                 sensitive_config=sensitive_config,
+                is_primary=False,
             ),
         ),
         agent_fingerprint_values(
