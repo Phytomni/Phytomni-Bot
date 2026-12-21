@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Final, Literal
 
 from ....contracts.claim_evidence import (
+    AcquisitionScope,
     AnswerIdentity,
     ClaimEvidenceRow,
     ClaimInventoryItem,
@@ -19,6 +20,7 @@ from ....contracts.claim_evidence import (
     EvidenceBundle,
     MaterialSummaryEntry,
     OriginalCitationCheck,
+    SourceChannel,
     VerificationTargets,
 )
 
@@ -390,12 +392,104 @@ class Inventory:
 
 
 @dataclass(frozen=True, slots=True)
+class MaterialSegment:
+    """One authorized segment read on demand from a controlled handle."""
+
+    doc_id: str
+    version: str | None
+    channel: SourceChannel
+    handle_id: str
+    locator: str
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class HandleAccessPolicy:
+    """Per-channel access and acquisition metadata for a material handle."""
+
+    permission_scope: str
+    restricted: bool = False
+    acquisition_scope: AcquisitionScope = "excerpt"
+
+
+@dataclass(frozen=True, slots=True)
+class ContentFingerprint:
+    """Optional full-version SHA-256 fingerprint for a material handle."""
+
+    content_hash: str | None = None
+    version_byte_length: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelMaterialHandle:
+    """Per-channel controlled handle without plaintext or storage paths."""
+
+    handle_id: str
+    doc_id: str
+    version: str | None
+    channel: SourceChannel
+    policy: HandleAccessPolicy
+    locator_ids: tuple[str, ...] = ()
+    fingerprint: ContentFingerprint = field(default_factory=ContentFingerprint)
+
+    @property
+    def permission_scope(self) -> str:
+        """Return controlled permission scope label for this channel."""
+        return self.policy.permission_scope
+
+    @property
+    def restricted(self) -> bool:
+        """Return whether this channel holds restricted or private content."""
+        return self.policy.restricted
+
+    @property
+    def acquisition_scope(self) -> AcquisitionScope:
+        """Return acquisition scope for this specific channel handle."""
+        return self.policy.acquisition_scope
+
+    @property
+    def content_hash(self) -> str | None:
+        """Return full-version SHA-256 digest when available, else None."""
+        return self.fingerprint.content_hash
+
+    @property
+    def version_byte_length(self) -> int | None:
+        """Return full-version byte length when available, else None."""
+        return self.fingerprint.version_byte_length
+
+
+@dataclass(frozen=True, slots=True)
+class MaterialRecord:
+    """Internal frozen material identity with per-channel access handles."""
+
+    material_id: str
+    entry: MaterialSummaryEntry
+    channel_handles: tuple[ChannelMaterialHandle, ...] = ()
+    citation_refs: tuple[str, ...] = ()
+    is_checkable_literature: bool = True
+    content_hash: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CitationMaterialBinding:
+    """Pre-renumbering mapping from an original citation ref to materials."""
+
+    citation_ref: str
+    doc_id: str
+    version: str | None = None
+    material_ids: tuple[str, ...] = ()
+    ambiguous: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class Corpus:
     """Authorized material manifest and raw citation bindings for a run."""
 
     materials: tuple[MaterialSummaryEntry, ...] = ()
     raw_citation_bindings: tuple[tuple[str, str], ...] = ()
     access_scope: AccessContext | None = None
+    records: tuple[MaterialRecord, ...] = ()
+    citation_mappings: tuple[CitationMaterialBinding, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
