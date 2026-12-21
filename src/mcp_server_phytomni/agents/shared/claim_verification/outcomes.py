@@ -12,6 +12,7 @@ from typing import Final, TypedDict, Unpack
 
 from ....contracts.claim_evidence import ClaimEvidenceRow, ClaimInventoryItem
 from ._outcomes_round import (
+    MISSED_TASK_STATES,
     AlignedRound,
     CitationTally,
     align_round,
@@ -187,12 +188,12 @@ def _tally_statuses(
     missed, failed = task_flags
     if missed or (
         claim.check_status == "incomplete"
-        and claim.incomplete_reason == "cancelled"
+        and claim.incomplete_reason in MISSED_TASK_STATES
     ):
         statuses.missed += 1
     if failed or (
         claim.check_status == "incomplete"
-        and claim.incomplete_reason != "cancelled"
+        and claim.incomplete_reason not in MISSED_TASK_STATES
     ):
         statuses.failed += 1
 
@@ -419,34 +420,40 @@ def _delivery(
     )
 
 
+def _find_claim_gap(
+    claim: ClaimInventoryItem, aligned: AlignedRound
+) -> str | None:
+    if claim.check_status != "complete":
+        return claim.incomplete_reason or f"claim_{claim.check_status}"
+    missed, failed = aligned.task_flags.get(claim.claim_id, (False, False))
+    if failed:
+        return "task_failed"
+    if missed:
+        return "task_unexecuted"
+    for occ in aligned.selected[claim.claim_id]:
+        for cit in occ.original_citations:
+            if cit.accessibility in ("transient_failure", "unattempted"):
+                return (
+                    cit.inaccessible_reason or f"citation_{cit.accessibility}"
+                )
+    return None
+
+
 def _find_verification_gap(
-    inventory: Inventory, checks: CheckResult
+    aligned: AlignedRound, checks: CheckResult
 ) -> str | None:
     if checks.verification_status == "running":
         return "verification_running"
-    in_scope = [
-        c for c in align_round(inventory, checks).claims if c.in_target_scope
-    ]
+    in_scope = [c for c in aligned.claims if c.in_target_scope]
     if any(c.check_status == "no_checkable_material" for c in in_scope):
         return checks.incomplete_reason or "no_checkable_material"
     if checks.verification_status == "incomplete":
         return checks.incomplete_reason or "verification_incomplete"
     for claim in in_scope:
-        if claim.check_status != "complete":
-            return claim.incomplete_reason or f"claim_{claim.check_status}"
+        gap = _find_claim_gap(claim, aligned)
+        if gap is not None:
+            return gap
     return None
-
-
-def _resolve_unverified_citations(
-    run: VerificationRun, inventory: Inventory, checks: CheckResult
-) -> int:
-    summary = run.summary
-    if summary is not None and summary.metrics is not None:
-        return summary.metrics.citations.unverified_original_citations
-    computed = summarize(inventory, checks)
-    if computed.metrics is None:
-        return 0
-    return computed.metrics.citations.unverified_original_citations
 
 
 def _assess_checked_delivery(
@@ -456,7 +463,8 @@ def _assess_checked_delivery(
     required: bool,
     human_approved: bool,
 ) -> Delivery:
-    unverified = _resolve_unverified_citations(run, inventory, checks)
+    aligned = align_round(inventory, checks)
+    unverified = collect_citations(aligned).unverified
     state = _preferred_delivery_state(run)
     if checks.verification_status == "not_requested":
         st: FulfillmentStatus = "incomplete" if required else "complete"
@@ -469,7 +477,7 @@ def _assess_checked_delivery(
             gap,
             (required, human_approved, required, unverified),
         )
-    gap = _find_verification_gap(inventory, checks)
+    gap = _find_verification_gap(aligned, checks)
     if gap is not None:
         st = "incomplete" if required else "degraded"
         return _delivery(

@@ -24,7 +24,7 @@ from .types import (
     SupplementPairingMetrics,
 )
 
-_MISSED_TASK_STATES: Final[frozenset[str]] = frozenset(
+MISSED_TASK_STATES: Final[frozenset[str]] = frozenset(
     {"cancelled", "unexecuted"}
 )
 _FAILED_TASK_STATES: Final[frozenset[str]] = frozenset(
@@ -138,7 +138,7 @@ def _index_task_flags(checks: CheckResult) -> dict[str, tuple[bool, bool]]:
     flags: dict[str, list[bool]] = {}
     for record in checks.accounting.task_records:
         entry = flags.setdefault(record.claim_id, [False, False])
-        if record.state in _MISSED_TASK_STATES:
+        if record.state in MISSED_TASK_STATES:
             entry[0] = True
         elif record.state in _FAILED_TASK_STATES:
             entry[1] = True

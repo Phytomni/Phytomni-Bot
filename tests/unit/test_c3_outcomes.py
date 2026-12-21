@@ -668,3 +668,29 @@ def test_status_breakdown_and_not_requested_delivery() -> None:
     )
     assert d_nr_req.status == "incomplete"
     assert d_nr_req.verification_gap == "verification_not_requested"
+
+
+def test_unexecuted_incomplete_reason_counted_as_missed() -> None:
+    """Count incomplete_reason='unexecuted' as missed rather than failed."""
+    text = "甲结论。"
+    c_unexec = make_claim(
+        "c-unexec",
+        "甲结论",
+        (make_occ("o-unexec", text, "甲结论"),),
+        check_status="incomplete",
+        incomplete_reason="unexecuted",
+    )
+    inv = Inventory(
+        inventory_status="complete",
+        claims=(c_unexec,),
+        selected_occurrence_ids=("o-unexec",),
+    )
+    checks = CheckResult(
+        claim_outcomes=(c_unexec,),
+        verification_status="incomplete",
+        incomplete_reason="unexecuted",
+    )
+    summary = summarize(inv, checks)
+    assert summary.metrics is not None
+    assert summary.metrics.statuses.missed_claims == 1
+    assert summary.metrics.statuses.failed_claims == 0

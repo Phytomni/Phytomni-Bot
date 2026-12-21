@@ -25,13 +25,19 @@ from tests.unit._c3_outcome_fixtures import (
 from mcp_server_phytomni.agents.shared.claim_verification import (
     AccessContext,
     ChannelMaterialHandle,
+    CheckAccounting,
     CheckResult,
+    CheckTaskDetail,
+    CheckTaskRecord,
     Corpus,
     Delivery,
     HandleAccessPolicy,
     Inventory,
     MaterialRecord,
     MaterialSegment,
+    Summary,
+    SummaryCounts,
+    SummaryMetrics,
     VerdictMeta,
     VerificationOutputs,
     VerificationRun,
@@ -571,14 +577,7 @@ def test_delivery_fallback_and_consistency_guards() -> None:
     answer = make_answer(text)
     plan_auto = make_plan(required=False)
     plan_req = make_plan(required=True)
-    timeout_cit = make_cit(
-        "[1]", "doc-1", accessibility="transient_failure", reason="timeout"
-    )
-    c1 = make_claim(
-        "c1",
-        "甲结论",
-        (make_occ("o1", text, "甲结论[1]", citations=(timeout_cit,)),),
-    )
+    c1 = make_denied_claim("c1", "o1", text, "甲结论[1]")
     inv = Inventory(
         inventory_status="complete",
         claims=(c1,),
@@ -590,12 +589,19 @@ def test_delivery_fallback_and_consistency_guards() -> None:
             plan_req, make_run(plan_auto, answer, inv, checks), True
         )
 
+    stale_summary = Summary(
+        inventory_status="complete",
+        verification_status="complete",
+        counts=SummaryCounts(),
+        metrics=SummaryMetrics(),
+    )
     run_no_sum = VerificationRun(
         plan=plan_auto,
         answer=answer,
         outputs=VerificationOutputs(
             inventory=inv,
             checks=checks,
+            summary=stale_summary,
             delivery=Delivery(
                 delivery_state="reference",
                 can_deliver_answer=True,
@@ -611,7 +617,9 @@ def test_delivery_fallback_and_consistency_guards() -> None:
     assert run_no_sum.delivery.required_verification is False
     d_ref = assess_delivery(plan_auto, run_no_sum, True)
     assert d_ref.delivery_state == "reference"
+    assert d_ref.status == "complete"
     assert d_ref.unverified_original_citation_count == 1
+    assert d_ref.verification_gap == "original_citation_unverified"
     assert d_ref.required_verification is False
 
     assert (
@@ -679,6 +687,86 @@ def test_delivery_fallback_and_consistency_guards() -> None:
     )
     assert d_inc_nr.status == "incomplete"
     assert d_inc_nr.verification_gap == "claim_not_requested"
+
+
+@pytest.mark.parametrize(
+    ("cit_access", "cit_reason", "task_state", "expected_gap"),
+    [
+        ("transient_failure", "timeout", None, "timeout"),
+        ("unattempted", None, None, "citation_unattempted"),
+        ("accessible", None, "timed_out", "task_failed"),
+        ("accessible", None, "unexecuted", "task_unexecuted"),
+    ],
+)
+def test_inconsistent_complete_rejects_non_d32_gaps(
+    cit_access: str,
+    cit_reason: str | None,
+    task_state: str | None,
+    expected_gap: str,
+) -> None:
+    """Never treat transient/unattempted citations or task gaps as complete."""
+    text = "甲结论[1]。"
+    answer = make_answer(text)
+    plan_auto = make_plan(required=False)
+    plan_req = make_plan(required=True)
+    if cit_access == "transient_failure":
+        cit = make_cit(
+            "[1]",
+            "doc-1",
+            accessibility="transient_failure",
+            reason=cit_reason,
+        )
+    elif cit_access == "unattempted":
+        cit = make_cit("[1]", "doc-1", accessibility="unattempted")
+    else:
+        cit = make_cit("[1]", "doc-1", relation="supports")
+    c1 = make_claim(
+        "c1", "甲结论", (make_occ("o1", text, "甲结论[1]", citations=(cit,)),)
+    )
+    inv = Inventory(
+        inventory_status="complete",
+        claims=(c1,),
+        selected_occurrence_ids=("o1",),
+    )
+    records = (
+        (
+            CheckTaskRecord(
+                task_id="t-1",
+                batch_id="b-1",
+                claim_id="c1",
+                task_kind="original_citation",
+                state=(
+                    "timed_out" if task_state == "timed_out" else "unexecuted"
+                ),
+                attempts=1 if task_state == "timed_out" else 0,
+                detail=CheckTaskDetail(
+                    target=("doc-1", "v1", "p1"),
+                    occurrence_id="o1",
+                    source_scope="original_citation",
+                    reason=task_state,
+                ),
+            ),
+        )
+        if task_state is not None
+        else ()
+    )
+    checks = CheckResult(
+        claim_outcomes=(c1,),
+        verification_status="complete",
+        accounting=CheckAccounting(task_records=records),
+    )
+    d_auto = assess_delivery(
+        plan_auto, make_run(plan_auto, answer, inv, checks), True
+    )
+    assert d_auto.status == "degraded"
+    assert d_auto.degraded is True
+    assert d_auto.verification_gap == expected_gap
+    d_req = assess_delivery(
+        plan_req, make_run(plan_req, answer, inv, checks), True
+    )
+    assert d_req.status == "incomplete"
+    assert d_req.can_deliver_answer is False
+    assert d_req.verification_gap == expected_gap
 
 
 @pytest.mark.asyncio
