@@ -35,7 +35,11 @@ from mcp_server_phytomni.agents.shared.profiles import (
     suspend_evaluation_profile_scope,
     suspend_stage_and_template_scope,
 )
-from mcp_server_phytomni.contracts.bot_run_config import Row, freeze_row
+from mcp_server_phytomni.contracts.bot_run_config import (
+    Row,
+    Rows,
+    freeze_row,
+)
 from mcp_server_phytomni.func_cache.key_builder import (
     CacheIsolationScope,
     CacheScopeIdentities,
@@ -48,6 +52,7 @@ from mcp_server_phytomni.runtime.agent_registry import (
 )
 from mcp_server_phytomni.runtime.outbound import task_pool_lease_counter_scope
 
+from . import _intervention_catalog as int_cat
 from . import _scope_ops as ops
 from . import evidence as ev_mod
 from . import recording as rec
@@ -64,6 +69,7 @@ __all__ = [
     "cell_scope",
     "current_cell_observer",
     "current_cell_scope",
+    "current_intervention_bindings",
     "current_isolation_keys",
     "resolve_role",
 ]
@@ -72,7 +78,7 @@ ExecutionMode = Literal["controlled_experiment", "product_baseline"]
 RandomnessProtocol = Literal["seed_controlled", "natural_random"]
 _SCOPE_OPTION_KEYS = word_set(
     "cell stage_input_digest policy_version observer registry "
-    "hard_constraints evidence"
+    "hard_constraints evidence intervention_bindings"
 )
 _ISO_COORD_KEYS = (
     "experiment_id",
@@ -93,6 +99,7 @@ class ScopeOptions(TypedDict, total=False):
     registry: ProfileRegistry | None
     hard_constraints: Mapping[str, Any] | None
     evidence: Row | None
+    intervention_bindings: Rows | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -370,6 +377,7 @@ class CellScopeInfo:
     seed_requested: int | None
     isolation: CellIsolationKeys
     observer: CellObserver
+    intervention_bindings: Rows = ()
 
     @property
     def experiment_id(self) -> str:
@@ -450,6 +458,12 @@ def current_isolation_keys() -> CellIsolationKeys | None:
     """Return the ``CellIsolationKeys`` bound to the active ``cell_scope``."""
     active = _ACTIVE_CELL_SCOPE.get()
     return active.info.isolation if active is not None else None
+
+
+def current_intervention_bindings() -> Rows:
+    """Return frozen intervention bindings active in the current scope."""
+    active = _ACTIVE_CELL_SCOPE.get()
+    return active.info.intervention_bindings if active is not None else ()
 
 
 def resolve_role(stage: str, role: str) -> Row:
@@ -722,6 +736,13 @@ def _prepare_scope(
         seed_requested=exec_ctx.cell["seed_requested"],
         isolation=isolation,
         observer=obs,
+        intervention_bindings=int_cat.validate_scope_intervention_bindings(
+            options.get("intervention_bindings"),
+            cell_id=str(exec_ctx.cell["cell_id"]),
+            workflow_version=wf_prof.workflow_version,
+            experiment_id=str(context.projection["experiment_id"]),
+            arm_id=str(exec_ctx.arm["arm_id"]),
+        ),
     )
     evidence = _build_scope_evidence(
         exec_ctx, wf_prof, execution_mode, options.get("evidence")

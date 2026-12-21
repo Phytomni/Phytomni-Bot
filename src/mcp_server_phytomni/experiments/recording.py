@@ -49,6 +49,7 @@ from mcp_server_phytomni.contracts.canonical_json import (
     canonical_json_bytes,
 )
 
+from ._intervention_store import InterventionRegistry
 from ._recording_units import (
     ReviewSelectionSummary,
     SelectedUnitOutput,
@@ -485,6 +486,9 @@ class Recorder:
         self._stream_watermarks: dict[tuple[str, str, str], int] = {}
         self._stream_issued: dict[tuple[str, str, str], int] = {}
         self._units = UnitExpectationRegistry(fail_fn=fail)
+        self.replay_store = InterventionRegistry(
+            fail_fn=fail, require_writable=self._require_writable_scope
+        )
         self._bindings = _RecorderBindings(
             workspace=workspace,
             scope_mode=scope_mode,
@@ -773,6 +777,22 @@ class Recorder:
             revise_stage_id=revise_stage_id, scope=scope
         )
 
+    def record_intervention_bindings(self, bindings: Rows) -> Rows:
+        """Store validated intervention bindings for one cell."""
+        return self.replay_store.record_bindings(bindings)
+
+    def intervention_bindings(self, cell_id: str | None = None) -> Rows:
+        """Return frozen intervention bindings recorded for ``cell_id``."""
+        return self.replay_store.bindings_for(cell_id)
+
+    def stage_replays(
+        self, *, replay_kind: str | None = None, cell_id: str | None = None
+    ) -> Rows:
+        """Return segregated local or downstream stage replay records."""
+        return self.replay_store.replays(
+            replay_kind=replay_kind, cell_id=cell_id
+        )
+
     def append(self, fact: Row, *, kind: str | None = None) -> None:
         """Strictly validate and store one C5 table record in memory."""
         if not isinstance(fact, Mapping):
@@ -906,6 +926,7 @@ class CellExec:
     arm: Row
     scenario: Row
     profile: Row
+    intervention_bindings: Rows | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -233,7 +233,10 @@ async def dispatch_cell(
     )
     try:
         with cell_scope(
-            context, cell=exec_ctx.cell, stage_input_digest=in_dig
+            context,
+            cell=exec_ctx.cell,
+            stage_input_digest=in_dig,
+            intervention_bindings=exec_ctx.intervention_bindings,
         ):
             raw: Any = await context.executor(cell_input, context)
     except rec.ExecutionFailedError as exc:

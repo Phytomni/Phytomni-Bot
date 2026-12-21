@@ -14,13 +14,14 @@ from __future__ import annotations
 
 import re
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Any, Final, TypedDict, Unpack
 
 from mcp_server_phytomni.contracts.bot_run_config import (
     SCHEMA_VERSION,
     SHA256_PATTERN,
     Row,
+    Rows,
     RunConfigContractError,
     freeze_row,
     thaw_row,
@@ -36,17 +37,20 @@ from mcp_server_phytomni.contracts.run_digests import (
 )
 
 from . import recording as rec
+from ._intervention_catalog import build_cell_intervention_spec
 from ._runner_dispatch import (
     dispatch_cell,
     notify_witness,
     run_controlled_data_agent,
 )
 from .export import record_cell_facts
+from .intervention import bind_intervention, replay_stage
 from .recording import RunContext, fail, word_set
 
 __all__ = [
     "ProjectionOptions",
     "read_projection",
+    "replay_stage",
     "run_cell",
     "run_controlled_data_agent",
     "run_projection",
@@ -739,9 +743,42 @@ def _build_cell_input(
     return freeze_row(payload), history, in_dig
 
 
-async def run_cell(cell: Row, context: RunContext) -> Row:
+def _bind_cell_catalog(
+    exec_ctx: rec.CellExec,
+    context: RunContext,
+    intervention_catalog: Rows | None,
+) -> Rows | None:
+    if intervention_catalog is None:
+        return None
+    if not rec.is_sequence(intervention_catalog) or not intervention_catalog:
+        fail("empty_catalog", "intervention_catalog")
+    first = intervention_catalog[0]
+    if not isinstance(first, Mapping):
+        fail("invalid_type", "intervention_catalog[0]")
+    cat_ver = rec.require_token(
+        first.get("catalog_version"), "id", "intervention_catalog[0]"
+    )
+    spec = build_cell_intervention_spec(
+        exec_ctx,
+        experiment_id=str(context.projection["experiment_id"]),
+        catalog_version=cat_ver,
+    )
+    bindings = bind_intervention(spec, tuple(intervention_catalog))
+    context.recorder.record_intervention_bindings(bindings)
+    return bindings
+
+
+async def run_cell(
+    cell: Row,
+    context: RunContext,
+    *,
+    intervention_catalog: Rows | None = None,
+) -> Row:
     """Execute one projected C5 cell and append layered facts to Recorder."""
     exec_ctx = _lookup_cell_entities(cell, context)
+    bindings = _bind_cell_catalog(exec_ctx, context, intervention_catalog)
+    if bindings is not None:
+        exec_ctx = replace(exec_ctx, intervention_bindings=bindings)
     cid, d = str(exec_ctx.cell["cell_id"]), rec.derive_scoped_id
     run_id, sid = d("run", cid, "-1"), d("stream", cid)
     ids = rec.CellIds(
@@ -762,7 +799,12 @@ async def run_cell(cell: Row, context: RunContext) -> Row:
     return summary
 
 
-async def run_projection(projection: Row, context: RunContext) -> Row:
+async def run_projection(
+    projection: Row,
+    context: RunContext,
+    *,
+    intervention_catalog: Rows | None = None,
+) -> Row:
     """Run every assigned cell in projection and return a frozen snapshot."""
     if not isinstance(projection, Mapping):
         fail("invalid_type", "projection")
@@ -775,7 +817,9 @@ async def run_projection(projection: Row, context: RunContext) -> Row:
         fail("trust_projection_mismatch", "projection")
     trusted = context.projection
     for cell in trusted["assigned_cells"]:
-        await run_cell(cell, context)
+        await run_cell(
+            cell, context, intervention_catalog=intervention_catalog
+        )
     return context.recorder.snapshot(
         experiment_id=str(trusted["experiment_id"]),
         batch_id=str(trusted["batch_id"]),
