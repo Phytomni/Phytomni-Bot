@@ -735,3 +735,21 @@ async def test_replay_cannot_attach_an_ordinary_key(
     )
     assert replay.json()["run_id"] == first.json()["run_id"]
     assert len(case.launches) == 2
+
+
+async def test_expert_context_replay_respects_requested_agent(
+    api_client: httpx.AsyncClient, case: _Case
+) -> None:
+    """The turn's explicit selection overrides the outer forced tool."""
+    path, body = _request("expert-context", case.asset.asset_id)
+    body.pop("attachments", None)
+    body.pop("owner_subject", None)
+    body["forced_tool"] = "DataAgent"
+    body["allowed_tools"].append("DataAgent")
+    body["conversation"]["allowed_agent_ids"] = list(body["allowed_tools"])
+    first = await api_client.post(path, headers=case.gateway, json=body)
+    assert first.status_code == 202, first.text
+    replay = await api_client.post(path, headers=case.gateway, json=body)
+    assert replay.status_code == 202, replay.text
+    assert replay.json() == first.json()
+    assert len(case.launches) == 1

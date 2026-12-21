@@ -69,6 +69,7 @@ class ResearchAdmissionReservation:
     run_id: str
     replay: bool
     status: str
+    resolution_revision: int = 0
 
 
 __all__ = [

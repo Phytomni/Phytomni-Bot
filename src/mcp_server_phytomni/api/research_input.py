@@ -167,6 +167,7 @@ async def _run_production_coordinator_root(
     root_coordinator = ResearchInputCoordinator(
         request_value,
         dispatch_runtime=ResearchDispatchRuntime(outbox, recovery),
+        expected_revision=admission.resolution_revision,
     )
     runner = getattr(root_coordinator, "run", None)
     if not callable(runner):
@@ -262,6 +263,7 @@ class ResearchAdmissionRequest(_ResearchAdmissionSemantics):
     parsed_input: ParsedResearchInput
     managed_snapshot: tuple[ManagedResearchAssetSnapshot, ...]
     delegated_owner: str | None = None
+    resolution_revision: int = 0
 
     @property
     def attachment_owner(self) -> str:
@@ -469,6 +471,7 @@ class ResearchRoutePreflight:
             route_source=request.route_source,
             parsed_input=parsed,
             managed_snapshot=managed_snapshot,
+            resolution_revision=retry.resolution_revision if retry else 0,
         )
         admitted = (
             _admission_outcome(retry)

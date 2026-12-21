@@ -130,7 +130,10 @@ class ExpertResearchReplay:
         envelope = request.conversation
         if (
             _RESEARCH_TOOL not in self.payload.allowed_tools
-            or self.payload.forced_tool not in (None, _RESEARCH_TOOL)
+            or (
+                envelope is None
+                and self.payload.forced_tool not in (None, _RESEARCH_TOOL)
+            )
             or (envelope is None and request.idempotency_key is None)
         ):
             return None, False

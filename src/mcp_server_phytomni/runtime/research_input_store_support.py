@@ -302,7 +302,11 @@ def retry_admission(
         ):
             connection.rollback()
             return None
-    return ResearchAdmissionReservation(run_id, False, "running")
+        revision = connection.execute(
+            "SELECT revision FROM research_input_resolutions WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()[0]
+    return ResearchAdmissionReservation(run_id, False, "running", revision)
 
 
 def retry_admission_available(

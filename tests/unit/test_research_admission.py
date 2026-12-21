@@ -387,7 +387,9 @@ def test_retry_admission_cas_grants_one_of_eight_workers(
 
     owners = [outcome for outcome in outcomes if outcome is not None]
     assert owners == [
-        ResearchAdmissionReservation(admitted.run_id, False, "running")
+        ResearchAdmissionReservation(
+            admitted.run_id, False, "running", resolution_revision=2
+        )
     ]
     with closed_sqlite_connection(database) as connection:
         assert connection.execute(
