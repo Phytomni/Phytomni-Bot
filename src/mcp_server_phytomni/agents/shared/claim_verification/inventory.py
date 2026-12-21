@@ -13,7 +13,6 @@ recall against an independent human-annotated gold list.
 from __future__ import annotations
 
 import re
-import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
@@ -24,6 +23,20 @@ from ....contracts.claim_evidence import (
     ClaimOccurrence,
     OriginalCitationCheck,
     VerificationTargets,
+)
+from ._inventory_semantics import (
+    CITATION_GROUP_RE,
+    CITATION_LIKE_RE,
+    NUMERIC_RANGE_RE,
+    ProposalValidationError,
+    check_semantic_preservation,
+    clean_claim_text,
+    extract_qualifiers,
+    is_key_claim,
+    merge_key,
+    split_clauses,
+    trim_decorative_prefix,
+    trim_span,
 )
 from .types import (
     ClaimProposal,
@@ -40,113 +53,9 @@ from .types import (
 
 _ID_RE: Final[re.Pattern[str]] = re.compile(ID_PATTERN)
 _PARAGRAPH_BREAK_RE: Final[re.Pattern[str]] = re.compile(r"\n(?:[ \t]*\n)+")
-_CITATION_GROUP_RE: Final[re.Pattern[str]] = re.compile(
-    r"\[([^\[\]\n]{1,64})\]"
-)
-_NUMERIC_RANGE_RE: Final[re.Pattern[str]] = re.compile(
-    r"^(\d+)\s*[-–]\s*(\d+)$"
-)
-_CITATION_LIKE_RE: Final[re.Pattern[str]] = re.compile(
-    r"^(?:\d+(?:\s*[-–,;]\s*\d+)*"
-    r"|[A-Za-z][A-Za-z0-9_.:-]{0,31}\d{4}[a-z]?)$"
-)
-_LEADING_DECOR_PREFIX_RE: Final[re.Pattern[str]] = re.compile(
-    r"^[^\w\s]+[^\s]*[ \t]+(?=[A-Za-z])"
-)
-_HEADING_ONLY_RE: Final[re.Pattern[str]] = re.compile(
-    r"^#{1,6}\s+(?:abstract|introduction|intro|methods?|results?"
-    r"|discussion|conclusions?|summary|references|background"
-    r"|摘要|引言|简介|背景|方法|实验方法|结果|讨论|结论|总结|参考文献)\s*$",
-    re.IGNORECASE,
-)
-_TRAILING_PUNCT_RE: Final[re.Pattern[str]] = re.compile(r"[。.!?！？；;]+$")
-_MULTI_SPACE_RE: Final[re.Pattern[str]] = re.compile(r"\s+")
-_SPACE_BEFORE_PUNCT_RE: Final[re.Pattern[str]] = re.compile(
-    r"\s+([,.;:!?，。；：！？])"
-)
-_CLAUSE_SPLIT_EN_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:,\s*(?:and|but|while|whereas)\s+|\s+(?:and|but|while|whereas)\s+)",
-    re.IGNORECASE,
-)
-_CLAUSE_SPLIT_CN_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:并且|而且|同时|但是|然而|(?<!而)且|(?<!不)但)"
-)
 _ABBREV_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:\bet\s+al|\bfig|\bfigs|\be\.g|\bi\.e|\bvs|\bdr|\bno|\bp)\.$",
     re.IGNORECASE,
-)
-_EN_NEG_RE: Final[re.Pattern[str]] = re.compile(
-    r"\b(?:not|no|never|neither|nor|without|hardly|barely|seldom"
-    r"|cannot|can't|don't|doesn't|didn't|isn't|aren't|wasn't|weren't"
-    r"|won't|fails?\s+to|failed\s+to)\b",
-    re.IGNORECASE,
-)
-_CN_NEG_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:并非|没有|不能|无法|尚未|难以|不|未|无)"
-)
-_EN_HEDGE_RE: Final[re.Pattern[str]] = re.compile(
-    r"\b(?:may|might|could|possibly|likely|potentially|probably"
-    r"|appears?\s+to|suggests?|indicates?)\b",
-    re.IGNORECASE,
-)
-_CN_HEDGE_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:可能|或许|似乎|倾向于|提示)"
-)
-_POS_DIR_RE: Final[re.Pattern[str]] = re.compile(
-    r"\b(?:promot|increas|enhanc|activat|upregulat|induc|improv)e[sd]?\b"
-    r"|\b(?:higher|exceeds?)\b"
-    r"|(?:促进|增加|提高|增强|激活|上调|诱导|改善|高于|多于)",
-    re.IGNORECASE,
-)
-_NEG_DIR_RE: Final[re.Pattern[str]] = re.compile(
-    r"\b(?:repress|suppress)(?:ed|es)?\b"
-    r"|\b(?:inhibit|prevent|block)(?:ed|s)?\b"
-    r"|\b(?:decreas|reduc|downregulat)e[sd]?\b"
-    r"|\blower\b|(?:抑制|降低|减少|下调|减弱|阻止|阻碍|低于|少于)",
-    re.IGNORECASE,
-)
-_CN_PRED_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:促进|抑制|调控|激活|诱导|导致|造成|引起|编码|结合|决定"
-    r"|增强|减弱|上调|下调|阻止|阻碍|改善|赋予|增加|降低|减少|提高"
-    r"|显著|高于|低于|多于|少于|表明|证明|显示|建议|推荐|参与|表达)"
-)
-_EN_KEY_VERB_RE: Final[re.Pattern[str]] = re.compile(
-    r"\b(?:promot\w*|repress\w*|inhibit\w*|suppress\w*|regulat\w*"
-    r"|activat\w*|caus\w*|induc\w*|driv\w*|leads?\s+to|results?\s+in"
-    r"|required\s+for|encod\w*|binds?|controls?|confers?|improv\w*"
-    r"|enhanc\w*|reduc\w*|increas\w*|decreas\w*|prevent\w*|blocks?"
-    r"|upregulat\w*|downregulat\w*|recommend\w*|shows?|demonstrat\w*"
-    r"|confirm\w*|significant\w*|higher|lower|more\s+than|less\s+than"
-    r"|compared\s+with|compared\s+to|therefore|thus|overall"
-    r"|in\s+conclusion)\b",
-    re.IGNORECASE,
-)
-_EN_COPULA_RE: Final[re.Pattern[str]] = re.compile(
-    r"\b(?:is|are|was|were|has|have|had|becomes?|remains?)\b",
-    re.IGNORECASE,
-)
-_NUMERIC_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:p\s*[<>≤≥=]\s*\d+(?:\.\d+)?(?:e[+-]?\d+)?)"
-    r"|(?:[<>≤≥]?\d+(?:\.\d+)?\s*(?:%|°c|℃|-fold|fold\b|mg|kg|g|ml|mm|cm)?)",
-    re.IGNORECASE,
-)
-_QUALIFIER_EN_RE: Final[re.Pattern[str]] = re.compile(
-    r"\b(?:under\s+[A-Za-z][A-Za-z0-9-]*(?:\s+(?:stress|conditions?|trials?))?"
-    r"|in\s+(?:field\s+trials?|greenhouse|vitro|vivo|seedlings?|roots?"
-    r"|leaves?|panicles?)"
-    r"|at\s+\d+(?:\.\d+)?\s*(?:°c|℃|k|m|mm|%|h|hr|days?)"
-    r"|compared\s+(?:with|to)\s+[A-Za-z0-9_-]+(?:\s+[A-Za-z0-9_-]+)?"
-    r"|p\s*[<>≤≥=]\s*\d+(?:\.\d+)?(?:e[+-]?\d+)?)",
-    re.IGNORECASE,
-)
-_QUALIFIER_CN_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:在[^，。；]{1,16}(?:条件下|环境中|处理下|背景下|试验中|中|时)"
-    r"|于[^，。；]{1,12}(?:条件下|处理下|中|时)"
-    r"|与[^，。；]{1,16}相比"
-    r"|相较于[^，。；]{1,16})"
-)
-_QUAL_PREFIX_RE: Final[re.Pattern[str]] = re.compile(
-    r"^(?:under|in|at)\s+", re.IGNORECASE
 )
 _SENTENCE_END_CHARS: Final[frozenset[str]] = frozenset(".!?。！？；;")
 _CONTEXT_WINDOW: Final[int] = 120
@@ -172,23 +81,6 @@ class _SentenceSpan:
     end: int
     trailing_refs: tuple[tuple[str, str], ...]
     trailing_has_unmapped: bool
-
-
-@dataclass(frozen=True, slots=True)
-class _SemanticFeatures:
-    neg: frozenset[str]
-    direction: frozenset[str]
-    hedge: frozenset[str]
-    numbers: frozenset[str]
-    qualifiers: frozenset[str]
-
-
-class _ProposalValidationError(ValueError):
-    """Controlled validation failure without leaking private payloads."""
-
-    def __init__(self, reason_code: str) -> None:
-        super().__init__(reason_code)
-        self.reason_code = reason_code
 
 
 def _is_valid_int(value: object) -> bool:
@@ -219,14 +111,6 @@ def _validate_section_spans(
     return validated
 
 
-def _trim_span(text: str, start: int, end: int) -> tuple[int, int] | None:
-    while start < end and text[start].isspace():
-        start += 1
-    while end > start and text[end - 1].isspace():
-        end -= 1
-    return (start, end) if start < end else None
-
-
 def _append_paragraph_segments(
     raw_text: str,
     region_start: int,
@@ -234,16 +118,16 @@ def _append_paragraph_segments(
     section_id: str | None,
     out: list[TextSpan],
 ) -> None:
-    region = raw_text[region_start:region_end]
+    region = raw_text[slice(region_start, region_end)]
     cursor = 0
     for match in _PARAGRAPH_BREAK_RE.finditer(region):
-        trimmed = _trim_span(
+        trimmed = trim_span(
             raw_text, region_start + cursor, region_start + match.start()
         )
         if trimmed is not None:
             out.append(TextSpan(trimmed[0], trimmed[1], section_id))
         cursor = match.end()
-    trimmed_tail = _trim_span(raw_text, region_start + cursor, region_end)
+    trimmed_tail = trim_span(raw_text, region_start + cursor, region_end)
     if trimmed_tail is not None:
         out.append(TextSpan(trimmed_tail[0], trimmed_tail[1], section_id))
 
@@ -308,7 +192,7 @@ def _build_citation_lookup(
 def _expand_numeric_part(
     part: str, lookup: Mapping[str, tuple[str, str]]
 ) -> tuple[list[tuple[str, str]], list[str]]:
-    range_match = _NUMERIC_RANGE_RE.fullmatch(part)
+    range_match = NUMERIC_RANGE_RE.fullmatch(part)
     if range_match is not None:
         lo, hi = int(range_match.group(1)), int(range_match.group(2))
         if hi >= lo and hi - lo <= _MAX_RANGE_EXPAND:
@@ -333,7 +217,7 @@ def _resolve_bracket_group(
     if exact is not None:
         return [exact], []
     parts = [p.strip() for p in re.split(r"[,;]", stripped) if p.strip()]
-    if len(parts) > 1 or _NUMERIC_RANGE_RE.fullmatch(stripped):
+    if len(parts) > 1 or NUMERIC_RANGE_RE.fullmatch(stripped):
         resolved: list[tuple[str, str]] = []
         unmapped: list[str] = []
         for part in parts:
@@ -341,7 +225,7 @@ def _resolve_bracket_group(
             resolved.extend(hits)
             unmapped.extend(misses)
         return resolved, unmapped
-    if _CITATION_LIKE_RE.fullmatch(stripped):
+    if CITATION_LIKE_RE.fullmatch(stripped):
         return [], [raw_token]
     return [], []
 
@@ -351,7 +235,7 @@ def _extract_refs_in_text(
 ) -> tuple[list[tuple[str, str]], list[str]]:
     resolved: list[tuple[str, str]] = []
     unmapped: list[str] = []
-    for match in _CITATION_GROUP_RE.finditer(text):
+    for match in CITATION_GROUP_RE.finditer(text):
         hits, misses = _resolve_bracket_group(match.group(1), lookup)
         resolved.extend(p for p in hits if p not in resolved)
         unmapped.extend(m for m in misses if m not in unmapped)
@@ -420,150 +304,19 @@ def _split_sentences(
                 if close == -1:
                     break
                 end = close + 1
-        trimmed = _trim_span(raw_text, cursor, end)
+        trimmed = trim_span(raw_text, cursor, end)
         if trimmed is not None:
             spans.append(trimmed)
         cursor = idx = end
-    tail = _trim_span(raw_text, cursor, seg_end)
+    tail = trim_span(raw_text, cursor, seg_end)
     if tail is not None:
         spans.append(tail)
     return [
-        _SentenceSpan(s, e, *(_extract_trailing_refs(raw_text[s:e], lookup)))
+        _SentenceSpan(
+            s, e, *(_extract_trailing_refs(raw_text[slice(s, e)], lookup))
+        )
         for s, e in spans
     ]
-
-
-def _clean_claim_text(text: str) -> str:
-    cleaned = _CITATION_GROUP_RE.sub("", text)
-    cleaned = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", cleaned)
-    return _MULTI_SPACE_RE.sub(" ", cleaned).strip()
-
-
-def _has_clause_predicate(text: str) -> bool:
-    clean = _clean_claim_text(text)
-    return bool(
-        _CN_PRED_RE.search(clean)
-        or _CN_NEG_RE.search(clean)
-        or _EN_KEY_VERB_RE.search(clean)
-        or _EN_NEG_RE.search(clean)
-        or _EN_COPULA_RE.search(clean)
-    )
-
-
-def _split_clauses_by_matches(
-    raw_text: str,
-    start: int,
-    end: int,
-    matches: Sequence[re.Match[str]],
-    *,
-    require_predicates: bool,
-) -> list[tuple[int, int]]:
-    sentence = raw_text[start:end]
-    parts: list[tuple[int, int]] = []
-    cursor = 0
-    for match in matches:
-        if require_predicates and not (
-            _has_clause_predicate(sentence[slice(cursor, match.start())])
-            and _has_clause_predicate(sentence[slice(match.end(), None)])
-        ):
-            continue
-        trimmed = _trim_span(raw_text, start + cursor, start + match.start())
-        if trimmed is not None:
-            parts.append(trimmed)
-        cursor = match.end()
-    if not parts:
-        return [(start, end)]
-    tail = _trim_span(raw_text, start + cursor, end)
-    return [*parts, tail] if tail is not None else [(start, end)]
-
-
-def _split_clauses(
-    raw_text: str, start: int, end: int
-) -> list[tuple[int, int]]:
-    sentence = raw_text[start:end]
-    en_matches = list(_CLAUSE_SPLIT_EN_RE.finditer(sentence))
-    if en_matches:
-        return _split_clauses_by_matches(
-            raw_text, start, end, en_matches, require_predicates=True
-        )
-    cn_matches = list(_CLAUSE_SPLIT_CN_RE.finditer(sentence))
-    if cn_matches:
-        return _split_clauses_by_matches(
-            raw_text, start, end, cn_matches, require_predicates=False
-        )
-    return [(start, end)]
-
-
-def _polarity_direction_hedge(
-    text: str,
-) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
-    clean = _clean_claim_text(text)
-    neg = {m.group(0).casefold() for m in _EN_NEG_RE.finditer(clean)}
-    neg.update(m.group(0) for m in _CN_NEG_RE.finditer(clean))
-    hedge = {m.group(0).casefold() for m in _EN_HEDGE_RE.finditer(clean)}
-    hedge.update(m.group(0) for m in _CN_HEDGE_RE.finditer(clean))
-    dirs: set[str] = set()
-    if _POS_DIR_RE.search(clean):
-        dirs.add("pos")
-    if _NEG_DIR_RE.search(clean):
-        dirs.add("neg")
-    return frozenset(neg), frozenset(dirs), frozenset(hedge)
-
-
-def _numeric_tokens(text: str) -> frozenset[str]:
-    clean = _clean_claim_text(text)
-    return frozenset(
-        re.sub(r"\s+", "", m.group(0).casefold())
-        for m in _NUMERIC_RE.finditer(clean)
-        if m.group(0).strip()
-    )
-
-
-def _extract_qualifiers(text: str) -> tuple[str, ...]:
-    clean = _clean_claim_text(text)
-    found = [
-        m.group(0).strip().rstrip(".,;")
-        for m in _QUALIFIER_EN_RE.finditer(clean)
-    ]
-    found.extend(
-        m.group(0).strip().rstrip("，。；")
-        for m in _QUALIFIER_CN_RE.finditer(clean)
-    )
-    return tuple(sorted(set(found)))
-
-
-def _canonical_qualifier(value: str) -> str:
-    norm = unicodedata.normalize("NFC", value).strip().casefold()
-    norm = _QUAL_PREFIX_RE.sub("", norm)
-    return _MULTI_SPACE_RE.sub(" ", norm).rstrip(".,;，。；")
-
-
-def _extract_features(
-    text: str, qualifiers: tuple[str, ...] = ()
-) -> _SemanticFeatures:
-    combined = " ; ".join((text, *qualifiers)) if qualifiers else text
-    neg, dirs, hedge = _polarity_direction_hedge(combined)
-    quals = frozenset(
-        _canonical_qualifier(q)
-        for q in (*_extract_qualifiers(text), *qualifiers)
-    )
-    return _SemanticFeatures(
-        neg, dirs, hedge, _numeric_tokens(combined), quals
-    )
-
-
-def _is_key_claim(quote: str, *, has_citation: bool) -> bool:
-    clean = _clean_claim_text(quote)
-    if not clean or _HEADING_ONLY_RE.fullmatch(clean):
-        return False
-    return bool(
-        has_citation
-        or _NUMERIC_RE.search(clean)
-        or _EN_NEG_RE.search(clean)
-        or _CN_NEG_RE.search(clean)
-        or _EN_KEY_VERB_RE.search(clean)
-        or _CN_PRED_RE.search(clean)
-    )
 
 
 def _extract_clause_proposal(
@@ -573,11 +326,8 @@ def _extract_clause_proposal(
     lookup: Mapping[str, tuple[str, str]],
     section_id: str | None,
 ) -> ClaimProposal | None:
-    prefix = _LEADING_DECOR_PREFIX_RE.match(
-        raw_text[slice(clause[0], clause[1])]
-    )
-    start = clause[0] + (prefix.end() if prefix is not None else 0)
-    trimmed = _trim_span(raw_text, start, clause[1])
+    start = trim_decorative_prefix(raw_text, clause[0], clause[1])
+    trimmed = trim_span(raw_text, start, clause[1])
     if trimmed is None:
         return None
     quote = raw_text[slice(trimmed[0], trimmed[1])]
@@ -585,15 +335,18 @@ def _extract_clause_proposal(
     has_cit = bool(
         hits or misses or sent.trailing_refs or sent.trailing_has_unmapped
     )
-    claim_text = _clean_claim_text(quote)
-    if not claim_text or not _is_key_claim(quote, has_citation=has_cit):
+    known_refs = frozenset(lookup)
+    claim_text = clean_claim_text(quote, known_refs)
+    if not claim_text or not is_key_claim(
+        quote, has_citation=has_cit, known_refs=known_refs
+    ):
         return None
     return ClaimProposal(
         text=claim_text,
         quote=quote,
         span=TextSpan(trimmed[0], trimmed[1], section_id),
         context=raw_text[slice(sent.start, sent.end)],
-        qualifiers=_extract_qualifiers(quote),
+        qualifiers=extract_qualifiers(quote),
     )
 
 
@@ -605,36 +358,13 @@ def _default_extract_segment(
     for sent in _split_sentences(
         answer.text, segment.start, segment.end, lookup
     ):
-        for clause in _split_clauses(answer.text, sent.start, sent.end):
+        for clause in split_clauses(answer.text, sent.start, sent.end):
             prop = _extract_clause_proposal(
                 answer.text, clause, sent, lookup, segment.section_id
             )
             if prop is not None:
                 proposals.append(prop)
     return proposals
-
-
-def _check_semantic_preservation(proposal: ClaimProposal) -> None:
-    q_feat = _extract_features(proposal.quote)
-    t_feat = _extract_features(proposal.text)
-    c_feat = _extract_features(proposal.text, proposal.qualifiers)
-    invented = (
-        not t_feat.neg.issubset(q_feat.neg)
-        or not t_feat.direction.issubset(q_feat.direction)
-        or not t_feat.numbers.issubset(q_feat.numbers)
-    )
-    if invented:
-        raise _ProposalValidationError("qualifier_or_polarity_dropped")
-    if len(_split_clauses(proposal.quote, 0, len(proposal.quote))) <= 1:
-        dropped = (
-            q_feat.neg != c_feat.neg
-            or q_feat.direction != c_feat.direction
-            or not q_feat.numbers.issubset(c_feat.numbers)
-            or not q_feat.hedge.issubset(c_feat.hedge)
-            or not q_feat.qualifiers.issubset(c_feat.qualifiers)
-        )
-        if dropped:
-            raise _ProposalValidationError("qualifier_or_polarity_dropped")
 
 
 def _bind_citations(
@@ -645,10 +375,10 @@ def _bind_citations(
     pairs: list[tuple[str, str]] = []
     if proposal.citation_refs is not None:
         if not isinstance(proposal.citation_refs, (tuple, list)):
-            raise _ProposalValidationError("unmapped_explicit_citation")
+            raise ProposalValidationError("unmapped_explicit_citation")
         for ref in proposal.citation_refs:
             if not isinstance(ref, str) or ref not in lookup:
-                raise _ProposalValidationError("unmapped_explicit_citation")
+                raise ProposalValidationError("unmapped_explicit_citation")
             pairs.append(lookup[ref])
     else:
         hits, misses = _extract_refs_in_text(proposal.quote, lookup)
@@ -677,30 +407,13 @@ def _bind_citations(
     return tuple(checks)
 
 
-def _merge_key(text: str, qualifiers: tuple[str, ...]) -> tuple[object, ...]:
-    norm_text = unicodedata.normalize("NFC", text).strip().casefold()
-    norm_text = _TRAILING_PUNCT_RE.sub(
-        "", _MULTI_SPACE_RE.sub(" ", norm_text)
-    ).strip()
-    neg, dirs, hedge = _polarity_direction_hedge(text)
-    quals = tuple(sorted({_canonical_qualifier(q) for q in qualifiers}))
-    return (
-        norm_text,
-        tuple(sorted(neg)),
-        tuple(sorted(dirs)),
-        tuple(sorted(hedge)),
-        tuple(sorted(_numeric_tokens(text))),
-        quals,
-    )
-
-
 def _normalize_qualifiers(raw_quals: object) -> tuple[str, ...]:
     if not isinstance(raw_quals, (tuple, list)):
-        raise _ProposalValidationError("invalid_qualifier")
+        raise ProposalValidationError("invalid_qualifier")
     cleaned: list[str] = []
     for qual in raw_quals:
         if not isinstance(qual, str) or not qual.strip() or "\x00" in qual:
-            raise _ProposalValidationError("invalid_qualifier")
+            raise ProposalValidationError("invalid_qualifier")
         cleaned.append(qual.strip())
     return tuple(sorted(set(cleaned)))
 
@@ -713,27 +426,27 @@ def _validate_proposal(
     sentences: Sequence[_SentenceSpan],
 ) -> _ValidatedOccurrence:
     if not isinstance(raw_item, ClaimProposal):
-        raise _ProposalValidationError("invalid_proposal_type")
+        raise ProposalValidationError("invalid_proposal_type")
     if (
         not isinstance(raw_item.text, str)
         or not raw_item.text.strip()
         or "\x00" in raw_item.text
     ):
-        raise _ProposalValidationError("empty_claim_text")
+        raise ProposalValidationError("empty_claim_text")
     if (
         raw_item.start < segment.start
         or raw_item.end > segment.end
         or raw_item.end <= raw_item.start
     ):
-        raise _ProposalValidationError("span_out_of_segment")
+        raise ProposalValidationError("span_out_of_segment")
     actual = answer.text[slice(raw_item.start, raw_item.end)]
     if not isinstance(raw_item.quote, str) or raw_item.quote != actual:
-        raise _ProposalValidationError("quote_slice_mismatch")
+        raise ProposalValidationError("quote_slice_mismatch")
     if (
         raw_item.section_id is not None
         and raw_item.section_id != segment.section_id
     ):
-        raise _ProposalValidationError("section_mismatch")
+        raise ProposalValidationError("section_mismatch")
     if raw_item.context is None:
         context = segment.context
     elif (
@@ -743,7 +456,7 @@ def _validate_proposal(
     ):
         context = raw_item.context
     else:
-        raise _ProposalValidationError("invalid_context")
+        raise ProposalValidationError("invalid_context")
     quals = _normalize_qualifiers(raw_item.qualifiers)
     span = TextSpan(raw_item.start, raw_item.end, segment.section_id)
     normalized = ClaimProposal(
@@ -754,7 +467,7 @@ def _validate_proposal(
         qualifiers=quals,
         citation_refs=raw_item.citation_refs,
     )
-    _check_semantic_preservation(normalized)
+    check_semantic_preservation(normalized)
     containing = next(
         (s for s in sentences if s.start <= span.start and span.end <= s.end),
         None,
@@ -766,7 +479,7 @@ def _validate_proposal(
         span=span,
         qualifiers=quals,
         original_citations=_bind_citations(normalized, lookup, containing),
-        merge_key=_merge_key(normalized.text, quals),
+        merge_key=merge_key(normalized.text, quals),
     )
 
 
@@ -877,7 +590,7 @@ async def _invoke_extractor(
     try:
         return await extractor(segment, answer)
     except Exception as exc:
-        raise _ProposalValidationError(
+        raise ProposalValidationError(
             f"extractor_error:{type(exc).__name__}"
         ) from exc
 
@@ -903,12 +616,12 @@ async def _run_segment(
         if not isinstance(raw_proposals, Sequence) or isinstance(
             raw_proposals, (str, bytes)
         ):
-            raise _ProposalValidationError("invalid_proposal_type")
+            raise ProposalValidationError("invalid_proposal_type")
         accepted = [
             _validate_proposal(item, segment, answer, lookup, sentences)
             for item in raw_proposals
         ]
-    except _ProposalValidationError as exc:
+    except ProposalValidationError as exc:
         accepted = []
         reason = exc.reason_code
     status: SegmentStatus = "failed" if reason is not None else "completed"

@@ -141,7 +141,7 @@ async def _check_shared_and_distinct_citations() -> None:
 
 
 def _build_f1_answer() -> FrozenAnswer:
-    abs_part = "🌾水稻 OsSYN1 promotes elongation [1]."
+    abs_part = "🌾 OsSYN1 promotes elongation [1]."
     res_part = (
         "OsSYN1 promotes elongation [2].\n"
         "OsSYN1 does not promote elongation [3].\n"
@@ -178,7 +178,7 @@ async def _check_f1_e3_scopes(ans_f1: FrozenAnswer) -> None:
     )
     occ_abs, occ_res = dup.occurrences
     assert occ_abs.section_id == "abstract"
-    assert occ_abs.start == 4
+    assert occ_abs.start == 2
     assert occ_abs.quote == "OsSYN1 promotes elongation [1]."
     assert [c.citation_ref for c in occ_abs.original_citations] == ["[1]"]
     assert occ_res.section_id == "results"
@@ -517,21 +517,34 @@ async def test_direction_inversion_and_qualifier_merge_guard() -> None:
         == "qualifier_or_polarity_dropped"
     )
 
+    qual_text = (
+        "Under drought. OsSYN1 promotes elongation [1].\n\n"
+        "Under salinity. OsSYN1 promotes elongation [2]."
+    )
+    qual_ans = _freeze(
+        qual_text,
+        raw_citation_map=(("[1]", "doc-1"), ("[2]", "doc-2")),
+    )
+
     async def diff_qualifiers(
         seg: ExtractionSegment, _ans: FrozenAnswer
     ) -> Sequence[ClaimProposal]:
         qual = ("drought",) if "[1]" in seg.text else ("salinity",)
+        q_idx = seg.text.index("OsSYN1")
+        q_start = seg.start + q_idx
+        q_text = seg.text[q_idx:]
         return (
             ClaimProposal(
                 text="OsSYN1 promotes elongation.",
-                quote=seg.text,
-                span=seg.span,
+                quote=q_text,
+                span=TextSpan(q_start, seg.end, seg.section_id),
+                context=seg.text,
                 qualifiers=qual,
             ),
         )
 
     inv_split = await extract_inventory(
-        ans, _plan("all"), extractor=diff_qualifiers
+        qual_ans, _plan("all"), extractor=diff_qualifiers
     )
     assert inv_split.inventory_status == "complete"
     assert len(inv_split.claims) == 2
@@ -637,3 +650,265 @@ def test_segment_and_inventory_type_invariants() -> None:
             inventory_status="complete",
             selected_occurrence_ids=("missing-occ",),
         )
+
+
+@pytest.mark.asyncio
+async def test_prefix_preservation_subjects_thresholds_and_species() -> None:
+    """Verify prefixes strip only unambiguous bullets or bare emojis."""
+    bold_ans = _freeze(
+        "**OsSYN1** promotes elongation [1].\n\n"
+        "**OsSYN2** promotes elongation [1].",
+        raw_citation_map=(("[1]", "doc-1"),),
+    )
+    inv_bold = await extract_inventory(bold_ans, _plan("all"))
+    assert len(inv_bold.claims) == 2
+    assert {c.text for c in inv_bold.claims} == {
+        "**OsSYN1** promotes elongation.",
+        "**OsSYN2** promotes elongation.",
+    }
+    assert all(c.occurrences[0].start in (0, 37) for c in inv_bold.claims)
+
+    species_ans = _freeze(
+        "🌾水稻 OsSYN1 promotes elongation [1].\n\n"
+        "🌾玉米 OsSYN1 promotes elongation [1].",
+        raw_citation_map=(("[1]", "doc-1"),),
+    )
+    inv_sp = await extract_inventory(species_ans, _plan("all"))
+    assert len(inv_sp.claims) == 2
+    assert {c.text for c in inv_sp.claims} == {
+        "🌾水稻 OsSYN1 promotes elongation.",
+        "🌾玉米 OsSYN1 promotes elongation.",
+    }
+
+    preserved_lines = (
+        "-5°C reduces germination [1].",
+        ">2-fold induction occurs [1].",
+        "≥10 mg/kg inhibits growth [1].",
+        "~30% reduction occurred [1].",
+        "[WT] plants show higher yield [1].",
+        '"Rice" promotes growth.',
+    )
+    for line in preserved_lines:
+        ans = _freeze(line, raw_citation_map=(("[1]", "doc-1"),))
+        inv = await extract_inventory(ans, _plan("all"))
+        assert len(inv.claims) == 1, line
+        occ = inv.claims[0].occurrences[0]
+        assert occ.start == 0, line
+        assert occ.quote == line, line
+    wt_inv = await extract_inventory(
+        _freeze(
+            "[WT] plants show higher yield [1].",
+            raw_citation_map=(("[1]", "doc-1"),),
+        ),
+        _plan("all"),
+    )
+    assert wt_inv.claims[0].text.startswith("[WT] ")
+
+    for bullet in ("- ", "* "):
+        b_text = f"{bullet}OsSYN1 promotes elongation [1]."
+        b_inv = await extract_inventory(
+            _freeze(b_text, raw_citation_map=(("[1]", "doc-1"),)), _plan("all")
+        )
+        assert b_inv.claims[0].occurrences[0].start == len(bullet)
+
+
+@pytest.mark.asyncio
+async def test_numeric_signs_and_unit_boundaries() -> None:
+    """Verify signed numbers and unit boundaries never conflate."""
+    signed_temp = _freeze(
+        "-5°C reduces germination [1].\n\n5°C reduces germination [1].",
+        raw_citation_map=(("[1]", "doc-1"),),
+    )
+    inv_temp = await extract_inventory(signed_temp, _plan("all"))
+    assert len(inv_temp.claims) == 2
+
+    signed_pct = _freeze(
+        "OsSYN1 changes yield by -20% [1].\n\n"
+        "OsSYN1 changes yield by +20% [1].",
+        raw_citation_map=(("[1]", "doc-1"),),
+    )
+    inv_pct = await extract_inventory(signed_pct, _plan("all"))
+    assert len(inv_pct.claims) == 2
+
+    gene_vs_gram = _freeze(
+        "OsSYN1 affects 20 genes [1].",
+        raw_citation_map=(("[1]", "doc-1"),),
+    )
+    swap_prop = (
+        ClaimProposal(
+            text="OsSYN1 affects 20 g.",
+            quote="OsSYN1 affects 20 genes [1].",
+            span=TextSpan(0, 28),
+        ),
+    )
+    inv_swap = await extract_inventory(
+        gene_vs_gram, _plan("all"), extractor=_make_stub(swap_prop)
+    )
+    assert inv_swap.inventory_status == "incomplete"
+    assert (
+        inv_swap.segment_results[0].failure_reason
+        == "qualifier_or_polarity_dropped"
+    )
+
+
+@pytest.mark.asyncio
+async def test_qualifier_phrase_coverage_and_prepositions() -> None:
+    """Verify faithful longer qualifiers pass and in/at stay distinct."""
+    cases = (
+        (
+            "OsSYN1 increases yield compared with Nipponbare control lines "
+            "[1].",
+            "OsSYN1 increases yield.",
+            ("compared with Nipponbare control lines",),
+        ),
+        (
+            "OsSYN1 promotes elongation under severe drought stress [1].",
+            "OsSYN1 promotes elongation.",
+            ("under severe drought stress",),
+        ),
+        (
+            "OsSYN1 promotes elongation at 25°C for 48 h [1].",
+            "OsSYN1 promotes elongation.",
+            ("at 25°C for 48 h",),
+        ),
+    )
+    for raw_text, claim_text, quals in cases:
+        ans = _freeze(raw_text, raw_citation_map=(("[1]", "doc-1"),))
+        prop = (
+            ClaimProposal(
+                text=claim_text,
+                quote=raw_text,
+                span=TextSpan(0, len(raw_text)),
+                qualifiers=quals,
+            ),
+        )
+        inv = await extract_inventory(
+            ans, _plan("all"), extractor=_make_stub(prop)
+        )
+        assert inv.inventory_status == "complete", raw_text
+        assert len(inv.claims) == 1, raw_text
+
+    prep_text = "OsSYN1 increases growth in 10 days [1]."
+    prep_ans = _freeze(prep_text, raw_citation_map=(("[1]", "doc-1"),))
+    bad_prep = (
+        ClaimProposal(
+            text="OsSYN1 increases growth.",
+            quote=prep_text,
+            span=TextSpan(0, len(prep_text)),
+            qualifiers=("at 10 days",),
+        ),
+    )
+    inv_prep = await extract_inventory(
+        prep_ans, _plan("all"), extractor=_make_stub(bad_prep)
+    )
+    assert inv_prep.inventory_status == "incomplete"
+    assert (
+        inv_prep.segment_results[0].failure_reason
+        == "qualifier_or_polarity_dropped"
+    )
+
+    two_prep = _freeze(
+        "OsSYN1 increases growth in 10 days [1].\n\n"
+        "OsSYN1 increases growth at 10 days [1].",
+        raw_citation_map=(("[1]", "doc-1"),),
+    )
+    inv_two_prep = await extract_inventory(two_prep, _plan("all"))
+    assert len(inv_two_prep.claims) == 2
+
+
+@pytest.mark.asyncio
+async def test_semantic_preservation_closes_bypass_holes() -> None:
+    """Verify multi-clause, invented hedge/qual, and hidden neg bypasses."""
+    multi_text = (
+        "OsSYN1 does not promote elongation under drought by 20% "
+        "and OsSYN2 may repress flowering [1]."
+    )
+    multi_ans = _freeze(multi_text, raw_citation_map=(("[1]", "doc-1"),))
+    bad_multi = (
+        "OsSYN1 promotes elongation.",
+        "OsSYN1 does not promote elongation by 20%.",
+        "OsSYN1 does not promote elongation under drought.",
+        "OsSYN1 may not promote elongation under drought by 20%.",
+    )
+    for bad_text in bad_multi:
+        prop = (
+            ClaimProposal(
+                text=bad_text,
+                quote=multi_text,
+                span=TextSpan(0, len(multi_text)),
+            ),
+        )
+        inv = await extract_inventory(
+            multi_ans, _plan("all"), extractor=_make_stub(prop)
+        )
+        assert inv.inventory_status == "incomplete", bad_text
+        assert (
+            inv.segment_results[0].failure_reason
+            == "qualifier_or_polarity_dropped"
+        ), bad_text
+
+    good_multi = (
+        ClaimProposal(
+            text="OsSYN1 does not promote elongation under drought by 20%.",
+            quote=multi_text,
+            span=TextSpan(0, len(multi_text)),
+        ),
+        ClaimProposal(
+            text="OsSYN2 may repress flowering.",
+            quote=multi_text,
+            span=TextSpan(0, len(multi_text)),
+        ),
+    )
+    inv_good = await extract_inventory(
+        multi_ans, _plan("all"), extractor=_make_stub(good_multi)
+    )
+    assert inv_good.inventory_status == "complete"
+    assert len(inv_good.claims) == 2
+
+    plain_text = "OsSYN1 promotes elongation [1]."
+    plain_ans = _freeze(plain_text, raw_citation_map=(("[1]", "doc-1"),))
+    for bad_prop in (
+        ClaimProposal(
+            text="OsSYN1 may promote elongation.",
+            quote=plain_text,
+            span=TextSpan(0, len(plain_text)),
+        ),
+        ClaimProposal(
+            text="OsSYN1 promotes elongation under drought.",
+            quote=plain_text,
+            span=TextSpan(0, len(plain_text)),
+        ),
+        ClaimProposal(
+            text="OsSYN1 promotes elongation.",
+            quote=plain_text,
+            span=TextSpan(0, len(plain_text)),
+            qualifiers=("under drought",),
+        ),
+    ):
+        inv = await extract_inventory(
+            plain_ans, _plan("all"), extractor=_make_stub((bad_prop,))
+        )
+        assert inv.inventory_status == "incomplete"
+        assert (
+            inv.segment_results[0].failure_reason
+            == "qualifier_or_polarity_dropped"
+        )
+
+    neg_text = "OsSYN1 does not promote elongation [1]."
+    neg_ans = _freeze(neg_text, raw_citation_map=(("[1]", "doc-1"),))
+    hidden_neg = (
+        ClaimProposal(
+            text="OsSYN1 promotes elongation.",
+            quote=neg_text,
+            span=TextSpan(0, len(neg_text)),
+            qualifiers=("does not",),
+        ),
+    )
+    inv_hidden = await extract_inventory(
+        neg_ans, _plan("all"), extractor=_make_stub(hidden_neg)
+    )
+    assert inv_hidden.inventory_status == "incomplete"
+    assert (
+        inv_hidden.segment_results[0].failure_reason
+        == "qualifier_or_polarity_dropped"
+    )
