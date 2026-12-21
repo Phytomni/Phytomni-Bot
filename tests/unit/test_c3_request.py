@@ -674,6 +674,203 @@ def test_agent_validation_commitment_and_locking() -> None:
         lock_plan_at_routing(admitted, "knowledge")
 
 
+def test_negated_supplement_phrases_never_invert() -> None:
+    """Verify negated CN/EN supplement phrases resolve to False."""
+    for query in (
+        "请核验，不要补充外部文献",
+        "请核验，不要检索新文献",
+        "请核验，无需检索新文献",
+        "请核验，不要做补充检索",
+        "please verify without retrieving additional papers",
+        "please verify, do not retrieve additional literature",
+        "please verify, don't do supplemental search",
+        "please verify without doing supplemental retrieval",
+    ):
+        plan = resolve_request(
+            "review", extract_verification_intent(query), None
+        )
+        assert plan.mode == "all", query
+        assert plan.supplement_requested is False, query
+
+    with pytest.raises(ClarificationRequired) as exc_mix:
+        extract_verification_intent("请核验，补充检索但不要补充外部文献")
+    assert exc_mix.value.reason_code == "conflicting_supplement"
+
+
+def test_recheck_rejects_extra_ids_supplement_and_scopes() -> None:
+    """Verify recheck never drops extra IDs, supplement, or scope cues."""
+    for query in (
+        "复核 ver-001 和 ver-002",
+        "recheck ver-001 and ver-002",
+        "复核 ver-001, ver-002",
+        "复核 ver-001，复核 ver-002",
+        "复核 ver-001 并补充检索",
+        "复核 ver-001，不要补充检索",
+        "复核 ver-001，只核验摘要",
+        "复核 ver-001 全部",
+        "复核 ver-001 这一部分",
+        "复核 ver-001 上述内容",
+        "复核 ver-001 “OsSYN1 increases yield”",
+    ):
+        with pytest.raises(ClarificationRequired) as exc:
+            extract_verification_intent(query)
+        assert exc.value.reason_code == "conflicting_recheck", query
+
+
+def test_quoted_text_masked_and_broad_all_phrases() -> None:
+    """Verify quotes do not leak cues and broad all-phrases stay all."""
+    quote_all = extract_verification_intent(
+        "核验“all rice plants tolerate salt”"
+    )
+    assert quote_all is not None
+    assert quote_all.mode == "selected"
+    assert quote_all.targets == VerificationTargets(
+        quotes=("all rice plants tolerate salt",)
+    )
+
+    quote_sec = extract_verification_intent(
+        "核验“this method improves results”"
+    )
+    assert quote_sec is not None
+    assert quote_sec.mode == "selected"
+    assert quote_sec.targets == VerificationTargets(
+        quotes=("this method improves results",)
+    )
+
+    quote_supp = extract_verification_intent(
+        "核验“supplemental retrieval failed”"
+    )
+    assert quote_supp is not None
+    assert quote_supp.mode == "selected"
+    assert quote_supp.supplement is None
+    assert quote_supp.targets == VerificationTargets(
+        quotes=("supplemental retrieval failed",)
+    )
+
+    quote_single = extract_verification_intent(
+        "verify 'OsSYN1 increases yield'"
+    )
+    assert quote_single is not None
+    assert quote_single.targets == VerificationTargets(
+        quotes=("OsSYN1 increases yield",)
+    )
+    assert (
+        resolve_request("review", quote_single, None).targets
+        == quote_single.targets
+    )
+
+    for all_query in (
+        "请核验全部结论",
+        "请核验所有结果",
+        "verify the full answer summary",
+        "请核验所有关键事实",
+    ):
+        intent = extract_verification_intent(all_query)
+        assert intent is not None, all_query
+        assert intent.mode == "all", all_query
+
+    with pytest.raises(ClarificationRequired) as exc_conflict:
+        extract_verification_intent("请核验全部结论，但只核验摘要")
+    assert exc_conflict.value.reason_code == "conflicting_scope"
+
+
+def test_negated_verify_lists_stopwords_and_empty_targets() -> None:
+    """Verify verify conflicts, conjoined lists, stopwords, and empties."""
+    for conflict_query in (
+        "请核验，不要核验摘要",
+        "请核验，不要核验",
+        "please verify, do not verify",
+        "不要核验，复核 ver-001",
+    ):
+        with pytest.raises(ClarificationRequired) as exc:
+            extract_verification_intent(conflict_query)
+        assert exc.value.reason_code == "conflicting_scope", conflict_query
+
+    in_abs = extract_verification_intent("verify claims in abstract")
+    assert in_abs is not None
+    assert in_abs.targets == VerificationTargets(section_ids=("abstract",))
+
+    claims_only = extract_verification_intent("verify claims only")
+    assert claims_only is not None
+    assert claims_only.mode == "all"
+    assert claims_only.targets is None
+
+    c_en = extract_verification_intent("verify claim c1 and c2")
+    assert c_en is not None
+    assert c_en.targets == VerificationTargets(claim_ids=("c1", "c2"))
+
+    c_cn = extract_verification_intent("核验事实 c1 和 c2")
+    assert c_cn is not None
+    assert c_cn.targets == VerificationTargets(claim_ids=("c1", "c2"))
+
+    s_en = extract_verification_intent("verify section sec_1 and sec_2")
+    assert s_en is not None
+    assert s_en.targets == VerificationTargets(section_ids=("sec_1", "sec_2"))
+
+    s_cn = extract_verification_intent("核验章节 sec_1 和 sec_2")
+    assert s_cn is not None
+    assert s_cn.targets == VerificationTargets(section_ids=("sec_1", "sec_2"))
+
+    for empty_query in (
+        "核验“”",
+        'verify "   "',
+        "verify ''",
+        "verify section ",
+        "verify section:",
+        "核验章节",
+        "verify claim ",
+    ):
+        with pytest.raises(ClarificationRequired) as exc_empty:
+            extract_verification_intent(empty_query)
+        assert exc_empty.value.reason_code == "empty_scope", empty_query
+
+
+def test_normalize_targets_wraps_model_construct_bypasses() -> None:
+    """Verify malformed bypassed targets raise ClarificationRequiredError."""
+    bad_targets_list = [
+        VerificationTargets.model_construct(
+            section_ids=("bad id!",), quotes=(), claim_ids=()
+        ),
+        VerificationTargets.model_construct(
+            section_ids=(), quotes=("   ",), claim_ids=()
+        ),
+        VerificationTargets.model_construct(
+            section_ids=(), quotes=(), claim_ids=("bad id!",)
+        ),
+        VerificationTargets.model_construct(
+            section_ids=cast(tuple[str, ...], "sec-1"),
+            quotes=(),
+            claim_ids=(),
+        ),
+        VerificationTargets.model_construct(
+            section_ids=(),
+            quotes=cast(tuple[str, ...], "hello"),
+            claim_ids=(),
+        ),
+        VerificationTargets.model_construct(
+            section_ids=(),
+            quotes=cast(tuple[str, ...], [{"a": 1}]),
+            claim_ids=(),
+        ),
+        VerificationTargets.model_construct(
+            section_ids=(),
+            quotes=(),
+            claim_ids=cast(tuple[str, ...], None),
+        ),
+    ]
+    for bad_targets in bad_targets_list:
+        bypassed = VerificationRequest.model_construct(
+            request_kind="initial",
+            mode="selected",
+            targets=bad_targets,
+            supplement=None,
+            recheck_of=None,
+        )
+        with pytest.raises(ClarificationRequired) as exc_bad:
+            resolve_request("review", None, bypassed)
+        assert exc_bad.value.reason_code == "invalid_option"
+
+
 def test_internal_types_invariants_and_immutability() -> None:
     """Verify frozen internal types enforce scope and digest invariants."""
     access = AccessContext(owner_id="owner-1")

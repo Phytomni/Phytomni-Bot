@@ -10,6 +10,8 @@ import re
 from dataclasses import replace
 from typing import Final
 
+from pydantic import ValidationError
+
 from ....contracts.canonical_json import canonical_sha256
 from ....contracts.claim_evidence import (
     ID_PATTERN,
@@ -78,23 +80,45 @@ _RECHECK_CUE_RE: Final[re.Pattern[str]] = re.compile(
     r"([A-Za-z0-9][A-Za-z0-9._:-]{0,127}))?",
     re.IGNORECASE,
 )
+_EXTRA_RECHECK_ID_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?:和|以及|及|与|or|and|[,，、])\s*"
+    r"(?=[A-Za-z0-9._:-]*[0-9._:-])"
+    r"([A-Za-z0-9][A-Za-z0-9._:-]{0,127})",
+    re.IGNORECASE,
+)
 _VERIFY_CUE_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:核验|核查|\bverify\b|\bfact[- ]?check\b)",
     re.IGNORECASE,
 )
+_SUPPLEMENT_CN_ATOM: Final[str] = (
+    r"补充外部文献|补充检索|补充文献|补检|补查|检索新文献"
+)
+_SUPPLEMENT_EN_ATOM: Final[str] = (
+    r"supplement(?:al|ary)?(?:\s+(?:search|retrieval|literature|papers?))?"
+    r"|additional\s+(?:papers?|sources?|literature|retrieval|search)"
+    r"|retriev(?:e|ing)\s+additional\s+"
+    r"(?:papers?|sources?|literature)"
+)
+_POSITIVE_SUPPLEMENT_RE: Final[re.Pattern[str]] = re.compile(
+    rf"(?:{_SUPPLEMENT_CN_ATOM})|\b(?:{_SUPPLEMENT_EN_ATOM})\b",
+    re.IGNORECASE,
+)
 _NEGATED_SUPPLEMENT_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:不|不要|无需|不用|禁止|无)(?:要)?(?:做|进行)?(?:补充检索|补检|补查)"
-    r"|不检索新文献|仅核验已有证据"
-    r"|\b(?:without|no|don't|do\s+not)\s+"
-    r"(?:supplement(?:al|ary)?(?:\s+(?:search|retrieval))?"
-    r"|additional\s+(?:papers|retrieval|search))\b"
+    rf"(?:不|不要|无需|不用|不必|禁止|免|无)(?:要|再)?(?:做|进行)?"
+    rf"(?:{_SUPPLEMENT_CN_ATOM})"
+    r"|仅核验已有证据"
+    rf"|\b(?:without|no|don't|do\s+not|skip|avoid)\s+"
+    rf"(?:(?:do|doing|perform|performing|run|running)\s+)?"
+    rf"(?:{_SUPPLEMENT_EN_ATOM})\b"
     r"|\bonly\s+existing\s+evidence\b",
     re.IGNORECASE,
 )
-_POSITIVE_SUPPLEMENT_RE: Final[re.Pattern[str]] = re.compile(
-    r"补充检索|补检|补查|补充外部文献|检索新文献"
-    r"|\bsupplement(?:al|ary)?(?:\s+(?:search|retrieval))?\b"
-    r"|\bretrieve\s+additional\s+(?:papers|sources|literature)\b",
+_BROAD_ALL_PHRASE_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:全部|所有|全文|整篇)(?:的)?"
+    r"(?:关键事实|结论|结果|摘要|内容|陈述|事实|总结)"
+    r"|\b(?:full\s+answer(?:\s+summary)?|entire\s+(?:answer|summary)"
+    r"|all\s+(?:conclusions?|results?|findings?|claims?|statements?|summary))"
+    r"\b",
     re.IGNORECASE,
 )
 _ALL_SCOPE_RE: Final[re.Pattern[str]] = re.compile(
@@ -102,7 +126,7 @@ _ALL_SCOPE_RE: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 _EMPTY_SELECTED_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:只|仅)?(?:核验|核查)(?:这)?一部分"
+    r"(?:只|仅)?(?:核验|核查)?(?:这)?一部分"
     r"|仅核验部分|选定内容|部分结论"
     r"|\bverify\s+selected\b|\bverify\s+(?:only\s+)?this\s+part\b"
     r"|\bverify\s+some\s+claims?\b",
@@ -113,11 +137,31 @@ _AMBIGUOUS_REF_RE: Final[re.Pattern[str]] = re.compile(
     r"|\b(?:that\s+(?:one|claim)|those\s+claims|above)\b",
     re.IGNORECASE,
 )
-_QUOTED_TARGET_RE: Final[re.Pattern[str]] = re.compile(
-    r"“([^”]+)”|\"([^\"]+)\"|`([^`]+)`"
+_DANGLING_TARGET_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:(?:章节|sections?|事实|claims?)\s*[:#]?\s*(?:$|[,，。;；!！?？]))",
+    re.IGNORECASE,
 )
-_EXPLICIT_SECTION_ID_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:章节|section)\s*[:#]?\s*([A-Za-z0-9][A-Za-z0-9._:-]{0,127})",
+_QUOTED_TARGET_RE: Final[re.Pattern[str]] = re.compile(
+    r"“([^”]*)”|\"([^\"]*)\"|`([^`]*)`"
+    r"|(?<![A-Za-z0-9])'([^'\n]*)'(?![A-Za-z0-9])"
+)
+_LIST_SEP_RE: Final[re.Pattern[str]] = re.compile(
+    r"\s*(?:[,，、]|和|以及|及|与|\band\b)\s*",
+    re.IGNORECASE,
+)
+_EN_STOP_WORDS: Final[frozenset[str]] = (
+    frozenset({"a", "an", "the", "my", "our", "their", "it", "is", "are"})
+    | frozenset({"about", "above", "at", "below", "by", "for", "from", "here"})
+    | frozenset({"in", "into", "of", "on", "to", "with", "without", "as"})
+    | frozenset({"all", "and", "not", "only", "or", "some", "selected"})
+    | frozenset({"that", "these", "this", "those"})
+    | frozenset({"check", "recheck", "supplement", "supplemental", "verify"})
+)
+_EXPLICIT_SECTION_LIST_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:章节|sections?)\s*[:#]?\s*"
+    r"([A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
+    r"(?:\s*(?:[,，、]|和|以及|及|与|\band\b)\s*"
+    r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127})*)",
     re.IGNORECASE,
 )
 _SECTION_TERM_RE: Final[re.Pattern[str]] = re.compile(
@@ -129,7 +173,8 @@ _SECTION_TERM_RE: Final[re.Pattern[str]] = re.compile(
 _CLAIM_LIST_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:事实|claims?)\s*[:#]?\s*"
     r"([A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
-    r"(?:\s*[,，、]\s*[A-Za-z0-9][A-Za-z0-9._:-]{0,127})*)",
+    r"(?:\s*(?:[,，、]|和|以及|及|与|\band\b)\s*"
+    r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127})*)",
     re.IGNORECASE,
 )
 _EMBEDDED_GENE_OPTION_RE: Final[re.Pattern[str]] = re.compile(
@@ -218,30 +263,60 @@ def _extract_supplement_directive(text: str) -> bool | None:
     return None
 
 
-def _extract_targets(text: str) -> VerificationTargets | None:
-    quotes = tuple(
-        group
-        for match in _QUOTED_TARGET_RE.finditer(text)
-        for group in match.groups()
-        if group is not None and group.strip()
-    )
-    sections: list[str] = [
-        match.group(1) for match in _EXPLICIT_SECTION_ID_RE.finditer(text)
-    ]
-    for match in _SECTION_TERM_RE.finditer(text):
+def _extract_and_mask_quotes(
+    text: str,
+) -> tuple[tuple[str, ...], bool, str]:
+    quotes: list[str] = []
+    has_empty = False
+    chunks: list[str] = []
+    cursor = 0
+    for match in _QUOTED_TARGET_RE.finditer(text):
+        start, end = match.span()
+        chunks.append(text[cursor:start])
+        chunks.append(" ")
+        cursor = end
+        raw = next(g for g in match.groups() if g is not None)
+        if not raw.strip():
+            has_empty = True
+        else:
+            quotes.append(raw)
+    chunks.append(text[cursor:])
+    return (tuple(sorted(set(quotes))), has_empty, "".join(chunks))
+
+
+def _extract_id_list(
+    text: str,
+    pattern: re.Pattern[str],
+    *,
+    reject_sections: bool = False,
+) -> list[str]:
+    result: list[str] = []
+    for match in pattern.finditer(text):
+        for token in _LIST_SEP_RE.split(match.group(1)):
+            lowered = token.lower()
+            if not token or lowered in _EN_STOP_WORDS:
+                break
+            if reject_sections and lowered in _SECTION_NAME_MAP:
+                break
+            if _ID_RE.fullmatch(token):
+                result.append(token)
+    return result
+
+
+def _extract_targets(
+    scope_text: str, quotes: tuple[str, ...]
+) -> VerificationTargets | None:
+    sections = _extract_id_list(scope_text, _EXPLICIT_SECTION_LIST_RE)
+    for match in _SECTION_TERM_RE.finditer(scope_text):
         mapped = _SECTION_NAME_MAP.get(match.group(1).lower())
         if mapped is not None:
             sections.append(mapped)
-    claims: list[str] = []
-    for match in _CLAIM_LIST_RE.finditer(text):
-        for token in re.split(r"\s*[,，、]\s*", match.group(1)):
-            if token and _ID_RE.fullmatch(token):
-                claims.append(token)
+    claims = _extract_id_list(scope_text, _CLAIM_LIST_RE, reject_sections=True)
     if not (sections or quotes or claims):
         return None
     return VerificationTargets(
         section_ids=tuple(sorted(set(sections))),
-        quotes=tuple(sorted(set(quotes))),
+        quotes=quotes,
         claim_ids=tuple(sorted(set(claims))),
     )
 
@@ -249,46 +324,75 @@ def _extract_targets(text: str) -> VerificationTargets | None:
 def _extract_recheck_request(
     masked_text: str,
 ) -> tuple[VerificationRequest | None, str]:
-    match = _RECHECK_CUE_RE.search(masked_text)
-    if match is None:
+    matches = list(_RECHECK_CUE_RE.finditer(masked_text))
+    if not matches:
         return None, masked_text
+    if len(matches) > 1:
+        raise ClarificationRequiredError(
+            "conflicting_recheck",
+            "recheck request must reference exactly one verification_id",
+        )
+    match = matches[0]
     recheck_id = match.group(1)
-    remainder = f"{masked_text[:match.start()]} {masked_text[match.end():]}"
     if not recheck_id or not _ID_RE.fullmatch(recheck_id):
         raise ClarificationRequiredError(
             "ambiguous_scope",
             "recheck request requires a concrete parent verification_id",
         )
+    start, end = match.span()
+    if _EXTRA_RECHECK_ID_RE.match(masked_text[end:]):
+        raise ClarificationRequiredError(
+            "conflicting_recheck",
+            "recheck request must not specify multiple verification_ids",
+        )
+    remainder = f"{masked_text[:start]} {masked_text[end:]}"
     return (
         VerificationRequest(request_kind="recheck", recheck_of=recheck_id),
         remainder,
     )
 
 
-def extract_verification_intent(query_text: str) -> VerificationRequest | None:
-    """Extract an explicit verification request from natural-language text.
+def _validate_recheck_remainder(
+    remainder: str,
+    quotes: tuple[str, ...],
+    has_empty_quote: bool,
+    has_verify: bool,
+) -> None:
+    has_broad_all = _BROAD_ALL_PHRASE_RE.search(remainder) is not None
+    scope_text = _BROAD_ALL_PHRASE_RE.sub(" ", remainder)
+    has_supp = _extract_supplement_directive(remainder) is not None
+    has_targets = _extract_targets(scope_text, quotes) is not None
+    has_extra_scope = (
+        has_broad_all
+        or has_targets
+        or has_empty_quote
+        or _ALL_SCOPE_RE.search(scope_text) is not None
+        or _EMPTY_SELECTED_RE.search(scope_text) is not None
+        or _AMBIGUOUS_REF_RE.search(scope_text) is not None
+        or _DANGLING_TARGET_RE.search(scope_text) is not None
+    )
+    if has_verify or has_supp or has_extra_scope:
+        raise ClarificationRequiredError(
+            "conflicting_recheck",
+            "recheck request cannot be combined with scope or supplement",
+        )
 
-    Leaves ``supplement=None`` when supplement retrieval is not mentioned so
-    a dedicated UI/API supplement toggle does not trigger a false conflict.
-    """
-    if not isinstance(query_text, str) or not query_text.strip():
-        return None
-    masked = _NEGATED_VERIFY_RE.sub(" ", query_text)
-    recheck_req, remainder = _extract_recheck_request(masked)
-    has_verify = _VERIFY_CUE_RE.search(remainder) is not None
-    if recheck_req is not None:
-        if has_verify:
-            raise ClarificationRequiredError(
-                "conflicting_recheck",
-                "query mixes recheck and initial verification instructions",
-            )
-        return recheck_req
-    if not has_verify:
-        return None
 
+def _resolve_initial_intent(
+    remainder: str,
+    quotes: tuple[str, ...],
+    has_empty_quote: bool,
+) -> VerificationRequest:
+    if has_empty_quote:
+        raise ClarificationRequiredError(
+            "empty_scope",
+            "quoted verification target must not be blank",
+        )
     supplement = _extract_supplement_directive(remainder)
-    targets = _extract_targets(remainder)
-    has_all = _ALL_SCOPE_RE.search(remainder) is not None
+    has_broad_all = _BROAD_ALL_PHRASE_RE.search(remainder) is not None
+    scope_text = _BROAD_ALL_PHRASE_RE.sub(" ", remainder)
+    targets = _extract_targets(scope_text, quotes)
+    has_all = has_broad_all or _ALL_SCOPE_RE.search(scope_text) is not None
     if targets is not None:
         if has_all:
             raise ClarificationRequiredError(
@@ -301,12 +405,14 @@ def extract_verification_intent(query_text: str) -> VerificationRequest | None:
             targets=targets,
             supplement=supplement,
         )
-    if _EMPTY_SELECTED_RE.search(remainder):
+    if _EMPTY_SELECTED_RE.search(scope_text) or (
+        not has_all and _DANGLING_TARGET_RE.search(scope_text) is not None
+    ):
         raise ClarificationRequiredError(
             "empty_scope",
             "selected verification scope must specify concrete targets",
         )
-    if _AMBIGUOUS_REF_RE.search(remainder):
+    if _AMBIGUOUS_REF_RE.search(scope_text):
         raise ClarificationRequiredError(
             "ambiguous_scope",
             "verification target reference is ambiguous",
@@ -316,6 +422,34 @@ def extract_verification_intent(query_text: str) -> VerificationRequest | None:
         mode="all",
         supplement=supplement,
     )
+
+
+def extract_verification_intent(query_text: str) -> VerificationRequest | None:
+    """Extract an explicit verification request from natural-language text.
+
+    Leaves ``supplement=None`` when supplement retrieval is not mentioned so
+    a dedicated UI/API supplement toggle does not trigger a false conflict.
+    """
+    if not isinstance(query_text, str) or not query_text.strip():
+        return None
+    quotes, has_empty_quote, unquoted = _extract_and_mask_quotes(query_text)
+    has_neg_verify = _NEGATED_VERIFY_RE.search(unquoted) is not None
+    without_neg = _NEGATED_VERIFY_RE.sub(" ", unquoted)
+    recheck_req, remainder = _extract_recheck_request(without_neg)
+    has_verify = _VERIFY_CUE_RE.search(remainder) is not None
+    if has_neg_verify and (has_verify or recheck_req is not None):
+        raise ClarificationRequiredError(
+            "conflicting_scope",
+            "query mixes verification and skip-verification instructions",
+        )
+    if recheck_req is not None:
+        _validate_recheck_remainder(
+            remainder, quotes, has_empty_quote, has_verify
+        )
+        return recheck_req
+    if not has_verify:
+        return None
+    return _resolve_initial_intent(remainder, quotes, has_empty_quote)
 
 
 def _validate_request_type(
@@ -328,6 +462,40 @@ def _validate_request_type(
         )
 
 
+def _normalize_id_sequence(raw: object, field_name: str) -> tuple[str, ...]:
+    if not isinstance(raw, (tuple, list)):
+        raise ClarificationRequiredError(
+            "invalid_option",
+            f"{field_name} must be a sequence of identifier strings",
+        )
+    items: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not _ID_RE.fullmatch(item):
+            raise ClarificationRequiredError(
+                "invalid_option",
+                f"{field_name} contains an invalid identifier",
+            )
+        items.append(item)
+    return tuple(sorted(set(items)))
+
+
+def _normalize_quote_sequence(raw: object) -> tuple[str, ...]:
+    if not isinstance(raw, (tuple, list)):
+        raise ClarificationRequiredError(
+            "invalid_option",
+            "quotes must be a sequence of non-blank strings",
+        )
+    items: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip() or "\x00" in item:
+            raise ClarificationRequiredError(
+                "invalid_option",
+                "quotes contains a blank or invalid string",
+            )
+        items.append(item)
+    return tuple(sorted(set(items)))
+
+
 def _normalize_targets(
     targets: VerificationTargets | None,
 ) -> VerificationTargets:
@@ -336,17 +504,23 @@ def _normalize_targets(
             "empty_scope",
             "selected verification mode requires VerificationTargets",
         )
-    sections = tuple(sorted(set(targets.section_ids)))
-    quotes = tuple(sorted(set(targets.quotes)))
-    claims = tuple(sorted(set(targets.claim_ids)))
+    sections = _normalize_id_sequence(targets.section_ids, "section_ids")
+    quotes = _normalize_quote_sequence(targets.quotes)
+    claims = _normalize_id_sequence(targets.claim_ids, "claim_ids")
     if not (sections or quotes or claims):
         raise ClarificationRequiredError(
             "empty_scope",
             "selected verification targets must not be empty",
         )
-    return VerificationTargets(
-        section_ids=sections, quotes=quotes, claim_ids=claims
-    )
+    try:
+        return VerificationTargets(
+            section_ids=sections, quotes=quotes, claim_ids=claims
+        )
+    except ValidationError:
+        raise ClarificationRequiredError(
+            "invalid_option",
+            "selected verification targets failed validation",
+        ) from None
 
 
 def _validate_single_request(req: VerificationRequest) -> _ParsedRequest:
