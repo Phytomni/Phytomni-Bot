@@ -1,0 +1,16 @@
+{
+  "recipe_version": 1,
+  "execution_id": "exec-s19-001",
+  "message_id": "msg-s19-001",
+  "output_revision": 1,
+  "verification_id": "ver-s19-001",
+  "scope_summary": "Deterministic S19 >16 KiB boundary bundle.",
+  "answer_text": "OsSYN1 modulates drought tolerance across studies.",
+  "quote": "OsSYN1 modulates drought tolerance across studies.",
+  "claim_id": "claim-s19-001",
+  "claim_text": "OsSYN1 modulates drought tolerance.",
+  "occurrence_id": "occ-s19-001",
+  "supports_count": 48,
+  "contradicts_count": 8,
+  "snippet_pad_length": 200
+}

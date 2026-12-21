@@ -400,8 +400,8 @@ def test_schema_export_guards(
 ) -> None:
     """Verify tampering C5 README or C4 schema causes export --check fail."""
     contracts_copy = tmp_path / "contracts"
-    shutil.copytree(C4_PACK_DIR, contracts_copy / "candidate-snapshot" / "v1")
-    shutil.copytree(PACK_DIR, contracts_copy / "bot-run-config" / "v1")
+    for entry in ecs.REGISTRY:
+        shutil.copytree(CONTRACTS_DIR / entry, contracts_copy / entry)
     monkeypatch.setattr(ecs, "CONTRACTS", contracts_copy)
     assert export_main(["--check"]) == 0
 

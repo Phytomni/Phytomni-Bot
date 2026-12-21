@@ -20,11 +20,15 @@ from mcp_server_phytomni.contracts.bot_run_config import RunPackSchema
 from mcp_server_phytomni.contracts.candidate_snapshot import (
     CandidateSnapshotV1,
 )
+from mcp_server_phytomni.contracts.claim_evidence import (
+    ClaimEvidenceContractV2Schema,
+)
 
 CONTRACTS = Path(__file__).resolve().parents[1] / "docs" / "contracts"
 REGISTRY: dict[str, type[BaseModel]] = {
     "bot-run-config/v1": RunPackSchema,
     "candidate-snapshot/v1": CandidateSnapshotV1,
+    "claim-evidence/v2": ClaimEvidenceContractV2Schema,
 }
 _START = "<!-- fields:start -->"
 _END = "<!-- fields:end -->"
@@ -38,15 +42,28 @@ def schema_text(model: type[BaseModel]) -> str:
     return json.dumps(schema, ensure_ascii=False, indent=2, sort_keys=True)
 
 
-def _type_of(prop: dict[str, Any], *, compact_enum: bool = False) -> str:
+def _type_of(
+    prop: dict[str, Any],
+    *,
+    compact_enum: bool = False,
+    compact_union: bool = False,
+) -> str:
     """Format one JSON Schema property into a compact table type string."""
     for union_key in ("anyOf", "oneOf"):
         if union_key in prop:
-            kinds = [
-                _type_of(item, compact_enum=compact_enum)
-                for item in prop[union_key]
-            ]
-            return " \\| ".join(kinds)
+            variants = prop[union_key]
+            return (
+                f"union ({len(variants)} variants)"
+                if compact_union
+                else " \\| ".join(
+                    _type_of(
+                        item,
+                        compact_enum=compact_enum,
+                        compact_union=compact_union,
+                    )
+                    for item in variants
+                )
+            )
     if "$ref" in prop:
         return str(prop["$ref"]).rsplit("/", maxsplit=1)[-1]
     if "enum" in prop:
@@ -60,11 +77,30 @@ def _type_of(prop: dict[str, Any], *, compact_enum: bool = False) -> str:
     if prop.get("type") == "array":
         items = prop.get("items")
         return (
-            f"array of {_type_of(items, compact_enum=compact_enum)}"
+            "array of "
+            + _type_of(
+                items,
+                compact_enum=compact_enum,
+                compact_union=compact_union,
+            )
             if isinstance(items, dict)
             else "array"
         )
     return str(prop.get("type", "any"))
+
+
+def _union_variants(prop: dict[str, Any]) -> list[str]:
+    """Return formatted variant names for a union property, if any."""
+    for union_key in ("anyOf", "oneOf"):
+        if union_key in prop:
+            return [
+                _type_of(item)
+                for item in prop[union_key]
+                if isinstance(item, dict)
+            ]
+    if prop.get("type") == "array" and isinstance(prop.get("items"), dict):
+        return _union_variants(prop["items"])
+    return []
 
 
 def _enum_values(prop: dict[str, Any]) -> list[str]:
@@ -135,6 +171,11 @@ def _render_section(name: str, defn: dict[str, Any]) -> list[str]:
         if len(kind) > max_type and vals:
             kind = _type_of(prop, compact_enum=True)
             notes.append((field, vals))
+        elif len(kind) > max_type:
+            variants = _union_variants(prop)
+            if len(variants) > 1:
+                kind = _type_of(prop, compact_union=True)
+                notes.append((field, variants))
         rows.append((f"`{field}`", kind))
 
     lines = [f"\n### {name}\n", *_format_table(rows)]
