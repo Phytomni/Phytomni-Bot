@@ -14,6 +14,7 @@ from langgraph.graph import END, START, StateGraph
 
 from ...runtime.langgraph_runner import make_async_router
 from ..shared.chat_subgraph import make_chat_after_router, mount_chat_node
+from ._c5_review import review_chat_stage_context
 
 
 def _review_chat_operation(
@@ -38,7 +39,11 @@ def wire_review_graph(
     workflow.add_node("follow_up_prep_node", agent.follow_up_prep_node)
     workflow.add_node("follow_up_post_node", agent.follow_up_post_node)
     workflow.add_node("approval_node", agent.approval_node)
-    mount_chat_node(workflow, operation_resolver=_review_chat_operation)
+    mount_chat_node(
+        workflow,
+        operation_resolver=_review_chat_operation,
+        state_context_factory=review_chat_stage_context,
+    )
 
     if knowledge_app is None:
         raise RuntimeError(

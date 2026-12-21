@@ -29,6 +29,13 @@ from ...mcp.formatting.cited import (
     verify_claim_evidence_post_hoc,
 )
 from ...mcp.progress_events import emit_progress
+from ._c5_review import (
+    begin_follow_up_stage,
+    begin_summary_stage,
+    observe_follow_up_post,
+    observe_summary_post,
+    review_subcall_role_scope,
+)
 from .helpers import build_review_chat_kwargs, renumber_citations_with_evidence
 from .manuscript import scrub_review_manuscript
 from .planning import MIN_REVIEW_DIMENSIONS
@@ -118,6 +125,7 @@ class ReviewSummaryMixin:
             ),
             chat_kwargs,
         )
+        begin_summary_stage(state)
         return {
             "chat_payload": chat_payload,
             "pending_post": "summary_post_node",
@@ -153,6 +161,7 @@ class ReviewSummaryMixin:
             getattr(self.review_config, "CLAIM_EVIDENCE_VERIFY_ENABLED", False)
         )
         if not verify_enabled:
+            observe_summary_post(state, scrubbed)
             return {"summary_content": scrubbed}
         docs = [
             *(state.get("all_raw_doc_list") or ()),
@@ -164,15 +173,21 @@ class ReviewSummaryMixin:
         max_calls = int(
             getattr(self.review_config, "CLAIM_EVIDENCE_MAX_VERIFY_CALLS", 8)
         )
+
+        async def _verify_chat(prompt: str) -> Any:
+            with review_subcall_role_scope("summary", "claim_verifier"):
+                return await self._chat(
+                    prompt, response_format_override={"type": "json_object"}
+                )
+
         claims = await verify_claim_evidence_post_hoc(
             answer_text=scrubbed,
             doc_list=docs,
-            verifier_chat=lambda prompt: self._chat(
-                prompt, response_format_override={"type": "json_object"}
-            ),
+            verifier_chat=_verify_chat,
             verify_enabled=True,
             verify_limits=(max_claims, max_calls),
         )
+        observe_summary_post(state, scrubbed)
         if not claims:
             return {"summary_content": scrubbed}
         return {
@@ -235,6 +250,7 @@ class ReviewSummaryMixin:
             ),
             chat_kwargs,
         )
+        begin_follow_up_stage(state)
         delta: dict[str, Any] = {
             "summary_content": formatted_text,
             "ordered_doc_list": ordered_doc_list,
@@ -303,4 +319,5 @@ class ReviewSummaryMixin:
                 claims
             )
             final_response["execution"] = {"artifacts": [descriptor]}
+        observe_follow_up_post(state, final_response)
         return {"final_response": final_response}

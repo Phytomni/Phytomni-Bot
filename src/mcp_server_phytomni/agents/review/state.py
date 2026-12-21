@@ -26,6 +26,7 @@ from typing import (
 )
 
 from ...runtime.locale import SupportedLocale
+from ..shared.options import resolve_agent_locale
 from ..shared.parallel_dispatch import ParallelDispatchState
 
 
@@ -135,3 +136,68 @@ class DeepResearchState(ParallelDispatchState):
     review_operation: str | None
     report_artifact_id: str | None
     report_revision: int
+
+
+def build_initial_review_state(
+    user_query: str,
+    obs_file_list: list[str] | None = None,
+    *,
+    locale: SupportedLocale | None = None,
+) -> DeepResearchState:
+    """Build the initial ``DeepResearchState`` dict for Review graph runs."""
+    return {
+        "original_user_query": user_query,
+        "locale": resolve_agent_locale(locale),
+        "user_query": "",
+        "obs_file_list": obs_file_list or [],
+        "upload_context": "",
+        "total_length": 0,
+        "research_dimensions": [],
+        "thesis": "",
+        "in_scope": "",
+        "out_of_scope": "",
+        "search_queries": [],
+        "all_raw_doc_list": [],
+        "dimension_params": [],
+        "draft_contents": [],
+        "review_contents": [],
+        "revised_reports": [],
+        "add_doc_list": [],
+        "summary_content": "",
+        "final_response": {},
+        "analysis_type": "",
+        "task_index": None,
+        "dimension_total": None,
+        "task_ids": {},
+        "completed_count": 0,
+        "error": None,
+        "failures": [],
+        "interop": [],
+        "degraded_interop": False,
+        "chat_payload": None,
+        "chat_response": None,
+        "pending_post": None,
+        "ordered_doc_list": None,
+        "subtopic": None,
+        "knowledge": None,
+        "dimension": None,
+        "review_draft": None,
+        "original_draft": None,
+        "review_feedback": None,
+        "knowledge_payload": None,
+        "draft_content": None,
+        "review_content": None,
+        "raw_doc_list": None,
+        "retrieve_indexed_results": [],
+        "retrieve_failed_indices": [],
+        "draft_indexed_results": [],
+        "review_indexed_results": [],
+        "revised_indexed_results": [],
+        "revised_contents": [],
+        "approval_pending": False,
+        "approval_decision": {},
+        "a2ui_round": 0,
+        "review_operation": None,
+        "report_artifact_id": None,
+        "report_revision": 0,
+    }

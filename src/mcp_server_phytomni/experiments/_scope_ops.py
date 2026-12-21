@@ -13,6 +13,7 @@ from typing import Any, Final, Literal, cast
 
 from mcp_server_phytomni.agents.shared.profiles import (
     DEFAULT_PROFILE_REGISTRY,
+    REVIEW_STAGE_ROLES,
     ExternalRerankPolicy,
     ModelGenerationConfig,
     ModelProfile,
@@ -439,6 +440,11 @@ def _build_workflow_profile(
     elif prof.get("selected_agent") == "data" or wf_name.startswith("data"):
         agent_name = "DataAgent"
         subgraph_id = "data"
+    elif prof.get("selected_agent") == "review" or wf_name.startswith(
+        "review"
+    ):
+        agent_name = "ReviewAgent"
+        subgraph_id = "review"
     elif prof.get("selected_agent") == "chat" or wf_name.startswith("chat"):
         agent_name = "ChatAgent"
         subgraph_id = "chat"
@@ -555,10 +561,18 @@ def _make_role_entry(
         if "enabled" in ov
         else (ctx.wf_prof.with_follow_up if stage_key == "follow_up" else True)
     )
+    default_follow = (
+        False
+        if (
+            ctx.wf_prof.agent_name == "ReviewAgent"
+            and stage_key != "follow_up"
+        )
+        else ctx.wf_prof.with_follow_up
+    )
     with_follow_up = (
         rec.require_bool(ov["with_follow_up"], "profile.roles.with_follow_up")
         if "with_follow_up" in ov
-        else ctx.wf_prof.with_follow_up
+        else default_follow
     )
     bypass_cache = (
         rec.require_bool(ov["bypass_cache"], "profile.roles.bypass_cache")
@@ -674,6 +688,18 @@ def build_role_table(ctx: RoleBuildContext) -> dict[tuple[str, str], Row]:
                 ("external_rerank", "reranker"),
                 ("rewrite", "rewriter"),
                 ("nl2sql", "nl2sql_service"),
+            )
+        )
+    elif (
+        ctx.wf_prof.agent_name == "ReviewAgent"
+        or prof.get("selected_agent") == "review"
+    ):
+        pairs.update(
+            (
+                ("prepare", "context_preparer"),
+                ("retrieve", "retriever"),
+                ("external_rerank", "reranker"),
+                *REVIEW_STAGE_ROLES,
             )
         )
     elif (

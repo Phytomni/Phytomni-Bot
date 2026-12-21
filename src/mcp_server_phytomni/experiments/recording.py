@@ -49,6 +49,12 @@ from mcp_server_phytomni.contracts.canonical_json import (
     canonical_json_bytes,
 )
 
+from ._recording_units import (
+    ReviewSelectionSummary,
+    SelectedUnitOutput,
+    UnitExpectationRegistry,
+)
+
 __all__ = [
     "FORBIDDEN_PROJECTION_KEYS",
     "PROJECTION_PROTOCOL_VERSION",
@@ -57,7 +63,9 @@ __all__ = [
     "ExecutionFailedError",
     "ExperimentError",
     "Recorder",
+    "ReviewSelectionSummary",
     "RunContext",
+    "SelectedUnitOutput",
     "SnapshotOptions",
     "WitnessSink",
     "WorkspaceSink",
@@ -476,6 +484,7 @@ class Recorder:
         self._stream_owner: dict[str, tuple[str, str]] = {}
         self._stream_watermarks: dict[tuple[str, str, str], int] = {}
         self._stream_issued: dict[tuple[str, str, str], int] = {}
+        self._units = UnitExpectationRegistry(fail_fn=fail)
         self._bindings = _RecorderBindings(
             workspace=workspace,
             scope_mode=scope_mode,
@@ -687,6 +696,81 @@ class Recorder:
             fail("workspace_required", "recorder.workspace")
         self._bindings.workspace.commit_unit(
             unit, checkpoint, material_grant=material_grant
+        )
+
+    def expect_units(self, stage: Row, units: Rows) -> None:
+        """Freeze expected work units for a logical stage before fan-out."""
+        self._require_writable_scope()
+        if isinstance(stage, Mapping) and "stage_key" in stage:
+            self._require_writable_scope(
+                require_token(stage["stage_key"], "id", "stage.stage_key")
+            )
+        self._units.expect_units(stage, units)
+
+    def select_output(self, unit: Row, output: Row) -> None:
+        """Record deterministic output selection for an expected work unit."""
+        self._require_writable_scope()
+        if isinstance(unit, Mapping):
+            stage_id = opt_token(unit.get("stage_id"), "id", "unit.stage_id")
+            if stage_id is not None:
+                scope = (
+                    opt_token(
+                        unit.get("experiment_id"), "id", "unit.experiment_id"
+                    )
+                    or "",
+                    opt_token(unit.get("cell_id"), "id", "unit.cell_id") or "",
+                    opt_token(unit.get("run_id"), "id", "unit.run_id") or "",
+                )
+                s_key = self._units.stage_key_for(stage_id, scope=scope)
+                if s_key is not None:
+                    self._require_writable_scope(s_key)
+        self._units.select_output(unit, output)
+
+    def expected_units(
+        self,
+        stage_id: str,
+        *,
+        scope: tuple[str, str, str] | None = None,
+    ) -> Rows:
+        """Return frozen expected units for ``stage_id`` sorted by index."""
+        return self._units.expected_units(stage_id, scope=scope)
+
+    def selected_outputs(
+        self,
+        stage_id: str,
+        *,
+        scope: tuple[str, str, str] | None = None,
+    ) -> Mapping[int, Row]:
+        """Return selected unit outputs keyed by frozen ``unit_index``."""
+        return self._units.selected_outputs(stage_id, scope=scope)
+
+    def stage_unit_exports(
+        self,
+        stage_id: str,
+        *,
+        scope: tuple[str, str, str] | None = None,
+    ) -> Rows:
+        """Export every expected unit for ``stage_id`` in frozen order."""
+        return self._units.stage_unit_exports(stage_id, scope=scope)
+
+    def stage_instances(
+        self,
+        stage_key: str | None = None,
+        *,
+        scope: tuple[str, str, str] | None = None,
+    ) -> Rows:
+        """Return frozen stage expectation instances in entry order."""
+        return self._units.stage_instances(stage_key, scope=scope)
+
+    def review_selection_summary(
+        self,
+        *,
+        revise_stage_id: str | None = None,
+        scope: tuple[str, str, str] | None = None,
+    ) -> ReviewSelectionSummary:
+        """Build a frozen summary of Review chapter order and selections."""
+        return self._units.review_selection_summary(
+            revise_stage_id=revise_stage_id, scope=scope
         )
 
     def append(self, fact: Row, *, kind: str | None = None) -> None:

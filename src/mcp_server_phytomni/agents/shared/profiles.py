@@ -14,13 +14,20 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from pydantic import BaseModel
+
+from ._unit_hooks import (
+    ControlledUnitCallbacks,
+    current_work_unit,
+    enrich_and_notify_work_unit_attempt,
+    work_unit_scope,
+)
 
 ExternalRerankPolicy = Literal["auto", "on", "off"]
 
@@ -35,11 +42,13 @@ __all__ = [
     "ControlledExecutionHook",
     "ControlledHookCallbacks",
     "ControlledRetrievalControls",
+    "ControlledUnitCallbacks",
     "EvaluationProfile",
     "ModelGenerationConfig",
     "ModelProfile",
     "NON_BEHAVIOR_WORKFLOW_FIELDS",
     "ProfileRegistry",
+    "REVIEW_STAGE_ROLES",
     "WorkflowGraphOptions",
     "WorkflowProfile",
     "WorkflowRetrievalPolicy",
@@ -55,6 +64,7 @@ __all__ = [
     "current_private_external_rerank_policy",
     "current_stage_role",
     "current_template_meta",
+    "current_work_unit",
     "evaluation_profile_scope",
     "extract_workflow_behavior_values",
     "should_filter_behavior_fields",
@@ -63,6 +73,7 @@ __all__ = [
     "suspend_evaluation_profile_scope",
     "suspend_stage_and_template_scope",
     "template_meta_scope",
+    "work_unit_scope",
 ]
 
 EVALUATION_PROFILE_OVERRIDE_FIELDS: frozenset[str] = frozenset(
@@ -98,6 +109,20 @@ FORBIDDEN_RETRIEVAL_OVERRIDE_KEYS: frozenset[str] = frozenset(
         "model_profile",
         "workflow_profile",
     }
+)
+
+REVIEW_STAGE_ROLES: tuple[tuple[str, str], ...] = (
+    ("plan", "planner"),
+    ("evidence", "retriever"),
+    ("draft", "drafter"),
+    ("critique", "critic"),
+    ("revise", "reviser"),
+    ("revise", "supplementary_retriever"),
+    ("revise", "citation_auditor"),
+    ("summary", "synthesizer"),
+    ("summary", "claim_verifier"),
+    ("approve", "approver"),
+    ("follow_up", "follow_up_generator"),
 )
 
 NON_BEHAVIOR_WORKFLOW_FIELDS: frozenset[str] = frozenset(
@@ -363,6 +388,24 @@ DEFAULT_WORKFLOW_PROFILES: dict[str, WorkflowProfile] = {
             top_n=None,
         ),
     ),
+    "review-deep-v1": WorkflowProfile(
+        name="review-deep-v1",
+        workflow_version="wf-review-deep-v1",
+        graph=WorkflowGraphOptions(
+            agent_name="ReviewAgent",
+            evidence_mode="matched_retrieval_autonomous",
+            with_follow_up=True,
+            prompt_path="system/ai4ps",
+            subgraph_id="review",
+        ),
+        retrieval=WorkflowRetrievalPolicy(
+            use_retrieval=True,
+            internal_rerank_policy=True,
+            external_rerank_policy="auto",
+            query_type="hybrid",
+            top_n=16,
+        ),
+    ),
 }
 
 
@@ -415,9 +458,12 @@ class ControlledHookCallbacks:
     record_attempt: Callable[[Mapping[str, Any]], None]
     record_event: Callable[[Mapping[str, Any]], None]
     validate_constraints: Callable[[str, Mapping[str, Any]], None]
+    units: ControlledUnitCallbacks = field(
+        default_factory=ControlledUnitCallbacks
+    )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class ControlledExecutionHook:
     """Narrow task-local hook bridging business stages to a C5 cell scope."""
 
@@ -439,7 +485,8 @@ class ControlledExecutionHook:
 
     def record_attempt(self, payload: Mapping[str, Any]) -> None:
         """Record one sanitized outbound attempt observation."""
-        self.callbacks.record_attempt(payload)
+        enriched = enrich_and_notify_work_unit_attempt(payload)
+        self.callbacks.record_attempt(enriched)
 
     def record_event(self, payload: Mapping[str, Any]) -> None:
         """Record one sanitized scope or cache event."""
@@ -450,6 +497,38 @@ class ControlledExecutionHook:
     ) -> None:
         """Validate controlled hard constraints at ``point``."""
         self.callbacks.validate_constraints(point, payload)
+
+    def expect_units(
+        self,
+        stage: Mapping[str, Any],
+        units: Sequence[Mapping[str, Any]],
+    ) -> None:
+        """Freeze expected work units for a logical stage when bound."""
+        if self.callbacks.units.expect_units is not None:
+            self.callbacks.units.expect_units(stage, units)
+
+    def select_output(
+        self,
+        unit: Mapping[str, Any],
+        output: Mapping[str, Any],
+    ) -> None:
+        """Record deterministic output selection for a unit when bound."""
+        if self.callbacks.units.select_output is not None:
+            self.callbacks.units.select_output(unit, output)
+
+    def read_stage_instances(
+        self, stage_key: str | None = None
+    ) -> Sequence[Mapping[str, Any]]:
+        """Read frozen stage expectations already recorded for this cell."""
+        reader = self.callbacks.units.read_stage_instances
+        return () if reader is None else reader(stage_key)
+
+    def read_selected_outputs(
+        self, stage_id: str
+    ) -> Mapping[int, Mapping[str, Any]]:
+        """Read selected unit outputs already recorded for ``stage_id``."""
+        reader = self.callbacks.units.read_selected_outputs
+        return {} if reader is None else reader(stage_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -598,11 +677,12 @@ def template_meta_scope(
 
 @contextmanager
 def suspend_stage_and_template_scope() -> Iterator[None]:
-    """Temporarily suspend outer stage-role and template-meta bindings."""
+    """Suspend outer stage-role, template-meta, and work-unit bindings."""
     role_token = _ACTIVE_STAGE_ROLE.set(None)
     tpl_token = _ACTIVE_TEMPLATE_META.set(None)
     try:
-        yield
+        with work_unit_scope(None, on_attempt=None):
+            yield
     finally:
         _ACTIVE_TEMPLATE_META.reset(tpl_token)
         _ACTIVE_STAGE_ROLE.reset(role_token)

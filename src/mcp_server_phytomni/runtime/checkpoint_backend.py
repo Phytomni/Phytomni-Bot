@@ -81,6 +81,7 @@ class _DirectSqliteConnection:
     """Small async-compatible facade over a local ``sqlite3`` connection."""
 
     def __init__(self, path: str) -> None:
+        self.db_path = path
         self._connection = sqlite3.connect(path, check_same_thread=False)
 
     def __await__(self) -> Any:

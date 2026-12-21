@@ -39,6 +39,14 @@ from ..knowledge.retrieval_result import (
     RetrievalProtocolError,
     retrieval_unavailable_error,
 )
+from ._c5_review import (
+    begin_plan_stage,
+    freeze_fanout_stage,
+    observe_evidence_reduce,
+    observe_plan_post,
+    observe_worker_outcome,
+    review_unit_scope,
+)
 from .evidence_filter import (
     compose_review_retrieve_query,
     extract_review_query_terms,
@@ -248,6 +256,7 @@ class ReviewPlanningMixin:
             locale=state.get("locale"),
         )
         chat_payload = build_chat_input(user_query, chat_kwargs)
+        begin_plan_stage(state)
         return {
             "user_query": user_query,
             "upload_context": upload_context,
@@ -282,6 +291,7 @@ class ReviewPlanningMixin:
         headings = _bounded_research_headings(
             dimensions_json.get("Research_dimensions", [])
         )
+        observe_plan_post(state, headings)
         return {
             "research_dimensions": headings,
             "thesis": _plan_text(dimensions_json.get("thesis")),
@@ -303,7 +313,11 @@ class ReviewPlanningMixin:
         ``route_retrieve_tasks`` (see ``add_conditional_edges`` in
         ``_wire_chat_subgraph``).
         """
-        del state
+        freeze_fanout_stage(
+            "evidence",
+            "retriever",
+            len(state.get("research_dimensions") or ()),
+        )
         return {}
 
     def make_retrieve_worker_node(self: Any, knowledge_app: Any) -> Any:
@@ -332,35 +346,48 @@ class ReviewPlanningMixin:
 
         async def _retrieve_worker(state: DeepResearchState) -> dict[str, Any]:
             task_index = int(state.get("task_index") or 0)
-            try:
-                knowledge_output = await instrument_operation_invocation(
-                    "review.retrieve_dimension",
-                    lambda: invoke_graph(
-                        knowledge_app,
-                        state["knowledge_payload"],
-                    ),
-                    detail={
-                        "ordinal": task_index + 1,
-                        "total": max(
-                            1,
-                            int(
-                                state.get("dimension_total") or task_index + 1
-                            ),
+            with review_unit_scope(
+                "evidence", "retriever", task_index=task_index
+            ):
+                try:
+                    knowledge_output = await instrument_operation_invocation(
+                        "review.retrieve_dimension",
+                        lambda: invoke_graph(
+                            knowledge_app,
+                            state["knowledge_payload"],
                         ),
-                    },
-                )
-                docs = extract_review_knowledge_response(knowledge_output)
-                return {
-                    "retrieve_indexed_results": [(task_index, docs)],
-                }
-            except _RETRIEVE_WORKER_CAUGHT as exc:
-                del exc
-                logger.warning(
-                    "review retrieve worker failed: "
-                    "task_index=%s kind=retrieval",
-                    task_index,
-                )
-                return {"retrieve_failed_indices": [task_index]}
+                        detail={
+                            "ordinal": task_index + 1,
+                            "total": max(
+                                1,
+                                int(
+                                    state.get("dimension_total")
+                                    or task_index + 1
+                                ),
+                            ),
+                        },
+                    )
+                    docs = extract_review_knowledge_response(knowledge_output)
+                    observe_worker_outcome(
+                        "evidence", task_index, succeeded=True
+                    )
+                    return {
+                        "retrieve_indexed_results": [(task_index, docs)],
+                    }
+                except _RETRIEVE_WORKER_CAUGHT as exc:
+                    del exc
+                    observe_worker_outcome(
+                        "evidence",
+                        task_index,
+                        succeeded=False,
+                        error_code="evidence_worker_failed",
+                    )
+                    logger.warning(
+                        "review retrieve worker failed: "
+                        "task_index=%s kind=retrieval",
+                        task_index,
+                    )
+                    return {"retrieve_failed_indices": [task_index]}
 
         return _retrieve_worker
 
@@ -376,6 +403,7 @@ class ReviewPlanningMixin:
         writes all_raw_doc_list, dimension_params, and total_length.
         """
         indexed_by_index, failed_set = _partition_retrieve_results(state)
+        observe_evidence_reduce(state, indexed_by_index, failed_set)
         dimensions = state["research_dimensions"]
         emit_progress(
             "retrieving",

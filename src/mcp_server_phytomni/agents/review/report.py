@@ -32,6 +32,7 @@ from ..knowledge.retrieval_result import (
     require_retrieval_docs,
     retrieval_unavailable_error,
 )
+from ._c5_review import review_subcall_role_scope
 from .evidence_filter import (
     extract_review_query_terms,
     review_document_permitted,
@@ -417,17 +418,18 @@ class ReviewReportMixin:
             )
             for query in add_queries[:3]
         ]
-        query_results = await asyncio.gather(
-            *[
-                self.ka.arun(
-                    user_query=query,
-                    is_generate=False,
-                    is_follow_up=False,
-                )
-                for query in scoped_queries
-            ],
-            return_exceptions=True,
-        )
+        with review_subcall_role_scope("revise", "supplementary_retriever"):
+            query_results = await asyncio.gather(
+                *[
+                    self.ka.arun(
+                        user_query=query,
+                        is_generate=False,
+                        is_follow_up=False,
+                    )
+                    for query in scoped_queries
+                ],
+                return_exceptions=True,
+            )
         normalized_results, failure_count = _partition_add_query_results(
             query_results
         )
@@ -451,16 +453,17 @@ class ReviewReportMixin:
             raise retrieval_unavailable_error()
         if not new_knowledge.strip():
             return request.draft_content
-        feedback_response = await self._chat(
-            get_prompt(
-                self.review_config.PROMPT_FILE,
-                "user/deep_research_feedback",
-                {
-                    "existing_draft": request.draft_content,
-                    "new_snippets": new_knowledge,
-                },
+        with review_subcall_role_scope("revise", "reviser"):
+            feedback_response = await self._chat(
+                get_prompt(
+                    self.review_config.PROMPT_FILE,
+                    "user/deep_research_feedback",
+                    {
+                        "existing_draft": request.draft_content,
+                        "new_snippets": new_knowledge,
+                    },
+                )
             )
-        )
         return message_content(feedback_response) or request.draft_content
 
     def _format_supplementary_results(
@@ -591,18 +594,19 @@ class ReviewReportMixin:
         """Apply one instrumented citation audit batch to report content."""
 
         async def check_batch() -> Any:
-            return await self._chat(
-                get_prompt(
-                    self.review_config.PROMPT_FILE,
-                    "user/deep_research_check",
-                    {
-                        "input_text": content,
-                        "source_docs_json": json.dumps(
-                            batch_docs, ensure_ascii=False
-                        ),
-                    },
+            with review_subcall_role_scope("revise", "citation_auditor"):
+                return await self._chat(
+                    get_prompt(
+                        self.review_config.PROMPT_FILE,
+                        "user/deep_research_check",
+                        {
+                            "input_text": content,
+                            "source_docs_json": json.dumps(
+                                batch_docs, ensure_ascii=False
+                            ),
+                        },
+                    )
                 )
-            )
 
         check_response = await instrument_operation_invocation(
             "review.citation_check",

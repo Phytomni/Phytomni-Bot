@@ -17,7 +17,10 @@ from ...config.overrides import (
     copy_sensitive_config_with_overrides,
 )
 from ...config.settings import get_sensitive_config
+from ...runtime.agent_registry import current_isolated_agent_registry
 from ...runtime.locale import SupportedLocale
+from ..shared.profiles import current_controlled_hook
+from ._c5_review import current_review_checkpointer_binding
 from .state import DeepResearchState
 
 
@@ -60,21 +63,50 @@ def build_review_stream_target(
         field_map=dependencies.config.review_sensitive_field_map,
         secret_field_map=dependencies.config.review_secret_field_map,
     )
-    agent = dependencies.get_cached_agent(
-        "DeepResearchAgent",
-        lambda: dependencies.agent_factory(
-            review_config=review_config,
-            sensitive_config=sensitive_config,
-            knowledge_agent=dependencies.knowledge_factory(
+    scoped_checkpointer, ckpt_token = current_review_checkpointer_binding()
+    hook = current_controlled_hook()
+    if (
+        hook is not None
+        and hook.execution_mode == "controlled_experiment"
+        and scoped_checkpointer is None
+    ):
+        raise RuntimeError(
+            "isolated_checkpointer_required_in_controlled_experiment"
+        )
+    fingerprint = dependencies.agent_fingerprint_values(
+        review_config=review_config,
+        sensitive_config=sensitive_config,
+    )
+    if scoped_checkpointer is not None:
+        fingerprint = {
+            **fingerprint,
+            "scoped_checkpointer_token": ckpt_token,
+        }
+
+    def _build_agent() -> Any:
+        agent_kwargs: dict[str, Any] = {
+            "review_config": review_config,
+            "sensitive_config": sensitive_config,
+            "knowledge_agent": dependencies.knowledge_factory(
                 knowledge_config=review_config,
                 sensitive_config=sensitive_config,
             ),
-        ),
-        dependencies.agent_fingerprint_values(
-            review_config=review_config,
-            sensitive_config=sensitive_config,
-        ),
-    )
+        }
+        if scoped_checkpointer is not None:
+            agent_kwargs["checkpointer"] = scoped_checkpointer
+        return dependencies.agent_factory(**agent_kwargs)
+
+    if (
+        scoped_checkpointer is not None
+        and current_isolated_agent_registry() is None
+    ):
+        agent = _build_agent()
+    else:
+        agent = dependencies.get_cached_agent(
+            "DeepResearchAgent",
+            _build_agent,
+            fingerprint,
+        )
     return agent.app, agent.initial_state(
         user_query,
         obs_file_list,

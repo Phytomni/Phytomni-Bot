@@ -64,6 +64,17 @@ from ..shared.intermediate_state import merge_intermediate_state
 from ..shared.knowledge_subgraph import KnowledgeApp, build_knowledge_app
 from ..shared.options import resolve_agent_locale
 from ..shared.parallel_dispatch import FailureRecord
+from ._c5_review import (
+    auto_approve_resume_scope,
+    freeze_fanout_stage,
+    observe_approval_pause,
+    observe_approval_resume,
+    observe_auto_approve_resume,
+    observe_indexed_reduce,
+    observe_revised_reduce,
+    observe_worker_outcome,
+    review_unit_scope,
+)
 from .arun_options import resolve_arun_options
 from .conversation import (
     ReviewClarificationError,
@@ -79,6 +90,7 @@ from .state import (
     DeepResearchInput,
     DeepResearchOutput,
     DeepResearchState,
+    build_initial_review_state,
 )
 from .streaming import (
     ReviewStreamConfig,
@@ -121,6 +133,16 @@ REVIEW_SECRET_FIELD_MAP = {
 }
 
 
+def _worker_failure_record(label: str, exc: Exception) -> FailureRecord:
+    """Build a structured FailureRecord for one failed Send worker."""
+    return FailureRecord(
+        task_label=label,
+        message=str(exc),
+        kind="execute",
+        traceback_digest=_compute_traceback_digest(exc),
+    )
+
+
 class DeepResearchAgent(
     ReviewPlanningMixin, ReviewReportMixin, ReviewSummaryMixin
 ):
@@ -156,33 +178,7 @@ class DeepResearchAgent(
         self.app = self._build_graph()
 
     def _build_graph(self):
-        """Build and compile the LangGraph StateGraph workflow.
-
-        Replaces the three single-shot chat sites
-        (``plan_query`` / ``summary`` / ``follow_up``) with prep + post
-        pairs surrounding a single shared ``chat`` node registered via
-        :func:`~agents.shared.chat_subgraph.make_chat_node_wrapper`,
-        and replaces both per-dimension chat fan-out sites (draft and
-        review_results) with Send-dispatch triads (``draft_dispatch``
-        → N × ``draft_worker_node`` → ``draft_reduce_node``;
-        ``review_results_dispatch`` → N × ``review_results_worker_node``
-        → ``review_results_reduce_node``) whose workers await the
-        module-level :data:`CHAT_APP` so xray expands the chat
-        subgraph under each worker. The retrieve site is likewise
-        replaced by an analogous Send-dispatch triad
-        (``retrieve_dispatch`` → N × ``retrieve_worker_node`` →
-        ``retrieve_reduce_node``). The
-        revised fan-out site is likewise replaced by a Send triad
-        (``revised_dispatch`` → N × ``revised_worker_node`` →
-        ``revised_reduce_node``) whose workers call
-        ``self._feedback_rag``; the only legacy ``asyncio.gather`` body
-        that remains lives inside ``_feedback_rag`` for the per-query
-        supplementary retrieval fan-in.
-
-        Returns:
-            Compiled LangGraph application bound to
-            ``self.checkpointer``.
-        """
+        """Build and compile the LangGraph StateGraph workflow."""
         workflow = StateGraph(
             state_schema=DeepResearchState,
             input_schema=DeepResearchInput,
@@ -237,14 +233,17 @@ class DeepResearchAgent(
         scope, digest, prop = _decision_events.begin_review_approval(
             state, current_execution_boundary()
         )
+        observe_approval_pause(state)
         decision = interrupt({"draft": state["summary_content"]})
         _decision_events.finish_review_approval(
             scope, decision, draft_digest=digest, proposal=prop, state=state
         )
+        next_round = next_a2ui_round(state.get("a2ui_round"))
+        observe_approval_resume(state, decision, next_round)
         return {
             "approval_decision": decision,
             "approval_pending": False,
-            "a2ui_round": next_a2ui_round(state.get("a2ui_round")),
+            "a2ui_round": next_round,
         }
 
     def route_after_approval(self, state: DeepResearchState) -> str:
@@ -288,7 +287,9 @@ class DeepResearchAgent(
         ``_wire_chat_subgraph``). Mirrors
         ``retrieve_prepare_tasks_node`` in ``planning.py``.
         """
-        del state
+        freeze_fanout_stage(
+            "draft", "drafter", len(state.get("dimension_params") or ())
+        )
         return {}
 
     async def draft_worker_node(
@@ -301,34 +302,37 @@ class DeepResearchAgent(
         """
         task_index = int(state.get("task_index") or 0)
         chat_app = CHAT_APP
-        try:
-            chat_output = await invoke_draft_dimension(
-                chat_app,
-                state["chat_payload"],
-                task_index,
-                int(state.get("dimension_total") or task_index + 1),
-            )
-            content = message_content(extract_chat_response(chat_output))
-            return {
-                "draft_indexed_results": [(task_index, content)],
-            }
-        except _DRAFT_WORKER_CAUGHT as exc:
-            logger.exception(
-                "draft worker failed: task_index=%s subtopic=%s",
-                task_index,
-                state.get("subtopic"),
-            )
-            return {
-                "draft_indexed_results": [(task_index, "")],
-                "failures": [
-                    FailureRecord(
-                        task_label=f"draft:{task_index}",
-                        message=str(exc),
-                        kind="execute",
-                        traceback_digest=_compute_traceback_digest(exc),
-                    )
-                ],
-            }
+        with review_unit_scope("draft", "drafter", task_index=task_index):
+            try:
+                chat_output = await invoke_draft_dimension(
+                    chat_app,
+                    state["chat_payload"],
+                    task_index,
+                    int(state.get("dimension_total") or task_index + 1),
+                )
+                content = message_content(extract_chat_response(chat_output))
+                observe_worker_outcome("draft", task_index, succeeded=True)
+                return {
+                    "draft_indexed_results": [(task_index, content)],
+                }
+            except _DRAFT_WORKER_CAUGHT as exc:
+                observe_worker_outcome(
+                    "draft",
+                    task_index,
+                    succeeded=False,
+                    error_code="draft_worker_failed",
+                )
+                logger.exception(
+                    "draft worker failed: task_index=%s subtopic=%s",
+                    task_index,
+                    state.get("subtopic"),
+                )
+                return {
+                    "draft_indexed_results": [(task_index, "")],
+                    "failures": [
+                        _worker_failure_record(f"draft:{task_index}", exc)
+                    ],
+                }
 
     async def draft_reduce_node(
         self, state: DeepResearchState
@@ -344,6 +348,12 @@ class DeepResearchAgent(
             len(state.get("draft_indexed_results", [])),
             total=len(state.get("dimension_params", [])),
             detail="drafting review dimensions",
+        )
+        observe_indexed_reduce(
+            "draft",
+            "drafter",
+            state["draft_indexed_results"],
+            len(state.get("dimension_params") or ()),
         )
         indexed = sorted(state["draft_indexed_results"], key=lambda t: t[0])
         return {
@@ -395,52 +405,52 @@ class DeepResearchAgent(
         in ``_wire_chat_subgraph``). Mirrors
         ``draft_prepare_tasks_node`` above.
         """
-        del state
+        freeze_fanout_stage(
+            "critique",
+            "critic",
+            len(state.get("draft_contents") or ()),
+        )
         return {}
 
     async def review_results_worker_node(
         self, state: DeepResearchState
     ) -> dict[str, Any]:
-        """Per-dimension critique worker invoked via ``Send``.
-
-        Awaits the module-level :data:`CHAT_APP` so LangGraph's
-        ``find_subgraph_pregel`` walker discovers the compiled chat
-        subgraph through the closure's ``__globals__`` lookup and
-        expands it under ``review_results_worker_node:<child>`` in
-        xray.
-
-        On success writes a single ``(task_index, content)`` tuple
-        into ``review_indexed_results`` via ``operator.add``. On
-        exception writes BOTH the empty-JSON sentinel ``"{}"`` AND a
-        ``FailureRecord`` into the shared failures channel
-        (``review_results_reduce_node`` still iterates a string per
-        dimension; per-task failure detail surfaces in
-        ``raw.phytomni_state``).
-        """
+        """Critique one draft via ``CHAT_APP``; emit ``"{}"`` on failure."""
         task_index = state["task_index"]
-        try:
-            chat_output = await invoke_graph(CHAT_APP, state["chat_payload"])
-            content = message_content(extract_chat_response(chat_output))
-            return {
-                "review_indexed_results": [(task_index, content)],
-            }
-        except _REVIEW_RESULTS_WORKER_CAUGHT as exc:
-            logger.exception(
-                "review_results worker failed: task_index=%s subtopic=%s",
-                task_index,
-                state.get("subtopic"),
-            )
-            return {
-                "review_indexed_results": [(task_index, "{}")],
-                "failures": [
-                    FailureRecord(
-                        task_label=f"review_results:{task_index}",
-                        message=str(exc),
-                        kind="execute",
-                        traceback_digest=_compute_traceback_digest(exc),
-                    )
-                ],
-            }
+        with review_unit_scope(
+            "critique", "critic", task_index=int(task_index or 0)
+        ):
+            try:
+                chat_output = await invoke_graph(
+                    CHAT_APP, state["chat_payload"]
+                )
+                content = message_content(extract_chat_response(chat_output))
+                observe_worker_outcome(
+                    "critique", int(task_index or 0), succeeded=True
+                )
+                return {
+                    "review_indexed_results": [(task_index, content)],
+                }
+            except _REVIEW_RESULTS_WORKER_CAUGHT as exc:
+                observe_worker_outcome(
+                    "critique",
+                    int(task_index or 0),
+                    succeeded=False,
+                    error_code="critique_worker_failed",
+                )
+                logger.exception(
+                    "review_results worker failed: task_index=%s subtopic=%s",
+                    task_index,
+                    state.get("subtopic"),
+                )
+                return {
+                    "review_indexed_results": [(task_index, "{}")],
+                    "failures": [
+                        _worker_failure_record(
+                            f"review_results:{task_index}", exc
+                        )
+                    ],
+                }
 
     async def review_results_reduce_node(
         self, state: DeepResearchState
@@ -451,6 +461,13 @@ class DeepResearchAgent(
         task_index so concurrent worker completion order does not
         affect downstream dimension ordering.
         """
+        observe_indexed_reduce(
+            "critique",
+            "critic",
+            state["review_indexed_results"],
+            len(state.get("draft_contents") or ()),
+            empty_sentinel="{}",
+        )
         indexed = sorted(state["review_indexed_results"], key=lambda t: t[0])
         return {
             "review_contents": [content for _, content in indexed],
@@ -514,35 +531,17 @@ class DeepResearchAgent(
         ``_wire_chat_subgraph``). Mirrors
         ``review_results_prepare_tasks_node`` above.
         """
-        del state
+        freeze_fanout_stage(
+            "revise",
+            "reviser",
+            len(state.get("research_dimensions") or ()),
+        )
         return {}
 
     async def revised_worker_node(
         self, state: DeepResearchState
     ) -> dict[str, Any]:
-        """Per-dimension revision worker invoked via ``Send``.
-
-        Calls ``self._feedback_rag`` directly (its body in
-        ``report.py`` issues the supplementary retrieval gather and
-        the citation audit), mirroring how the legacy ``revise_node``
-        walked each dimension.  On success writes a single
-        ``(task_index, revised_content)`` tuple into
-        ``revised_indexed_results`` plus any supplementary documents
-        into ``add_doc_list`` via ``operator.add``.
-
-        On exception writes BOTH an empty-string sentinel AND a
-        ``FailureRecord`` into the shared failures channel
-        (``revised_reduce_node`` still iterates one entry per
-        dimension and substitutes the original draft when the
-        sentinel is empty; per-task failure detail surfaces in
-        ``raw.phytomni_state``).
-        """
-        # The Send payload built by ``route_revised_tasks`` always
-        # populates these four fields with their concrete types; the
-        # state schema declares them Optional so they remain absent on
-        # the non-Send paths. Narrow with explicit assertions so a
-        # malformed Send crashes loud here rather than corrupting
-        # downstream ``_feedback_rag`` inputs silently.
+        """Revise one dimension via ``_feedback_rag``; empty on failure."""
         task_index = state["task_index"]
         draft_content = state["draft_content"]
         review_content = state["review_content"]
@@ -553,41 +552,54 @@ class DeepResearchAgent(
             review_content is not None
         ), "Send payload missing review_content"
         assert raw_doc_list is not None, "Send payload missing raw_doc_list"
-        try:
-            result = await self._feedback_rag(
-                subtopic_idx=task_index,
-                draft_content=draft_content,
-                review_content=review_content,
-                raw_doc_list=raw_doc_list,
-                original_query=str(state.get("original_user_query") or ""),
-                subtopic=str(state.get("subtopic") or ""),
-            )
-            return {
-                "revised_indexed_results": [
-                    (task_index, result.get("revised_content", ""))
-                ],
-                "add_doc_list": list(result.get("add_doc_list", [])),
-            }
-        except _REVISED_WORKER_CAUGHT as exc:
-            if isinstance(exc, McpError):
-                raise
-            logger.exception(
-                "revised worker failed: task_index=%s subtopic=%s",
-                task_index,
-                state.get("subtopic"),
-            )
-            return {
-                "revised_indexed_results": [(task_index, "")],
-                "add_doc_list": [],
-                "failures": [
-                    FailureRecord(
-                        task_label=f"revised:{task_index}",
-                        message=str(exc),
-                        kind="execute",
-                        traceback_digest=_compute_traceback_digest(exc),
-                    )
-                ],
-            }
+        with review_unit_scope("revise", "reviser", task_index=task_index):
+            try:
+                result = await self._feedback_rag(
+                    subtopic_idx=task_index,
+                    draft_content=draft_content,
+                    review_content=review_content,
+                    raw_doc_list=raw_doc_list,
+                    original_query=str(state.get("original_user_query") or ""),
+                    subtopic=str(state.get("subtopic") or ""),
+                )
+                revised_text = str(result.get("revised_content", "") or "")
+                observe_worker_outcome(
+                    "revise",
+                    task_index,
+                    succeeded=bool(revised_text),
+                    error_code=(
+                        None if revised_text else "revision_empty_after_retry"
+                    ),
+                )
+                return {
+                    "revised_indexed_results": [(task_index, revised_text)],
+                    "add_doc_list": list(result.get("add_doc_list", [])),
+                }
+            except _REVISED_WORKER_CAUGHT as exc:
+                observe_worker_outcome(
+                    "revise",
+                    task_index,
+                    succeeded=False,
+                    error_code=(
+                        "revision_mcp_error"
+                        if isinstance(exc, McpError)
+                        else "revision_failed_fallback_to_draft"
+                    ),
+                )
+                if isinstance(exc, McpError):
+                    raise
+                logger.exception(
+                    "revised worker failed: task_index=%s subtopic=%s",
+                    task_index,
+                    state.get("subtopic"),
+                )
+                return {
+                    "revised_indexed_results": [(task_index, "")],
+                    "add_doc_list": [],
+                    "failures": [
+                        _worker_failure_record(f"revised:{task_index}", exc)
+                    ],
+                }
 
     async def revised_reduce_node(
         self, state: DeepResearchState
@@ -614,6 +626,7 @@ class DeepResearchAgent(
         )
         indexed = sorted(state["revised_indexed_results"], key=lambda t: t[0])
         drafts = state["draft_contents"]
+        observe_revised_reduce(state, state["revised_indexed_results"], drafts)
         dimensions = state["research_dimensions"]
         revised_contents = [
             (content if content else drafts[idx]) for idx, content in indexed
@@ -666,88 +679,10 @@ class DeepResearchAgent(
         obs_file_list: list[str] | None = None,
         locale: SupportedLocale | None = None,
     ) -> DeepResearchState:
-        """Build the graph's initial state dict from wrapper arguments.
-
-        Factored out of :meth:`arun` so the streaming seam can seed the
-        same ~40-field state the blocking path invokes the graph with,
-        without re-inlining the literal. The returned shape is
-        byte-identical to the dict ``arun`` previously built inline.
-        Public (not underscore-private) so the module-level
-        ``review_stream_target`` accessor can reuse it without a
-        protected-member access.
-
-        Args:
-            user_query: Research question to expand into a review.
-            obs_file_list: Optional OBS files to include as context.
-
-        Returns:
-            The initial ``DeepResearchState`` dict.
-        """
-        initial_state: DeepResearchState = {
-            "original_user_query": user_query,
-            "locale": resolve_agent_locale(locale),
-            "user_query": "",
-            "obs_file_list": obs_file_list or [],
-            "upload_context": "",
-            "total_length": 0,
-            "research_dimensions": [],
-            "thesis": "",
-            "in_scope": "",
-            "out_of_scope": "",
-            "search_queries": [],
-            "all_raw_doc_list": [],
-            "dimension_params": [],
-            "draft_contents": [],
-            "review_contents": [],
-            "revised_reports": [],
-            "add_doc_list": [],
-            "summary_content": "",
-            "final_response": {},
-            # Inherited from ParallelDispatchState
-            "analysis_type": "",
-            "task_index": None,
-            "dimension_total": None,
-            "task_ids": {},
-            "completed_count": 0,
-            "error": None,
-            "failures": [],
-            "interop": [],
-            "degraded_interop": False,
-            # Chat-mount fields
-            "chat_payload": None,
-            "chat_response": None,
-            "pending_post": None,
-            "ordered_doc_list": None,
-            # Send-payload transient fields
-            "subtopic": None,
-            "knowledge": None,
-            "dimension": None,
-            "review_draft": None,
-            "original_draft": None,
-            "review_feedback": None,
-            "knowledge_payload": None,
-            "draft_content": None,
-            "review_content": None,
-            "raw_doc_list": None,
-            # Fan-out indexed_results accumulators
-            "retrieve_indexed_results": [],
-            "retrieve_failed_indices": [],
-            "draft_indexed_results": [],
-            "review_indexed_results": [],
-            "revised_indexed_results": [],
-            # Fan-out final ordered outputs
-            "revised_contents": [],
-            # Human-in-the-loop approval
-            "approval_pending": False,
-            "approval_decision": {},
-            "a2ui_round": 0,
-            # Private conversation metadata is additive to the graph state;
-            # DeepResearchInput/DeepResearchOutput remain unchanged.
-            "review_operation": None,
-            "report_artifact_id": None,
-            "report_revision": 0,
-        }
-        return initial_state
+        """Build the graph's initial state dict from wrapper arguments."""
+        return build_initial_review_state(
+            user_query, obs_file_list, locale=locale
+        )
 
     async def arun(
         self,
@@ -784,9 +719,11 @@ class DeepResearchAgent(
             and thread_id is not None
             and detect_interrupt(final_state, thread_id)
         ):
-            final_state = await aresume_graph(
-                self.app, thread_id, {"approved": True, "edits": None}
-            )
+            observe_auto_approve_resume(thread_id)
+            with auto_approve_resume_scope():
+                final_state = await aresume_graph(
+                    self.app, thread_id, {"approved": True, "edits": None}
+                )
         return merge_intermediate_state(
             final_state,
             extra_excluded_keys={
@@ -795,6 +732,28 @@ class DeepResearchAgent(
                 "report_revision",
             },
         )
+
+
+def _get_cached_review_agent(
+    review_config: ReviewConfig,
+    sensitive_config: SensitiveConfig,
+) -> DeepResearchAgent:
+    """Acquire or construct the cached DeepResearchAgent for config."""
+    return get_cached_agent(
+        "DeepResearchAgent",
+        lambda: DeepResearchAgent(
+            review_config=review_config,
+            sensitive_config=sensitive_config,
+            knowledge_agent=KnowledgeAgent(
+                knowledge_config=review_config,
+                sensitive_config=sensitive_config,
+            ),
+        ),
+        agent_fingerprint_values(
+            review_config=review_config,
+            sensitive_config=sensitive_config,
+        ),
+    )
 
 
 def _build_review_agent_runtime(
@@ -812,22 +771,7 @@ def _build_review_agent_runtime(
         field_map=REVIEW_SENSITIVE_FIELD_MAP,
         secret_field_map=REVIEW_SECRET_FIELD_MAP,
     )
-    agent = get_cached_agent(
-        "DeepResearchAgent",
-        lambda: DeepResearchAgent(
-            review_config=review_config,
-            sensitive_config=sensitive_config,
-            knowledge_agent=KnowledgeAgent(
-                knowledge_config=review_config,
-                sensitive_config=sensitive_config,
-            ),
-        ),
-        agent_fingerprint_values(
-            review_config=review_config,
-            sensitive_config=sensitive_config,
-        ),
-    )
-    return agent
+    return _get_cached_review_agent(review_config, sensitive_config)
 
 
 async def _run_review_adapter(
@@ -931,23 +875,7 @@ async def load_review_settlement_adapter(
     staged_turn: StoredTurn,
 ) -> ReviewConversationAdapter:
     """Rebuild one pending Review adapter from durable staged-turn metadata."""
-    review_config = REVIEW_CONFIG
-    sensitive_config = get_sensitive_config()
-    agent = get_cached_agent(
-        "DeepResearchAgent",
-        lambda: DeepResearchAgent(
-            review_config=review_config,
-            sensitive_config=sensitive_config,
-            knowledge_agent=KnowledgeAgent(
-                knowledge_config=review_config,
-                sensitive_config=sensitive_config,
-            ),
-        ),
-        agent_fingerprint_values(
-            review_config=review_config,
-            sensitive_config=sensitive_config,
-        ),
-    )
+    agent = _get_cached_review_agent(REVIEW_CONFIG, get_sensitive_config())
     adapter = ReviewConversationAdapter()
     try:
         expected_stable_thread_id = agent_thread_id(

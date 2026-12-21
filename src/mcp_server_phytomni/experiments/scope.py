@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -25,6 +25,7 @@ from mcp_server_phytomni.agents.shared.profiles import (
     ControlledExecutionHook,
     ControlledHookCallbacks,
     ControlledRetrievalControls,
+    ControlledUnitCallbacks,
     ModelProfile,
     ProfileRegistry,
     WorkflowProfile,
@@ -529,13 +530,54 @@ def _build_scope_isolation(
     )
 
 
+def _bind_cell_scope_fields(
+    raw: Mapping[str, Any],
+    info: CellScopeInfo,
+    prefix: str,
+) -> Mapping[str, Any]:
+    if not isinstance(raw, Mapping):
+        return raw
+    for key, expected in (
+        ("experiment_id", info.experiment_id),
+        ("cell_id", info.cell_id),
+    ):
+        supplied = raw.get(key)
+        if supplied is not None and supplied != expected:
+            fail("parent_mismatch", f"{prefix}.{key}")
+    return {
+        **dict(raw),
+        "experiment_id": info.experiment_id,
+        "cell_id": info.cell_id,
+    }
+
+
 def _build_scope_hook(
     info: CellScopeInfo,
     wf_prof: WorkflowProfile,
     policy: ops.ConstraintPolicy,
     iso_row: Row,
+    recorder: rec.Recorder,
 ) -> ControlledExecutionHook:
     obs = info.observer
+    cell_scope_key = (info.experiment_id, info.cell_id, "")
+
+    def _expect_units(stage: Mapping[str, Any], units: Any) -> None:
+        bound_stage = _bind_cell_scope_fields(stage, info, "stage")
+        unit_rows = tuple(units) if rec.is_sequence(units) else units
+        recorder.expect_units(bound_stage, unit_rows)
+
+    def _select_output(
+        unit: Mapping[str, Any], output: Mapping[str, Any]
+    ) -> None:
+        bound_unit = _bind_cell_scope_fields(unit, info, "unit")
+        recorder.select_output(bound_unit, output)
+
+    def _read_stages(stage_key: str | None) -> Sequence[Mapping[str, Any]]:
+        return recorder.stage_instances(stage_key, scope=cell_scope_key)
+
+    def _read_selected(stage_id: str) -> Mapping[int, Mapping[str, Any]]:
+        return recorder.selected_outputs(stage_id, scope=cell_scope_key)
+
     callbacks = ControlledHookCallbacks(
         resolve_role=resolve_role,
         record_stage=obs.record_stage,
@@ -543,6 +585,12 @@ def _build_scope_hook(
         record_event=obs.record_event,
         validate_constraints=lambda pt, pl: ops.validate_constraints_at_point(
             pt, pl, policy
+        ),
+        units=ControlledUnitCallbacks(
+            expect_units=_expect_units,
+            select_output=_select_output,
+            read_stage_instances=_read_stages,
+            read_selected_outputs=_read_selected,
         ),
     )
     return ControlledExecutionHook(
@@ -689,7 +737,9 @@ def _prepare_scope(
     )
     return _PreparedScope(
         state=_ActiveScopeState(info=info, roles=roles, policy=policy),
-        hook=_build_scope_hook(info, wf_prof, policy, isolation.to_row()),
+        hook=_build_scope_hook(
+            info, wf_prof, policy, isolation.to_row(), context.recorder
+        ),
         model_prof=model_prof,
         wf_prof=wf_prof,
         registry=registry,
