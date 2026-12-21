@@ -31,6 +31,7 @@ from mcp_server_phytomni.contracts.claim_evidence import (
     AnswerIdentityNonV2,
     ClaimInventoryItem,
     ClaimOccurrence,
+    EvidenceBundle,
     OriginalCitationCheck,
     VerificationRequest,
     VerificationTargets,
@@ -136,6 +137,51 @@ async def run_default_check(
     """Invoke ``check_claims`` with a fresh default ``all`` plan."""
     return await check_claims(
         inv, corpus, make_plan(), access=access, verifier=verifier
+    )
+
+
+def build_test_bundle(
+    ans: FrozenAnswer,
+    corpus: Corpus,
+    inv: Inventory,
+    res: CheckResult,
+    verification_id: str,
+) -> EvidenceBundle:
+    """Construct an initial ``EvidenceBundle`` from a ``CheckResult``."""
+    return EvidenceBundle(
+        schema_version=2,
+        answer_identity=ans.answer_identity,
+        verification_id=verification_id,
+        record_kind="initial",
+        parent_verification_id=None,
+        scope_summary="all",
+        material_summary=tuple(corpus.materials),
+        claim_inventory=res.claim_outcomes,
+        claim_evidence=res.evidence_rows,
+        inventory_status=inv.inventory_status,
+        verification_status=res.verification_status,
+        incomplete_reason=res.incomplete_reason,
+        claim_count=len(res.claim_outcomes),
+        row_count=len(res.evidence_rows),
+    )
+
+
+def make_two_occ_claim(
+    claim_id: str,
+    text: str,
+    occs: tuple[ClaimOccurrence, ClaimOccurrence],
+) -> ClaimInventoryItem:
+    """Construct a two-occurrence in-scope ``ClaimInventoryItem``."""
+    return ClaimInventoryItem(
+        claim_id=claim_id,
+        text=text,
+        qualifiers=(),
+        in_target_scope=True,
+        scope_status="in_scope",
+        check_status="not_requested",
+        has_conflict=False,
+        incomplete_reason=None,
+        occurrences=occs,
     )
 
 

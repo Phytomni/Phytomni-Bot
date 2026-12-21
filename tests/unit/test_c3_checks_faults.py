@@ -15,10 +15,12 @@ from tests.unit._c3_check_fixtures import (
     FakeVerifier,
     StubAccess,
     all_none_verdicts,
+    build_test_bundle,
     doc_spec,
     make_answer,
     make_claim,
     make_plan,
+    make_two_occ_claim,
     make_verdict,
     orig_cit,
     run_default_check,
@@ -36,7 +38,8 @@ from mcp_server_phytomni.agents.shared.claim_verification import (
     freeze_corpus,
 )
 from mcp_server_phytomni.contracts.claim_evidence import (
-    EvidenceBundle,
+    MAX_SNIPPET_CODE_POINTS,
+    ClaimOccurrence,
     validate_against_answer,
 )
 
@@ -46,31 +49,41 @@ def _make_bad_verdicts(
 ) -> list[VerificationVerdict]:
     p1, p2 = task.passages
     if bad_kind == "forged_snippet":
-        return [
+        result = [
             make_verdict(task, p1, "supports", snippet="FABRICATED text"),
             make_verdict(task, p2, "none"),
         ]
-    if bad_kind in ("unknown_doc", "bad_version", "bad_locator"):
+    elif bad_kind == "oversized_snippet":
+        oversized = p1.text[slice(0, MAX_SNIPPET_CODE_POINTS + 1)]
+        result = [
+            make_verdict(task, p1, "supports", snippet=oversized),
+            make_verdict(task, p2, "none"),
+        ]
+    elif bad_kind in ("unknown_doc", "bad_version", "bad_locator"):
         doc_id = "doc-evil" if bad_kind == "unknown_doc" else p1.doc_id
         version = "v999" if bad_kind == "bad_version" else p1.version
         locator = "seg-999" if bad_kind == "bad_locator" else p1.locator
-        return [
+        result = [
             VerificationVerdict(
                 task.task_id, doc_id, version, locator, "supports"
             )
         ]
-    if bad_kind == "invalid_relation":
-        return [make_verdict(task, p1, cast(VerifierRelation, "unsupported"))]
-    if bad_kind == "forged_human_origin":
+    elif bad_kind == "invalid_relation":
+        result = [
+            make_verdict(task, p1, cast(VerifierRelation, "unsupported"))
+        ]
+    elif bad_kind == "forged_human_origin":
         meta = VerdictMeta(verification_origin="human_verified")
-        return [make_verdict(task, p1, "supports", meta=meta)]
-    if bad_kind == "incomplete_coverage":
-        return [make_verdict(task, p1, "supports")]
-    return [
-        make_verdict(task, p1, "supports"),
-        make_verdict(task, p1, "contradicts"),
-        make_verdict(task, p2, "none"),
-    ]
+        result = [make_verdict(task, p1, "supports", meta=meta)]
+    elif bad_kind == "incomplete_coverage":
+        result = [make_verdict(task, p1, "supports")]
+    else:
+        result = [
+            make_verdict(task, p1, "supports"),
+            make_verdict(task, p1, "contradicts"),
+            make_verdict(task, p2, "none"),
+        ]
+    return result
 
 
 @pytest.mark.asyncio
@@ -78,6 +91,7 @@ def _make_bad_verdicts(
     "bad_kind",
     [
         "forged_snippet",
+        "oversized_snippet",
         "unknown_doc",
         "bad_version",
         "bad_locator",
@@ -101,7 +115,7 @@ async def test_invalid_verifier_responses_rejected(bad_kind: str) -> None:
     )
     segs = {
         "hdl-1": [
-            ("seg-1", "OsY raises nitrogen uptake by 10%."),
+            ("seg-1", "OsY raises nitrogen uptake by 10%. " + ("a" * 300)),
             ("seg-2", "No extra info in seg 2."),
         ]
     }
@@ -122,6 +136,8 @@ async def test_invalid_verifier_responses_rejected(bad_kind: str) -> None:
     assert res.claim_outcomes[0].check_status == "incomplete"
     assert res.evidence_rows == ()
     assert res.accounting.invalid_responses >= 1
+    if bad_kind == "oversized_snippet":
+        assert "snippet_too_long" in res.accounting.anomalies
     assert res.citation_attempts[0].accessibility == "transient_failure"
     assert res.citation_attempts[0].relation is None
 
@@ -304,6 +320,10 @@ async def test_cancellation_stops_new_calls_and_respects_concurrency() -> None:
     assert (
         res.accounting.cancelled_tasks + res.accounting.unexecuted_tasks == 6
     )
+    assert res.accounting.late_responses == 1
+    assert any(
+        rec.late_response_count == 1 for rec in res.accounting.task_records
+    )
 
     async def _slow_ok(
         batch: Sequence[VerificationTaskInput],
@@ -357,22 +377,7 @@ async def test_restricted_upload_isolation_and_bundle_contract() -> None:
     res = await check_claims(inv, corpus, plan, access=run_access)
     assert "hdl-priv" not in run_access.segment_reads
     assert res.verification_status == "complete"
-    bundle = EvidenceBundle(
-        schema_version=2,
-        answer_identity=answer.answer_identity,
-        verification_id="ver-c3-001",
-        record_kind="initial",
-        parent_verification_id=None,
-        scope_summary="all",
-        material_summary=tuple(corpus.materials),
-        claim_inventory=res.claim_outcomes,
-        claim_evidence=res.evidence_rows,
-        inventory_status=inv.inventory_status,
-        verification_status=res.verification_status,
-        incomplete_reason=res.incomplete_reason,
-        claim_count=len(res.claim_outcomes),
-        row_count=len(res.evidence_rows),
-    )
+    bundle = build_test_bundle(answer, corpus, inv, res, "ver-c3-001")
     validate_against_answer(bundle, answer_text)
 
     auth_res = await check_claims(
@@ -394,3 +399,128 @@ async def test_restricted_upload_isolation_and_bundle_contract() -> None:
     bad_kwargs: dict[str, Any] = {"unknown_arg": 1}
     with pytest.raises(TypeError, match="unexpected keyword"):
         await check_claims(inv, corpus, plan, **bad_kwargs)
+
+
+@pytest.mark.asyncio
+async def test_preset_cancel_stops_access_and_empty_scope() -> None:
+    """Pre-set cancel_event performs zero access and zero verifier calls."""
+    claim = make_claim(
+        "c-pre",
+        "OsP increases yield.",
+        original_citations=(orig_cit("[1]", "doc-1"),),
+    )
+    inv = Inventory(
+        inventory_status="complete",
+        claims=(claim,),
+        selected_occurrence_ids=("occ-c-pre",),
+    )
+    segs = {"hdl-1": [("seg-1", "OsP increases yield.")]}
+    corpus = freeze_corpus(
+        make_answer("OsP"),
+        [doc_spec("doc-1", "hdl-1", segs["hdl-1"])],
+        StubAccess(segs),
+    )
+    cancel_event = asyncio.Event()
+    cancel_event.set()
+    run_access = StubAccess(segs)
+    verifier = FakeVerifier(
+        lambda b: asyncio.sleep(0, result=all_none_verdicts(b))
+    )
+    res = await check_claims(
+        inv,
+        corpus,
+        make_plan(),
+        access=run_access,
+        verifier=verifier,
+        options=CheckExecutionOptions(cancel_event=cancel_event),
+    )
+    assert not run_access.access_attempts
+    assert not run_access.segment_reads
+    assert not verifier.batches
+    assert res.verification_status == "incomplete"
+    assert res.incomplete_reason == "cancelled"
+    assert res.claim_outcomes[0].check_status == "incomplete"
+    assert res.claim_outcomes[0].incomplete_reason == "cancelled"
+
+    empty_res = await check_claims(
+        Inventory(inventory_status="complete"),
+        corpus,
+        make_plan(),
+        access=run_access,
+        options=CheckExecutionOptions(cancel_event=cancel_event),
+    )
+    assert empty_res.verification_status == "incomplete"
+    assert empty_res.incomplete_reason == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_cross_scope_conflict_clears_citation_relation() -> None:
+    """Drop conflicting row and mark OriginalCitationCheck failed."""
+    claim = make_two_occ_claim(
+        "c-dup",
+        "OsQ boosts vigor.",
+        (
+            ClaimOccurrence(
+                occurrence_id="occ-1",
+                quote="OsQ boosts vigor [1].",
+                context="OsQ boosts vigor [1].",
+                start=0,
+                end=21,
+                section_id="introduction",
+                candidate_locators=(),
+                original_citations=(orig_cit("[1]", "doc-1"),),
+            ),
+            ClaimOccurrence(
+                occurrence_id="occ-2",
+                quote="OsQ boosts vigor.",
+                context="OsQ boosts vigor.",
+                start=22,
+                end=39,
+                section_id="discussion",
+                candidate_locators=(),
+                original_citations=(),
+            ),
+        ),
+    )
+    inv = Inventory(
+        inventory_status="complete",
+        claims=(claim,),
+        selected_occurrence_ids=("occ-1", "occ-2"),
+    )
+    segs = {"hdl-1": [("seg-1", "OsQ boosts vigor in seedlings.")]}
+    access = StubAccess(segs)
+    corpus = freeze_corpus(
+        make_answer("OsQ"),
+        [doc_spec("doc-1", "hdl-1", segs["hdl-1"])],
+        access,
+    )
+
+    async def _conflict(
+        batch: Sequence[VerificationTaskInput],
+    ) -> list[VerificationVerdict]:
+        return [
+            make_verdict(
+                t,
+                p,
+                (
+                    "supports"
+                    if t.task_kind == "original_citation"
+                    else "contradicts"
+                ),
+            )
+            for t in batch
+            for p in t.passages
+        ]
+
+    res = await run_default_check(inv, corpus, access, FakeVerifier(_conflict))
+    assert res.verification_status == "incomplete"
+    assert res.claim_outcomes[0].check_status == "incomplete"
+    assert (
+        res.claim_outcomes[0].incomplete_reason
+        == "conflicting_duplicate_relation"
+    )
+    assert res.evidence_rows == ()
+    attempt = res.citation_attempts[0]
+    assert attempt.accessibility == "transient_failure"
+    assert attempt.inaccessible_reason == "conflicting_duplicate_relation"
+    assert attempt.relation is None

@@ -479,12 +479,13 @@ def _sanitize_snippet(
     )
     if invalid:
         return None, "invalid_snippet"
+    if len(raw_snippet) > MAX_SNIPPET_CODE_POINTS:
+        return None, "snippet_too_long"
     if raw_snippet not in passage.text:
         return None, "forged_snippet"
     if passage.restricted and options.redact_restricted_snippets:
         return None, None
-    bounded = raw_snippet[:MAX_SNIPPET_CODE_POINTS].rstrip()
-    return (bounded, None) if bounded.strip() else (None, "invalid_snippet")
+    return raw_snippet, None
 
 
 def _sanitize_doc_title(

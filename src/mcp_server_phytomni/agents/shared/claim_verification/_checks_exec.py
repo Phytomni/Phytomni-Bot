@@ -7,16 +7,21 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
-from ....contracts.claim_evidence import OriginalCitationCheck
+from ....contracts.claim_evidence import (
+    EvidenceRelation,
+    OriginalCitationCheck,
+)
 from ._check_types import (
     CheckBatchRecord,
     CheckBatchState,
     CheckExecutionOptions,
     CheckResponseCounts,
+    CheckTaskDetail,
+    CheckTaskRecord,
     CheckTaskState,
     MaterialInaccessibleError,
     PassageContext,
@@ -61,7 +66,9 @@ class CitationPlan:
     occurrence_id: str
     citation: OriginalCitationCheck
     record: MaterialRecord | None
-    outcome_state: Literal["scheduled", "inaccessible", "transient_failure"]
+    outcome_state: Literal[
+        "scheduled", "inaccessible", "transient_failure", "non_literature"
+    ]
     meta: tuple[str | None, int, tuple[str, ...]] = (None, 1, ())
 
     @property
@@ -361,6 +368,8 @@ def load_handle(
     cached = ctx.handle_cache.get(handle.handle_id)
     if cached is not None:
         return cached
+    if ctx.is_cancelled():
+        return HandleLoadOutcome("transient_failure", "cancelled", (), 0)
     if ctx.access is None:
         outcome = HandleLoadOutcome(
             "transient_failure", "material_access_unavailable", (), 0
@@ -370,6 +379,10 @@ def load_handle(
     max_attempts = ctx.options.max_retries + 1
     last_reason = "access_error"
     for attempts in range(1, max_attempts + 1):
+        if ctx.is_cancelled():
+            return HandleLoadOutcome(
+                "transient_failure", "cancelled", (), attempts - 1
+            )
         done, err, retryable = _load_handle_attempt(
             record, handle, ctx.access, attempts
         )
@@ -388,13 +401,19 @@ def load_handle(
 
 def collect_other_passages(ctx: RunContext) -> None:
     """Load all authorized checkable literature segments without caps."""
+    if ctx.is_cancelled():
+        return
     for record in ctx.corpus.records:
+        if ctx.is_cancelled():
+            return
         if (
             not record.is_checkable_literature
             or record.entry.material_type == "database_annotation"
         ):
             continue
         for handle in record.channel_handles:
+            if ctx.is_cancelled():
+                return
             if ctx.access is None:
                 if (
                     handle.acquisition_scope != "metadata_only"
@@ -600,6 +619,29 @@ def _group_batch_response(
     return grouped
 
 
+def _record_post_cancel_late(
+    spec: BatchSpec,
+    raw_response: object,
+    ctx: RunContext,
+    log: BatchAnomalyLog,
+) -> None:
+    log.add("cancelled", len(spec.tasks))
+    if isinstance(raw_response, Sequence) and not isinstance(
+        raw_response, (str, bytes)
+    ):
+        for item in raw_response:
+            if (
+                isinstance(item, VerificationVerdict)
+                and item.task_id in spec.all_task_ids
+            ):
+                ctx.late_hits[item.task_id] = (
+                    ctx.late_hits.get(item.task_id, 0) + 1
+                )
+        log.add("late", len(raw_response), "late_response_after_cancel")
+    else:
+        log.add("late", 1, "late_response_after_cancel")
+
+
 def _process_batch_response(
     spec: BatchSpec,
     raw_response: object,
@@ -608,14 +650,7 @@ def _process_batch_response(
     log: BatchAnomalyLog,
 ) -> tuple[CheckBatchRecord, list[TaskOutcome], BatchAnomalyLog]:
     if ctx.is_cancelled():
-        log.add("cancelled", len(spec.tasks))
-        count = (
-            len(raw_response)
-            if isinstance(raw_response, Sequence)
-            and not isinstance(raw_response, (str, bytes))
-            else 1
-        )
-        log.add("late", count, "late_response_after_cancel")
+        _record_post_cancel_late(spec, raw_response, ctx, log)
         return _uniform_batch_result(
             spec, "cancelled", attempts, "cancelled", log
         )
@@ -704,3 +739,116 @@ async def execute_all_batches(
         for outcome in b_outcomes:
             outcomes_by_id[outcome.task_id] = outcome
     return tuple(batches), outcomes_by_id, totals
+
+
+def _non_scheduled_citation_record(
+    cplan: CitationPlan, index: int
+) -> tuple[CheckTaskRecord, str]:
+    rec = cplan.record
+    ver = rec.entry.version if rec is not None else cplan.citation.version
+    if cplan.outcome_state in ("inaccessible", "non_literature"):
+        prefix = (
+            "cit-inacc"
+            if cplan.outcome_state == "inaccessible"
+            else "cit-nonlit"
+        )
+        state: CheckTaskState = "inaccessible"
+        bucket = "inaccessible"
+    elif cplan.reason == "cancelled":
+        prefix = "cit-cancel"
+        state = "cancelled"
+        bucket = "cancelled"
+    else:
+        prefix = "cit-fail"
+        state = "transient_failure"
+        bucket = "failed"
+    return (
+        CheckTaskRecord(
+            task_id=f"{prefix}-{index:04d}",
+            batch_id="access-check",
+            claim_id=cplan.claim_id,
+            task_kind="original_citation",
+            state=state,
+            attempts=cplan.attempts,
+            detail=CheckTaskDetail(
+                target=(cplan.citation.doc_id, ver, None),
+                occurrence_id=cplan.occurrence_id,
+                source_scope="original_citation",
+                citation_ref=cplan.citation.citation_ref,
+                reason=cplan.reason,
+            ),
+        ),
+        bucket,
+    )
+
+
+def build_task_records(
+    ctx: RunContext, outcomes_by_id: Mapping[str, TaskOutcome]
+) -> tuple[tuple[CheckTaskRecord, ...], tuple[int, int, int]]:
+    """Build per-task ledger including non-scheduled citation outcomes."""
+    records: list[CheckTaskRecord] = []
+    for task in ctx.schedule.tasks:
+        out = outcomes_by_id[task.task_id]
+        loc = task.passages[0].locator if len(task.passages) == 1 else None
+        rel: EvidenceRelation | None = None
+        if out.state == "completed" and len(out.verdicts) == 1:
+            single = out.verdicts[0].relation
+            rel = None if single == "none" else single
+        records.append(
+            CheckTaskRecord(
+                task_id=task.task_id,
+                batch_id=out.batch_id,
+                claim_id=task.claim_id,
+                task_kind=task.task_kind,
+                state=out.state,
+                attempts=out.attempts,
+                detail=CheckTaskDetail(
+                    target=(task.doc_id, task.version, loc),
+                    occurrence_id=task.occurrence_id,
+                    source_scope=task.source_scope,
+                    citation_ref=task.citation_ref,
+                    relation=rel,
+                    reason=out.reason,
+                    response_counts=(
+                        out.duplicate_count,
+                        ctx.late_hits.get(task.task_id, 0),
+                        out.missing_count,
+                    ),
+                ),
+            )
+        )
+    counts = {"inaccessible": 0, "failed": 0, "cancelled": 0}
+    for cplan in ctx.schedule.citation_plans:
+        if cplan.outcome_state == "scheduled":
+            continue
+        idx = sum(counts.values()) + 1
+        rec, bucket = _non_scheduled_citation_record(cplan, idx)
+        counts[bucket] += 1
+        records.append(rec)
+    return (
+        tuple(records),
+        (counts["inaccessible"], counts["failed"], counts["cancelled"]),
+    )
+
+
+def outcome_totals(
+    outcomes_by_id: Mapping[str, TaskOutcome],
+    task_count: int,
+    cit_counts: tuple[int, int, int],
+) -> tuple[int, int, int, int]:
+    """Compute reconciled ``(total, completed, inaccessible, failed)``."""
+    completed = sum(
+        1 for o in outcomes_by_id.values() if o.state == "completed"
+    )
+    batch_failed = sum(
+        1
+        for o in outcomes_by_id.values()
+        if o.state in ("timed_out", "transient_failure", "invalid_response")
+    )
+    inacc, cit_fail, cit_cancel = cit_counts
+    return (
+        task_count + inacc + cit_fail + cit_cancel,
+        completed,
+        inacc,
+        batch_failed + cit_fail,
+    )

@@ -24,8 +24,7 @@ from ._check_types import (
     CheckAccounting,
     CheckBatchRecord,
     CheckExecutionOptions,
-    CheckTaskDetail,
-    CheckTaskRecord,
+    CheckResponseCounts,
     PassageContext,
     VerificationTaskInput,
     VerificationTaskMeta,
@@ -37,9 +36,11 @@ from ._checks_exec import (
     RunContext,
     RunDeps,
     TaskOutcome,
+    build_task_records,
     collect_other_passages,
     execute_all_batches,
     load_handle,
+    outcome_totals,
 )
 from ._checks_support import (
     ValidatedVerdictData,
@@ -90,6 +91,9 @@ class _RowAccumulator:
     )
 
 
+type _CitKey = tuple[str, str, str, str | None]
+
+
 @dataclass(slots=True)
 class _ClaimAssembly:
     claim: ClaimInventoryItem
@@ -102,7 +106,7 @@ class _ClaimAssembly:
     failures: list[str] = field(default_factory=list)
     extra: tuple[
         list[OriginalCitationCheck],
-        dict[tuple[str, str, str], OriginalCitationCheck],
+        dict[_CitKey, OriginalCitationCheck],
         set[str],
     ] = field(default_factory=lambda: ([], {}, set()))
 
@@ -149,23 +153,55 @@ def _match_citation_record(
     return by_doc[0], None
 
 
+def _append_citation_plan(
+    target: tuple[ClaimInventoryItem, ClaimOccurrence, OriginalCitationCheck],
+    record: MaterialRecord | None,
+    outcome_state: Literal[
+        "inaccessible", "transient_failure", "non_literature"
+    ],
+    meta: tuple[str | None, int, tuple[str, ...]],
+    ctx: RunContext,
+) -> None:
+    ctx.schedule.citation_plans.append(
+        CitationPlan(
+            target[0].claim_id,
+            target[1].occurrence_id,
+            target[2],
+            record,
+            outcome_state,
+            meta,
+        )
+    )
+
+
 def _schedule_citation(
     claim: ClaimInventoryItem,
     occ: ClaimOccurrence,
     cit: OriginalCitationCheck,
     ctx: RunContext,
 ) -> None:
+    target = (claim, occ, cit)
+    if ctx.is_cancelled():
+        _append_citation_plan(
+            target, None, "transient_failure", ("cancelled", 0, ()), ctx
+        )
+        return
     record, err = _match_citation_record(cit, ctx.corpus)
     if record is None:
-        ctx.schedule.citation_plans.append(
-            CitationPlan(
-                claim.claim_id,
-                occ.occurrence_id,
-                cit,
-                None,
-                "transient_failure",
-                (err, 1, ()),
-            )
+        _append_citation_plan(
+            target, None, "transient_failure", (err, 0, ()), ctx
+        )
+        return
+    if (
+        not record.is_checkable_literature
+        or record.entry.material_type == "database_annotation"
+    ):
+        _append_citation_plan(
+            target,
+            record,
+            "non_literature",
+            ("database_annotation_not_checkable", 0, ()),
+            ctx,
         )
         return
     passages: list[PassageContext] = []
@@ -173,6 +209,9 @@ def _schedule_citation(
     trans: list[str] = []
     attempts = 0
     for handle in record.channel_handles:
+        if ctx.is_cancelled():
+            trans.append("cancelled")
+            break
         loaded = load_handle(record, handle, ctx)
         attempts = max(attempts, loaded.attempts)
         if loaded.state == "accessible":
@@ -182,29 +221,27 @@ def _schedule_citation(
         elif loaded.state == "transient_failure" and loaded.reason:
             trans.append(loaded.reason)
     if trans:
-        ctx.schedule.citation_plans.append(
-            CitationPlan(
-                claim.claim_id,
-                occ.occurrence_id,
-                cit,
-                record,
-                "transient_failure",
-                (trans[0], attempts, ()),
-            )
+        _append_citation_plan(
+            target, record, "transient_failure", (trans[0], attempts, ()), ctx
         )
         return
     if not passages:
-        reason = inacc[0] if inacc else "no_handles"
-        ctx.schedule.citation_plans.append(
-            CitationPlan(
-                claim.claim_id,
-                occ.occurrence_id,
-                cit,
+        if inacc:
+            _append_citation_plan(
+                target,
                 record,
                 "inaccessible",
-                (reason, max(attempts, 1), ()),
+                (inacc[0], max(attempts, 1), ()),
+                ctx,
             )
-        )
+        else:
+            _append_citation_plan(
+                target,
+                record,
+                "transient_failure",
+                ("no_handles", attempts, ()),
+                ctx,
+            )
         return
     _enqueue_citation_windows(
         _CitationTarget(claim, occ, cit, record),
@@ -314,6 +351,8 @@ def _schedule_claim_tasks(
     for claim in ordered_claims:
         selected_occs = _selected_occurrences_for(claim, selected_set)
         selected_by_claim[claim.claim_id] = selected_occs
+        if ctx.is_cancelled():
+            continue
         cited_by_occ: dict[str, set[tuple[str, str | None]]] = {}
         for occ in selected_occs:
             occ_keys: set[tuple[str, str | None]] = set()
@@ -326,7 +365,9 @@ def _schedule_claim_tasks(
                     else (cit.doc_id, cit.version)
                 )
             cited_by_occ[occ.occurrence_id] = occ_keys
-        if _schedule_other_for_claim(claim, selected_occs, cited_by_occ, ctx):
+        if not ctx.is_cancelled() and _schedule_other_for_claim(
+            claim, selected_occs, cited_by_occ, ctx
+        ):
             has_other_search.add(claim.claim_id)
     return selected_by_claim, has_other_search
 
@@ -397,27 +438,45 @@ def _citation_version_fields(
     return cit.version, cit.version_source, cit.version_byte_length
 
 
+def _make_cit_check(
+    cplan: CitationPlan,
+    accessibility: Literal["accessible", "inaccessible", "transient_failure"],
+    reason: str | None,
+    relation: Literal["supports", "contradicts", "related_only"] | None,
+) -> OriginalCitationCheck:
+    ver, vsrc, vlen = _citation_version_fields(cplan)
+    return OriginalCitationCheck(
+        citation_ref=cplan.citation.citation_ref,
+        doc_id=cplan.citation.doc_id,
+        version=ver,
+        version_source=vsrc,
+        version_byte_length=vlen,
+        accessibility=accessibility,
+        inaccessible_reason=reason,
+        relation=relation,
+    )
+
+
 def _resolve_citation_plan(
     cplan: CitationPlan,
     outcomes_by_id: Mapping[str, TaskOutcome],
     state: _ClaimAssembly,
     ctx: RunContext,
 ) -> tuple[OriginalCitationCheck, int]:
-    ver, vsrc, vlen = _citation_version_fields(cplan)
-    cit = cplan.citation
     if cplan.outcome_state != "scheduled":
         if cplan.outcome_state == "transient_failure":
             state.failures.append(cplan.reason or "transient_failure")
+            acc_state: Literal["inaccessible", "transient_failure"] = (
+                "transient_failure"
+            )
+        else:
+            acc_state = "inaccessible"
         return (
-            OriginalCitationCheck(
-                citation_ref=cit.citation_ref,
-                doc_id=cit.doc_id,
-                version=ver,
-                version_source=vsrc,
-                version_byte_length=vlen,
-                accessibility=cplan.outcome_state,
-                inaccessible_reason=cplan.reason or cplan.outcome_state,
-                relation=None,
+            _make_cit_check(
+                cplan,
+                acc_state,
+                cplan.reason or cplan.outcome_state,
+                None,
             ),
             0,
         )
@@ -438,34 +497,19 @@ def _resolve_citation_plan(
                 state, vdata, [(cplan.occurrence_id, "original_citation")]
             )
             if err is not None:
+                cit_fail = cit_fail or err
                 state.failures.append(err)
                 ctx.anomalies.append(err)
     if cit_fail is not None:
         state.failures.append(cit_fail)
         return (
-            OriginalCitationCheck(
-                citation_ref=cit.citation_ref,
-                doc_id=cit.doc_id,
-                version=ver,
-                version_source=vsrc,
-                version_byte_length=vlen,
-                accessibility="transient_failure",
-                inaccessible_reason=cit_fail,
-                relation=None,
-            ),
+            _make_cit_check(cplan, "transient_failure", cit_fail, None),
             checked,
         )
     state.extra[2].add(cplan.occurrence_id)
     return (
-        OriginalCitationCheck(
-            citation_ref=cit.citation_ref,
-            doc_id=cit.doc_id,
-            version=ver,
-            version_source=vsrc,
-            version_byte_length=vlen,
-            accessibility="accessible",
-            inaccessible_reason=None,
-            relation=_merge_citation_relation(rels),
+        _make_cit_check(
+            cplan, "accessible", None, _merge_citation_relation(rels)
         ),
         checked,
     )
@@ -564,14 +608,20 @@ def _make_unsupported_row(state: _ClaimAssembly) -> ClaimEvidenceRow:
 
 def _update_claim_occurrences(
     claim: ClaimInventoryItem,
-    resolved_cits: Mapping[tuple[str, str, str], OriginalCitationCheck],
+    resolved_cits: Mapping[_CitKey, OriginalCitationCheck],
 ) -> tuple[ClaimOccurrence, ...]:
     return tuple(
         occ.model_copy(
             update={
                 "original_citations": tuple(
                     resolved_cits.get(
-                        (occ.occurrence_id, cit.citation_ref, cit.doc_id), cit
+                        (
+                            occ.occurrence_id,
+                            cit.citation_ref,
+                            cit.doc_id,
+                            cit.version,
+                        ),
+                        cit,
                     )
                     for cit in occ.original_citations
                 )
@@ -648,13 +698,20 @@ def _finalize_claim(
                 cplan.occurrence_id,
                 cplan.citation.citation_ref,
                 cplan.citation.doc_id,
+                cplan.citation.version,
             )
         ] = checked_cit
+    if ctx.is_cancelled() and not state.failures:
+        state.failures.append("cancelled")
     new_occs = _update_claim_occurrences(state.claim, state.extra[1])
+    checkable_cits = [
+        p for p in cit_plans if p.outcome_state != "non_literature"
+    ]
     if (
-        not cit_plans
+        not checkable_cits
         and not state.has_other_search
         and not ctx.other.has_error
+        and not state.failures
     ):
         return (
             _no_checkable_outcome(state, new_occs, ctx.corpus),
@@ -676,67 +733,6 @@ def _finalize_claim(
         rows,
         state.extra[0],
     )
-
-
-def _build_task_records(
-    ctx: RunContext, outcomes_by_id: Mapping[str, TaskOutcome]
-) -> tuple[tuple[CheckTaskRecord, ...], int]:
-    records: list[CheckTaskRecord] = []
-    for task in ctx.schedule.tasks:
-        out = outcomes_by_id[task.task_id]
-        loc = task.passages[0].locator if len(task.passages) == 1 else None
-        rel: EvidenceRelation | None = None
-        if out.state == "completed" and len(out.verdicts) == 1:
-            single = out.verdicts[0].relation
-            rel = None if single == "none" else single
-        records.append(
-            CheckTaskRecord(
-                task_id=task.task_id,
-                batch_id=out.batch_id,
-                claim_id=task.claim_id,
-                task_kind=task.task_kind,
-                state=out.state,
-                attempts=out.attempts,
-                detail=CheckTaskDetail(
-                    target=(task.doc_id, task.version, loc),
-                    occurrence_id=task.occurrence_id,
-                    source_scope=task.source_scope,
-                    citation_ref=task.citation_ref,
-                    relation=rel,
-                    reason=out.reason,
-                    response_counts=(
-                        out.duplicate_count,
-                        ctx.late_hits.get(task.task_id, 0),
-                        out.missing_count,
-                    ),
-                ),
-            )
-        )
-    inacc = 0
-    for cplan in ctx.schedule.citation_plans:
-        if cplan.outcome_state != "inaccessible":
-            continue
-        inacc += 1
-        rec = cplan.record
-        ver = rec.entry.version if rec is not None else cplan.citation.version
-        records.append(
-            CheckTaskRecord(
-                task_id=f"cit-inacc-{inacc:04d}",
-                batch_id="access-check",
-                claim_id=cplan.claim_id,
-                task_kind="original_citation",
-                state="inaccessible",
-                attempts=cplan.attempts,
-                detail=CheckTaskDetail(
-                    target=(cplan.citation.doc_id, ver, None),
-                    occurrence_id=cplan.occurrence_id,
-                    source_scope="original_citation",
-                    citation_ref=cplan.citation.citation_ref,
-                    reason=cplan.reason,
-                ),
-            )
-        )
-    return tuple(records), inacc
 
 
 def _overall_status(
@@ -825,21 +821,50 @@ def _empty_scope_result(
     inventory: Inventory,
     priority_order: tuple[str, ...],
     screened_count: int,
+    *,
+    cancelled: bool = False,
 ) -> CheckResult:
-    v_status: InternalVerificationStatus = (
-        "incomplete"
-        if inventory.inventory_status == "incomplete"
-        else "complete"
-    )
+    if cancelled:
+        v_status: InternalVerificationStatus = "incomplete"
+        reason: str | None = "cancelled"
+    elif inventory.inventory_status == "incomplete":
+        v_status = "incomplete"
+        reason = inventory.incomplete_reason
+    else:
+        v_status = "complete"
+        reason = None
     return CheckResult(
         claim_outcomes=inventory.claims,
         verification_status=v_status,
-        incomplete_reason=(
-            inventory.incomplete_reason if v_status == "incomplete" else None
-        ),
+        incomplete_reason=reason,
         accounting=CheckAccounting(
             priority_order=priority_order,
             screened_segment_count=screened_count,
+        ),
+    )
+
+
+def _cancelled_pre_run_result(inventory: Inventory) -> CheckResult:
+    ordered = order_claims_by_priority(inventory.in_scope_claims)
+    outcomes = tuple(
+        (
+            item.model_copy(
+                update={
+                    "check_status": "incomplete",
+                    "incomplete_reason": "cancelled",
+                }
+            )
+            if item.in_target_scope
+            else item
+        )
+        for item in inventory.claims
+    )
+    return CheckResult(
+        claim_outcomes=outcomes,
+        verification_status="incomplete",
+        incomplete_reason="cancelled",
+        accounting=CheckAccounting(
+            priority_order=tuple(c.claim_id for c in ordered),
         ),
     )
 
@@ -863,20 +888,6 @@ def _build_run_context(
     )
 
 
-def _outcome_totals(
-    outcomes_by_id: Mapping[str, TaskOutcome], task_count: int, inacc: int
-) -> tuple[int, int, int, int]:
-    completed = sum(
-        1 for o in outcomes_by_id.values() if o.state == "completed"
-    )
-    failed = sum(
-        1
-        for o in outcomes_by_id.values()
-        if o.state in ("timed_out", "transient_failure", "invalid_response")
-    )
-    return (task_count, completed, inacc, failed)
-
-
 def _build_check_result(
     inventory: Inventory,
     ordered: Sequence[ClaimInventoryItem],
@@ -892,8 +903,17 @@ def _build_check_result(
     ],
     ctx: RunContext,
 ) -> CheckResult:
-    task_records, inacc = _build_task_records(ctx, execution[1])
+    task_records, cit_counts = build_task_records(ctx, execution[1])
     execution[2].anomalies.extend(ctx.anomalies)
+    base_counts = execution[2].freeze()
+    counts = CheckResponseCounts(
+        cancelled=base_counts.cancelled + cit_counts[2],
+        unexecuted=base_counts.unexecuted,
+        late=base_counts.late,
+        missing=base_counts.missing,
+        duplicate=base_counts.duplicate,
+        invalid=base_counts.invalid,
+    )
     overall_status, overall_reason = _overall_status(
         inventory, [assembled[0][c.claim_id] for c in ordered], ctx
     )
@@ -906,10 +926,10 @@ def _build_check_result(
         verification_status=overall_status,
         incomplete_reason=overall_reason,
         accounting=CheckAccounting(
-            totals=_outcome_totals(
-                execution[1], len(ctx.schedule.tasks), inacc
+            totals=outcome_totals(
+                execution[1], len(ctx.schedule.tasks), cit_counts
             ),
-            response_counts=execution[2].freeze(),
+            response_counts=counts,
             priority_order=tuple(c.claim_id for c in ordered),
             screened_segment_count=len(ctx.other.passages),
             batches=execution[0],
@@ -939,10 +959,17 @@ async def check_claims(
     if inventory.inventory_status == "not_collected":
         return CheckResult(verification_status="not_requested")
     ctx = _build_run_context(corpus, kwargs)
+    if ctx.is_cancelled():
+        return _cancelled_pre_run_result(inventory)
     collect_other_passages(ctx)
     ordered = order_claims_by_priority(inventory.in_scope_claims)
     if not ordered:
-        return _empty_scope_result(inventory, (), len(ctx.other.passages))
+        return _empty_scope_result(
+            inventory,
+            (),
+            len(ctx.other.passages),
+            cancelled=ctx.is_cancelled(),
+        )
     selected_by_claim, has_other = _schedule_claim_tasks(
         ordered, frozenset(inventory.selected_occurrence_ids), ctx
     )

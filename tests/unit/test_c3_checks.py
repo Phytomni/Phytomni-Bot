@@ -16,10 +16,12 @@ from tests.unit._c3_check_fixtures import (
     FakeVerifier,
     StubAccess,
     all_none_verdicts,
+    build_test_bundle,
     doc_spec,
     make_answer,
     make_claim,
     make_plan,
+    make_two_occ_claim,
     make_verdict,
     orig_cit,
     run_default_check,
@@ -30,6 +32,7 @@ from mcp_server_phytomni.agents.shared.claim_verification import (
     Corpus,
     Inventory,
     MaterialInaccessibleError,
+    MaterialRecord,
     VerdictMeta,
     VerificationTaskInput,
     VerificationVerdict,
@@ -38,8 +41,9 @@ from mcp_server_phytomni.agents.shared.claim_verification import (
 )
 from mcp_server_phytomni.contracts.claim_evidence import (
     MAX_SNIPPET_CODE_POINTS,
-    ClaimInventoryItem,
     ClaimOccurrence,
+    MaterialSummaryEntry,
+    OriginalCitationCheck,
     VerificationTargets,
 )
 
@@ -238,11 +242,14 @@ async def test_late_counterevidence() -> None:
 
 def _assert_access_outcome(case: str, res: Any) -> None:
     out = res.claim_outcomes[0]
+    acc = res.accounting
+    assert acc.total_tasks == len(acc.task_records)
     if case in ("denied_d32", "version_unavailable_d32", "metadata_only_d32"):
         assert res.verification_status == "complete"
         assert out.check_status == "complete" and res.evidence_rows == ()
         assert res.citation_attempts[0].accessibility == "inaccessible"
         assert res.citation_attempts[0].relation is None
+        assert acc.inaccessible_tasks == 1 and acc.failed_tasks == 0
     elif case == "denied_d32_with_other_support":
         assert res.verification_status == "complete"
         assert res.citation_attempts[0].accessibility == "inaccessible"
@@ -251,6 +258,7 @@ def _assert_access_outcome(case: str, res: Any) -> None:
             res.evidence_rows[0].associations[0].source_scope
             == "same_round_other"
         )
+        assert acc.inaccessible_tasks == 1 and acc.completed_tasks == 1
     elif case == "denied_d32_with_other_zero_hits":
         row = res.evidence_rows[0]
         assert res.verification_status == "complete"
@@ -258,6 +266,7 @@ def _assert_access_outcome(case: str, res: Any) -> None:
         assert all(
             a.source_scope == "same_round_other" for a in row.associations
         )
+        assert acc.inaccessible_tasks == 1 and acc.completed_tasks == 1
     elif case in (
         "transient_timeout",
         "transient_access_error",
@@ -267,6 +276,7 @@ def _assert_access_outcome(case: str, res: Any) -> None:
         assert out.check_status == "incomplete" and res.evidence_rows == ()
         assert res.citation_attempts[0].accessibility == "transient_failure"
         assert res.citation_attempts[0].relation is None
+        assert acc.failed_tasks == 1 and acc.inaccessible_tasks == 0
     elif case in ("no_checkable_empty", "no_checkable_db_annotation_only"):
         assert res.verification_status == "incomplete"
         assert out.check_status == "no_checkable_material"
@@ -392,16 +402,10 @@ async def test_d07_priority_order_and_uncited_original_no_drop() -> None:
         section_id="conclusion",
         start=100,
     )
-    c_cited = ClaimInventoryItem(
-        claim_id="c-cited",
-        text="OsD boosts tolerance.",
-        qualifiers=(),
-        in_target_scope=True,
-        scope_status="in_scope",
-        check_status="not_requested",
-        has_conflict=False,
-        incomplete_reason=None,
-        occurrences=(
+    c_cited = make_two_occ_claim(
+        "c-cited",
+        "OsD boosts tolerance.",
+        (
             ClaimOccurrence(
                 occurrence_id="occ-1",
                 quote="OsD boosts tolerance [1].",
@@ -474,16 +478,10 @@ async def test_d07_priority_order_and_uncited_original_no_drop() -> None:
 @pytest.mark.asyncio
 async def test_dedupe_associations_and_d05_conflict() -> None:
     """Merge associations on identical row keys and preserve D05 conflicts."""
-    claim = ClaimInventoryItem(
-        claim_id="c1",
-        text="OsX enhances salinity tolerance.",
-        qualifiers=(),
-        in_target_scope=True,
-        scope_status="in_scope",
-        check_status="not_requested",
-        has_conflict=False,
-        incomplete_reason=None,
-        occurrences=(
+    claim = make_two_occ_claim(
+        "c1",
+        "OsX enhances salinity tolerance.",
+        (
             ClaimOccurrence(
                 occurrence_id="occ-1",
                 quote="OsX enhances salinity tolerance [1].",
@@ -557,3 +555,148 @@ async def test_dedupe_associations_and_d05_conflict() -> None:
         "supports",
         "contradicts",
     }
+
+
+@pytest.mark.asyncio
+async def test_empty_channel_handles_not_d32() -> None:
+    """Empty channel_handles stays incomplete with zero attempts (no D32)."""
+    claim = make_claim(
+        "c-empty",
+        "OsH1 increases biomass.",
+        original_citations=(orig_cit("[1]", "doc-empty"),),
+    )
+    inv = Inventory(
+        inventory_status="complete",
+        claims=(claim,),
+        selected_occurrence_ids=("occ-c-empty",),
+    )
+    entry = MaterialSummaryEntry(
+        doc_id="doc-empty",
+        material_type="paper",
+        source_channels=("retrieval",),
+        acquisition_scope="metadata_only",
+        version="v1",
+        version_source="upstream",
+        version_byte_length=None,
+    )
+    rec = MaterialRecord(
+        material_id="mat-empty-001",
+        entry=entry,
+        channel_handles=(),
+        is_checkable_literature=True,
+    )
+    corpus = Corpus(materials=(entry,), records=(rec,))
+    access = StubAccess({})
+    res = await run_default_check(inv, corpus, access)
+    assert res.verification_status == "incomplete"
+    assert res.claim_outcomes[0].check_status == "incomplete"
+    assert res.claim_outcomes[0].incomplete_reason == "no_handles"
+    attempt = res.citation_attempts[0]
+    assert attempt.accessibility == "transient_failure"
+    assert attempt.inaccessible_reason == "no_handles"
+    assert attempt.relation is None
+    acc = res.accounting
+    assert (acc.total_tasks, acc.inaccessible_tasks, acc.failed_tasks) == (
+        1,
+        0,
+        1,
+    )
+    assert len(acc.task_records) == 1
+    assert acc.task_records[0].attempts == 0
+    assert acc.task_records[0].state == "transient_failure"
+
+
+@pytest.mark.asyncio
+async def test_multi_version_original_citations_preserved() -> None:
+    """Keep distinct outcomes for two versions of the same citation/doc."""
+    cit_v1 = OriginalCitationCheck(
+        citation_ref="[1]",
+        doc_id="doc-mv",
+        version="v1",
+        version_source="upstream",
+        version_byte_length=None,
+        accessibility="unattempted",
+        inaccessible_reason=None,
+        relation=None,
+    )
+    cit_v2 = cit_v1.model_copy(update={"version": "v2"})
+    claim = make_claim(
+        "c-mv",
+        "OsMV enhances tillering.",
+        original_citations=(cit_v1, cit_v2),
+    )
+    inv = Inventory(
+        inventory_status="complete",
+        claims=(claim,),
+        selected_occurrence_ids=("occ-c-mv",),
+    )
+    segs = {
+        "hdl-v1": [("seg-1", "OsMV enhances tillering in rice.")],
+        "hdl-v2": [("seg-1", "OsMV does not enhance tillering in rice.")],
+    }
+    docs = [
+        doc_spec("doc-mv", "hdl-v1", segs["hdl-v1"], version="v1"),
+        doc_spec("doc-mv", "hdl-v2", segs["hdl-v2"], version="v2"),
+    ]
+    ans = make_answer("OsMV enhances tillering.")
+    access = StubAccess(segs)
+    corpus = freeze_corpus(ans, docs, access)
+    res = await run_default_check(inv, corpus, access)
+    assert res.verification_status == "complete"
+    assert res.claim_outcomes[0].has_conflict is True
+    cits = {
+        c.version: c
+        for c in res.claim_outcomes[0].occurrences[0].original_citations
+    }
+    assert set(cits) == {"v1", "v2"}
+    assert cits["v1"].accessibility == "accessible"
+    assert cits["v1"].relation == "supports"
+    assert cits["v2"].accessibility == "accessible"
+    assert cits["v2"].relation == "contradicts"
+    bundle = build_test_bundle(ans, corpus, inv, res, "ver-mv-001")
+    assert bundle.row_count == 2
+
+
+@pytest.mark.asyncio
+async def test_cited_database_annotation_not_checked_as_literature() -> None:
+    """Do not check an explicitly cited database_annotation as literature."""
+    claim = make_claim(
+        "c-db",
+        "OsDB1 regulates leaf angle.",
+        original_citations=(orig_cit("[1]", "db-1"),),
+    )
+    inv = Inventory(
+        inventory_status="complete",
+        claims=(claim,),
+        selected_occurrence_ids=("occ-c-db",),
+    )
+    segs = {"hdl-db": [("seg-1", "OsDB1 regulates leaf angle.")]}
+    docs = [
+        doc_spec(
+            "db-1",
+            "hdl-db",
+            segs["hdl-db"],
+            material_type="database_annotation",
+            channel="database",
+        )
+    ]
+    corpus = freeze_corpus(make_answer("OsDB1"), docs, StubAccess(segs))
+    run_access = StubAccess(segs)
+    verifier = FakeVerifier(
+        lambda b: asyncio.sleep(0, result=all_none_verdicts(b))
+    )
+    res = await run_default_check(inv, corpus, run_access, verifier)
+    assert not run_access.segment_reads
+    assert not verifier.batches
+    assert res.verification_status == "incomplete"
+    out = res.claim_outcomes[0]
+    assert out.check_status == "no_checkable_material"
+    assert out.incomplete_reason == "database_annotation_only"
+    assert res.evidence_rows == ()
+    attempt = res.citation_attempts[0]
+    assert attempt.accessibility == "inaccessible"
+    assert attempt.inaccessible_reason == "database_annotation_not_checkable"
+    assert attempt.relation is None
+    assert res.accounting.total_tasks == 1
+    assert res.accounting.inaccessible_tasks == 1
+    assert res.accounting.task_records[0].attempts == 0
