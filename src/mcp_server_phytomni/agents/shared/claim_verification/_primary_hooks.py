@@ -33,8 +33,10 @@ from .materials import (
     _UPSTREAM_VERSION_KEYS,
     _extract_full_bytes,
     _first_str,
+    _is_restricted,
     _make_handle_id,
     _resolve_doc_id,
+    _resolve_safe_opt_id,
     classify_doc_identity,
     freeze_corpus,
 )
@@ -61,6 +63,9 @@ _PARAGRAPH_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"\n(?:[ \t]*\n)+")
 _SAFE_SLUG_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9._:-]+")
 _NO_ANNOTATION_SENTINEL: Final[str] = "No annotation available."
 _TEXT_KEYS: Final[tuple[str, ...]] = (*_RICH_TEXT_KEYS, "snippet")
+_PUBLIC_DEFAULT_SCOPES: Final[frozenset[str]] = frozenset(
+    {"public", "retrieval", "database", "supplement"}
+)
 _BRIEF_GENE_ANNOTATION_FIELDS: Final[tuple[tuple[str, str, str], ...]] = (
     ("description_string", "description", "Description"),
     ("go_string", "go", "Core GO Annotations"),
@@ -111,13 +116,38 @@ def current_primary_verification() -> PrimaryVerificationContext | None:
 
 @dataclass(frozen=True, slots=True)
 class _IndexedDoc:
-    handle_id: str
-    explicit_handle_id: bool
+    handle_meta: tuple[str, str, bool]
     doc_id: str
     channel: SourceChannel
+    policy: tuple[str, bool]
     version: str | None
     content_hash: str | None
     segments: tuple[tuple[str, str], ...]
+
+    @property
+    def handle_id(self) -> str:
+        """Return pre-promotion handle ID."""
+        return self.handle_meta[0]
+
+    @property
+    def promoted_handle_id(self) -> str:
+        """Return handle ID after optional ``content_hash`` promotion."""
+        return self.handle_meta[1]
+
+    @property
+    def explicit_handle_id(self) -> bool:
+        """Return whether the source document provided an explicit ID."""
+        return self.handle_meta[2]
+
+    @property
+    def permission_scope(self) -> str:
+        """Return resolved safe permission scope label."""
+        return self.policy[0]
+
+    @property
+    def restricted(self) -> bool:
+        """Return whether the source document is restricted."""
+        return self.policy[1]
 
 
 def _safe_locator(raw: object, fallback: str) -> str:
@@ -177,12 +207,21 @@ def _index_doc(doc: Mapping[str, Any], index: int) -> _IndexedDoc:
     )
     explicit = _first_str(doc, ("handle_id", "material_handle"))
     explicit_ok = explicit is not None and bool(_ID_RE.fullmatch(explicit))
+    default_perm = "private_upload" if channel == "upload" else channel
+    perm_scope = _resolve_safe_opt_id(doc, ("permission_scope",), default_perm)
+    restricted = _is_restricted(doc, channel)
     handle_id = _make_handle_id(doc, (doc_id, version, channel), index)
+    promoted_version = version or content_hash
+    promoted_id = (
+        handle_id
+        if promoted_version == version
+        else _make_handle_id(doc, (doc_id, promoted_version, channel), index)
+    )
     return _IndexedDoc(
-        handle_id=handle_id,
-        explicit_handle_id=explicit_ok,
+        handle_meta=(handle_id, promoted_id, explicit_ok),
         doc_id=doc_id,
         channel=channel,
+        policy=(perm_scope, restricted),
         version=version,
         content_hash=content_hash,
         segments=_extract_doc_segments(doc),
@@ -205,6 +244,10 @@ class DocumentMaterialAccess:
         self._by_handle: dict[str, list[_IndexedDoc]] = {}
         for item in self._docs:
             self._by_handle.setdefault(item.handle_id, []).append(item)
+            if item.promoted_handle_id != item.handle_id:
+                self._by_handle.setdefault(item.promoted_handle_id, []).append(
+                    item
+                )
 
     def _has_permission(self, handle: ChannelMaterialHandle) -> bool:
         if self._access_context is None:
@@ -220,10 +263,10 @@ class DocumentMaterialAccess:
         )
 
     def can_access(self, handle: ChannelMaterialHandle) -> bool:
-        """Allow non-restricted handles; fail closed for private/upload."""
-        if handle.restricted or handle.permission_scope.startswith("private"):
+        """Allow explicit public/default unrestricted handles only."""
+        if handle.restricted or handle.channel == "upload":
             return self._has_permission(handle)
-        if handle.channel == "upload":
+        if handle.permission_scope not in _PUBLIC_DEFAULT_SCOPES:
             return self._has_permission(handle)
         return True
 
@@ -237,6 +280,8 @@ class DocumentMaterialAccess:
                 for item in direct
                 if item.doc_id == handle.doc_id
                 and item.channel == handle.channel
+                and item.permission_scope == handle.permission_scope
+                and item.restricted == handle.restricted
             ]
         return [
             item
@@ -244,6 +289,8 @@ class DocumentMaterialAccess:
             if not item.explicit_handle_id
             and item.doc_id == handle.doc_id
             and item.channel == handle.channel
+            and item.permission_scope == handle.permission_scope
+            and item.restricted == handle.restricted
             and handle.version in (item.version, item.content_hash)
         ]
 
@@ -408,6 +455,24 @@ def _build_answer_identity(
     )
 
 
+def _has_explicit_plan(ctx: PrimaryVerificationContext | None) -> bool:
+    return bool(
+        ctx is not None
+        and ctx.plan is not None
+        and (
+            ctx.plan.mode != "auto"
+            or ctx.plan.supplement_requested
+            or ctx.plan.recheck_of is not None
+        )
+    )
+
+
+def validate_brief_gene_entry(user_query: str) -> None:
+    """Reject option-polluted BriefGene IDs before BI or LLM execution."""
+    if _has_explicit_plan(_PRIMARY_CTX.get()):
+        sanitize_brief_gene_identifier(user_query, None)
+
+
 def _resolve_plan(
     agent: VerificationAgent,
     user_query: str,
@@ -415,12 +480,7 @@ def _resolve_plan(
     access_context: AccessContext | None,
 ) -> VerificationPlan:
     if ctx is not None and ctx.plan is not None:
-        is_explicit = (
-            ctx.plan.mode != "auto"
-            or ctx.plan.supplement_requested
-            or ctx.plan.recheck_of is not None
-        )
-        if agent == "brief_gene" and is_explicit:
+        if agent == "brief_gene" and _has_explicit_plan(ctx):
             sanitize_brief_gene_identifier(user_query, None)
         return ctx.plan
     intent = (
@@ -508,4 +568,5 @@ __all__ = [
     "nested_verification_scope",
     "primary_verification_scope",
     "run_primary_verification",
+    "validate_brief_gene_entry",
 ]

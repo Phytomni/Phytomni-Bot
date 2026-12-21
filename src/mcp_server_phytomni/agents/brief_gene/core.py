@@ -43,6 +43,7 @@ from ..shared.claim_verification._primary_hooks import (
     extract_raw_citation_bindings,
     is_nested_verification_scope,
     run_primary_verification,
+    validate_brief_gene_entry,
 )
 from ..shared.intermediate_state import merge_intermediate_state
 from ..shared.knowledge_subgraph import KnowledgeApp, build_knowledge_app
@@ -350,6 +351,7 @@ class BriefGeneAgent(BriefGeneKnowledgeSubgraphMixin):
             or ``gene_found=False`` when BI has no match.
         """
         user_query = state["user_query"]
+        validate_brief_gene_entry(user_query)
         try:
             query_rows = _identity_response_rows(
                 await run_bi_api(

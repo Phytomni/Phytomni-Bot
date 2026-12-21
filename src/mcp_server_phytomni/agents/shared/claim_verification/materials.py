@@ -748,7 +748,8 @@ def _collect_material_groups(
     ordered_doc_ids: list[str] = []
     for index, doc in enumerate(documents, start=1):
         resolved = _resolve_doc(doc, index, access)
-        ordered_doc_ids.append(resolved.doc_id)
+        if resolved.material_type != "database_annotation":
+            ordered_doc_ids.append(resolved.doc_id)
         ver = resolved.version_info.version
         key = (resolved.doc_id, ver) if ver is not None else None
         group = by_identity.get(key) if key is not None else None

@@ -698,6 +698,7 @@ async def test_brief_gene_database_annotation_only_e1(
     assert run.corpus is not None and run.checks is not None
     assert run.summary is not None and run.bundle is not None
     assert run.corpus.records
+    assert not run.corpus.raw_citation_bindings
     assert all(
         r.entry.material_type == "database_annotation"
         and r.entry.source_channels == ("database",)
