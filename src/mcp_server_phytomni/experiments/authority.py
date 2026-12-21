@@ -30,6 +30,11 @@ from typing import (
 
 from mcp_server_phytomni.contracts.bot_run_config import Row, freeze_row
 
+from ._recovery_types import (
+    PauseOrderOptions,
+    PauseOrderState,
+    parse_pause_order_opts,
+)
 from .materials import utc_now_ms
 from .recording import (
     ExperimentError,
@@ -47,6 +52,7 @@ __all__ = [
     "AUTHORITY_STATES",
     "AuthorityProvider",
     "HolderWindowOptions",
+    "PauseOrderOptions",
     "TestAuthorityRegistry",
     "TransferOptions",
     "current_process_identity",
@@ -57,7 +63,7 @@ __all__ = [
 
 APPROVED_PRODUCTION_PROVIDERS: Final[frozenset[str]] = frozenset()
 AUTHORITY_STATES: Final[frozenset[str]] = word_set(
-    "active halted revoked handed_over"
+    "active halted revoked handed_over quarantined"
 )
 _EXECUTOR_REPOS: Final[frozenset[str]] = word_set("bot manuscript")
 _DISPATCH_MODES: Final[frozenset[str]] = word_set("synthetic live")
@@ -183,9 +189,10 @@ class _PartitionRecord:
     updated_ts: str
     halt_reason: str | None = None
 
-    def to_row(self) -> Row:
+    def to_row(self, pause_state: PauseOrderState | None = None) -> Row:
         """Return a deeply frozen snapshot of this partition record."""
         ident = self.identity
+        p_state = pause_state if pause_state is not None else PauseOrderState()
         return freeze_row(
             {
                 "experiment_id": ident.experiment_id,
@@ -201,6 +208,9 @@ class _PartitionRecord:
                 "valid_until_ts": ident.valid_until_ts,
                 "updated_ts": self.updated_ts,
                 "halt_reason": self.halt_reason,
+                "pause_order_version": p_state.version,
+                "paused_all": p_state.paused_all,
+                "paused_cells": p_state.paused_cells,
             }
         )
 
@@ -423,6 +433,8 @@ def _verify_record_matches(
 ) -> None:
     """Verify active state, generation, holder, process, halt, and window."""
     state = str(rec["state"])
+    if state == "quarantined":
+        fail("authority_quarantined", "authority.state")
     if state == "halted":
         fail("dispatch_halted", "authority.state")
     if state == "revoked":
@@ -548,6 +560,16 @@ def _build_active_record(
     )
 
 
+def _mark_quarantined(rec: _PartitionRecord, reason: str) -> None:
+    """Transition ``rec`` into split-brain quarantine with permits revoked."""
+    rec.state = "quarantined"
+    rec.permits_revoked = True
+    rec.in_flight_cleared = False
+    rec.halt_version += 1
+    rec.halt_reason = reason
+    rec.updated_ts = utc_now_ms()
+
+
 class TestAuthorityRegistry:
     """Thread-safe out-of-workspace test authority registry for G2 offline use.
 
@@ -563,6 +585,8 @@ class TestAuthorityRegistry:
         self._lock = threading.RLock()
         self._partitions: dict[tuple[str, str], _PartitionRecord] = {}
         self._retired_generations: dict[tuple[str, str], set[int]] = {}
+        self._activated_backups: dict[tuple[str, str], dict[str, str]] = {}
+        self._pause_orders: dict[tuple[str, str], PauseOrderState] = {}
         self._reachable = require_bool(reachable, "authority.reachable")
 
     @property
@@ -587,6 +611,7 @@ class TestAuthorityRegistry:
         executor_repo: str,
         *,
         expected_generation: int | None = None,
+        allow_quarantined: bool = False,
     ) -> _PartitionRecord:
         """Fetch an existing partition record and optionally check gen."""
         exp_id = require_token(experiment_id, "id", "authority.experiment_id")
@@ -594,6 +619,8 @@ class TestAuthorityRegistry:
         rec = self._partitions.get((exp_id, exec_repo))
         if rec is None:
             fail("authority_not_registered", "authority.partition")
+        if not allow_quarantined and rec.state == "quarantined":
+            fail("authority_quarantined", "authority.state")
         if expected_generation is not None:
             gen = require_int(
                 expected_generation, "authority.generation", minimum=1
@@ -601,6 +628,11 @@ class TestAuthorityRegistry:
             if rec.identity.generation != gen:
                 fail("stale_generation", "authority.generation")
         return rec
+
+    def _row_for(self, rec: _PartitionRecord) -> Row:
+        """Return frozen partition row carrying live pause-order metadata."""
+        key = (rec.identity.experiment_id, rec.identity.executor_repo)
+        return rec.to_row(self._pause_orders.get(key))
 
     def register_holder(
         self,
@@ -640,7 +672,7 @@ class TestAuthorityRegistry:
             if gen in retired:
                 fail("generation_reuse_forbidden", "authority.generation")
             self._partitions[key] = rec
-            return rec.to_row()
+            return self._row_for(rec)
 
     def halt_dispatch(
         self,
@@ -663,7 +695,7 @@ class TestAuthorityRegistry:
             rec.halt_version += 1
             rec.halt_reason = clean_reason
             rec.updated_ts = utc_now_ms()
-            return rec.to_row()
+            return self._row_for(rec)
 
     def revoke_permits(
         self,
@@ -684,7 +716,7 @@ class TestAuthorityRegistry:
             rec.permits_revoked = True
             rec.halt_version += 1
             rec.updated_ts = utc_now_ms()
-            return rec.to_row()
+            return self._row_for(rec)
 
     def confirm_in_flight_cleared(
         self,
@@ -707,7 +739,7 @@ class TestAuthorityRegistry:
                 fail("permits_not_revoked", "authority.permits_revoked")
             rec.in_flight_cleared = True
             rec.updated_ts = utc_now_ms()
-            return rec.to_row()
+            return self._row_for(rec)
 
     def transfer_holder(
         self,
@@ -754,7 +786,102 @@ class TestAuthorityRegistry:
             )
             retired.add(rec.identity.generation)
             self._partitions[key] = updated_rec
-            return updated_rec.to_row()
+            return self._row_for(updated_rec)
+
+    def active_holder_count(
+        self, experiment_id: str, executor_repo: str
+    ) -> int:
+        """Return 1 when the partition has a sole active holder, else 0."""
+        row = self.lookup_partition(experiment_id, executor_repo)
+        is_active = (
+            row is not None
+            and row["state"] == "active"
+            and not bool(row["permits_revoked"])
+        )
+        return 1 if is_active else 0
+
+    def quarantine_conflict(
+        self,
+        experiment_id: str,
+        executor_repo: str,
+        *,
+        reason: str = "split_brain_conflict",
+    ) -> Row:
+        """Isolate both sides of a split-brain or conflict fault."""
+        clean = require_token(reason, "reason", "authority.halt_reason")
+        with self._lock:
+            self._require_reachable()
+            rec = self._get_record(
+                experiment_id, executor_repo, allow_quarantined=True
+            )
+            _mark_quarantined(rec, clean)
+            return self._row_for(rec)
+
+    def is_backup_activated(
+        self, experiment_id: str, executor_repo: str, *, backup_key: str
+    ) -> bool:
+        """Return True when ``backup_key`` was already claimed on partition."""
+        exp_id = require_token(experiment_id, "id", "authority.experiment_id")
+        exec_repo = _require_executor(executor_repo, "authority.executor_repo")
+        ckey = require_token(backup_key, "id", "authority.backup_key")
+        with self._lock:
+            self._require_reachable()
+            return ckey in self._activated_backups.get((exp_id, exec_repo), {})
+
+    def claim_backup_activation(
+        self,
+        experiment_id: str,
+        executor_repo: str,
+        *,
+        backup_key: str,
+        holder_ref: str,
+    ) -> bool:
+        """Record first backup activation; quarantine partition on replay."""
+        exp_id = require_token(experiment_id, "id", "authority.experiment_id")
+        exec_repo = _require_executor(executor_repo, "authority.executor_repo")
+        ckey = require_token(backup_key, "id", "authority.backup_key")
+        holder = require_token(holder_ref, "id", "authority.holder_ref")
+        key = (exp_id, exec_repo)
+        with self._lock:
+            self._require_reachable()
+            rec = self._get_record(exp_id, exec_repo, allow_quarantined=True)
+            claimed = self._activated_backups.setdefault(key, {})
+            if ckey in claimed:
+                _mark_quarantined(rec, "duplicate_backup_activation")
+                return False
+            claimed[ckey] = holder
+            return True
+
+    def apply_pause_order(
+        self,
+        experiment_id: str,
+        executor_repo: str,
+        **options: Unpack[PauseOrderOptions],
+    ) -> Row:
+        """Apply monotonic blind pause order; reject stale versions."""
+        ver, p_all, cells, reason = parse_pause_order_opts(options)
+        with self._lock:
+            self._require_reachable()
+            rec = self._get_record(experiment_id, executor_repo)
+            key = (rec.identity.experiment_id, rec.identity.executor_repo)
+            p_state = self._pause_orders.setdefault(key, PauseOrderState())
+            if ver < p_state.version:
+                fail("stale_pause_order", "authority.pause_order_version")
+            if ver == p_state.version:
+                same = (p_state.paused_all, p_state.paused_cells) == (
+                    p_all,
+                    cells,
+                )
+                if not same:
+                    fail("stale_pause_order", "authority.pause_order_version")
+                return rec.to_row(p_state)
+            p_state.version, p_state.paused_all = ver, p_all
+            p_state.paused_cells = cells
+            rec.halt_version += 1
+            if p_all and rec.state not in ("revoked", "quarantined"):
+                rec.state, rec.halt_reason = "halted", reason
+            rec.updated_ts = utc_now_ms()
+            return rec.to_row(p_state)
 
     def lookup_partition(
         self, experiment_id: str, executor_repo: str
@@ -762,10 +889,13 @@ class TestAuthorityRegistry:
         """Look up the authoritative live record for one partition."""
         exp_id = require_token(experiment_id, "id", "authority.experiment_id")
         exec_repo = _require_executor(executor_repo, "authority.executor_repo")
+        key = (exp_id, exec_repo)
         with self._lock:
             self._require_reachable()
-            rec = self._partitions.get((exp_id, exec_repo))
-            return None if rec is None else rec.to_row()
+            rec = self._partitions.get(key)
+            if rec is None:
+                return None
+            return rec.to_row(self._pause_orders.get(key))
 
     def query_state(self, experiment_id: str, executor_repo: str) -> Row:
         """Query live generation, halt version, and state, or fail closed."""

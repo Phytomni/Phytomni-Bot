@@ -88,6 +88,7 @@ class _FakeAgent:
 
 
 def _bind_fake_agent(
+    monkeypatch: pytest.MonkeyPatch,
     module: Any,
     attr_name: str,
     captured: dict[str, Any],
@@ -95,6 +96,8 @@ def _bind_fake_agent(
     """Replace ``attr_name`` on ``module`` with a _FakeAgent factory.
 
     Args:
+        monkeypatch: Pytest monkeypatch fixture restoring ``attr_name``
+            after the test finishes.
         module: Agent module whose attribute should be replaced.
         attr_name: Name of the agent class attribute on the module.
         captured: Shared dict that receives constructor and arun records.
@@ -112,7 +115,7 @@ def _bind_fake_agent(
         """
         return _FakeAgent(captured, **kwargs)
 
-    module.__dict__[attr_name] = factory
+    monkeypatch.setattr(module, attr_name, factory)
 
 
 async def test_multi_retrieve_generate_runs_wrapper(
@@ -128,7 +131,7 @@ async def test_multi_retrieve_generate_runs_wrapper(
     """
     captured: dict[str, Any] = {}
     monkeypatch.setattr(knowledge_agent, "get_cached_agent", _no_cache)
-    _bind_fake_agent(knowledge_agent, "KnowledgeAgent", captured)
+    _bind_fake_agent(monkeypatch, knowledge_agent, "KnowledgeAgent", captured)
 
     result = await knowledge_agent.multi_retrieve_generate(
         user_query="What is photosynthesis?",
@@ -160,7 +163,7 @@ async def test_retrieve_generate_delegates_to_multi_retrieve_generate(
     """
     captured: dict[str, Any] = {}
     monkeypatch.setattr(knowledge_agent, "get_cached_agent", _no_cache)
-    _bind_fake_agent(knowledge_agent, "KnowledgeAgent", captured)
+    _bind_fake_agent(monkeypatch, knowledge_agent, "KnowledgeAgent", captured)
 
     result = await knowledge_agent.retrieve_generate(
         user_query="What is C3 photosynthesis?",
@@ -188,7 +191,7 @@ async def test_review_agent_function_runs_review_workflow(
     """
     captured: dict[str, Any] = {}
     monkeypatch.setattr(review_agent, "get_cached_agent", _no_cache)
-    _bind_fake_agent(review_agent, "DeepResearchAgent", captured)
+    _bind_fake_agent(monkeypatch, review_agent, "DeepResearchAgent", captured)
 
     result = await review_agent.review_agent_function(
         user_query="Drought tolerance review",
@@ -214,7 +217,7 @@ async def test_brief_gene_function_runs_brief_workflow(
     """
     captured: dict[str, Any] = {}
     monkeypatch.setattr(brief_gene_agent, "get_cached_agent", _no_cache)
-    _bind_fake_agent(brief_gene_agent, "BriefGeneAgent", captured)
+    _bind_fake_agent(monkeypatch, brief_gene_agent, "BriefGeneAgent", captured)
 
     result = await brief_gene_agent.brief_gene_function(
         user_query="AtPHYB function",
@@ -240,7 +243,9 @@ async def test_gene_function_runs_deep_genome_workflow(
     """
     captured: dict[str, Any] = {}
     monkeypatch.setattr(deep_genome_agent, "get_cached_agent", _no_cache)
-    _bind_fake_agent(deep_genome_agent, "DeepGenomeAgents", captured)
+    _bind_fake_agent(
+        monkeypatch, deep_genome_agent, "DeepGenomeAgents", captured
+    )
 
     result = await deep_genome_agent.gene_function(
         species_code="osa",
@@ -267,7 +272,7 @@ async def test_retrieve_plan_submit_runs_analyst_workflow(
     """
     captured: dict[str, Any] = {}
     monkeypatch.setattr(analyst_submission, "get_cached_agent", _no_cache)
-    _bind_fake_agent(analyst_submission, "AnalystAgent", captured)
+    _bind_fake_agent(monkeypatch, analyst_submission, "AnalystAgent", captured)
 
     result = await analyst_agent.retrieve_plan_submit(
         goal_description="Map QTLs in rice",
@@ -302,7 +307,7 @@ async def test_submit_wrappers_accept_user_and_compute_resource_kwargs(
     """
     captured: dict[str, Any] = {}
     monkeypatch.setattr(analyst_submission, "get_cached_agent", _no_cache)
-    _bind_fake_agent(analyst_submission, "AnalystAgent", captured)
+    _bind_fake_agent(monkeypatch, analyst_submission, "AnalystAgent", captured)
 
     submit_result = await analyst_agent.submit(
         goal_description="Cluster single-cell data",

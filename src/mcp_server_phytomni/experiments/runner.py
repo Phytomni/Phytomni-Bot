@@ -38,6 +38,7 @@ from mcp_server_phytomni.contracts.run_digests import (
 
 from . import recording as rec
 from ._intervention_catalog import build_cell_intervention_spec
+from ._recovery_types import reject_blind_keys, reject_secret_keys
 from ._runner_dispatch import (
     dispatch_cell,
     notify_witness,
@@ -47,6 +48,7 @@ from .dialogue import advance_turn, route_turn
 from .export import record_cell_facts
 from .intervention import bind_intervention, replay_stage
 from .recording import RunContext, fail, word_set
+from .recovery import check_holder_boundary
 
 __all__ = [
     "ProjectionOptions",
@@ -771,24 +773,90 @@ def _bind_cell_catalog(
     return bindings
 
 
+_GUARD_REQ: Final[frozenset[str]] = word_set(
+    "holder expected_versions observed_versions"
+)
+_GUARD_ALL: Final[frozenset[str]] = _GUARD_REQ | word_set(
+    "pause_order scope_verified now_ts"
+)
+
+
+def _enforce_runner_boundary(
+    boundary: str,
+    holder_guard: Row | None,
+    *,
+    expected_exp_id: str,
+    cell_id: str | None = None,
+) -> None:
+    """Enforce holder version lock and pause order when a guard is bound."""
+    if holder_guard is None:
+        return
+    if not isinstance(holder_guard, Mapping):
+        fail("invalid_type", "holder_guard")
+    skip = frozenset({"holder"})
+    reject_secret_keys(holder_guard, "holder_guard", skip_keys=skip)
+    reject_blind_keys(holder_guard, "holder_guard", skip_keys=skip)
+    rec.validate_option_keys(
+        holder_guard,
+        required=_GUARD_REQ,
+        allowed=_GUARD_ALL,
+        prefix="holder_guard",
+    )
+    raw_holder = holder_guard["holder"]
+    if not isinstance(raw_holder, Mapping):
+        fail("invalid_type", "holder_guard.holder")
+    holder = dict(raw_holder)
+    if holder.get("experiment_id") != expected_exp_id:
+        fail("experiment_mismatch", "holder_guard.holder.experiment_id")
+    if cell_id is not None:
+        holder["cell_id"] = cell_id
+    res = check_holder_boundary(
+        boundary,
+        holder,
+        expected_versions=holder_guard["expected_versions"],
+        observed_versions=holder_guard["observed_versions"],
+        pause_order=holder_guard.get("pause_order"),
+        scope_verified=rec.require_bool(
+            holder_guard.get("scope_verified", True),
+            "holder_guard.scope_verified",
+        ),
+        now_ts=holder_guard.get("now_ts"),
+    )
+    if not res.may_send:
+        code = (
+            str(res.blocking_reasons[0])
+            if res.blocking_reasons
+            else "holder_boundary_blocked"
+        )
+        fail(code, f"holder_guard.{boundary}")
+
+
 async def run_cell(
     cell: Row,
     context: RunContext,
     *,
     intervention_catalog: Rows | None = None,
+    holder_guard: Row | None = None,
 ) -> Row:
     """Execute one projected C5 cell and append layered facts to Recorder."""
     exec_ctx = _lookup_cell_entities(cell, context)
+    exp_id = str(context.projection["experiment_id"])
+    cid, d = str(exec_ctx.cell["cell_id"]), rec.derive_scoped_id
+    _enforce_runner_boundary(
+        "stage_boundary", holder_guard, expected_exp_id=exp_id, cell_id=cid
+    )
     bindings = _bind_cell_catalog(exec_ctx, context, intervention_catalog)
     if bindings is not None:
         exec_ctx = replace(exec_ctx, intervention_bindings=bindings)
-    cid, d = str(exec_ctx.cell["cell_id"]), rec.derive_scoped_id
     run_id, sid = d("run", cid, "-1"), d("stream", cid)
     ids = rec.CellIds(
         d("turn", cid, "-1"),
         run_id,
         d("bot", run_id),
         *(d(k, cid, "-1") for k in ("stage", "unit", "call", "disp")),
+    )
+    _enforce_runner_boundary(
+        "dispatch", holder_guard, expected_exp_id=exp_id, cell_id=cid
     )
     bundle = await dispatch_cell(
         exec_ctx,
@@ -799,6 +867,9 @@ async def run_cell(
     )
     summary, events = record_cell_facts(exec_ctx, context, bundle)
     notify_witness(cid, context, bundle, events)
+    _enforce_runner_boundary(
+        "receipt", holder_guard, expected_exp_id=exp_id, cell_id=cid
+    )
     return summary
 
 
@@ -807,6 +878,7 @@ async def run_projection(
     context: RunContext,
     *,
     intervention_catalog: Rows | None = None,
+    holder_guard: Row | None = None,
 ) -> Row:
     """Run every assigned cell in projection and return a frozen snapshot."""
     if not isinstance(projection, Mapping):
@@ -819,9 +891,17 @@ async def run_projection(
     ):
         fail("trust_projection_mismatch", "projection")
     trusted = context.projection
+    _enforce_runner_boundary(
+        "startup",
+        holder_guard,
+        expected_exp_id=str(trusted["experiment_id"]),
+    )
     for cell in trusted["assigned_cells"]:
         await run_cell(
-            cell, context, intervention_catalog=intervention_catalog
+            cell,
+            context,
+            intervention_catalog=intervention_catalog,
+            holder_guard=holder_guard,
         )
     return context.recorder.snapshot(
         experiment_id=str(trusted["experiment_id"]),

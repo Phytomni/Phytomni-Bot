@@ -28,6 +28,12 @@ from mcp_server_phytomni.contracts.bot_run_config import (
     freeze_row,
 )
 
+from ._recovery_backup import (
+    WorkspaceBackupHooks,
+    backup_workspace_consistent,
+    quiesce_workspace_and_reconcile,
+    register_workspace_backup_hooks,
+)
 from ._workspace_ops import (
     META_KEY,
     WORKSPACE_FORMAT_VERSION,
@@ -87,7 +93,9 @@ __all__ = [
     "WORKSPACE_FORMAT_VERSION",
     "Workspace",
     "WorkspaceOptions",
+    "backup_workspace_consistent",
     "open_workspace",
+    "quiesce_workspace_and_reconcile",
 ]
 
 _DEFAULT_BUSY_TIMEOUT_MS: Final[int] = 5000
@@ -215,6 +223,18 @@ class Workspace:
                 fetch_one=self._fetch_one,
                 fetch_all=self._fetch_all,
                 authority=(grant, scope),
+            ),
+        )
+        register_workspace_backup_hooks(
+            self,
+            WorkspaceBackupHooks(
+                partition=config.partition,
+                materials_root=config.materials_root,
+                mount_checker=config.mount_checker,
+                is_halted=lambda: self.is_halted,
+                halt_intake=self.halt_intake,
+                require_open_conn=self._require_open_conn,
+                run_read_tx=self._run_read_tx,
             ),
         )
 
