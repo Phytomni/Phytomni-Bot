@@ -77,7 +77,13 @@ _MATERIAL_TYPE_ALIASES: Final[dict[str, MaterialType]] = {
 _CHANNEL_ALIASES: Final[dict[str, SourceChannel]] = {
     "retrieval": "retrieval",
     "upload": "upload",
+    "uploaded": "upload",
+    "user_upload": "upload",
+    "uploaded_document": "upload",
     "database": "database",
+    "db_annotation": "database",
+    "annotation": "database",
+    "database_annotation": "database",
     "supplement": "supplement",
 }
 _SCOPE_ALIASES: Final[dict[str, AcquisitionScope]] = {
@@ -234,7 +240,10 @@ def _resolve_channel(
             )
     if explicit_type == "uploaded_document":
         return "upload"
-    if explicit_type == "database_annotation":
+    if (
+        explicit_type == "database_annotation"
+        or doc.get("is_database_annotation") is True
+    ):
         return "database"
     return "retrieval"
 
@@ -428,9 +437,10 @@ def _make_handle_id(
     )
 
 
-def _classify_doc(
+def classify_doc_identity(
     doc: Mapping[str, Any],
-) -> tuple[MaterialType, SourceChannel, AcquisitionScope]:
+) -> tuple[MaterialType, SourceChannel]:
+    """Resolve canonical ``(material_type, source_channel)`` from raw doc."""
     raw_type = _first_str(
         doc, ("material_type", "doc_type", "document_type", "source_type")
     )
@@ -445,6 +455,13 @@ def _classify_doc(
         if doc.get("is_database_annotation") is True or channel == "database"
         else "uploaded_document" if channel == "upload" else "paper"
     )
+    return mat_type, channel
+
+
+def _classify_doc(
+    doc: Mapping[str, Any],
+) -> tuple[MaterialType, SourceChannel, AcquisitionScope]:
+    mat_type, channel = classify_doc_identity(doc)
     return mat_type, channel, _resolve_scope(doc)
 
 

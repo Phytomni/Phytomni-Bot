@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -19,6 +20,8 @@ from ....contracts.claim_evidence import (
     ParentClaimBinding,
 )
 from ._outcomes_round import check_binding_drift
+from .inventory import select_occurrence_ids
+from .materials import classify_doc_identity
 from .types import (
     AccessContext,
     CheckResult,
@@ -78,29 +81,25 @@ def check_supplement_authorization(
         if parent_run.corpus is not None
         else None
     )
-    if caller_access is not None and not isinstance(
-        caller_access, AccessContext
-    ):
+    if caller_access is None:
+        return False, "supplement_not_authorized", None
+    if not isinstance(caller_access, AccessContext):
         raise TypeError("access_context must be an AccessContext or None")
-    if (
-        parent_scope is not None
-        and caller_access is not None
-        and (
-            caller_access.owner_id != parent_scope.owner_id
-            or caller_access.tenant_id != parent_scope.tenant_id
-        )
+    if parent_scope is not None and (
+        caller_access.owner_id != parent_scope.owner_id
+        or caller_access.tenant_id != parent_scope.tenant_id
     ):
         return False, "supplement_caller_unauthorized", caller_access
-    effective = caller_access if caller_access is not None else parent_scope
-    if effective is not None and not effective.supplement_authorized:
-        return False, "supplement_not_authorized", effective
-    if protocol_approved:
-        return True, None, effective
-    if not plan.supplement_requested:
-        return False, "supplement_not_requested", effective
-    if not plan.supplement_authorized:
-        return False, "supplement_not_authorized", effective
-    return True, None, effective
+    reason: str | None = None
+    if not caller_access.supplement_authorized or (
+        not protocol_approved
+        and plan.supplement_requested
+        and not plan.supplement_authorized
+    ):
+        reason = "supplement_not_authorized"
+    elif not protocol_approved and not plan.supplement_requested:
+        reason = "supplement_not_requested"
+    return (reason is None), reason, caller_access
 
 
 def _selected_parent_occs(
@@ -113,6 +112,44 @@ def _selected_parent_occs(
     )
 
 
+def _make_supplement_claim_id(parent_claim_id: str) -> str:
+    candidate = f"supp-{parent_claim_id}"
+    if len(candidate) <= 128:
+        return candidate
+    digest = hashlib.sha256(parent_claim_id.encode("utf-8")).hexdigest()[:12]
+    keep = 128 - len("supp-") - 1 - len(digest)
+    return f"supp-{parent_claim_id[:keep]}-{digest}"
+
+
+def _clone_bound_claim(
+    p_claim: ClaimInventoryItem,
+    p_occs: tuple[ClaimOccurrence, ...],
+    digest: str,
+) -> ClaimInventoryItem:
+    supp_occs = tuple(
+        occ.model_copy(
+            update={"candidate_locators": (), "original_citations": ()}
+        )
+        for occ in p_occs
+    )
+    return p_claim.model_copy(
+        update={
+            "claim_id": _make_supplement_claim_id(p_claim.claim_id),
+            "check_status": "not_requested",
+            "has_conflict": False,
+            "incomplete_reason": None,
+            "parent_binding": ParentClaimBinding(
+                parent_claim_id=p_claim.claim_id,
+                selected_occurrence_ids=tuple(
+                    occ.occurrence_id for occ in p_occs
+                ),
+                answer_sha256=digest,
+            ),
+            "occurrences": supp_occs,
+        }
+    )
+
+
 def build_initial_supplement_claims(
     parent_run: VerificationRun,
     plan: VerificationPlan,
@@ -121,45 +158,32 @@ def build_initial_supplement_claims(
     assert parent_run.inventory is not None
     assert parent_run.answer is not None
     parent_inv = parent_run.inventory
-    digest = parent_run.answer.answer_sha256
-    selected_set = frozenset(parent_inv.selected_occurrence_ids)
-    allowed_ids = (
-        frozenset(plan.targets.claim_ids)
-        if plan.mode == "selected"
-        and plan.targets is not None
-        and plan.targets.claim_ids
-        else None
+    parent_selected = frozenset(parent_inv.selected_occurrence_ids)
+    targets = plan.targets if plan.mode == "selected" else None
+    claim_occs = [
+        (claim.claim_id, _selected_parent_occs(claim, parent_selected))
+        for claim in parent_inv.in_scope_claims
+    ]
+    plan_selected = select_occurrence_ids(
+        claim_occs, parent_run.answer.text, targets
     )
     cloned: list[ClaimInventoryItem] = []
-    for p_claim in parent_inv.in_scope_claims:
-        if allowed_ids is not None and p_claim.claim_id not in allowed_ids:
-            continue
-        p_occs = _selected_parent_occs(p_claim, selected_set)
+    seen_ids: set[str] = set()
+    for p_claim, (_, base_occs) in zip(
+        parent_inv.in_scope_claims, claim_occs, strict=True
+    ):
+        p_occs = tuple(
+            occ for occ in base_occs if occ.occurrence_id in plan_selected
+        )
         if not p_occs:
             continue
-        supp_occs = tuple(
-            occ.model_copy(
-                update={"candidate_locators": (), "original_citations": ()}
-            )
-            for occ in p_occs
+        item = _clone_bound_claim(
+            p_claim, p_occs, parent_run.answer.answer_sha256
         )
-        binding = ParentClaimBinding(
-            parent_claim_id=p_claim.claim_id,
-            selected_occurrence_ids=tuple(occ.occurrence_id for occ in p_occs),
-            answer_sha256=digest,
-        )
-        cloned.append(
-            p_claim.model_copy(
-                update={
-                    "claim_id": f"supp-{p_claim.claim_id}"[:128],
-                    "check_status": "not_requested",
-                    "has_conflict": False,
-                    "incomplete_reason": None,
-                    "parent_binding": binding,
-                    "occurrences": supp_occs,
-                }
-            )
-        )
+        if item.claim_id in seen_ids:
+            raise ValueError("supplement claim_id collision detected")
+        seen_ids.add(item.claim_id)
+        cloned.append(item)
     return tuple(cloned)
 
 
@@ -251,29 +275,37 @@ def validate_supplement_bindings(
 def normalize_supplement_docs(
     raw_docs: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Tag retrieved supplement documents without dropping private flags."""
+    """Tag retrieved supplement documents using shared material aliases."""
     normalized: list[dict[str, Any]] = []
     for raw in raw_docs:
         doc = dict(raw)
-        has_channel = any(
-            k in doc for k in ("source_channel", "channel", "source_channels")
+        _, channel = classify_doc_identity(doc)
+        doc.pop("channel", None)
+        doc.pop("source_channels", None)
+        doc["source_channel"] = (
+            "supplement" if channel == "retrieval" else channel
         )
-        if not has_channel:
-            if doc.get("material_type") not in (
-                "database_annotation",
-                "uploaded_document",
-            ):
-                doc["source_channel"] = "supplement"
-        elif (
-            doc.get("source_channel") == "retrieval"
-            or doc.get("channel") == "retrieval"
-            or doc.get("source_channels") in (["retrieval"], ("retrieval",))
-        ):
-            doc.pop("channel", None)
-            doc.pop("source_channels", None)
-            doc["source_channel"] = "supplement"
         normalized.append(doc)
     return normalized
+
+
+def _parent_task_sets(
+    parent_run: VerificationRun,
+) -> tuple[set[tuple[str, str | None]], set[tuple[str, str, str]]]:
+    inaccessible: set[tuple[str, str | None]] = set()
+    completed_locs: set[tuple[str, str, str]] = set()
+    if parent_run.checks is None:
+        return inaccessible, completed_locs
+    for rec in parent_run.checks.accounting.task_records:
+        if rec.state == "inaccessible":
+            inaccessible.add((rec.doc_id, rec.version))
+        elif (
+            rec.state == "completed"
+            and rec.version is not None
+            and rec.locator is not None
+        ):
+            completed_locs.add((rec.doc_id, rec.version, rec.locator))
+    return inaccessible, completed_locs
 
 
 def _parent_evidence_keys(
@@ -282,15 +314,16 @@ def _parent_evidence_keys(
     set[tuple[str, str, str]],
     set[tuple[str, str, str, str]],
 ]:
-    corpus_keys: set[tuple[str, str, str]] = set()
+    inaccessible, completed_locs = _parent_task_sets(parent_run)
+    corpus_keys: set[tuple[str, str, str]] = set(completed_locs)
     row_keys: set[tuple[str, str, str, str]] = set()
     if parent_run.corpus is not None:
-        inaccessible: set[tuple[str, str | None]] = set()
-        if parent_run.checks is not None:
-            for rec in parent_run.checks.accounting.task_records:
-                if rec.state == "inaccessible":
-                    inaccessible.add((rec.doc_id, rec.version))
         for mrec in parent_run.corpus.records:
+            if (
+                not mrec.is_checkable_literature
+                or mrec.entry.material_type == "database_annotation"
+            ):
+                continue
             for handle in mrec.channel_handles:
                 if (
                     handle.version is None

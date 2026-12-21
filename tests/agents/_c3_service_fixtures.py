@@ -14,8 +14,10 @@ from typing import Any, Literal
 from mcp_server_phytomni.agents.shared.claim_verification import (
     AccessContext,
     AdmissionOptions,
+    ClaimProposal,
     Corpus,
     FrozenAnswer,
+    TextSpan,
     VerificationAgent,
     VerificationPlan,
     VerificationRun,
@@ -24,6 +26,7 @@ from mcp_server_phytomni.agents.shared.claim_verification import (
     VerifierRelation,
     freeze_corpus,
     resolve_request,
+    run_supplement_verification,
     verify_answer,
 )
 from mcp_server_phytomni.contracts.claim_evidence import (
@@ -347,6 +350,61 @@ async def run_auth_review(
         access_context=owner_ctx,
     )
     return run, plan
+
+
+async def run_supp_check(
+    init_run: VerificationRun,
+    plan: VerificationPlan,
+    retriever: Any,
+    access: StubMaterialAccess | None,
+    **kwargs: Any,
+) -> VerificationRun:
+    """Invoke ``run_supplement_verification`` with compact test defaults."""
+    verifier = kwargs.pop(
+        "verifier", RecordingVerifier(default_relation="supports")
+    )
+    return await run_supplement_verification(
+        init_run,
+        plan,
+        retriever=retriever,
+        access=access,
+        verifier=verifier,
+        **kwargs,
+    )
+
+
+async def setup_quant_parent(
+    owner_ctx: AccessContext, *, relation: VerifierRelation = "supports"
+) -> tuple[
+    FrozenAnswer, VerificationRun, VerificationPlan, StubMaterialAccess
+]:
+    """Create a two-claim quantitative ``review`` parent run."""
+    answer = make_answer(
+        QUANT_TEXT,
+        agent="review",
+        raw_citation_map=(("[1]", "doc-1"), ("[2]", "doc-2")),
+    )
+    corpus, access = two_doc_corpus(answer, access_scope=owner_ctx)
+    init_run, plan = await run_auth_review(
+        answer,
+        corpus,
+        access,
+        owner_ctx,
+        verifier=RecordingVerifier(default_relation=relation),
+    )
+    return answer, init_run, plan, access
+
+
+def make_seg_proposal(seg: Any, ans: FrozenAnswer) -> list[Any]:
+    """Build a single exact-slice ``ClaimProposal`` for ``seg``."""
+    raw = ans.text[slice(seg.start, seg.end)]
+    return [
+        ClaimProposal(
+            text=raw,
+            quote=raw,
+            span=TextSpan(seg.start, seg.end, seg.section_id),
+        )
+    ]
 
 
 P1_OSNAC1_TEXT = (

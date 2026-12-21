@@ -136,7 +136,9 @@ class VerificationCache:
         return len(self._entries)
 
 
-class _ExtractionInterruptedError(RuntimeError):
+class CallInterruptedError(RuntimeError):
+    """Raised when an in-flight call is cancelled or exceeds its deadline."""
+
     def __init__(self, reason: Literal["cancelled", "timed_out"]) -> None:
         super().__init__(reason)
         self.reason: Literal["cancelled", "timed_out"] = reason
@@ -380,28 +382,38 @@ async def combined_cancel_event(
                 task.cancel()
 
 
-async def _run_awaitable(
-    awaitable: Awaitable[Sequence[ClaimProposal]],
-) -> Sequence[ClaimProposal]:
+async def _run_awaitable[T](awaitable: Awaitable[T]) -> T:
     return await awaitable
 
 
-async def _await_segment_call(
-    coro: Awaitable[Sequence[ClaimProposal]],
+async def await_with_controls[T](
+    coro: Awaitable[T],
     cancel_event: asyncio.Event | None,
     deadline: float | None,
-) -> Sequence[ClaimProposal]:
+) -> T:
+    """Await ``coro`` with cooperative cancel and deadline enforcement.
+
+    Raises ``CallInterruptedError`` only on cancellation or deadline expiry.
+    Internal ``TimeoutError`` and custom ``Exception`` subclasses from
+    ``coro`` propagate unwrapped with their original type preserved.
+    """
     remaining = _remaining_seconds(deadline)
     if remaining is not None and remaining <= 0:
-        raise _ExtractionInterruptedError("timed_out")
+        raise CallInterruptedError("timed_out")
     if cancel_event is None:
+        if remaining is None:
+            return await coro
+        timer = asyncio.timeout(remaining)
         try:
-            return await asyncio.wait_for(coro, timeout=remaining)
-        except TimeoutError as exc:
-            raise _ExtractionInterruptedError("timed_out") from exc
+            async with timer:
+                return await coro
+        except TimeoutError:
+            if timer.expired():
+                raise CallInterruptedError("timed_out") from None
+            raise
 
     interrupted: Literal["cancelled", "timed_out"] | None = None
-    result: Sequence[ClaimProposal] = ()
+    result: list[T] = []
     try:
         async with asyncio.TaskGroup() as group:
             work_task = group.create_task(_run_awaitable(coro))
@@ -418,20 +430,13 @@ async def _await_segment_call(
             elif cancel_task in done:
                 interrupted = "cancelled"
             else:
-                result = work_task.result()
-    except* (
-        TimeoutError,
-        RuntimeError,
-        ValueError,
-        TypeError,
-        OSError,
-        LookupError,
-    ) as group_exc:
+                result.append(work_task.result())
+    except ExceptionGroup as group_exc:
         if interrupted is None:
             raise group_exc.exceptions[0] from None
     if interrupted is not None:
-        raise _ExtractionInterruptedError(interrupted)
-    return result
+        raise CallInterruptedError(interrupted)
+    return result[0]
 
 
 def _normalize_interrupted_inventory(
@@ -442,8 +447,7 @@ def _normalize_interrupted_inventory(
         (
             replace(seg, failure_reason=reason)
             if seg.status == "failed"
-            and seg.failure_reason
-            == ("extractor_error:_ExtractionInterruptedError")
+            and seg.failure_reason == "extractor_error:CallInterruptedError"
             else seg
         )
         for seg in inventory.segment_results
@@ -485,15 +489,15 @@ async def extract_with_controls(
         segment: ExtractionSegment, frozen: FrozenAnswer
     ) -> Sequence[ClaimProposal]:
         if state.interrupted_reason is not None:
-            raise _ExtractionInterruptedError(state.interrupted_reason)
+            raise CallInterruptedError(state.interrupted_reason)
         if cancel_event is not None and cancel_event.is_set():
             state.interrupted_reason = "cancelled"
-            raise _ExtractionInterruptedError("cancelled")
+            raise CallInterruptedError("cancelled")
         try:
-            return await _await_segment_call(
+            return await await_with_controls(
                 extractor(segment, frozen), cancel_event, deadline
             )
-        except _ExtractionInterruptedError as exc:
+        except CallInterruptedError as exc:
             state.interrupted_reason = exc.reason
             raise
 

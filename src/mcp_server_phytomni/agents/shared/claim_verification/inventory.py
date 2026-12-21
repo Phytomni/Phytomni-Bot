@@ -523,18 +523,19 @@ def _quote_match_spans(
     return spans
 
 
-def _select_occurrence_ids(
-    groups: Sequence[_ClaimGroup],
+def select_occurrence_ids(
+    claim_occs: Sequence[tuple[str, Sequence[ClaimOccurrence]]],
     raw_text: str,
     targets: VerificationTargets | None,
 ) -> set[str]:
+    """Select occurrence IDs matching E3 ``section_ids``, ``quotes``, IDs."""
     if targets is None:
-        return {occ.occurrence_id for _, _, _, occs in groups for occ in occs}
+        return {occ.occurrence_id for _, occs in claim_occs for occ in occs}
     sec_set = set(targets.section_ids)
     claim_set = set(targets.claim_ids)
     q_spans = _quote_match_spans(raw_text, targets.quotes)
     selected: set[str] = set()
-    for claim_id, _, _, occs in groups:
+    for claim_id, occs in claim_occs:
         if claim_set and claim_id not in claim_set:
             continue
         for occ in occs:
@@ -547,6 +548,16 @@ def _select_occurrence_ids(
                 continue
             selected.add(occ.occurrence_id)
     return selected
+
+
+def _select_occurrence_ids(
+    groups: Sequence[_ClaimGroup],
+    raw_text: str,
+    targets: VerificationTargets | None,
+) -> set[str]:
+    return select_occurrence_ids(
+        [(cid, occs) for cid, _, _, occs in groups], raw_text, targets
+    )
 
 
 def _apply_scope(

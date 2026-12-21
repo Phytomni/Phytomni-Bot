@@ -26,9 +26,11 @@ from ._service_supplement import (
 from ._service_support import (
     BundleHeader,
     CacheScope,
+    CallInterruptedError,
     TriggerDecision,
     VerificationCache,
     attach_candidate_locators,
+    await_with_controls,
     build_cache_key,
     build_evidence_bundle,
     combined_cancel_event,
@@ -162,6 +164,8 @@ class _FailPayload:
     checks: CheckResult | None = None
     summary: Summary | None = None
     bundle: EvidenceBundle | None = None
+    corpus: Corpus | None = None
+    duplicate_evidence: tuple[DuplicateEvidenceRecord, ...] = ()
 
 
 def _reject_extra_kwargs(
@@ -250,20 +254,34 @@ async def _run_initial_checks(
 
 def _mark_unapproved_supplement(
     checks: CheckResult, plan: VerificationPlan
-) -> CheckResult:
+) -> tuple[CheckResult, bool]:
     if plan.supplement_requested and not plan.supplement_authorized:
-        return replace(
-            checks,
-            verification_status="incomplete",
-            incomplete_reason="supplement_not_authorized",
+        if checks.verification_status == "incomplete":
+            return checks, True
+        return (
+            replace(
+                checks,
+                verification_status="incomplete",
+                incomplete_reason="supplement_not_authorized",
+            ),
+            False,
         )
-    return checks
+    return checks, False
 
 
 def _finalize_initial_run(result: _InitialResult) -> VerificationRun:
     inventory, checks, decision = result.outputs
-    final_checks = _mark_unapproved_supplement(checks, result.plan)
+    final_checks, extra_unauth_note = _mark_unapproved_supplement(
+        checks, result.plan
+    )
     summary = summarize(inventory, final_checks)
+    if extra_unauth_note and (
+        "supplement_not_authorized" not in summary.notes
+    ):
+        summary = replace(
+            summary,
+            notes=(*summary.notes, "supplement_not_authorized"),
+        )
     bundle = build_evidence_bundle(
         result.answer,
         result.corpus,
@@ -458,11 +476,12 @@ def _build_blocked_supplement_run(
         answer=parent_run.answer,
         outputs=VerificationOutputs(
             inventory=empty_inv,
-            corpus=Corpus(),
+            corpus=data.corpus if data.corpus is not None else Corpus(),
             checks=fail_checks,
             summary=final_summary,
             delivery=delivery,
             bundle=final_bundle,
+            duplicate_evidence=data.duplicate_evidence,
         ),
         meta=VerificationRecordMeta(
             verification_id=ctx.ver_id,
@@ -574,21 +593,31 @@ async def _fetch_raw_supplement_docs(
 ) -> tuple[Sequence[Mapping[str, Any]] | None, str | None]:
     if controls.cancel_event is not None and controls.cancel_event.is_set():
         return None, "cancelled"
-    remaining = (
-        controls.deadline - asyncio.get_running_loop().time()
-        if controls.deadline is not None
-        else None
-    )
-    if remaining is not None and remaining <= 0:
-        return None, "timed_out"
     try:
-        docs = await asyncio.wait_for(
+        docs = await await_with_controls(
             retriever(
                 ctx.parent_run, valid_claims, ctx.plan, ctx.access_context
             ),
-            timeout=remaining,
+            controls.cancel_event,
+            controls.deadline,
         )
-    except TimeoutError:
+    except CallInterruptedError as exc:
+        return None, exc.reason
+    except (
+        TimeoutError,
+        OSError,
+        RuntimeError,
+        ValueError,
+        TypeError,
+        LookupError,
+    ) as exc:
+        return None, f"supplement_retriever_error:{type(exc).__name__}"
+    if controls.cancel_event is not None and controls.cancel_event.is_set():
+        return None, "cancelled"
+    if (
+        controls.deadline is not None
+        and asyncio.get_running_loop().time() >= controls.deadline
+    ):
         return None, "timed_out"
     return docs, None
 
@@ -603,16 +632,16 @@ async def _execute_supplement_fetch(
     empty_corpus = Corpus(access_scope=ctx.access_context)
     if not binding_result.valid_claims:
         return empty_corpus, None
+    if controls.access is None:
+        return empty_corpus, _incomplete_valid_check(
+            binding_result.valid_claims, "material_access_unavailable"
+        )
     raw_docs, fetch_err = await _fetch_raw_supplement_docs(
         ctx, binding_result.valid_claims, retriever, controls
     )
     if fetch_err is not None:
         return empty_corpus, _incomplete_valid_check(
             binding_result.valid_claims, fetch_err
-        )
-    if controls.access is None:
-        return empty_corpus, _incomplete_valid_check(
-            binding_result.valid_claims, "material_access_unavailable"
         )
     assert raw_docs is not None
     supp_corpus = freeze_corpus(
@@ -666,7 +695,9 @@ def _finalize_supplement_run(
             or "binding_rejected:split_or_merged_parent"
         )
         return _build_blocked_supplement_run(
-            ctx, reason, _FailPayload(inventory, checks, summary, None)
+            ctx,
+            reason,
+            _FailPayload(inventory, checks, summary, None, supp_corpus, dups),
         )
     bundle = build_evidence_bundle(
         ctx.parent_run.answer,

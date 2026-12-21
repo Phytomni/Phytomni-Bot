@@ -46,6 +46,7 @@ from tests.agents._c3_service_fixtures import (
     make_plan,
     raw_doc,
     run_auth_review,
+    setup_quant_parent,
     two_doc_corpus,
 )
 
@@ -626,18 +627,8 @@ def _binding_bad_cases(
 async def _setup_quant_parent(
     owner_ctx: AccessContext,
 ) -> tuple[VerificationRun, VerificationPlan, StubMaterialAccess]:
-    answer = make_answer(
-        QUANT_TEXT,
-        agent="review",
-        raw_citation_map=(("[1]", "doc-1"), ("[2]", "doc-2")),
-    )
-    corpus, access = two_doc_corpus(answer, access_scope=owner_ctx)
-    init_run, plan = await run_auth_review(
-        answer,
-        corpus,
-        access,
-        owner_ctx,
-        verifier=RecordingVerifier(default_relation="related_only"),
+    _, init_run, plan, access = await setup_quant_parent(
+        owner_ctx, relation="related_only"
     )
     return init_run, plan, access
 
