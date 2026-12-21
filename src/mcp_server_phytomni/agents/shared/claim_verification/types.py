@@ -38,6 +38,10 @@ InternalVerificationStatus = Literal[
 ]
 InternalRecordKind = Literal["initial", "supplement", "recheck"]
 InternalDeliveryState = Literal["inline", "reference", "unavailable"]
+MetricRatioStatus = Literal[
+    "applicable", "not_applicable", "withheld_incomplete_inventory"
+]
+FulfillmentStatus = Literal["complete", "degraded", "incomplete"]
 SegmentStatus = Literal["completed", "failed"]
 ClarificationReasonCode = Literal[
     "conflicting_scope",
@@ -519,6 +523,96 @@ class SummaryCounts:
 
 
 @dataclass(frozen=True, slots=True)
+class CoverageMetrics:
+    """Process coverage and scope-level counts for a verification summary."""
+
+    target_claims: int = 0
+    completed_target_claims: int = 0
+    coverage_ratio: float | None = None
+    coverage_status: MetricRatioStatus = "not_applicable"
+    uncited_claims_count: int = 0
+    not_requested_claims: int = 0
+    out_of_scope_claims: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class CitationMetrics:
+    """Original-citation metrics keyed by selected occurrence x citation."""
+
+    original_citation_denominator: int = 0
+    original_citation_supported: int = 0
+    original_citation_ratio: float | None = None
+    original_citation_status: MetricRatioStatus = "not_applicable"
+    inaccessible_original_citations: int = 0
+    contradicted_original_citations: int = 0
+    unverified_original_citations: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ContentSupportMetrics:
+    """Claim-level content support, traceability, and D05 conflict counts."""
+
+    content_supported: int = 0
+    traceable_supported: int = 0
+    undisputed_supported: int = 0
+    conflict_claims: int = 0
+    condition_difference_claims: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimStatusBreakdown:
+    """Non-exclusive outcome buckets kept separate from 100% normalization."""
+
+    related_only_claims: int = 0
+    contradicted_only_claims: int = 0
+    unsupported_claims: int = 0
+    indeterminate_claims: int = 0
+    no_checkable_material_claims: int = 0
+    missed_claims: int = 0
+    failed_claims: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class SourceScopeSupport:
+    """Supported claim IDs grouped by source scope and marginal additions."""
+
+    original_citation_supported_claims: tuple[str, ...] = ()
+    same_round_other_supported_claims: tuple[str, ...] = ()
+    supplement_supported_claims: tuple[str, ...] = ()
+    same_round_other_new_claims: tuple[str, ...] = ()
+    supplement_new_claims: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class SupplementPairingMetrics:
+    """Strict 1-to-1 common-denominator delta between parent and supplement."""
+
+    paired_common_denominator: int = 0
+    paired_new_support_numerator: int = 0
+    paired_new_support_ratio: float | None = None
+    paired_new_support_status: MetricRatioStatus = "not_applicable"
+    paired_claims: tuple[str, ...] = ()
+    unpaired_supplement_claims: tuple[str, ...] = ()
+    unpaired_reasons: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class SummaryMetrics:
+    """Grouped §6.1 metrics attached to a verification ``Summary``."""
+
+    coverage: CoverageMetrics = field(default_factory=CoverageMetrics)
+    citations: CitationMetrics = field(default_factory=CitationMetrics)
+    support: ContentSupportMetrics = field(
+        default_factory=ContentSupportMetrics
+    )
+    statuses: ClaimStatusBreakdown = field(
+        default_factory=ClaimStatusBreakdown
+    )
+    sources: SourceScopeSupport = field(default_factory=SourceScopeSupport)
+    pairing: SupplementPairingMetrics | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Summary:
     """Structured verification summary counts and disclosure notes."""
 
@@ -527,6 +621,18 @@ class Summary:
     counts: SummaryCounts = field(default_factory=SummaryCounts)
     incomplete_reason: str | None = None
     notes: tuple[str, ...] = ()
+    metrics: SummaryMetrics | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DeliveryAssessment:
+    """Fulfillment status, gap disclosure, and approval tracking."""
+
+    status: FulfillmentStatus
+    verification_gap: str | None = None
+    human_approved: bool = False
+    unverified_original_citation_count: int = 0
+    required_verification: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -539,6 +645,48 @@ class Delivery:
     unavailable_reason: str | None = None
     verification_id: str | None = None
     content_sha256: str | None = None
+    assessment: DeliveryAssessment | None = None
+
+    @property
+    def status(self) -> FulfillmentStatus | None:
+        """Return delivery fulfillment status when assessed."""
+        return self.assessment.status if self.assessment is not None else None
+
+    @property
+    def verification_gap(self) -> str | None:
+        """Return controlled verification gap code, if any."""
+        return (
+            self.assessment.verification_gap
+            if self.assessment is not None
+            else None
+        )
+
+    @property
+    def human_approved(self) -> bool:
+        """Return whether a human approved the draft text separately."""
+        return (
+            self.assessment.human_approved
+            if self.assessment is not None
+            else False
+        )
+
+    @property
+    def unverified_original_citation_count(self) -> int:
+        """Return unverified original citation count disclosed at delivery."""
+        return (
+            self.assessment.unverified_original_citation_count
+            if self.assessment is not None
+            else 0
+        )
+
+    @property
+    def required_verification(self) -> bool:
+        """Return whether verification was mandatory for this delivery."""
+        return (
+            self.assessment.required_verification
+            if self.assessment is not None
+            else False
+        )
 
 
 @dataclass(frozen=True, slots=True)
