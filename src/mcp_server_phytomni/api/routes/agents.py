@@ -661,7 +661,11 @@ def _register_native_routes(
         key = request.headers.get("Idempotency-Key")
         execution_id = _execution_id_from_request(request)
         replay = await ExpertResearchReplay.for_payload(
-            payload, attachment_owner, key, dependencies.tasks_db_path()
+            payload,
+            attachment_owner,
+            key,
+            dependencies.tasks_db_path(),
+            execution_id=execution_id,
         ).standalone(dependencies, execution_id=execution_id)
         if replay is not None:
             return replay

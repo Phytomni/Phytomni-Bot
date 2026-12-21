@@ -26,7 +26,6 @@ from .execution_journal_v2 import (
     ExecutionStatus,
     SpanStatus,
     TrackingHealth,
-    parse_execution_event_intent_v2,
 )
 from .execution_json_artifact_v2 import (
     ExecutionJsonArtifactStore,
@@ -57,6 +56,7 @@ from .execution_runtime_support_v2 import (
     artifact_public_payload,
     build_execution_log_target_binding,
     build_message_publications,
+    build_runtime_event_intent,
     deserialize_driver_outcome,
     input_resolution_outcome,
     public_action_surface_id,
@@ -178,20 +178,19 @@ class ExecutionRuntime:
             fingerprint=fields["fingerprint"],
             command=canonical_command,
         )
-        if not self._reservations.claim_start(
-            owner=fields["owner"],
-            execution_id=fields["execution_id"],
-        ):
-            return reservation_outcome(
-                self._reservations.get(
-                    owner=fields["owner"],
-                    execution_id=fields["execution_id"],
-                )
-            )
-
+        if record.status is not ExecutionStatus.ADMITTED:
+            return reservation_outcome(record)
+        # Idempotent preparation must not strand a failed start in dispatch.
         context = build_execution_context(record, spec, fields["transport"])
-        _de.backfill_execution(context, self._journal)
         root_span = self._work.create_span(build_root_span_spec(record, spec))
+        if not self._reservations.claim_start(
+            owner=record.owner, execution_id=record.execution_id
+        ):
+            latest = self._reservations.get(
+                owner=record.owner, execution_id=record.execution_id
+            )
+            return reservation_outcome(latest)
+        _de.backfill_execution(context, self._journal)
         self._append(
             context,
             event_type=ExecutionEventType.EXECUTION_ADMITTED,
@@ -966,28 +965,7 @@ class ExecutionRuntime:
         context: ExecutionContext,
         **fields: Unpack[RuntimeAppendFields],
     ) -> None:
-        event_type = fields["event_type"]
-        operation_token = fields.get("operation_token", "start")
-        intent = parse_execution_event_intent_v2(
-            {
-                "type": event_type.value,
-                "status": fields["status"].value,
-                "source": fields.get("source", "runtime"),
-                "span_id": context.current_span_id,
-                "parent_span_id": context.parent_span_id,
-                "attempt": 1,
-                "summary": {
-                    "key": fields["summary_key"],
-                    "text": fields["summary_text"],
-                },
-                "public_payload": fields["payload"],
-                "target": fields.get("target"),
-                "idempotency_key": (
-                    f"runtime:{context.current_span_id}:{event_type.value}:"
-                    f"{operation_token}"
-                ),
-            }
-        )
+        intent = build_runtime_event_intent(context, fields)
         try:
             self._journal.append(
                 context.execution_id,

@@ -19,6 +19,7 @@ from collections.abc import (
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from inspect import Parameter, Signature
 from typing import Any, NotRequired, TypedDict, Unpack
 
@@ -64,9 +65,10 @@ from .execution_runtime_contracts import (
     ExecutionCommand,
     ExecutionDriver,
     ExecutionRuntimeError,
+    ExecutionServices,
     TransportNeutralResult,
 )
-from .execution_runtime_v2 import ExecutionRuntime
+from .execution_runtime_v2 import ExecutionRuntime, build_execution_context
 from .execution_target_store_v2 import SQLiteExecutionTargetStore
 from .execution_work_store_v2 import SQLiteExecutionWorkRepository
 from .instrumentation_contracts_v2 import keyword_signature
@@ -412,18 +414,20 @@ async def _invoke_public_agent(request: _AgentInvocation) -> Any:
         agent_slug=request.target.agent_slug,
         arguments=request.target.arguments,
     )
-    fingerprint = request.fingerprint.value or _fingerprint(command)
-    outcome = await runtime.start(
+    identity = resolve_start_identity(
         owner=request.target.owner,
         execution_id=request.target.execution_id,
-        fingerprint_version=request.fingerprint.version,
-        fingerprint=fingerprint,
         command=command,
-        reservation_command=_reservation_command(
-            request,
-            command,
-            fingerprint=fingerprint,
-        ),
+        fingerprint_version=request.fingerprint.version,
+        fingerprint=request.fingerprint.value,
+    )
+    outcome = await runtime.start(
+        owner=identity.owner,
+        execution_id=identity.execution_id,
+        fingerprint_version=identity.fingerprint_version,
+        fingerprint=identity.fingerprint,
+        command=command,
+        reservation_command=identity.command,
         transport=request.target.transport,
     )
     return _private_value(outcome)
@@ -476,32 +480,59 @@ async def _capture_active_call(call: BusinessCall) -> _PrivateInvocation:
     return _PrivateInvocation(value=value)
 
 
-def _reservation_command(
-    request: _AgentInvocation,
-    command: ExecutionCommand,
+def resolve_start_identity(
     *,
-    fingerprint: str,
-) -> ExecutionCommand:
+    owner: str,
+    execution_id: str,
+    command: ExecutionCommand,
+    fingerprint_version: int,
+    fingerprint: str | None,
+) -> CanonicalReservationIdentity:
+    """Use the same validated command for atomic reservation and start."""
+    fingerprint = fingerprint or _fingerprint(command)
     identity = _CANONICAL_RESERVATION_IDENTITY.get()
     if identity is None:
-        return command
-    actual = (
-        identity.owner,
-        identity.execution_id,
-        identity.fingerprint_version,
-        identity.fingerprint,
-        identity.command.agent_slug,
-    )
-    expected = (
-        request.target.owner,
-        request.target.execution_id,
-        request.fingerprint.version,
-        fingerprint,
-        request.target.agent_slug,
-    )
-    if actual != expected:
+        return CanonicalReservationIdentity(
+            owner=owner,
+            execution_id=execution_id,
+            command=command,
+            fingerprint_version=fingerprint_version,
+            fingerprint=fingerprint,
+        )
+    if (
+        identity.owner != owner
+        or identity.execution_id != execution_id
+        or identity.fingerprint_version != fingerprint_version
+        or identity.fingerprint != fingerprint
+        or identity.command.agent_slug != command.agent_slug
+    ):
         raise ExecutionRuntimeError("execution_identity_conflict")
-    return identity.command
+    return identity
+
+
+@contextmanager
+def bind_execution_worker(
+    repository: SQLiteExecutionReservationRepository,
+    record: ExecutionReservationRecord,
+    transport: str,
+) -> Iterator[None]:
+    """Carry a durable root into its worker without a second START."""
+    spec = public_agent_spec(record.agent_slug)
+    if spec is None:
+        raise ExecutionRuntimeError("unknown_public_agent")
+    context = build_execution_context(record, spec, transport)
+    services = ExecutionServices(
+        journal=SQLiteExecutionJournal(repository.db_path),
+        reservations=repository,
+        work=SQLiteExecutionWorkRepository(repository.db_path),
+        clock=lambda: datetime.now(UTC),
+    )
+    token = _ACTIVE_EXECUTION.set(True)
+    try:
+        with bind_execution_boundary(context, services):
+            yield
+    finally:
+        _ACTIVE_EXECUTION.reset(token)
 
 
 def _build_runtime(

@@ -32,6 +32,9 @@ from ...runtime.conversation_context.service import (
 from ...runtime.conversation_context.service_types import AsyncLaunchError
 from ...runtime.execution_entrypoint_v2 import bind_routed_reservation_identity
 from ...runtime.execution_identity_v2 import new_execution_id
+from ...runtime.execution_reservation_v2 import (
+    ExecutionReservationConflictError,
+)
 from ...runtime.execution_runtime_contracts import ExecutionCommand
 from ...runtime.locale import current_effective_locale
 from ...runtime.request_context import current_request_user
@@ -49,6 +52,7 @@ from ..expert_selection import (
     record_intent_decision_note,
 )
 from ..lifecycle_contract import SafeApiError
+from ..research_execution import research_execution_conflict
 from ..research_fingerprint import (
     research_client_fingerprint_for_http_input,
 )
@@ -119,6 +123,7 @@ class ExpertResearchReplay:
     payload: ExpertQueryRequest
     request: ResearchHttpAdmissionInput
     db_path: str
+    execution_id: str | None = None
 
     @classmethod
     def for_payload(
@@ -127,6 +132,8 @@ class ExpertResearchReplay:
         attachment_owner: str,
         idempotency_key: str | None,
         db_path: str,
+        *,
+        execution_id: str | None = None,
     ) -> ExpertResearchReplay:
         """Build the identity from ordered opaque IDs, without file I/O."""
         request = expert_research_input(
@@ -136,7 +143,7 @@ class ExpertResearchReplay:
             asset_ids=tuple(item.asset_id for item in payload.attachments),
             route_source="expert",
         )
-        return cls(payload, request, db_path)
+        return cls(payload, request, db_path, execution_id)
 
     def _lookup(
         self, expected_run_id: str | None = None
@@ -146,13 +153,18 @@ class ExpertResearchReplay:
         envelope = request.conversation
         if (
             _RESEARCH_TOOL not in self.payload.allowed_tools
-            or self.payload.forced_tool not in (None, _RESEARCH_TOOL)
+            or (
+                envelope is None
+                and self.payload.forced_tool not in (None, _RESEARCH_TOOL)
+            )
             or (envelope is None and request.idempotency_key is None)
         ):
             return None, False
         if envelope is not None and not _permits_research(envelope):
             return None, False
-        store = ResearchAdmissionLookup(self.db_path)
+        store = ResearchAdmissionLookup(
+            self.db_path, execution_id=self.execution_id
+        )
         try:
             identity = parse_idempotency_identity(
                 request.idempotency_key, envelope
@@ -167,6 +179,8 @@ class ExpertResearchReplay:
                 store=store,
                 expected_run_id=expected_run_id,
             )
+        except ExecutionReservationConflictError as exc:
+            raise research_execution_conflict() from exc
         except ResearchInputFailure as exc:
             raise _research_replay_error(exc) from exc
         retry = (
@@ -224,7 +238,7 @@ class ExpertResearchReplay:
         admission, retry = self._lookup()
         if admission is None:
             return None
-        if not retry:
+        if not retry and not admission.pending:
             return self._response(admission)
         resolved = resolve_attachment_input(
             self.payload.attachments,
@@ -237,7 +251,9 @@ class ExpertResearchReplay:
             arguments={"user_query": self.request.original_query},
             research_http_input=self.request,
             research_attachment_bundle=resolved.bundle,
-            execution_id=execution_id,
+            execution_id=(
+                execution_id if execution_id is not None else self.execution_id
+            ),
         )
         return JSONResponse(body, status_code=status)
 
@@ -360,6 +376,7 @@ async def execute_context_expert(
         options["attachment_owner"],
         options.get("idempotency_key"),
         dependencies.tasks_db_path(),
+        execution_id=options.get("execution_id"),
     )
 
     replay = await inspect_context_replay(
@@ -612,6 +629,11 @@ async def _delegate_context_expert_async(
     }
     research_admission = request.attachments.research_admission
     if research_admission is not None:
+        # The durable Research binding owns the query and asset identity.
+        options["arguments"] = {
+            "user_query": research_admission.request.original_query,
+            "locale": research_admission.request.locale,
+        }
         options["research_http_input"] = research_admission.request
         options["research_attachment_bundle"] = research_admission.bundle
     try:

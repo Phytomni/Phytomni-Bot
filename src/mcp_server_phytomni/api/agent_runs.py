@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib import import_module
 from inspect import Parameter, Signature
 from typing import Any, NotRequired, TypedDict, Unpack, cast
@@ -78,9 +78,6 @@ from .agent_run_pipeline import (
     ResearchRuntimeLocation as _ResearchRuntimeLocation,
 )
 from .agent_run_pipeline import (
-    execution_identity_conflict_error as _execution_identity_conflict_error,
-)
-from .agent_run_pipeline import (
     existing_execution_identity as _existing_execution_identity,
 )
 from .agent_run_pipeline import (
@@ -89,14 +86,11 @@ from .agent_run_pipeline import (
 from .agent_run_pipeline import (
     format_agent_run_result as _format_agent_run_result,
 )
-from .agent_run_pipeline import (
-    lookup_existing_research_reservation as _lookup_research_reservation,
-)
-from .agent_run_pipeline import (
-    lookup_existing_research_runtime_admission as _lookup_research_admission,
-)
 from .agent_run_pipeline import preflight_agent_run as _preflight_agent_run
 from .agent_run_pipeline import prepare_agent_run as _prepare_agent_run
+from .agent_run_pipeline import (
+    prepare_research_execution as _prepare_research_execution,
+)
 from .agent_run_pipeline import (
     remote_agent_run_response as _remote_agent_run_response,
 )
@@ -104,9 +98,6 @@ from .agent_run_pipeline import (
     research_execution_id as _research_execution_id,
 )
 from .agent_run_pipeline import resolve_remote_run as _resolve_remote_run
-from .agent_run_pipeline import (
-    run_fresh_research_admission as _run_fresh_research_admission,
-)
 from .agent_run_pipeline import (
     sync_agent_run_response as _sync_agent_run_response,
 )
@@ -123,6 +114,7 @@ from .lifecycle_contract import (
     empty_agent_result,
 )
 from .research_capabilities import research_input_runtime_capability
+from .research_execution import ResearchExecution, research_execution_conflict
 from .research_input import (
     ResearchAdmissionOutcome,
     ResearchHttpAdmissionInput,
@@ -143,6 +135,7 @@ class ResearchHttpRuntimeOptions:
     """Runtime policy for the private Research HTTP adapter seam."""
 
     allow_uninstalled: bool = True
+    execution: ResearchExecution | None = None
 
 
 class _ResearchRuntimeCallOptions(TypedDict):
@@ -391,8 +384,15 @@ async def invoke_research_http_run(
                 retryable=False,
             ) from exc
 
+    execution = runtime_options.execution
     preflight = ResearchRoutePreflight(
-        store=ResearchInputStore(db_path),
+        execution=execution,
+        store=ResearchInputStore(
+            db_path,
+            execution_id=(
+                execution.identity.execution_id if execution else None
+            ),
+        ),
         config=config,
         managed_snapshot_resolver=resolve_snapshots,
         inventory_validator=_research_inventory_validator(config),
@@ -470,25 +470,13 @@ async def _invoke_research_runtime(
             runtime_options=invocation.runtime_options,
         )
     try:
-        existing, retryable = _lookup_research_admission(
-            request, db_path=db_path
-        )
+        default_execution_id = _research_execution_id(request)
     except ValueError as exc:
         raise _research_admission_error(exc) from exc
-    if existing is not None:
-        if not retryable:
-            return research_admission_response(existing, owner, db_path)
-        return await invoke_research_http_run(
-            request,
-            invocation.attachment_bundle,
-            config=invocation.location.config,
-            db_path=db_path,
-            runtime_options=invocation.runtime_options,
-        )
-    execution_id = invocation.identity.execution_id or _research_execution_id(
-        request
+    public_execution_id = (
+        invocation.identity.execution_id or default_execution_id
     )
-    command = ExecutionCommand(
+    selected_command = ExecutionCommand(
         agent_slug="research",
         arguments=dict(invocation.arguments),
     )
@@ -496,25 +484,31 @@ async def _invoke_research_runtime(
         with bind_routed_reservation_identity(
             db_path=db_path,
             owner=owner,
-            execution_id=execution_id,
-            command=command,
+            execution_id=public_execution_id,
+            command=selected_command,
         ):
-            reservation, run_id = _lookup_research_reservation(
-                db_path, owner=owner, execution_id=execution_id
-            )
-            return await _run_fresh_research_admission(
-                invocation,
+            execution = _prepare_research_execution(
+                db_path,
                 owner=owner,
-                execution_id=execution_id,
-                reservation=reservation,
-                run_id=run_id,
+                execution_id=public_execution_id,
+                selected_command=selected_command,
+                transport=invocation.identity.transport,
+            )
+            return await invoke_research_http_run(
+                request,
+                invocation.attachment_bundle,
+                config=invocation.location.config,
+                db_path=db_path,
+                runtime_options=replace(
+                    invocation.runtime_options, execution=execution
+                ),
             )
     except (ExecutionReservationConflictError, ExecutionRuntimeError) as exc:
         if isinstance(exc, ExecutionRuntimeError) and exc.code != (
             "execution_identity_conflict"
         ):
             raise
-        raise _execution_identity_conflict_error() from exc
+        raise research_execution_conflict() from exc
 
 
 def _research_inventory_validator(

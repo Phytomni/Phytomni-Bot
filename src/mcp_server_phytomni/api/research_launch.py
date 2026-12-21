@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import inspect
+from dataclasses import replace
 from typing import Any
 
 from ..agents.research.input_contracts import (
@@ -43,6 +44,32 @@ def launch_failure(
             ),
         )
     return failure
+
+
+async def dispatch_worker(
+    context: Any,
+    request: Any,
+    outcome: Any,
+    admission: Any,
+    *,
+    retry: bool,
+) -> None:
+    """Run only the initial owner, a recoverable start or a retry winner."""
+    execution = context.execution
+    if outcome.pending and execution is not None:
+        outcome = replace(outcome, worker_owner=True, replay=False)
+    if not outcome.worker_owner:
+        return
+
+    async def launch() -> None:
+        await launch_worker(
+            context.worker_launcher, request, outcome, admission, context.store
+        )
+
+    if execution is None:
+        await launch()
+    else:
+        await execution.dispatch(outcome.run_id, launch, retry=retry)
 
 
 async def launch_worker(

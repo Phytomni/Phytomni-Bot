@@ -261,7 +261,8 @@ async def test_false_worker_launch_fails_closed_after_admission(
             "SELECT status FROM runs WHERE run_id = ?", (run_id,)
         ).fetchone() == ("failed",)
 
-    async def launch_true(*_args: Any) -> bool:
+    async def launch_true(*args: Any) -> bool:
+        assert args[2].resolution_revision == 2
         launches.append("true")
         return True
 
@@ -704,7 +705,7 @@ async def test_production_launcher_builds_a_fresh_root_from_request_factory(
     runtime_state = getattr(research_input_module, "_RUNTIME_STATE")
     original = runtime_state["current"]
     runtime_state["current"] = runtime
-    admission = cast(Any, SimpleNamespace())
+    admission = cast(Any, SimpleNamespace(resolution_revision=2))
     try:
         await launch_research_input_worker(
             _request(),
@@ -721,6 +722,7 @@ async def test_production_launcher_builds_a_fresh_root_from_request_factory(
 
     assert factory_calls == [admission]
     assert run_calls[0][0] is not coordinator
+    assert run_calls[0][0].expected_revision == 2
     assert run_calls[0][1] == "run-factory"
     assert run_calls[0][2].startswith("research-http-")
     assert coordinator.request is shared_request

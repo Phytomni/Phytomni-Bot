@@ -40,12 +40,13 @@ from ..runtime.research_input_store import (
 from ..runtime.research_input_types import ResearchRequestIdentity
 from ..runtime.task_reconcile import bind_research_relaunch_outbox
 from ..storage.path_policy import IdFactory
+from .research_execution import ResearchExecution
 from .research_fingerprint import (
     ResearchClientFingerprintInput,
     compute_research_client_fingerprint,
 )
 from .research_http_input import ResearchHttpAdmissionInput
-from .research_launch import launch_worker
+from .research_launch import dispatch_worker
 from .research_root import bind_default_research_root_request_factory
 
 __all__ = [
@@ -167,6 +168,7 @@ async def _run_production_coordinator_root(
     root_coordinator = ResearchInputCoordinator(
         request_value,
         dispatch_runtime=ResearchDispatchRuntime(outbox, recovery),
+        expected_revision=admission.resolution_revision,
     )
     runner = getattr(root_coordinator, "run", None)
     if not callable(runner):
@@ -262,6 +264,7 @@ class ResearchAdmissionRequest(_ResearchAdmissionSemantics):
     parsed_input: ParsedResearchInput
     managed_snapshot: tuple[ManagedResearchAssetSnapshot, ...]
     delegated_owner: str | None = None
+    resolution_revision: int = 0
 
     @property
     def attachment_owner(self) -> str:
@@ -281,6 +284,7 @@ class ResearchAdmissionOutcome:
     replay: bool
     worker_owner: bool
     status_code: Literal[200, 202]
+    pending: bool = False
 
 
 class _ResearchPreflightContext:
@@ -332,6 +336,7 @@ class ResearchRoutePreflight:
                 "inventory_validator": options.pop(
                     "inventory_validator", None
                 ),
+                "execution": options.pop("execution", None),
                 "worker_launcher": options.pop("worker_launcher", None),
                 "runtime_ready": options.pop("runtime_ready", None),
             }
@@ -366,6 +371,7 @@ class ResearchRoutePreflight:
             client_fingerprint=fingerprint,
             store=context.store,
         )
+        execution: ResearchExecution | None = context.execution
         retryable = (
             replay is not None
             and context.store.retry_admission_available(
@@ -375,7 +381,7 @@ class ResearchRoutePreflight:
                 fingerprint,
             )
         )
-        if replay is not None and not retryable:
+        if replay is not None and not retryable and not replay.pending:
             return replay
         self._ensure_runtime_ready()
         if (
@@ -425,6 +431,7 @@ class ResearchRoutePreflight:
             route_source=request.route_source,
             parsed_input=parsed,
             managed_snapshot=managed_snapshot,
+            resolution_revision=retry.resolution_revision if retry else 0,
         )
         admitted = (
             _admission_outcome(retry)
@@ -432,16 +439,21 @@ class ResearchRoutePreflight:
             else admit_research_request(
                 admission_request,
                 context.store,
-                run_id=request.get("runtime_run_id"),
+                run_id=(
+                    execution.run_id
+                    if execution is not None
+                    else request.get("runtime_run_id")
+                ),
+                execution=execution,
             )
         )
         try:
-            await launch_worker(
-                context.worker_launcher,
+            await dispatch_worker(
+                context,
                 request,
                 admitted,
                 admission_request,
-                context.store,
+                retry=retry is not None,
             )
         except ResearchInputFailure:
             request.failed_run_id = admitted.run_id
@@ -682,6 +694,7 @@ def admit_research_request(
     store: ResearchInputStore,
     *,
     run_id: str | None = None,
+    execution: ResearchExecution | None = None,
 ) -> ResearchAdmissionOutcome:
     """Atomically reserve a safe root run or return an exact replay."""
     query_digest, query_length = _validate_caller_preflight(request)
@@ -704,6 +717,7 @@ def admit_research_request(
         )
     reservation = store.reserve_admission(
         run_id=run_id or IdFactory().new_id("run", "research"),
+        reserve_execution=execution.reserve if execution else None,
         owner=request.owner,
         identity_digest=request.identity.canonical_digest,
         identity_kind=request.identity.kind,
@@ -738,6 +752,7 @@ def _admission_outcome(
         run_id=reservation.run_id,
         replay=reservation.replay,
         worker_owner=not reservation.replay,
+        pending=reservation.status == "admitted",
         status_code=202 if is_running else 200,
     )
 

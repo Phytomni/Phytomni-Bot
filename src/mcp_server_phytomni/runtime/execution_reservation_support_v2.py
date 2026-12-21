@@ -815,6 +815,29 @@ def _load_projection_locked(
     return loader(connection, owner, execution_id)
 
 
+def select_recoverable_keys(
+    connection: sqlite3.Connection,
+    *,
+    limit: int,
+    domain_terminals: bool = False,
+) -> list[tuple[Any, Any]]:
+    """Select owner/execution pairs lacking terminal settlement."""
+    return connection.execute(
+        "SELECT user_id, execution_id FROM runs "
+        "WHERE execution_id IS NOT NULL "
+        "AND execution_terminal_outcome IS NULL "
+        "AND execution_tombstoned_at IS NULL "
+        # Filter before LIMIT so pending retries cannot starve peers.
+        "AND (? = 0 OR (status IN ('succeeded', 'failed', 'partial', "
+        "'cancelled', 'timed_out') AND CASE WHEN agent = 'research' "
+        "AND status = 'failed' AND json_valid(failure_json) "
+        "THEN COALESCE(json_extract(failure_json, '$.retryable'), 0) "
+        "ELSE 0 END = 0)) "
+        "ORDER BY updated_at, execution_id LIMIT ?",
+        (domain_terminals, limit),
+    ).fetchall()
+
+
 setattr(
     routed_binding_matches_command,
     "__signature__",
@@ -840,6 +863,7 @@ __all__ = [
     "reservation_record",
     "reservation_replay_matches",
     "routed_binding_matches_command",
+    "select_recoverable_keys",
     "terminal_event_intents",
     "terminal_plan",
     "terminal_replay_result",

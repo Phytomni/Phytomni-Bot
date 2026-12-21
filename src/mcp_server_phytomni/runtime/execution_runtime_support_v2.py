@@ -16,9 +16,11 @@ from typing import NotRequired, TypedDict
 
 from .execution_journal_v2 import (
     EventStatus,
+    ExecutionEventIntentV2,
     ExecutionEventType,
     ExecutionStatus,
     TrackingHealth,
+    parse_execution_event_intent_v2,
 )
 from .execution_log_artifact_v2 import ExecutionLogArtifactV2
 from .execution_reservation_v2 import ExecutionReservationRecord
@@ -377,4 +379,33 @@ def deserialize_driver_outcome(value: str) -> DriverOutcome:
             raw.get("tracking_health", TrackingHealth.HEALTHY.value)
         ),
         cancellation_outcome=raw.get("cancellation_outcome"),
+    )
+
+
+def build_runtime_event_intent(
+    context: ExecutionContext,
+    fields: RuntimeAppendFields,
+) -> ExecutionEventIntentV2:
+    """Build and validate one Runtime-owned execution event intent."""
+    event_type = fields["event_type"]
+    operation_token = fields.get("operation_token", "start")
+    return parse_execution_event_intent_v2(
+        {
+            "type": event_type.value,
+            "status": fields["status"].value,
+            "source": fields.get("source", "runtime"),
+            "span_id": context.current_span_id,
+            "parent_span_id": context.parent_span_id,
+            "attempt": 1,
+            "summary": {
+                "key": fields["summary_key"],
+                "text": fields["summary_text"],
+            },
+            "public_payload": fields["payload"],
+            "target": fields.get("target"),
+            "idempotency_key": (
+                f"runtime:{context.current_span_id}:{event_type.value}:"
+                f"{operation_token}"
+            ),
+        }
     )

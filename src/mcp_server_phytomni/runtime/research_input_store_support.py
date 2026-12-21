@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from sqlite3 import Row
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from .execution_reservation_v2 import ExecutionReservationConflictError
 from .research_input_types import (
     ResearchAdmissionReservation,
     ResearchWorkUnitRecord,
@@ -161,13 +162,17 @@ def discard_unadmitted_research_reservation(
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             ).fetchall()
         }
-        if "research_input_admissions" in existing_tables:
-            admitted = connection.execute(
-                "SELECT 1 FROM research_input_admissions WHERE run_id = ?",
-                (run_id,),
-            ).fetchone()
-            if admitted is not None:
-                return
+        for table in (
+            "research_idempotency_bindings",
+            "research_input_resolutions",
+        ):
+            if table in existing_tables:
+                admitted = connection.execute(
+                    f"SELECT 1 FROM {table} WHERE run_id = ?",
+                    (run_id,),
+                ).fetchone()
+                if admitted is not None:
+                    return
         for table in sorted(_SPECULATIVE_V2_TABLES & existing_tables):
             connection.execute(
                 f"DELETE FROM {table} WHERE owner_ref = ? "
@@ -274,6 +279,72 @@ class _ResearchInputStoreBindings:
     ) -> int:
         """Complete a pending grant revoke with a private CAS update."""
         return mark_grant_revoked(self, revocation, now)
+
+
+def verify_replay_execution(
+    connection: sqlite3.Connection, request: Mapping[str, Any], run_id: str
+) -> None:
+    """Fence an occupied execution before attaching a caller's alias."""
+    execution_id = request.get("execution_id")
+    if execution_id is None:
+        return
+    other = connection.execute(
+        "SELECT run_id FROM runs WHERE user_id = ? AND execution_id = ? "
+        "AND execution_tombstoned_at IS NULL",
+        (request["owner"], execution_id),
+    ).fetchone()
+    if other is not None and other[0] != run_id:
+        raise ExecutionReservationConflictError(execution_id)
+
+
+def header_in_use(
+    connection: sqlite3.Connection,
+    owner: str,
+    key: str,
+    *,
+    operation: str,
+) -> bool:
+    """One caller's header cannot name both a turn and a standalone run."""
+    return (
+        connection.execute(
+            "SELECT 1 FROM research_idempotency_bindings "
+            "WHERE owner = ? AND operation = ? "
+            "AND (alias_digest = ? OR idempotency_digest = ?)",
+            (owner, operation, key, key),
+        ).fetchone()
+        is not None
+    )
+
+
+def attach_alias(
+    connection: sqlite3.Connection,
+    owner: str,
+    binding: Row,
+    alias_digest: str | None,
+    *,
+    operation: str,
+) -> bool:
+    """Bind one optional header alias to a matching admission row."""
+    if alias_digest is None:
+        return True
+    if binding["alias_digest"] is not None:
+        return binding["alias_digest"] == alias_digest
+    if header_in_use(connection, owner, alias_digest, operation=operation):
+        return False
+    run_id = binding["run_id"]
+    connection.execute(
+        "UPDATE research_idempotency_bindings SET alias_digest = ?, "
+        "updated_at = ? WHERE run_id = ? AND owner = ? AND operation = ? "
+        "AND alias_digest IS NULL",
+        (
+            alias_digest,
+            _utc_iso(datetime.now(UTC)),
+            run_id,
+            owner,
+            operation,
+        ),
+    )
+    return True
 
 
 def mark_admission_launch_failed(
@@ -395,7 +466,11 @@ def retry_admission(
         ):
             connection.rollback()
             return None
-    return ResearchAdmissionReservation(run_id, False, "running")
+        revision = connection.execute(
+            "SELECT revision FROM research_input_resolutions WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()[0]
+    return ResearchAdmissionReservation(run_id, False, "running", revision)
 
 
 def retry_admission_available(
@@ -700,7 +775,8 @@ def _retryable_admission(
         "ON runs.run_id = research_idempotency_bindings.run_id JOIN "
         "research_input_resolutions ON runs.run_id = "
         "research_input_resolutions.run_id WHERE runs.run_id = ? AND "
-        "runs.status = 'failed' AND research_idempotency_bindings.owner = ? "
+        "runs.status = 'failed' AND runs.execution_terminal_outcome IS NULL "
+        "AND research_idempotency_bindings.owner = ? "
         "AND research_idempotency_bindings.operation = ? AND "
         "research_idempotency_bindings.idempotency_digest = ? AND "
         "research_idempotency_bindings.client_fingerprint = ? AND "

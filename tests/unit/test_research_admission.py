@@ -19,6 +19,7 @@ from mcp_server_phytomni.agents.research.input_contracts import (
     ParsedResearchInput,
     ResearchInputFailure,
 )
+from mcp_server_phytomni.api.research_execution import ResearchExecution
 from mcp_server_phytomni.api.research_input import (
     ResearchAdmissionOutcome,
     ResearchAdmissionRequest,
@@ -33,17 +34,23 @@ from mcp_server_phytomni.api.research_input import (
 from mcp_server_phytomni.runtime.conversation_context.models import (
     ConversationEnvelopeV1,
 )
+from mcp_server_phytomni.runtime.execution_entrypoint_v2 import (
+    CanonicalReservationIdentity,
+)
 from mcp_server_phytomni.runtime.execution_reservation_v2 import (
+    ExecutionReservationConflictError,
     SQLiteExecutionReservationRepository,
 )
 from mcp_server_phytomni.runtime.execution_runtime_contracts import (
     ExecutionCommand,
+    ExecutionRuntimeError,
 )
 from mcp_server_phytomni.runtime.research_input_store import (
     ResearchAdmissionReservation,
 )
 from mcp_server_phytomni.runtime.research_input_store_support import (
     AdmissionLaunchFailure,
+    discard_unadmitted_research_reservation,
 )
 from mcp_server_phytomni.runtime.run_registry import RunRegistry, RunSpec
 from mcp_server_phytomni.runtime.sqlite import sqlite_transaction
@@ -307,6 +314,89 @@ def test_same_identity_with_new_fingerprint_conflicts_without_mutation(
         ).fetchone() == (1,)
 
 
+@pytest.mark.parametrize("standalone_first", [True, False])
+def test_header_cannot_name_a_turn_and_a_standalone_run(
+    tmp_path: Path, standalone_first: bool
+) -> None:
+    """A header belongs to one owner-scoped run even across identity kinds."""
+    store, _ = _store(tmp_path)
+    standalone = _request("shared-key")
+    turn = _conversation_request(
+        standalone, parse_idempotency_identity("shared-key", _conversation())
+    )
+    first, second = (standalone, turn)
+    if not standalone_first:
+        first, second = second, first
+    admitted = admit_research_request(first, store)
+    with pytest.raises(ResearchInputFailure) as caught:
+        admit_research_request(second, store)
+    assert caught.value.code == "research_idempotency_conflict"
+    assert admit_research_request(first, store).run_id == admitted.run_id
+
+
+def test_rejected_replay_cannot_consume_an_alias(tmp_path: Path) -> None:
+    """Resolve an occupied execution ID before attaching a late header."""
+    store, database = _store(tmp_path)
+    bare = _conversation_request(
+        _request(), parse_idempotency_identity(None, _conversation())
+    )
+    first = admit_research_request(bare, store)
+    second = SQLiteExecutionReservationRepository(database).reserve(
+        owner=bare.owner,
+        execution_id="turn-occupied",
+        fingerprint_version=1,
+        fingerprint="a" * 64,
+        command=ExecutionCommand(agent_slug="research", arguments={}),
+    )
+    other_turn = _conversation(turn_id="2")
+    other = _conversation_request(
+        _request(), parse_idempotency_identity(None, other_turn)
+    )
+    admit_research_request(other, store, run_id=second.run_id)
+    occupied = ResearchInputStore(database, execution_id=second.execution_id)
+    with pytest.raises(ExecutionReservationConflictError):
+        admit_research_request(
+            replace(
+                bare,
+                identity=parse_idempotency_identity("k", _conversation()),
+            ),
+            occupied,
+        )
+    accepted = admit_research_request(
+        replace(other, identity=parse_idempotency_identity("k", other_turn)),
+        occupied,
+    )
+    assert accepted.run_id == second.run_id != first.run_id
+
+
+def test_discard_unadmitted_research_reservation_protects_admitted_run(
+    tmp_path: Path,
+) -> None:
+    """Cleanup must refuse to delete a run already admitted by Research."""
+    store, database = _store(tmp_path)
+    reserved = SQLiteExecutionReservationRepository(database).reserve(
+        owner="owner-1",
+        execution_id="turn-admitted-guard",
+        fingerprint_version=1,
+        fingerprint="b" * 64,
+        command=ExecutionCommand(agent_slug="research", arguments={}),
+    )
+    admitted = admit_research_request(
+        _request("guard-key"), store, run_id=reserved.run_id
+    )
+    assert admitted.run_id == reserved.run_id
+    discard_unadmitted_research_reservation(
+        database,
+        owner="owner-1",
+        execution_id="turn-admitted-guard",
+        run_id=reserved.run_id,
+    )
+    with closed_sqlite_connection(database) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM runs WHERE run_id = ?", (reserved.run_id,)
+        ).fetchone() == (1,)
+
+
 def test_conversation_replay_can_attach_one_alias_but_alias_cannot_cross_turn(
     tmp_path: Path,
 ) -> None:
@@ -427,7 +517,9 @@ def test_retry_admission_cas_grants_one_of_eight_workers(
 
     owners = [outcome for outcome in outcomes if outcome is not None]
     assert owners == [
-        ResearchAdmissionReservation(admitted.run_id, False, "running")
+        ResearchAdmissionReservation(
+            admitted.run_id, False, "running", resolution_revision=2
+        )
     ]
     with closed_sqlite_connection(database) as connection:
         assert connection.execute(
@@ -777,3 +869,115 @@ def test_exact_replay_lookup_precedes_parsed_input_and_asset_resolution() -> (
         )
     assert caught.value.code == "research_idempotency_conflict"
     assert caught.value.http_status_hint == 409
+
+
+def _research_execution(
+    database: str, *, execution_id: str, run_id: str
+) -> ResearchExecution:
+    repo = SQLiteExecutionReservationRepository(database)
+    command = ExecutionCommand(agent_slug="research", arguments={})
+    identity = CanonicalReservationIdentity(
+        owner="owner-1",
+        execution_id=execution_id,
+        fingerprint_version=1,
+        fingerprint="c" * 64,
+        command=command,
+    )
+    return ResearchExecution(
+        repository=repo,
+        identity=identity,
+        command=command,
+        transport="http",
+        run_id=run_id,
+    )
+
+
+@pytest.mark.asyncio
+async def test_research_execution_reserve_and_original_conflict_guards(
+    tmp_path: Path,
+) -> None:
+    """Reserve and dispatch guards fail closed on mismatched durable runs."""
+    _, database = _store(tmp_path)
+    repo = SQLiteExecutionReservationRepository(database)
+    repo.reserve(
+        owner="owner-1",
+        execution_id="exec-existing",
+        fingerprint_version=1,
+        fingerprint="c" * 64,
+        command=ExecutionCommand(agent_slug="research", arguments={}),
+    )
+    mismatch = _research_execution(
+        database, execution_id="exec-existing", run_id="different-run"
+    )
+    with (
+        sqlite_transaction(database) as connection,
+        pytest.raises(ExecutionReservationConflictError),
+    ):
+        mismatch.reserve(connection)
+    data_record = repo.reserve(
+        owner="owner-1",
+        execution_id="exec-data",
+        fingerprint_version=1,
+        fingerprint="d" * 64,
+        command=ExecutionCommand(agent_slug="data", arguments={}),
+    )
+
+    async def noop() -> None:
+        return None
+
+    with pytest.raises(ExecutionReservationConflictError):
+        await mismatch.dispatch("missing-run", noop, retry=True)
+    with pytest.raises(ExecutionReservationConflictError):
+        await mismatch.dispatch(data_record.run_id, noop, retry=True)
+
+
+@pytest.mark.asyncio
+async def test_research_execution_dispatch_race_and_non_running_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dispatch handles concurrent starters and skips non-running retries."""
+    _, database = _store(tmp_path)
+    repo = SQLiteExecutionReservationRepository(database)
+    record = repo.reserve(
+        owner="owner-1",
+        execution_id="exec-dispatch",
+        fingerprint_version=1,
+        fingerprint="c" * 64,
+        command=ExecutionCommand(agent_slug="research", arguments={}),
+    )
+    execution = _research_execution(
+        database, execution_id="exec-dispatch", run_id=record.run_id
+    )
+    launched: list[str] = []
+
+    async def launch() -> None:
+        launched.append(record.run_id)
+
+    await execution.dispatch(record.run_id, launch, retry=True)
+    assert not launched
+
+    async def fail_other(_self: object, _rec: object) -> None:
+        raise ExecutionRuntimeError("other_failure")
+
+    async def fail_projection(_self: object, _rec: object) -> None:
+        raise ExecutionRuntimeError("execution_result_requires_projection")
+
+    monkeypatch.setattr(ResearchExecution, "_start", fail_other)
+    with pytest.raises(ExecutionRuntimeError, match="other_failure"):
+        await execution.dispatch(record.run_id, launch, retry=False)
+
+    monkeypatch.setattr(ResearchExecution, "_start", fail_projection)
+    with pytest.raises(
+        ExecutionRuntimeError, match="execution_result_requires_projection"
+    ):
+        await execution.dispatch(record.run_id, launch, retry=False)
+
+    async def concurrent_win(_self: object, _rec: object) -> None:
+        repo.claim_start(owner="owner-1", execution_id="exec-dispatch")
+        repo.mark_running(owner="owner-1", execution_id="exec-dispatch")
+        raise ExecutionRuntimeError("execution_result_requires_projection")
+
+    monkeypatch.setattr(ResearchExecution, "_start", concurrent_win)
+    await execution.dispatch(record.run_id, launch, retry=False)
+    await execution.dispatch(record.run_id, launch, retry=False)
+    assert not launched

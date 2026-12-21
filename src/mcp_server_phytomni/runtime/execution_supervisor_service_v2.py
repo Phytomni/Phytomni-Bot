@@ -305,7 +305,9 @@ class DomainTerminalReconciler:
     async def run_once(self) -> int:
         """Project recoverable domain terminals into the V2 journal."""
         projected = 0
-        for record in self._reservations.list_recoverable(limit=self._limit):
+        for record in self._reservations.list_recoverable(
+            limit=self._limit, domain_terminals=True
+        ):
             outcome = _domain_terminal_outcome(record.status)
             if outcome is None:
                 continue

@@ -42,6 +42,7 @@ from .execution_reservation_support_v2 import (
     reservation_replay_matches,
     reservation_request,
     routed_binding_matches_command,
+    select_recoverable_keys,
     terminal_event_intents,
     terminal_plan,
     terminal_replay_result,
@@ -106,36 +107,38 @@ class SQLiteExecutionReservationRepository:
         **kwargs: Unpack[ReservationKwargs],
     ) -> ExecutionReservationRecord:
         """Reserve once; exact retries return the original binding."""
-        request = reservation_request(self, kwargs)
-        plan = reservation_plan(request)
         with sqlite_transaction(self.db_path, timeout=10) as connection:
             connection.execute("PRAGMA busy_timeout=5000")
             connection.execute("BEGIN IMMEDIATE")
-            existing = self._read(
-                connection,
-                request.owner,
-                request.execution_id,
-            )
-            if existing is not None:
-                if not reservation_replay_matches(existing, plan):
-                    raise ExecutionReservationConflictError(
-                        request.execution_id
-                    )
-                self._persist_durable_command(
-                    connection,
-                    owner=request.owner,
-                    execution_id=request.execution_id,
-                    command_json=plan.durable_command_json,
-                    created_at=self._clock().isoformat(),
-                )
-                connection.commit()
-                return existing
-            self._insert_reservation(connection, plan)
+            record = self.reserve_in_transaction(connection, **kwargs)
             connection.commit()
-        return self.get(
-            owner=request.owner,
-            execution_id=request.execution_id,
-        )
+            return record
+
+    def reserve_in_transaction(
+        self,
+        connection: sqlite3.Connection,
+        **kwargs: Unpack[ReservationKwargs],
+    ) -> ExecutionReservationRecord:
+        """Bind the root inside the caller's existing write transaction."""
+        request = reservation_request(self, kwargs)
+        plan = reservation_plan(request)
+        existing = self._read(connection, request.owner, request.execution_id)
+        if existing is not None:
+            if not reservation_replay_matches(existing, plan):
+                raise ExecutionReservationConflictError(request.execution_id)
+            self._persist_durable_command(
+                connection,
+                owner=request.owner,
+                execution_id=request.execution_id,
+                command_json=plan.durable_command_json,
+                created_at=self._clock().isoformat(),
+            )
+            return existing
+        self._insert_reservation(connection, plan)
+        record = self._read(connection, request.owner, request.execution_id)
+        if record is None:
+            raise ExecutionReservationNotFoundError(request.execution_id)
+        return record
 
     def _insert_reservation(
         self,
@@ -390,20 +393,15 @@ class SQLiteExecutionReservationRepository:
         return candidate if isinstance(candidate, str) else None
 
     def list_recoverable(
-        self, *, limit: int
+        self, *, limit: int, domain_terminals: bool = False
     ) -> tuple[ExecutionReservationRecord, ...]:
         """List a bounded deterministic cohort lacking terminal settlement."""
         if limit < 1 or limit > 1000:
             raise ValueError("limit must be between 1 and 1000")
         with sqlite_transaction(self.db_path) as connection:
-            rows = connection.execute(
-                "SELECT user_id, execution_id FROM runs "
-                "WHERE execution_id IS NOT NULL "
-                "AND execution_terminal_outcome IS NULL "
-                "AND execution_tombstoned_at IS NULL "
-                "ORDER BY updated_at, execution_id LIMIT ?",
-                (limit,),
-            ).fetchall()
+            rows = select_recoverable_keys(
+                connection, limit=limit, domain_terminals=domain_terminals
+            )
             records = tuple(
                 self._read(connection, str(owner), str(execution_id))
                 for owner, execution_id in rows

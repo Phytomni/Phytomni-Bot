@@ -16,16 +16,17 @@ from fastapi import HTTPException
 
 from ..mcp.formatting.models import formatted_result_to_dict
 from ..mcp.result_formatting import strip_agent_result
-from ..runtime.execution_entrypoint_v2 import invoke_public_agent
+from ..runtime.execution_entrypoint_v2 import resolve_start_identity
 from ..runtime.execution_instrumentation_v2 import current_execution_boundary
 from ..runtime.execution_reservation_v2 import (
+    ExecutionReservationConflictError,
     ExecutionReservationNotFoundError,
     SQLiteExecutionReservationRepository,
+    execution_command_hash,
 )
-from ..runtime.execution_runtime_contracts import ExecutionRuntimeError
-from ..runtime.research_input_store import ResearchAdmissionLookup
-from ..runtime.research_input_store_support import (
-    discard_unadmitted_research_reservation,
+from ..runtime.execution_runtime_contracts import (
+    ExecutionCommand,
+    ExecutionRuntimeError,
 )
 from ..runtime.run_registry import RunRequestInfo
 from ..storage.path_policy import IdFactory
@@ -38,11 +39,10 @@ from .lifecycle_contract import (
     canonicalize_agent_run_body,
     empty_agent_result,
 )
-from .research_fingerprint import research_client_fingerprint_for_http_input
+from .research_execution import ResearchExecution
 from .research_http_input import ResearchHttpAdmissionInput
 from .research_input import (
     ResearchAdmissionOutcome,
-    lookup_research_admission,
     parse_idempotency_identity,
 )
 from .resolvers import ResolverDispatch
@@ -366,125 +366,50 @@ class ResearchRuntimeInvocation:
 def research_execution_id(request: ResearchHttpAdmissionInput) -> str:
     """Derive a stable fallback only when a caller omitted its execution ID."""
     identity = parse_idempotency_identity(
-        request.idempotency_key,
-        request.conversation,
+        request.get("idempotency_key"),
+        request.get("conversation"),
     )
     return f"turn-research-{identity.canonical_digest[:32]}"
 
 
-def lookup_existing_research_runtime_admission(
-    request: Any, *, db_path: str
-) -> tuple[ResearchAdmissionOutcome | None, bool]:
-    """Check conflicts, replays, and retries before reserving a new V2 run."""
-    identity = parse_idempotency_identity(
-        request.idempotency_key,
-        request.conversation,
-    )
-    fingerprint = research_client_fingerprint_for_http_input(
-        request,
-        identity.canonical_digest if identity.kind == "conversation" else None,
-    )
-    store = ResearchAdmissionLookup(db_path)
-    existing = lookup_research_admission(
-        owner=request.owner,
-        identity=identity,
-        client_fingerprint=fingerprint,
-        store=store,
-    )
-    if existing is None:
-        return None, False
-    retryable = store.retry_admission_available(
-        existing.run_id,
-        request.owner,
-        identity.canonical_digest,
-        fingerprint,
-    )
-    return existing, retryable
-
-
-def execution_identity_conflict_error() -> SafeApiError:
-    """Return the stable 409 error for conflicting V2 execution ids."""
-    return SafeApiError(
-        status_code=409,
-        code="execution_identity_conflict",
-        message="Execution identity conflicts with this request.",
-        stage="execution_admission",
-        retryable=False,
-    )
-
-
-def lookup_existing_research_reservation(
+def prepare_research_execution(
     db_path: str,
     *,
     owner: str,
     execution_id: str,
-) -> tuple[Any | None, str]:
-    """Read an existing V2 reservation or mint a fresh Research run id."""
-    repository = SQLiteExecutionReservationRepository(db_path)
+    selected_command: ExecutionCommand,
+    transport: str,
+) -> ResearchExecution:
+    """Validate any existing reservation and build an atomic Research root."""
+    new_run_id = IdFactory().new_id("run", "research")
+    repository = SQLiteExecutionReservationRepository(
+        db_path, run_id_factory=lambda: new_run_id
+    )
     try:
         reservation = repository.get(owner=owner, execution_id=execution_id)
     except ExecutionReservationNotFoundError:
-        return None, IdFactory().new_id("run", "research")
-    if reservation.agent_slug != "research":
-        raise execution_identity_conflict_error()
-    return reservation, reservation.run_id
-
-
-async def run_fresh_research_admission(
-    invocation: ResearchRuntimeInvocation,
-    *,
-    owner: str,
-    execution_id: str,
-    reservation: Any | None,
-    run_id: str,
-) -> tuple[dict[str, Any], int]:
-    """Execute one reserved Research admission and clean up on rejection."""
-    request = invocation.request
-    db_path = invocation.location.db_path
-    runtime_request = ResearchHttpAdmissionInput(
-        **request.as_dict(), runtime_run_id=run_id
+        reservation = None
+    identity = resolve_start_identity(
+        owner=owner,
+        execution_id=execution_id,
+        command=selected_command,
+        fingerprint_version=(
+            reservation.fingerprint_version if reservation else 1
+        ),
+        fingerprint=reservation.fingerprint if reservation else None,
     )
-
-    async def admit() -> tuple[dict[str, Any], int]:
-        try:
-            return await invocation.callbacks.invoke_http_run(
-                runtime_request,
-                invocation.attachment_bundle,
-                config=invocation.location.config,
-                db_path=db_path,
-                runtime_options=invocation.runtime_options,
-            )
-        finally:
-            request.failed_run_id = runtime_request.failed_run_id
-
-    try:
-        return await invoke_public_agent(
-            db_path=db_path,
-            owner=owner,
-            execution_id=execution_id,
-            agent_slug="research",
-            arguments=dict(invocation.arguments),
-            transport=invocation.identity.transport,
-            call=admit,
-            fingerprint_version=(
-                reservation.fingerprint_version
-                if reservation is not None
-                else 1
-            ),
-            fingerprint=(
-                reservation.fingerprint if reservation is not None else None
-            ),
-            run_id=run_id,
-        )
-    except Exception:
-        if reservation is None and request.failed_run_id is None:
-            discard_unadmitted_research_reservation(
-                db_path,
-                owner=owner,
-                execution_id=execution_id,
-                run_id=run_id,
-            )
-        raise
+    if reservation and (
+        reservation.agent_slug != "research"
+        or reservation.command_hash != execution_command_hash(identity.command)
+    ):
+        raise ExecutionReservationConflictError(execution_id)
+    return ResearchExecution(
+        repository=repository,
+        identity=identity,
+        command=selected_command,
+        transport=transport,
+        run_id=reservation.run_id if reservation else new_run_id,
+    )
 
 
 __all__ = [
@@ -494,17 +419,14 @@ __all__ = [
     "ResearchRuntimeIdentity",
     "ResearchRuntimeInvocation",
     "ResearchRuntimeLocation",
-    "execution_identity_conflict_error",
     "existing_execution_identity",
     "failed_remote_runtime_response",
     "format_agent_run_result",
-    "lookup_existing_research_reservation",
-    "lookup_existing_research_runtime_admission",
     "preflight_agent_run",
     "prepare_agent_run",
+    "prepare_research_execution",
     "remote_agent_run_response",
     "research_execution_id",
     "resolve_remote_run",
-    "run_fresh_research_admission",
     "sync_agent_run_response",
 ]

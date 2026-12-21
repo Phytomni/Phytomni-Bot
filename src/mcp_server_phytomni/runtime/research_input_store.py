@@ -57,6 +57,7 @@ class ResearchAdmissionLookup:
     """Check existing bindings without running schema initialization."""
 
     db_path: str
+    execution_id: str | None = None
 
     def lookup_admission(
         self,
@@ -73,6 +74,7 @@ class ResearchAdmissionLookup:
             "header_alias_digest": identity.header_alias_digest,
             "client_fingerprint": client_fingerprint,
             "expected_run_id": expected_run_id,
+            "execution_id": self.execution_id,
         }
         with sqlite_transaction(self.db_path, timeout=30.0) as connection:
             connection.row_factory = Row
@@ -88,8 +90,10 @@ class ResearchAdmissionLookup:
 class ResearchInputStore(ResearchAdmissionLookup, _ResearchInputStoreBindings):
     """Store durable private Research coordination state."""
 
-    def __init__(self, db_path: str) -> None:
-        super().__init__(db_path)
+    def __init__(
+        self, db_path: str, *, execution_id: str | None = None
+    ) -> None:
+        super().__init__(db_path, execution_id)
         self.initialize()
 
     def initialize(self) -> None:
@@ -115,6 +119,7 @@ class ResearchInputStore(ResearchAdmissionLookup, _ResearchInputStoreBindings):
         self, **request: Any
     ) -> ResearchAdmissionReservation | None:
         """Reserve one admission atomically."""
+        request["execution_id"] = self.execution_id
         with sqlite_transaction(self.db_path, timeout=30.0) as connection:
             connection.row_factory = Row
             now = _utc_iso(datetime.now(UTC))
@@ -670,10 +675,25 @@ def _read_existing_admission(
     alias = request.get("header_alias_digest")
     if row is None:
         key = alias or request["identity_digest"]
-        return _header_in_use(connection, request["owner"], key), None
+        return (
+            _s.header_in_use(
+                connection,
+                request["owner"],
+                key,
+                operation=RESEARCH_OPERATION,
+            ),
+            None,
+        )
     if row["client_fingerprint"] != request["client_fingerprint"]:
         return True, None
-    if not _attach_alias(connection, request["owner"], row, alias):
+    _s.verify_replay_execution(connection, request, row["run_id"])
+    if not _s.attach_alias(
+        connection,
+        request["owner"],
+        row,
+        alias,
+        operation=RESEARCH_OPERATION,
+    ):
         return True, None
     status = connection.execute(
         "SELECT status FROM runs WHERE run_id = ?", (row["run_id"],)
@@ -686,6 +706,9 @@ def _read_existing_admission(
 def _insert_admission(
     connection: Connection, request: Mapping[str, Any], now: str
 ) -> None:
+    reserve_execution = request.get("reserve_execution")
+    if reserve_execution is not None:
+        reserve_execution(connection)
     ensure_run = _s.ensure_admission_run
     ensure_run(connection, request, now, insert_sql=_RUN_INSERT_SQL)
     connection.execute(
@@ -777,47 +800,6 @@ _ROOT_RESOLUTION_INSERT_SQL = (
     "created_at, updated_at) VALUES (?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?, "
     "?, ?, ?, ?, '', '', ?, ?, ?)"
 )
-
-
-def _header_in_use(connection: Connection, owner: str, key: str) -> bool:
-    """One caller's header cannot name both a turn and a standalone run."""
-    return (
-        connection.execute(
-            "SELECT 1 FROM research_idempotency_bindings "
-            "WHERE owner = ? AND operation = ? "
-            "AND (alias_digest = ? OR idempotency_digest = ?)",
-            (owner, RESEARCH_OPERATION, key, key),
-        ).fetchone()
-        is not None
-    )
-
-
-def _attach_alias(
-    connection: Connection,
-    owner: str,
-    binding: Row,
-    alias_digest: str | None,
-) -> bool:
-    if alias_digest is None:
-        return True
-    if binding["alias_digest"] is not None:
-        return binding["alias_digest"] == alias_digest
-    if _header_in_use(connection, owner, alias_digest):
-        return False
-    run_id = binding["run_id"]
-    connection.execute(
-        "UPDATE research_idempotency_bindings SET alias_digest = ?, "
-        "updated_at = ? WHERE run_id = ? AND owner = ? AND operation = ? "
-        "AND alias_digest IS NULL",
-        (
-            alias_digest,
-            _utc_iso(datetime.now(UTC)),
-            run_id,
-            owner,
-            RESEARCH_OPERATION,
-        ),
-    )
-    return True
 
 
 def _resolution_values(

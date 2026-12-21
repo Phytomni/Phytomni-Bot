@@ -368,7 +368,8 @@ async def _route_expert_query(
             await _agent_runs.invoke_research_http_run_via_runtime(
                 admission,
                 resolved.bundle,
-                arguments=selection.arguments,
+                # A retry has the caller's input, not the selector's rewrite.
+                arguments={"user_query": admission.original_query},
                 config=ApiConfig(),
                 db_path=resolve_tasks_db_path(),
                 execution_id=execution_id,
