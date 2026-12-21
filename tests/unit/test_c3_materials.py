@@ -756,3 +756,227 @@ def test_version_and_channel_edge_guards() -> None:
             ],
             access,
         )
+
+
+def test_post_hash_recheck_and_unauthorized_content_hash() -> None:
+    """Re-check access after hash derivation and withhold denied hashes."""
+
+    class _VersionScopedAccess:
+        """Allow only tentative version=None probe; deny hashed version."""
+
+        def __init__(self, expected_digest: str) -> None:
+            self.expected_digest = expected_digest
+            self.checks: list[tuple[str, str | None]] = []
+            self.reads: list[tuple[str, str | None]] = []
+
+        def can_access(self, handle: ChannelMaterialHandle) -> bool:
+            """Grant unversioned probe only; deny computed SHA-256 version."""
+            self.checks.append((handle.handle_id, handle.version))
+            return handle.version != self.expected_digest
+
+        def iter_segments(
+            self, handle: ChannelMaterialHandle
+        ) -> Iterable[MaterialSegment]:
+            """Fail loudly if segments are ever read for a denied handle."""
+            self.reads.append((handle.handle_id, handle.version))
+            raise AssertionError("iter_segments called after post-hash denial")
+
+    raw_bytes = b"Private full text bytes requiring post-hash check."
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    answer = _freeze_answer("Delta claim.")
+
+    # Unversioned full_version_bytes without explicit handle_id.
+    adapter_auto = _VersionScopedAccess(digest)
+    corpus_auto = freeze_corpus(
+        answer,
+        [
+            {
+                "doc_id": "doc-post-hash",
+                "acquisition_scope": "full_text",
+                "full_version_bytes": raw_bytes,
+            }
+        ],
+        adapter_auto,
+    )
+    assert len(adapter_auto.checks) == 2
+    assert adapter_auto.checks[0][1] is None
+    assert adapter_auto.checks[1][1] == digest
+    assert adapter_auto.checks[0][0] != adapter_auto.checks[1][0]
+    assert not adapter_auto.reads
+    rec_auto = corpus_auto.records[0]
+    assert rec_auto.entry.acquisition_scope == "metadata_only"
+    assert rec_auto.entry.version is None
+    assert rec_auto.entry.version_source is None
+    assert rec_auto.entry.version_byte_length is None
+    assert rec_auto.content_hash is None
+    assert rec_auto.channel_handles[0].version is None
+    assert rec_auto.channel_handles[0].content_hash is None
+    assert rec_auto.channel_handles[0].version_byte_length is None
+    assert rec_auto.channel_handles[0].handle_id == adapter_auto.checks[0][0]
+
+    # Unauthorized explicit content_hash withholds hash and byte length.
+    denied = _StubMaterialAccess({}, allowed_channels=set())
+    corpus_unauth = freeze_corpus(
+        answer,
+        [
+            {
+                "doc_id": "doc-unauth-hash",
+                "source_channel": "upload",
+                "acquisition_scope": "full_text",
+                "version": digest,
+                "version_source": "content_hash",
+                "version_byte_length": len(raw_bytes),
+            }
+        ],
+        denied,
+    )
+    unauth_rec = corpus_unauth.records[0]
+    assert unauth_rec.entry.acquisition_scope == "metadata_only"
+    assert unauth_rec.entry.version is None
+    assert unauth_rec.entry.version_source is None
+    assert unauth_rec.entry.version_byte_length is None
+    assert unauth_rec.content_hash is None
+    assert unauth_rec.channel_handles[0].version is None
+    assert unauth_rec.channel_handles[0].content_hash is None
+
+    # Authorized streaming content_hash without raw bytes still succeeds.
+    allowed = _StubMaterialAccess({})
+    corpus_stream = freeze_corpus(
+        answer,
+        [
+            {
+                "doc_id": "doc-stream-hash",
+                "acquisition_scope": "full_text",
+                "version": digest,
+                "version_source": "content_hash",
+                "version_byte_length": len(raw_bytes),
+            }
+        ],
+        allowed,
+    )
+    stream_entry = corpus_stream.materials[0]
+    assert stream_entry.acquisition_scope == "full_text"
+    assert stream_entry.version == digest
+    assert stream_entry.version_source == "content_hash"
+    assert stream_entry.version_byte_length == len(raw_bytes)
+
+
+def test_merge_policy_boundary_and_path_sanitization() -> None:
+    """Reject scope conflicts, unauthorized promotion, and unsafe refs."""
+    answer = _freeze_answer("Epsilon claim.")
+    access = _StubMaterialAccess({})
+
+    # Conflicting permission_scope on the same duplicate handle_id rejected.
+    with pytest.raises(ValueError, match="permission_scope"):
+        freeze_corpus(
+            answer,
+            [
+                {
+                    "doc_id": "doc-perm",
+                    "handle_id": "hdl-perm",
+                    "version": "v1",
+                    "permission_scope": "team_a",
+                },
+                {
+                    "doc_id": "doc-perm",
+                    "handle_id": "hdl-perm",
+                    "version": "v1",
+                    "permission_scope": "team_b",
+                },
+            ],
+            access,
+        )
+
+    # Unauthorized full_text duplicate must not promote handle scope.
+    class _ExcerptOnlyAccess:
+        """Allow excerpt reads while denying full_text probes."""
+
+        def can_access(self, handle: ChannelMaterialHandle) -> bool:
+            """Permit excerpt acquisition only."""
+            return handle.acquisition_scope != "full_text"
+
+        def iter_segments(
+            self, handle: ChannelMaterialHandle
+        ) -> Iterable[MaterialSegment]:
+            """Yield one excerpt segment for authorized handles."""
+            yield MaterialSegment(
+                doc_id=handle.doc_id,
+                version=handle.version,
+                channel=handle.channel,
+                handle_id=handle.handle_id,
+                locator="section:body#p1",
+                text="ok",
+            )
+
+    merged_promo = freeze_corpus(
+        answer,
+        [
+            {
+                "doc_id": "doc-promo",
+                "handle_id": "hdl-promo",
+                "version": "v1",
+                "acquisition_scope": "excerpt",
+                "permission_scope": "team_a",
+            },
+            {
+                "doc_id": "doc-promo",
+                "handle_id": "hdl-promo",
+                "version": "v1",
+                "acquisition_scope": "full_text",
+                "permission_scope": "team_a",
+            },
+        ],
+        _ExcerptOnlyAccess(),
+    )
+    assert merged_promo.materials[0].acquisition_scope == "excerpt"
+    assert (
+        merged_promo.records[0].channel_handles[0].acquisition_scope
+        == "excerpt"
+    )
+
+    # Unknown full-version boundary cannot be classified as full_text.
+    with pytest.raises(ValueError, match="full_text"):
+        freeze_corpus(
+            answer,
+            [
+                {
+                    "doc_id": "doc-boundary",
+                    "acquisition_scope": "full_text",
+                    "full_version_boundary_known": False,
+                }
+            ],
+            access,
+        )
+
+    # Embedded URIs, drive slashes, file:/, and control chars rejected.
+    bad_refs = (
+        "prefix obs://bucket/key",
+        "prefix s3://bucket/key",
+        "C:/Users/alice/paper.pdf",
+        r"C:\Users\alice\paper.pdf",
+        "file:/etc/passwd",
+        "doc-1\nforged",
+        "doc-1\rforged",
+        "doc-1\tbad",
+    )
+    for bad_ref in bad_refs:
+        with pytest.raises(ValueError, match="doc_id"):
+            freeze_corpus(answer, [{"doc_id": bad_ref}], access)
+        bad_answer = _freeze_answer(
+            "Claim [1].", raw_citation_map=(("[1]", bad_ref),)
+        )
+        with pytest.raises(ValueError, match="doc_id"):
+            freeze_corpus(bad_answer, [], access)
+        bad_loc_access = _StubMaterialAccess({"hdl-loc": [(bad_ref, "x")]})
+        with pytest.raises(ValueError, match="locator"):
+            freeze_corpus(
+                answer,
+                [
+                    {
+                        "doc_id": "doc-safe",
+                        "handle_id": "hdl-loc",
+                        "version": "v1",
+                    }
+                ],
+                bad_loc_access,
+            )

@@ -42,10 +42,12 @@ from .types import (
 
 _ID_RE: Final[re.Pattern[str]] = re.compile(ID_PATTERN)
 _SHA256_RE: Final[re.Pattern[str]] = re.compile(SHA256_PATTERN)
+_ROOT_PATH_RE: Final[re.Pattern[str]] = re.compile(r"^[/\\]")
 _PATH_SCHEME_RE: Final[re.Pattern[str]] = re.compile(
-    r"^(?:[/\\]|[A-Za-z]:\\|(?:obs|s3|gs|az|hdfs|file|https?|ftp)://)",
+    r"(?:[A-Za-z]:[\\/]|(?:obs|s3|gs|az|hdfs|https?|ftp)://|file:/+)",
     re.IGNORECASE,
 )
+_CONTROL_CHAR_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
 _TRAVERSAL_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:^|[/\\])\.\.(?:$|[/\\])"
 )
@@ -182,14 +184,18 @@ def _lookup_alias[T](raw: str, aliases: Mapping[str, T], field_name: str) -> T:
 
 
 def _validate_safe_ref(value: object, field_name: str, max_len: int) -> str:
-    if not isinstance(value, str) or not value or "\x00" in value:
-        raise ValueError(f"{field_name} must be a safe non-path identifier")
     if (
-        value.strip() != value
-        or len(value) > max_len
+        not isinstance(value, str)
+        or not value
+        or _CONTROL_CHAR_RE.search(value)
+    ):
+        raise ValueError(f"{field_name} must be a safe non-path identifier")
+    has_bad_path = (
+        _ROOT_PATH_RE.search(value)
         or _PATH_SCHEME_RE.search(value)
         or _TRAVERSAL_RE.search(value)
-    ):
+    )
+    if value.strip() != value or len(value) > max_len or has_bad_path:
         raise ValueError(f"{field_name} must be a safe non-path identifier")
     return value
 
@@ -270,7 +276,10 @@ def _resolve_scope(doc: Mapping[str, Any]) -> AcquisitionScope:
         if scope == "full_text":
             if doc.get("is_excerpt") is True:
                 raise ValueError("excerpt cannot be classified as full_text")
-            if doc.get("is_full_version") is False:
+            if (
+                doc.get("is_full_version") is False
+                or doc.get("full_version_boundary_known") is False
+            ):
                 raise ValueError("partial doc cannot be full_text")
             if (
                 _extract_full_bytes(doc) is None
@@ -377,9 +386,9 @@ def _resolve_version(
         length = _validate_content_hash(
             version, raw_len, scope, doc, full_bytes
         )
-        hdl_hash = version if allow_full_bytes else None
-        hdl_len = length if allow_full_bytes else None
-        return _VersionInfo(version, "content_hash", length, hdl_hash, hdl_len)
+        if not allow_full_bytes:
+            return _VersionInfo(None, None, None, None)
+        return _VersionInfo(version, "content_hash", length, version, length)
     if raw_len is not None:
         raise ValueError("upstream version forbids version_byte_length")
     full_digest = (
@@ -439,27 +448,60 @@ def _classify_doc(
     return mat_type, channel, _resolve_scope(doc)
 
 
-def _bind_handle(
+def _build_denied_handle(
+    doc: Mapping[str, Any],
+    probe: ChannelMaterialHandle,
+    version: str | None,
+    index: int,
+) -> ChannelMaterialHandle:
+    denied_id = (
+        probe.handle_id
+        if version == probe.version
+        else _make_handle_id(
+            doc, (probe.doc_id, version, probe.channel), index
+        )
+    )
+    return replace(
+        probe,
+        handle_id=denied_id,
+        version=version,
+        policy=replace(probe.policy, acquisition_scope="metadata_only"),
+        fingerprint=ContentFingerprint(),
+    )
+
+
+def _finalize_handle(
+    doc: Mapping[str, Any],
     probe: ChannelMaterialHandle,
     ver_info: _VersionInfo,
     access: MaterialAccess,
-    *,
-    authorized: bool,
-) -> ChannelMaterialHandle:
+    index: int,
+) -> tuple[ChannelMaterialHandle, _VersionInfo, bool]:
+    bound_id = (
+        probe.handle_id
+        if ver_info.version == probe.version
+        else _make_handle_id(
+            doc, (probe.doc_id, ver_info.version, probe.channel), index
+        )
+    )
     bound = replace(
         probe,
+        handle_id=bound_id,
         version=ver_info.version,
         fingerprint=ContentFingerprint(
             content_hash=ver_info.content_hash,
             version_byte_length=ver_info.handle_byte_length,
         ),
     )
-    locators = (
-        tuple(seg.locator for seg in _iter_verified_segments(bound, access))
-        if authorized
-        else ()
+    if (
+        bound.handle_id != probe.handle_id or bound.version != probe.version
+    ) and not access.can_access(bound):
+        cleared = _VersionInfo(None, None, None, None)
+        return _build_denied_handle(doc, probe, None, index), cleared, False
+    locators = tuple(
+        seg.locator for seg in _iter_verified_segments(bound, access)
     )
-    return replace(bound, locator_ids=locators)
+    return replace(bound, locator_ids=locators), ver_info, True
 
 
 def _resolve_doc(
@@ -488,14 +530,12 @@ def _resolve_doc(
     )
     authorized = bool(access.can_access(probe))
     ver_info = _resolve_version(doc, scope, allow_full_bytes=authorized)
-    if ver_info.version != tentative_ver:
-        probe = replace(
-            probe,
-            handle_id=_make_handle_id(
-                doc, (doc_id, ver_info.version, channel), index
-            ),
+    if authorized:
+        handle, ver_info, authorized = _finalize_handle(
+            doc, probe, ver_info, access, index
         )
-    handle = _bind_handle(probe, ver_info, access, authorized=authorized)
+    else:
+        handle = _build_denied_handle(doc, probe, ver_info.version, index)
     return _ResolvedDoc(
         doc_id=doc_id,
         material_type=mat_type,
@@ -552,20 +592,19 @@ def _merge_into_group(group: _MaterialGroup, item: _ResolvedDoc) -> None:
         return
     if prev.channel != inc.channel:
         raise ValueError("handle_id conflict across distinct channels")
+    if prev.permission_scope != inc.permission_scope:
+        raise ValueError("permission_scope conflict for duplicate handle_id")
     best_scope = (
         inc.acquisition_scope
-        if _SCOPE_RANK[inc.acquisition_scope]
+        if item.authorized
+        and _SCOPE_RANK[inc.acquisition_scope]
         > _SCOPE_RANK[prev.acquisition_scope]
         else prev.acquisition_scope
     )
     group.handles[inc.handle_id] = replace(
         prev,
         policy=HandleAccessPolicy(
-            permission_scope=(
-                prev.permission_scope
-                if prev.restricted
-                else inc.permission_scope
-            ),
+            permission_scope=prev.permission_scope,
             restricted=prev.restricted or inc.restricted,
             acquisition_scope=best_scope,
         ),
@@ -593,7 +632,8 @@ def _collect_raw_bindings(
             and isinstance(doc_id, str)
             and doc_id.strip()
         ):
-            raw_bindings.append((ref, doc_id))
+            safe_doc_id = _validate_safe_ref(doc_id, "doc_id", _MAX_ID_LEN)
+            raw_bindings.append((ref, safe_doc_id))
             seen_refs.add(ref)
             seen_refs.add(
                 ref[1:-1].strip()
