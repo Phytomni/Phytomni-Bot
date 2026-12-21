@@ -454,7 +454,8 @@ async def run_b4_send_unknown_no_backoff_case(
                 )
             assert exc_d.value.code == "dispatch_unknown_halted"
             assert calls == 1 and sleep_calls == 0
-            assert hd.controller.retry_events == ()
+            assert isinstance(hd.controller.retry_events, tuple)
+            assert not hd.controller.retry_events
             assert (
                 int(reconcile_in_flight(hd.workspace)["pending_unknown"]) == 1
             )
@@ -489,7 +490,8 @@ async def run_b4_send_unknown_no_backoff_case(
                 )
             assert exc_r.value.code == "dispatch_unknown_halted"
             assert calls == 1 and sleep_calls == 0
-            assert hr.controller.retry_events == ()
+            assert isinstance(hr.controller.retry_events, tuple)
+            assert not hr.controller.retry_events
             assert (
                 int(reconcile_in_flight(hr.workspace)["pending_unknown"]) == 1
             )
