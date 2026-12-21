@@ -45,9 +45,11 @@ __all__ = [
     "AttachmentSelection",
     "ManagedAttachmentEvidence",
     "ManagedAttachmentEvidenceItem",
+    "attachment_references_from_paths",
     "is_managed_upload_path",
     "normalize_asset_attachments",
     "legacy_dataset_path_allowed",
+    "redact_attachment_references",
     "redact_managed_attachment_values",
     "redact_streaming_attachment_response",
     "validate_agent_attachments",
@@ -516,6 +518,29 @@ def redact_managed_attachment_values(
         value,
         _managed_reference_tuple(evidence),
     )
+
+
+def attachment_references_from_paths(raw: object) -> tuple[str, ...]:
+    """Return non-empty string attachment paths sorted longest-first."""
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    return tuple(
+        sorted(
+            (item for item in raw if isinstance(item, str) and item),
+            key=len,
+            reverse=True,
+        )
+    )
+
+
+def redact_attachment_references(
+    value: Any,
+    references: tuple[str, ...],
+) -> Any:
+    """Sanitize values when only the private graph references remain."""
+    if not references:
+        return value
+    return _redact_managed_attachment_value(value, references)
 
 
 def redact_streaming_attachment_response(

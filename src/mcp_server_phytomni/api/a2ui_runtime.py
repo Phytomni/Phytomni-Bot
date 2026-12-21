@@ -255,14 +255,15 @@ async def execute_review_with_run_id(
     )
     interrupt = detect_interrupt(final_state, run_id)
     if interrupt is not None:
-        interrupt_dict = project_review_interrupt(interrupt)
+        redacted = _redact_review_payload(
+            dict(interrupt),
+            attachment_evidence,
+        )
+        interrupt_dict = project_review_interrupt(redacted)
         return ReviewExecution(
             run_id=run_id,
             status="input_required",
-            result=_redact_review_payload(
-                review_interrupt_result(interrupt_dict),
-                attachment_evidence,
-            ),
+            result=review_interrupt_result(interrupt_dict),
             interrupt=interrupt_dict,
         )
     result = _redact_review_payload(

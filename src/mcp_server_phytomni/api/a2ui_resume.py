@@ -22,6 +22,7 @@ from ..agents.shared.a2ui import (
 from ..mcp.result_formatting import strip_agent_result
 from ..runtime.error_types import LOCAL_DURABLE_ERRORS
 from ..runtime.execution_defaults import empty_execution_projection
+from ..runtime.langgraph_runner import build_runnable_config
 from ..runtime.locale import (
     bind_effective_locale,
     resolve_effective_locale,
@@ -53,6 +54,10 @@ from .a2ui_review_persistence import (
 )
 from .a2ui_review_persistence import (
     settle_review_projection_failure as _settle_review_projection_failure,
+)
+from .attachments import (
+    attachment_references_from_paths,
+    redact_attachment_references,
 )
 from .lifecycle_contract import (
     SafeApiError,
@@ -491,6 +496,27 @@ def _review_reinterrupt_response(
     )
 
 
+async def _review_attachment_refs(graph: Any, run_id: str) -> tuple[str, ...]:
+    """Read private managed attachment paths stored in a Review checkpoint."""
+    saver = getattr(graph, "checkpointer", None)
+    if saver is None:
+        return ()
+    checkpoint = await saver.aget(build_runnable_config(run_id))
+    if checkpoint is None:
+        raise _checkpoint_error()
+    channel_values = (
+        checkpoint.get("channel_values")
+        if isinstance(checkpoint, Mapping)
+        else None
+    )
+    raw = (
+        channel_values.get("obs_file_list")
+        if isinstance(channel_values, Mapping)
+        else None
+    )
+    return attachment_references_from_paths(raw)
+
+
 async def resume_a2ui_run(
     *,
     run_id: str,
@@ -512,6 +538,11 @@ async def resume_a2ui_run(
         raise _action_conflict_error() from exc
     if not await dependencies.graphs.has_checkpoint(context.graph, run_id):
         raise _checkpoint_error()
+    references = (
+        await _review_attachment_refs(context.graph, run_id)
+        if context.agent == "review"
+        else ()
+    )
     try:
         claim = context.registry.claim_a2ui_action(
             run_id=run_id,
@@ -542,7 +573,9 @@ async def resume_a2ui_run(
             response = _settled_action_interrupt(
                 run_id=run_id,
                 context=context,
-                interrupt=interrupt_after,
+                interrupt=redact_attachment_references(
+                    dict(interrupt_after), references
+                ),
             )
             _complete_claim_or_raise(
                 claim,
@@ -552,10 +585,15 @@ async def resume_a2ui_run(
             )
             return response
 
-        result = await _terminal_action_result(
-            context=context,
-            final_state=final_state,
-            format_review_result=dependencies.persistence.format_review_result,
+        result = redact_attachment_references(
+            await _terminal_action_result(
+                context=context,
+                final_state=final_state,
+                format_review_result=(
+                    dependencies.persistence.format_review_result
+                ),
+            ),
+            references,
         )
         try:
             persisted = context.registry.settle_run(
@@ -729,6 +767,7 @@ async def resume_review_run(
     graph = dependencies.graphs.review_graph()
     if not await dependencies.graphs.has_checkpoint(graph, thread_id):
         raise _checkpoint_error()
+    references = await _review_attachment_refs(graph, thread_id)
     prior_surface = context.prior_surface
     assert prior_surface is not None
     surface = validate_a2ui_surface(prior_surface)
@@ -765,19 +804,24 @@ async def resume_review_run(
             return _review_reinterrupt_response(
                 context=context,
                 thread_id=thread_id,
-                interrupt=interrupt,
+                interrupt=redact_attachment_references(
+                    dict(interrupt), references
+                ),
                 claim=claim,
             )
         result = await dependencies.persistence.format_review_result(
             final_state
         )
-        result = {
-            **result,
-            "a2ui": submitted_a2ui_value(
-                prior_surface,
-                {"approved": payload.approved},
-            ),
-        }
+        result = redact_attachment_references(
+            {
+                **result,
+                "a2ui": submitted_a2ui_value(
+                    prior_surface,
+                    {"approved": payload.approved},
+                ),
+            },
+            references,
+        )
         try:
             persisted = context.registry.settle_run(
                 thread_id,
@@ -800,12 +844,17 @@ async def resume_review_run(
             registry=context.registry,
             outcome="succeeded",
         )
-        execution = ReviewExecution(
-            run_id=thread_id,
-            status="succeeded",
-            result=result,
+        return (
+            review_run_body(
+                ReviewExecution(
+                    run_id=thread_id,
+                    status="succeeded",
+                    result=result,
+                ),
+                debug=debug,
+            ),
+            200,
         )
-        return review_run_body(execution, debug=debug), 200
     except SafeApiError:
         _settle_claim_failure(
             claim,

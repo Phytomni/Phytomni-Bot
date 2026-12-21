@@ -33,6 +33,10 @@ from .a2ui_projection import (
     ReviewSurfaceProjectionError,
     review_interrupt_result,
 )
+from .attachments import (
+    attachment_references_from_paths,
+    redact_attachment_references,
+)
 from .lifecycle_contract import (
     LifecycleInvariantError,
     SafeErrorCode,
@@ -208,6 +212,9 @@ async def stream_review_a2ui_pause(
     hooks: ReviewStreamHooks,
 ) -> StreamingResponse:
     """Stream Review until interrupt and emit one ``phyto.a2ui`` frame."""
+    references = attachment_references_from_paths(
+        arguments.get("obs_file_list")
+    )
 
     async def _agui_events(
         context: Any, settled: list[bool]
@@ -217,7 +224,9 @@ async def stream_review_a2ui_pause(
         interrupt = detect_interrupt(final_state, context.run_id)
         if interrupt is not None:
             try:
-                interrupt_dict = hooks.project_interrupt(dict(interrupt))
+                interrupt_dict = hooks.project_interrupt(
+                    redact_attachment_references(dict(interrupt), references)
+                )
             except ReviewSurfaceProjectionError:
                 if not _settle_a2ui_stream_terminal(
                     lambda: dependencies.persistence.settle_stream_run(
@@ -275,8 +284,11 @@ async def stream_review_a2ui_pause(
                 if isinstance(a2ui_value, Mapping):
                     yield custom(A2UI_CUSTOM_NAME, dict(a2ui_value))
         else:
-            result = await dependencies.persistence.format_review_result(
-                final_state, arguments=arguments
+            result = redact_attachment_references(
+                await dependencies.persistence.format_review_result(
+                    final_state, arguments=arguments
+                ),
+                references,
             )
             if not _settle_a2ui_stream_terminal(
                 lambda: dependencies.persistence.settle_stream_run(

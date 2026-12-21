@@ -848,6 +848,7 @@ async def _invoke_prepared_agent_run(
         execution = await _app_attr("_run_review_with_interrupt")(
             arguments=arguments,
             request_info=prepared.request_info,
+            attachment_evidence=attachment_evidence,
         )
         return _app_attr("_review_run_body")(execution, debug=debug), 200
     try:

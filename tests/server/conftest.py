@@ -158,9 +158,9 @@ def _review_app_factory(
 ) -> Callable[..., Any]:
     """Return fake Review graph apps for pause and resume tests."""
 
-    async def checkpoint(_config: dict[str, Any]) -> object:
+    async def checkpoint(_config: dict[str, Any]) -> dict[str, Any]:
         """Return a checkpoint sentinel for resume paths."""
-        return object()
+        return {"channel_values": {"obs_file_list": []}}
 
     def make(
         *, interrupt_key: str = "draft", reinterrupt: bool = False
