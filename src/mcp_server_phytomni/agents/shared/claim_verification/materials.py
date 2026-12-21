@@ -638,7 +638,7 @@ def _merge_into_group(group: _MaterialGroup, item: _ResolvedDoc) -> None:
 
 
 def _collect_raw_bindings(
-    answer: FrozenAnswer, ordered_doc_ids: Sequence[str]
+    answer: FrozenAnswer, ordered_doc_ids: Sequence[str | None]
 ) -> tuple[tuple[str, str], ...]:
     raw_bindings: list[tuple[str, str]] = []
     seen_refs: set[str] = set()
@@ -664,8 +664,10 @@ def _collect_raw_bindings(
             and str(number) not in seen_refs
             and 1 <= number <= len(ordered_doc_ids)
         ):
-            raw_bindings.append((token, ordered_doc_ids[number - 1]))
-            seen_refs.add(token)
+            target = ordered_doc_ids[number - 1]
+            if target is not None:
+                raw_bindings.append((token, target))
+                seen_refs.add(token)
     return tuple(raw_bindings)
 
 
@@ -741,15 +743,18 @@ def _group_to_record(group: _MaterialGroup) -> MaterialRecord:
 def _collect_material_groups(
     documents: Sequence[Mapping[str, Any]],
     access: MaterialAccess,
-) -> tuple[list[_MaterialGroup], list[str]]:
+) -> tuple[list[_MaterialGroup], list[str | None]]:
     groups: list[_MaterialGroup] = []
     by_identity: dict[tuple[str, str], _MaterialGroup] = {}
     handle_owner: dict[str, tuple[str, SourceChannel]] = {}
-    ordered_doc_ids: list[str] = []
+    ordered_doc_ids: list[str | None] = []
     for index, doc in enumerate(documents, start=1):
         resolved = _resolve_doc(doc, index, access)
-        if resolved.material_type != "database_annotation":
-            ordered_doc_ids.append(resolved.doc_id)
+        ordered_doc_ids.append(
+            resolved.doc_id
+            if resolved.material_type != "database_annotation"
+            else None
+        )
         ver = resolved.version_info.version
         key = (resolved.doc_id, ver) if ver is not None else None
         group = by_identity.get(key) if key is not None else None

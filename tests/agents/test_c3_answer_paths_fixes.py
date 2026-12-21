@@ -300,6 +300,62 @@ def test_positional_citation_fallback_skips_database_annotations() -> None:
 
 
 @pytest.mark.asyncio
+async def test_positional_slots_preserved_around_database_annotations() -> (
+    None
+):
+    """Database annotations hold their 1-based slots without shifting refs."""
+    db_doc: dict[str, Any] = {
+        "doc_id": "db-ann-1",
+        "material_type": "database_annotation",
+        "source_channel": "database",
+        "acquisition_scope": "excerpt",
+        "content": "GO:0009522 photosystem I",
+    }
+    lit_one: dict[str, Any] = {
+        "doc_id": "doc-lit-1",
+        "doc_version": "v1",
+        "material_type": "paper",
+        "source_channel": "retrieval",
+        "content": "Paper one supports diploid genome.",
+    }
+    lit_two: dict[str, Any] = {
+        "doc_id": "doc-lit-2",
+        "doc_version": "v1",
+        "material_type": "paper",
+        "source_channel": "retrieval",
+        "content": "Paper two reports yield comparison.",
+    }
+    leading_db = [db_doc, lit_one]
+    ans_lead = make_answer("Note [1] and paper [2].", agent="knowledge")
+    corp_lead = freeze_corpus(
+        ans_lead, leading_db, hooks.DocumentMaterialAccess(leading_db)
+    )
+    assert corp_lead.raw_citation_bindings == (("[2]", "doc-lit-1"),)
+
+    run = await hooks.run_primary_verification(
+        hooks.PrimaryRunRequest(
+            agent="knowledge",
+            user_query="Check leading DB slot",
+            answer_text="Note [1] and paper [2].",
+            docs=leading_db,
+            raw_citation_bindings=(),
+        )
+    )
+    assert run.corpus is not None
+    assert run.corpus.raw_citation_bindings == (("[2]", "doc-lit-1"),)
+
+    interleaved = [lit_one, db_doc, lit_two]
+    ans_mid = make_answer("One [1], DB [2], two [3].", agent="knowledge")
+    corp_mid = freeze_corpus(
+        ans_mid, interleaved, hooks.DocumentMaterialAccess(interleaved)
+    )
+    assert corp_mid.raw_citation_bindings == (
+        ("[1]", "doc-lit-1"),
+        ("[3]", "doc-lit-2"),
+    )
+
+
+@pytest.mark.asyncio
 async def test_brief_gene_dirty_identifier_fails_before_bi_or_llm(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
