@@ -6,8 +6,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+import errno
+import hashlib
+import os
+import re
+import stat
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, NoReturn
+
+_AbortFn = Callable[[str, str], NoReturn]
 
 if TYPE_CHECKING:
     from mcp_server_phytomni.contracts.bot_run_config import Row
@@ -15,8 +23,61 @@ if TYPE_CHECKING:
 
 __all__ = [
     "build_matrix_profiles_impl",
+    "compute_cell_request_digests",
     "default_synthetic_matrix_executor_impl",
+    "resolve_trust_for_binding",
+    "revise_matrix_pack_impl",
 ]
+
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
+_MAX_PACK_FILE_BYTES = 16 * 1024 * 1024
+_SAFE_READ_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_TRUST_BUNDLE_KEYS: frozenset[str] = frozenset({"schema_version", "locks"})
+_BINDING_MATCH_KEYS: tuple[str, ...] = (
+    "experiment_id",
+    "executor_repo",
+    "batch_id",
+    "observation_id",
+    "projection_digest",
+)
+_PROTECTED_SEAL_OPTS: frozenset[str] = frozenset(
+    {
+        "producer_commit",
+        "contract_manifest_sha256",
+        "witness_ref",
+        "witness_manifest_sha256",
+    }
+)
+_SECRET_KEY_TOKENS: tuple[str, ...] = (
+    "api_key",
+    "access_key",
+    "secret",
+    "password",
+    "token",
+    "credential",
+    "authorization",
+    "cookie",
+    "private_key",
+    "license_key",
+    "dsn",
+)
+_BLIND_KEY_TOKENS: frozenset[str] = frozenset(
+    {
+        "scores",
+        "gold",
+        "judgments",
+        "verdicts",
+        "arm_label_private",
+        "private_plan",
+        "blind_key",
+        "rubric",
+    }
+)
 
 
 def _profile_entry(
@@ -254,3 +315,320 @@ def default_synthetic_matrix_executor_impl(
             },
         }
     )
+
+
+def compute_cell_request_digests(
+    plan: Row,
+    profs: Mapping[str, Row],
+    deps: Any,
+) -> dict[str, str]:
+    """Compute canonical per-cell attempt ``request_digest`` values."""
+    arms_by_id = {str(a["arm_id"]): a for a in plan["arms"]}
+    scs_by_id = {str(s["scenario_id"]): s for s in plan["scenarios"]}
+    history = deps.digests.context_digest(())
+    out: dict[str, str] = {}
+    for cell in plan["assigned_cells"]:
+        cid = str(cell["cell_id"])
+        arm = arms_by_id[str(cell["arm_id"])]
+        sc = scs_by_id[str(cell["scenario_id"])]
+        prof = profs[str(arm["requested_config"])]
+        mat_digs = [
+            (
+                str(r)
+                if _SHA256_RE.fullmatch(str(r))
+                else deps.rec.hash_canonical_json(
+                    {"material_ref": str(r)}, "mats"
+                )
+            )
+            for r in sc["material_refs"]
+        ]
+        in_dig = deps.digests.input_digest(
+            {
+                "question": str(sc["question_id"]),
+                "materials": mat_digs,
+                "evidence_snapshot": prof.get("evidence_snapshot"),
+                "context_digest": history,
+            }
+        )
+        seed = (
+            cell["seed_requested"]
+            if arm["randomness_protocol"] == "seed_controlled"
+            else None
+        )
+        out[cid] = deps.rec.hash_canonical_json(
+            {
+                "input_digest": in_dig,
+                "bound_model": prof.get("bound_model"),
+                "seed_sent": seed,
+            },
+            "attempt.request_digest",
+        )
+    return out
+
+
+def resolve_trust_for_binding(
+    trust_obj: Mapping[str, Any],
+    binding: Mapping[str, Any],
+    deps: Any,
+    abort_fn: _AbortFn,
+) -> tuple[dict[str, Any], tuple[Row, ...] | None]:
+    """Resolve either a single trust lock or a multi-lock bundle by binding."""
+    if "locks" not in trust_obj:
+        return dict(trust_obj), None
+    if set(trust_obj.keys()) != _TRUST_BUNDLE_KEYS:
+        abort_fn("invalid_format", "trust")
+    sv = trust_obj["schema_version"]
+    if (
+        isinstance(sv, bool)
+        or not isinstance(sv, int)
+        or sv != int(deps.cfg.SCHEMA_VERSION)
+    ):
+        abort_fn("invalid_schema_version", "trust.schema_version")
+    raw_locks = trust_obj["locks"]
+    if not isinstance(raw_locks, list) or not raw_locks:
+        abort_fn("invalid_type", "trust.locks")
+    bind_vals: dict[str, str] = {}
+    for key in _BINDING_MATCH_KEYS:
+        val = binding.get(key)
+        if not isinstance(val, str) or not val:
+            abort_fn("invalid_format", f"binding.{key}")
+        bind_vals[key] = val
+    frozen_locks: list[Row] = []
+    matches: list[dict[str, Any]] = []
+    for idx, entry in enumerate(raw_locks):
+        if not isinstance(entry, dict):
+            abort_fn("invalid_type", f"trust.locks[{idx}]")
+        frozen_locks.append(deps.cfg.freeze_row(entry))
+        if all(
+            isinstance(entry.get(k), str) and entry.get(k) == bind_vals[k]
+            for k in _BINDING_MATCH_KEYS
+        ):
+            matches.append(dict(entry))
+    if not matches:
+        abort_fn("trust_lock_not_found", "trust")
+    if len(matches) > 1:
+        abort_fn("trust_lock_conflict", "trust")
+    return matches[0], tuple(frozen_locks)
+
+
+def _read_prior_file_safe(
+    path: Path, err_path: str, abort_fn: _AbortFn
+) -> bytes:
+    try:
+        if path.is_symlink():
+            abort_fn("symlink_rejected", err_path)
+        fd = os.open(path, _SAFE_READ_FLAGS)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            abort_fn("symlink_rejected", err_path)
+        abort_fn("pack_io_failed", err_path)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            abort_fn("invalid_pack_files", err_path)
+        if st.st_size > _MAX_PACK_FILE_BYTES:
+            abort_fn("file_too_large", err_path)
+        data = os.read(fd, _MAX_PACK_FILE_BYTES + 1)
+    except OSError:
+        abort_fn("pack_io_failed", err_path)
+    finally:
+        os.close(fd)
+    if len(data) > _MAX_PACK_FILE_BYTES:
+        abort_fn("file_too_large", err_path)
+    return data
+
+
+def _verify_prior_manifest_binding(
+    manifest: Row,
+    identity: tuple[Row, Mapping[str, Any], Mapping[str, Any], str, str],
+    abort_fn: _AbortFn,
+) -> None:
+    plan, binding, trust, commit_sha, contract_sha = identity
+    expected = {
+        "experiment_id": str(plan["experiment_id"]),
+        "executor_repo": str(plan["executor_repo"]),
+        "batch_id": str(plan["batch_id"]),
+        "observation_id": str(binding["observation_id"]),
+        "plan_digest": str(plan["plan_digest"]),
+        "projection_digest": str(trust["projection_digest"]),
+        "assigned_cell_set_digest": str(plan["assigned_cell_set_digest"]),
+        "producer_commit": commit_sha,
+        "contract_manifest_sha256": contract_sha,
+    }
+    for fld, exp_val in expected.items():
+        if str(manifest[fld]) != exp_val:
+            abort_fn("prior_manifest_mismatch", f"prior.manifest.{fld}")
+
+
+def _load_prior_snapshot(
+    prior_dir: Path,
+    identity: tuple[Row, Mapping[str, Any], Mapping[str, Any], str, str],
+    deps: Any,
+    abort_fn: _AbortFn,
+) -> tuple[dict[str, Any], str, int]:
+    try:
+        if not prior_dir.is_dir():
+            abort_fn("missing_pack_dir", "cli.revise_from")
+        names = sorted(p.name for p in prior_dir.iterdir())
+    except OSError:
+        abort_fn("pack_io_failed", "cli.revise_from")
+    if names != sorted(["manifest.json", *deps.cfg.JSONL_FILENAMES]):
+        abort_fn("invalid_pack_files", "cli.revise_from")
+    mbytes = _read_prior_file_safe(
+        prior_dir / "manifest.json", "prior.manifest.json", abort_fn
+    )
+    manifest = deps.cfg.parse_record("manifest", mbytes)
+    _verify_prior_manifest_binding(manifest, identity, abort_fn)
+    files_by_name = {str(f["path"]): f for f in manifest["files"]}
+    tables: dict[str, list[dict[str, Any]]] = {}
+    for fname in deps.cfg.JSONL_FILENAMES:
+        raw = _read_prior_file_safe(
+            prior_dir / fname, f"prior.{fname}", abort_fn
+        )
+        fmeta = files_by_name.get(fname)
+        if (
+            fmeta is None
+            or len(raw) != int(fmeta["byte_length"])
+            or hashlib.sha256(raw).hexdigest() != str(fmeta["sha256"])
+        ):
+            abort_fn("file_integrity_mismatch", f"prior.{fname}")
+        kind = fname.removesuffix(".jsonl")
+        rows = deps.cfg.parse_jsonl_records(kind, raw)
+        if len(rows) != int(fmeta["row_count"]):
+            abort_fn("file_integrity_mismatch", f"prior.{fname}")
+        tables[kind] = [deps.cfg.thaw_row(row) for row in rows]
+    snapshot: dict[str, Any] = {
+        "schema_version": int(manifest["schema_version"]),
+        "experiment_id": str(manifest["experiment_id"]),
+        "batch_id": str(manifest["batch_id"]),
+        "plan_digest": str(manifest["plan_digest"]),
+        "projection_digest": str(manifest["projection_digest"]),
+        "assigned": [
+            {"cell_id": str(sc["cell_id"])} for sc in tables["scenarios"]
+        ],
+        "stream_watermarks": [
+            deps.cfg.thaw_row(wm) for wm in manifest["stream_watermarks"]
+        ],
+        **tables,
+    }
+    return (
+        snapshot,
+        hashlib.sha256(mbytes).hexdigest(),
+        int(manifest["batch_revision"]),
+    )
+
+
+def _scan_evidence_keys(node: Any, path: str, abort_fn: _AbortFn) -> None:
+    if isinstance(node, Mapping):
+        for raw_k, val in node.items():
+            key = str(raw_k)
+            low = key.lower()
+            child = f"{path}.{key}"
+            if any(tok in low for tok in _SECRET_KEY_TOKENS):
+                abort_fn("secret_key_forbidden", child)
+            if low in _BLIND_KEY_TOKENS:
+                abort_fn("blind_key_forbidden", child)
+            _scan_evidence_keys(val, child, abort_fn)
+    elif isinstance(node, (list, tuple)):
+        for idx, item in enumerate(node):
+            _scan_evidence_keys(item, f"{path}[{idx}]", abort_fn)
+
+
+def _apply_shared_evidence_refs(
+    snapshot: dict[str, Any],
+    clean_ev: dict[str, Any],
+    deps: Any,
+    abort_fn: _AbortFn,
+) -> None:
+    shared_refs = clean_ev.pop("scenario_shared_evidence_refs", None)
+    if shared_refs is None:
+        return
+    if not isinstance(shared_refs, Mapping):
+        abort_fn("invalid_type", "evidence.scenario_shared_evidence_refs")
+    raw_changed = clean_ev.get("changed_cell_ids")
+    if not isinstance(raw_changed, list) or not all(
+        isinstance(c, str) for c in raw_changed
+    ):
+        abort_fn("invalid_type", "evidence.changed_cell_ids")
+    allowed = set(raw_changed) & {
+        str(sc["cell_id"]) for sc in snapshot["scenarios"]
+    }
+    for cid_key, refs in shared_refs.items():
+        if not isinstance(cid_key, str) or cid_key not in allowed:
+            abort_fn("invalid_value", "evidence.scenario_shared_evidence_refs")
+        if not isinstance(refs, list) or not refs:
+            abort_fn("invalid_type", "evidence.scenario_shared_evidence_refs")
+        for idx, item in enumerate(refs):
+            deps.rec.require_token(
+                item, "id", f"evidence.scenario_shared_evidence_refs[{idx}]"
+            )
+    for sc in snapshot["scenarios"]:
+        cid = str(sc["cell_id"])
+        if cid in shared_refs:
+            sc["shared_evidence_refs"] = list(shared_refs[cid])
+
+
+def _validate_evidence_seal_opts(
+    clean_ev: Mapping[str, Any], abort_fn: _AbortFn
+) -> None:
+    ev_opts = clean_ev.get("seal_options")
+    if ev_opts is None:
+        return
+    if not isinstance(ev_opts, Mapping):
+        abort_fn("invalid_type", "evidence.seal_options")
+    for key in sorted(ev_opts):
+        if str(key) in _PROTECTED_SEAL_OPTS:
+            abort_fn("forbidden_seal_option", f"evidence.seal_options.{key}")
+
+
+def revise_matrix_pack_impl(
+    paths: tuple[Path, Path, Path],
+    evidence_obj: Mapping[str, Any],
+    identity: tuple[Row, Mapping[str, Any], Mapping[str, Any], str, str],
+    deps: Any,
+    hooks: tuple[Any, Any],
+) -> Row:
+    """Publish an authorized whole-batch revision via ``revise_batch``."""
+    prior_dir, output_dir, reg_path = paths
+    _scan_evidence_keys(evidence_obj, "evidence", hooks[1])
+    snapshot, prior_sha, prior_rev = _load_prior_snapshot(
+        prior_dir, identity, deps, hooks[1]
+    )
+    clean_ev = dict(evidence_obj)
+    _validate_evidence_seal_opts(clean_ev, hooks[1])
+    _apply_shared_evidence_refs(snapshot, clean_ev, deps, hooks[1])
+    result = deps.exp.revise_batch(
+        deps.cfg.freeze_row(
+            {
+                "pack_dir": str(prior_dir),
+                "manifest_sha256": prior_sha,
+                "batch_revision": prior_rev,
+            }
+        ),
+        deps.cfg.freeze_row(snapshot),
+        deps.cfg.freeze_row(clean_ev),
+        dest=output_dir,
+        seal_options={
+            "producer_commit": identity[3],
+            "contract_manifest_sha256": identity[4],
+        },
+    )
+    if not result.get("accepted") or not result.get("published"):
+        hooks[1](
+            str(
+                result.get("reason_code")
+                or result.get("error_code")
+                or "revision_rejected"
+            ),
+            "revision",
+        )
+    registration = result["registration"]
+    hooks[0](
+        reg_path,
+        deps.rec.encode_canonical_json(
+            deps.cfg.thaw_row(registration), "registration"
+        )
+        + b"\n",
+        "registration",
+    )
+    return deps.cfg.freeze_row(registration)

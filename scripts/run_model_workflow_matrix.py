@@ -68,6 +68,7 @@ _MATRIX_OPT_KEYS: Final[frozenset[str]] = frozenset(
         "witness_dir",
         "registration_path",
         "expected_shas",
+        "trust_registry",
         "now_ts",
         "cutoff_ts",
         "exported_ts",
@@ -85,6 +86,7 @@ class MatrixPackOptions(TypedDict, total=False):
     witness_dir: Path | None
     registration_path: Path | None
     expected_shas: Mapping[str, str] | None
+    trust_registry: Sequence[Row] | None
     now_ts: str | None
     cutoff_ts: str
     exported_ts: str
@@ -123,6 +125,7 @@ class _CliPaths:
     trust: Path
     witness_dir: Path | None
     registration: Path
+    revision: tuple[Path, Path] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +143,7 @@ class _BotDeps:
 
     cfg: Any
     cjson: Any
+    digests: Any
     exp: Any
     rec: Any
     profiles: Any
@@ -155,6 +159,7 @@ class _BridgeMeta:
     holder_ref: str
     process_identity: str
     generation: int
+    request_digests: Mapping[str, str]
     deps: _BotDeps
 
 
@@ -188,6 +193,7 @@ def _load_deps() -> _BotDeps:
     return _BotDeps(
         cfg=imp("mcp_server_phytomni.contracts.bot_run_config"),
         cjson=imp("mcp_server_phytomni.contracts.canonical_json"),
+        digests=imp("mcp_server_phytomni.contracts.run_digests"),
         exp=imp("mcp_server_phytomni.experiments"),
         rec=imp("mcp_server_phytomni.experiments.recording"),
         profiles=imp("mcp_server_phytomni.agents.shared.profiles"),
@@ -444,9 +450,12 @@ class _MatrixWitnessBridge:
                 "metering_boundary": "synthetic_transport",
                 "call_category": cat,
                 "counts_against_tool_budget": cat not in _NON_TOOL_CATS,
-                "request_digest": deps.rec.hash_canonical_json(
-                    {"cell_id": cid, "dispatch_id": did},
-                    "witness.request_digest",
+                "request_digest": (
+                    self._meta.request_digests.get(cid)
+                    or deps.rec.hash_canonical_json(
+                        {"cell_id": cid, "dispatch_id": did},
+                        "witness.request_digest",
+                    )
                 ),
                 "recorded_ts": ts,
                 "dispatch_confirmation": conf,
@@ -489,7 +498,11 @@ async def default_synthetic_matrix_executor(
 
 
 def _open_witness_bridge(
-    plan: Row, trust: Row, witness_dir: Path | None, deps: _BotDeps
+    plan: Row,
+    trust: Row,
+    witness_dir: Path | None,
+    profs: Mapping[str, Row],
+    deps: _BotDeps,
 ) -> _MatrixWitnessBridge:
     exp_id, batch_id = str(plan["experiment_id"]), str(plan["batch_id"])
     assigned = tuple(str(c["cell_id"]) for c in plan["assigned_cells"])
@@ -508,6 +521,9 @@ def _open_witness_bridge(
     gen = deps.rec.require_int(
         trust["authority_generation"], "trust.authority_generation", minimum=1
     )
+    req_digs = deps.mat_profiles.compute_cell_request_digests(
+        plan, profs, deps
+    )
     bridge = _MatrixWitnessBridge(
         custodian,
         _BridgeMeta(
@@ -516,6 +532,7 @@ def _open_witness_bridge(
             holder_ref=holder,
             process_identity=deps.exp.mint_process_identity(holder),
             generation=gen,
+            request_digests=req_digs,
             deps=deps,
         ),
     )
@@ -611,6 +628,7 @@ def execute_matrix_pack(
         trust,
         allowed_profiles=profs,
         expected_shas=shas,
+        trust_registry=options.get("trust_registry"),
         now_ts=options.get("now_ts") or _utc_ms(datetime.now(UTC)),
     )
     if trust["contract_version"] != int(deps.cfg.SCHEMA_VERSION):
@@ -618,7 +636,7 @@ def execute_matrix_pack(
     if trust["allowed_scope"] != "offline_synthetic":
         _abort("disallowed_scope", "trust.allowed_scope")
     witness_bridge = _open_witness_bridge(
-        plan, trust, options.get("witness_dir"), deps
+        plan, trust, options.get("witness_dir"), profs, deps
     )
     ctx = deps.exp.RunContext(
         projection=plan,
@@ -652,6 +670,13 @@ def _build_parser() -> _StrictParser:
     add("--synthetic", action="store_true", help="Authorize offline double.")
     add("--test-witness-dir", type=Path, default=None, help="Test witness.")
     add("--registration-out", type=Path, default=None, help="Out-of-band reg.")
+    add("--revise-from", type=Path, default=None, help="Prior sealed pack.")
+    add(
+        "--revision-evidence",
+        type=Path,
+        default=None,
+        help="Revision evidence JSON.",
+    )
     add("--cutoff-ts", default=DEFAULT_CUTOFF_TS, help="UTC ms cutoff ts.")
     add("--exported-ts", default=DEFAULT_EXPORTED_TS, help="UTC ms export ts.")
     return parser
@@ -714,13 +739,62 @@ def _validate_cli_request(argv: Sequence[str] | None) -> _CliRequest:
         _validate_witness_path(
             wit, (out, proj.parent, bind.parent, trust, reg)
         )
-    paths = _CliPaths(proj, bind, out, trust, wit, reg)
+    rev_from, rev_ev = ns.revise_from, ns.revision_evidence
+    if (rev_from is None) != (rev_ev is None):
+        _abort("invalid_arguments", "cli")
+    revision: tuple[Path, Path] | None = None
+    if rev_from is not None and rev_ev is not None:
+        _assert_no_symlinks(rev_from, "cli.revise_from")
+        _assert_no_symlinks(rev_ev, "cli.revision_evidence")
+        rev_forbidden = (out, trust, reg, *((wit,) if wit is not None else ()))
+        if any(_paths_overlap(rev_from, p) for p in rev_forbidden):
+            _abort("invalid_path", "cli.revise_from")
+        if any(_paths_overlap(rev_ev, p) for p in rev_forbidden):
+            _abort("invalid_path", "cli.revision_evidence")
+        revision = (rev_from, rev_ev)
+    paths = _CliPaths(proj, bind, out, trust, wit, reg, revision)
     return _CliRequest(paths, str(ns.cutoff_ts), str(ns.exported_ts))
 
 
 def _emit_cli_error(code: str, path: str) -> int:
     sys.stderr.write(f"{code} at {path}\n")
     return 2
+
+
+def _run_cli_revision(
+    req: _CliRequest,
+    proj_bytes: bytes,
+    binding: Mapping[str, Any],
+    trust_pair: tuple[dict[str, Any], tuple[Row, ...] | None],
+    deps: _BotDeps,
+) -> None:
+    if req.paths.revision is None:
+        _abort("invalid_arguments", "cli")
+    trust, trust_reg = trust_pair
+    profs = build_matrix_profiles()
+    commit_sha = _resolve_head_commit()
+    plan = deps.exp.read_projection(
+        proj_bytes,
+        binding,
+        trust,
+        allowed_profiles=profs,
+        expected_shas={"producer_sha": commit_sha},
+        trust_registry=trust_reg,
+        now_ts=_utc_ms(datetime.now(UTC)),
+    )
+    if trust["contract_version"] != int(deps.cfg.SCHEMA_VERSION):
+        _abort("invalid_contract_version", "trust.contract_version")
+    if trust["allowed_scope"] != "offline_synthetic":
+        _abort("disallowed_scope", "trust.allowed_scope")
+    rev_from, rev_ev = req.paths.revision
+    ev_obj = _read_strict_object(rev_ev, "revision_evidence", deps)
+    deps.mat_profiles.revise_matrix_pack_impl(
+        (rev_from, req.paths.output_dir, req.paths.registration),
+        ev_obj,
+        (plan, binding, trust, commit_sha, _resolve_contract_sha()),
+        deps,
+        (_write_registration_atomic, _abort),
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -733,18 +807,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         proj_bytes = _read_bounded_file(req.paths.projection, "projection")
         binding = _read_strict_object(req.paths.binding, "binding", deps)
-        trust = _read_strict_object(req.paths.trust, "trust", deps)
-        execute_matrix_pack(
-            proj_bytes,
-            binding,
-            trust,
-            req.paths.output_dir,
-            witness_dir=req.paths.witness_dir,
-            registration_path=req.paths.registration,
-            cutoff_ts=req.cutoff_ts,
-            exported_ts=req.exported_ts,
+        raw_trust = _read_strict_object(req.paths.trust, "trust", deps)
+        trust, trust_reg = deps.mat_profiles.resolve_trust_for_binding(
+            raw_trust, binding, deps, _abort
         )
-    except (_MatrixCliError, deps.exp.ExperimentError) as exc:
+        if req.paths.revision is not None:
+            _run_cli_revision(
+                req, proj_bytes, binding, (trust, trust_reg), deps
+            )
+        else:
+            execute_matrix_pack(
+                proj_bytes,
+                binding,
+                trust,
+                req.paths.output_dir,
+                witness_dir=req.paths.witness_dir,
+                registration_path=req.paths.registration,
+                trust_registry=trust_reg,
+                cutoff_ts=req.cutoff_ts,
+                exported_ts=req.exported_ts,
+            )
+    except (
+        _MatrixCliError,
+        deps.exp.ExperimentError,
+        deps.cfg.RunConfigContractError,
+    ) as exc:
         return _emit_cli_error(exc.code, exc.path)
     return 0
 
