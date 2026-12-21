@@ -15,7 +15,7 @@ pipeline.py-style siblings.
 
 import logging
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -239,12 +239,19 @@ class DeepResearchAgent(
             scope, decision, draft_digest=digest, proposal=prop, state=state
         )
         next_round = next_a2ui_round(state.get("a2ui_round"))
-        observe_approval_resume(state, decision, next_round)
-        return {
+        next_delta: dict[str, Any] = {
             "approval_decision": decision,
             "approval_pending": False,
             "a2ui_round": next_round,
         }
+        next_state = cast(DeepResearchState, {**dict(state), **next_delta})
+        observe_approval_resume(
+            state,
+            decision,
+            next_round,
+            resolved_route=self.route_after_approval(next_state),
+        )
+        return next_delta
 
     def route_after_approval(self, state: DeepResearchState) -> str:
         """Route after approval: follow-up, or redraft when under N=2.

@@ -164,29 +164,77 @@ def observe_approval_pause(state: Mapping[str, Any]) -> None:
     )
 
 
+def _is_substantive_supplement(dec_map: Mapping[str, Any]) -> bool:
+    """Return True when an approval decision carries substantive input."""
+    if dec_map.get("fields") is not None:
+        return True
+    if dec_map.get("selected") is not None:
+        return True
+    edits = dec_map.get("edits")
+    if isinstance(edits, str) and bool(edits.strip()):
+        return True
+    if isinstance(edits, Sequence) and not isinstance(
+        edits, (str, bytes, bytearray)
+    ):
+        return bool(edits)
+    return isinstance(edits, Mapping) and bool(edits)
+
+
+def _cumulative_input_digest(init_dig: str, ordered: Sequence[str]) -> str:
+    if not ordered:
+        return init_dig
+    return canonical_sha256(
+        {
+            "initial_input_digest": init_dig,
+            "ordered_supplements": list(ordered),
+        }
+    )
+
+
 def _record_approval_supplement(
-    hook: Any,
+    pair: tuple[Any, Any],
     stage_id: str,
+    state: Mapping[str, Any],
     dec_map: Mapping[str, Any],
     next_round: int,
-) -> None:
+) -> tuple[str, str, int, str]:
+    """Append an ordered substantive approval supplement without overwrite."""
+    hook, tracker = pair
+    init_candidate = sha256_text(str(state.get("original_user_query") or ""))
     supp_dig = canonical_sha256(
         {
             "fields": dec_map.get("fields"),
             "selected": dec_map.get("selected"),
+            "edits": dec_map.get("edits"),
             "a2ui_round": next_round,
         }
     )
-    hook.record_event(
-        {
-            "event_type": "approval_supplement",
-            "stage_id": stage_id,
-            "stage_key": "approve",
-            "role_key": "approver",
-            "a2ui_round": next_round,
-            "supplement_digest": supp_dig,
-        }
-    )
+    with tracker.lock:
+        if tracker.initial_input_digest is None:
+            tracker.initial_input_digest = init_candidate
+        init_dig = str(tracker.initial_input_digest)
+        tracker.supplement_digests.append(supp_dig)
+        supp_seq = len(tracker.supplement_digests)
+        ordered = list(tracker.supplement_digests)
+    updated_dig = _cumulative_input_digest(init_dig, ordered)
+    event_payload: dict[str, Any] = {
+        "event_type": "approval_supplement",
+        "stage_id": stage_id,
+        "stage_key": "approve",
+        "role_key": "approver",
+        "a2ui_round": next_round,
+        "supplement_seq": supp_seq,
+        "supplement_digest": supp_dig,
+        "initial_input_digest": init_dig,
+        "updated_input_digest": updated_dig,
+        "initial_unchanged": init_dig == init_candidate,
+        "substantive_supplement": True,
+    }
+    raw_ekey = dec_map.get("event_key")
+    if isinstance(raw_ekey, str):
+        event_payload["event_key"] = safe_reason(raw_ekey, "approval_event")
+    hook.record_event(event_payload)
+    return init_dig, updated_dig, supp_seq, supp_dig
 
 
 def _select_approval_unit(
@@ -194,21 +242,31 @@ def _select_approval_unit(
     stage_id: str,
     uid: str,
     outcome: str,
-    digest_and_reason: tuple[str, str | None],
+    meta: tuple[str, str | None, str, int, str | None],
 ) -> None:
-    dec_dig, rej_reason = digest_and_reason
+    dec_dig, rej_reason, init_dig, supp_seq, supp_dig = meta
     cancelled = outcome == "cancelled"
-    hook.select_output(
-        {"stage_id": stage_id, "work_unit_id": uid},
-        {
-            "source": "none" if cancelled else "unit_output",
-            "unit_status": "cancelled" if cancelled else "succeeded",
-            "selected_output_digest": None if cancelled else dec_dig,
-            "actual_output_digest": None if cancelled else dec_dig,
-            "rejection_reason": rej_reason,
-            "selection_rule": REVIEW_DELIVERY_RULE,
-        },
-    )
+    output: dict[str, Any] = {
+        "source": "none" if cancelled else "unit_output",
+        "unit_status": "cancelled" if cancelled else "succeeded",
+        "selected_output_digest": None if cancelled else dec_dig,
+        "actual_output_digest": None if cancelled else dec_dig,
+        "rejection_reason": rej_reason,
+        "material_digest": init_dig,
+        "selection_rule": REVIEW_DELIVERY_RULE,
+    }
+    if supp_dig is not None and supp_seq >= 1:
+        output["versions"] = (
+            {
+                "version_id": f"ver-supp-{supp_seq}",
+                "kind": "approval",
+                "status": "succeeded",
+                "output_digest": supp_dig,
+                "error_code": None,
+                "attempt_no": supp_seq,
+            },
+        )
+    hook.select_output({"stage_id": stage_id, "work_unit_id": uid}, output)
 
 
 def _allocate_approval_stage(
@@ -232,10 +290,98 @@ def _allocate_approval_stage(
     return summary_id, stage_id, uid, rej_reason
 
 
+def _resolve_approval_supplements(
+    pair: tuple[Any, Any],
+    stage_id: str,
+    state: Mapping[str, Any],
+    dec_map: Mapping[str, Any],
+    next_round: int,
+) -> tuple[bool, str, str, int, str | None]:
+    substantive = _is_substantive_supplement(dec_map)
+    if substantive:
+        init_dig, updated_dig, supp_seq, supp_dig = (
+            _record_approval_supplement(
+                pair, stage_id, state, dec_map, next_round
+            )
+        )
+        return True, init_dig, updated_dig, supp_seq, supp_dig
+    tracker = pair[1]
+    init_candidate = sha256_text(str(state.get("original_user_query") or ""))
+    with tracker.lock:
+        if tracker.initial_input_digest is None:
+            tracker.initial_input_digest = init_candidate
+        init_dig = str(tracker.initial_input_digest)
+        ordered = list(tracker.supplement_digests)
+    updated_dig = _cumulative_input_digest(init_dig, ordered)
+    return False, init_dig, updated_dig, len(ordered), None
+
+
+def _build_approval_stage_payload(
+    pair: tuple[Any, Any],
+    state: Mapping[str, Any],
+    dec_map: Mapping[str, Any],
+    branch: tuple[str, str, bool, int],
+    stage: tuple[str | None, str, str, str | None],
+) -> dict[str, Any]:
+    approval_source = "product_auto_approve" if branch[2] else "human_resume"
+    dec_dig = canonical_sha256(
+        {
+            "outcome": branch[0],
+            "next_route": branch[1],
+            "approval_source": approval_source,
+            "a2ui_round": branch[3],
+            "summary_stage_id": stage[0],
+            "has_edits": bool(dec_map.get("edits")),
+        }
+    )
+    supp = _resolve_approval_supplements(
+        pair, stage[1], state, dec_map, branch[3]
+    )
+    _select_approval_unit(
+        pair[0],
+        stage[1],
+        stage[2],
+        branch[0],
+        (dec_dig, stage[3], supp[1], supp[3], supp[4]),
+    )
+    payload: dict[str, Any] = {
+        "stage_id": stage[1],
+        "stage_key": "approve",
+        "role_key": "approver",
+        "summary_stage_id": stage[0],
+        "a2ui_round": branch[3],
+        "draft_digest": sha256_text(str(state.get("summary_content", ""))),
+        "approval_outcome": branch[0],
+        "next_route": branch[1],
+        "approval_source": approval_source,
+        "auto_approve": branch[2],
+        "human_approved": (not branch[2])
+        and branch[0] in ("approved", "form_or_selection_submit"),
+        "pure_approval_action": not supp[0],
+        "substantive_supplement": supp[0],
+        "supplement_seq": supp[3],
+        "initial_input_digest": supp[1],
+        "updated_input_digest": supp[2],
+        "rejection_reason": stage[3],
+        "stage_status": (
+            "cancelled" if branch[0] == "cancelled" else "succeeded"
+        ),
+        "stage_output_digest": dec_dig,
+        "isolation": dict(pair[0].isolation_metadata),
+    }
+    if branch[2]:
+        payload["non_attributable_reasons"] = (
+            "product_auto_approve_not_human",
+        )
+    return payload
+
+
 def observe_approval_resume(
     state: Mapping[str, Any],
     decision: Any,
     next_round: int,
+    *,
+    resolved_route: str | None = None,
 ) -> None:
     """Record approval outcome, branch, supplement, and auto_approve facts."""
     if (pair := active_hook_and_tracker()) is None:
@@ -244,51 +390,23 @@ def observe_approval_resume(
         decision if isinstance(decision, Mapping) else {}
     )
     is_auto = auto_approve_active()
-    outcome, next_route = _classify_approval_branch(
+    outcome, classified_route = _classify_approval_branch(
         dec_map, next_round, auto_approve=is_auto
     )
-    approval_source = "product_auto_approve" if is_auto else "human_resume"
-    summary_id, stage_id, uid, rej_reason = _allocate_approval_stage(
-        pair[0], pair[1], outcome, dec_map
+    next_route = (
+        resolved_route
+        if resolved_route in ("follow_up_prep_node", "summary_prep_node")
+        else classified_route
     )
-    dec_dig = canonical_sha256(
-        {
-            "outcome": outcome,
-            "next_route": next_route,
-            "approval_source": approval_source,
-            "a2ui_round": next_round,
-            "summary_stage_id": summary_id,
-            "has_edits": bool(dec_map.get("edits")),
-        }
+    stage_info = _allocate_approval_stage(pair[0], pair[1], outcome, dec_map)
+    stage_payload = _build_approval_stage_payload(
+        pair,
+        state,
+        dec_map,
+        (outcome, next_route, is_auto, next_round),
+        stage_info,
     )
-    _select_approval_unit(
-        pair[0], stage_id, uid, outcome, (dec_dig, rej_reason)
-    )
-    stage_payload: dict[str, Any] = {
-        "stage_id": stage_id,
-        "stage_key": "approve",
-        "role_key": "approver",
-        "summary_stage_id": summary_id,
-        "a2ui_round": next_round,
-        "draft_digest": sha256_text(str(state.get("summary_content", ""))),
-        "approval_outcome": outcome,
-        "next_route": next_route,
-        "approval_source": approval_source,
-        "auto_approve": is_auto,
-        "human_approved": (not is_auto)
-        and outcome in ("approved", "form_or_selection_submit"),
-        "rejection_reason": rej_reason,
-        "stage_status": "cancelled" if outcome == "cancelled" else "succeeded",
-        "stage_output_digest": dec_dig,
-        "isolation": dict(pair[0].isolation_metadata),
-    }
-    if is_auto:
-        stage_payload["non_attributable_reasons"] = (
-            "product_auto_approve_not_human",
-        )
     pair[0].record_stage("approve", stage_payload)
-    if outcome == "form_or_selection_submit":
-        _record_approval_supplement(pair[0], stage_id, dec_map, next_round)
 
 
 def observe_auto_approve_resume(thread_id: str) -> None:

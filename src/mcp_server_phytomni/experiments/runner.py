@@ -43,14 +43,17 @@ from ._runner_dispatch import (
     notify_witness,
     run_controlled_data_agent,
 )
+from .dialogue import advance_turn, route_turn
 from .export import record_cell_facts
 from .intervention import bind_intervention, replay_stage
 from .recording import RunContext, fail, word_set
 
 __all__ = [
     "ProjectionOptions",
+    "advance_turn",
     "read_projection",
     "replay_stage",
+    "route_turn",
     "run_cell",
     "run_controlled_data_agent",
     "run_projection",

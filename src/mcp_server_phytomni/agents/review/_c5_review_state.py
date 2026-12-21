@@ -220,14 +220,38 @@ def _build_stage_unit_entries(
 
 
 @dataclass(slots=True)
+class _ApprovalSupplementState:
+    initial_input_digest: str | None = None
+    supplement_digests: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class ReviewRunTracker:
     """Per-hook tracker spanning Review fan-out, reduce, and pause/resume."""
 
     lock: threading.RLock = field(default_factory=threading.RLock)
     _stages: _StageRegistry = field(default_factory=_StageRegistry)
     _units: _UnitRegistry = field(default_factory=_UnitRegistry)
+    _supplements: _ApprovalSupplementState = field(
+        default_factory=_ApprovalSupplementState
+    )
     last_rejection_reason: str | None = None
     paused_rounds: set[tuple[str | None, int]] = field(default_factory=set)
+
+    @property
+    def supplement_digests(self) -> list[str]:
+        """Return ordered substantive approval supplement digests."""
+        return self._supplements.supplement_digests
+
+    @property
+    def initial_input_digest(self) -> str | None:
+        """Return immutable initial input digest recorded on first approval."""
+        return self._supplements.initial_input_digest
+
+    @initial_input_digest.setter
+    def initial_input_digest(self, value: str) -> None:
+        if self._supplements.initial_input_digest is None:
+            self._supplements.initial_input_digest = value
 
     @property
     def stage_seq(self) -> dict[str, int]:
@@ -291,8 +315,8 @@ class ReviewRunTracker:
                 )
         elif s_key == "approve":
             sel = hook.read_selected_outputs(s_id)
-            if 1 in sel and sel[1].get("rejection_reason"):
-                self.last_rejection_reason = str(sel[1]["rejection_reason"])
+            if 1 in sel:
+                self._hydrate_approve_output(sel[1])
         elif s_key == "draft":
             sel = hook.read_selected_outputs(s_id)
             for uindex, uid in unit_map.items():
@@ -303,6 +327,28 @@ class ReviewRunTracker:
                     else None
                 )
                 self._units.drafts[uindex] = (uid, dig)
+
+    def _hydrate_approve_output(self, selected: Mapping[str, Any]) -> None:
+        if selected.get("rejection_reason"):
+            self.last_rejection_reason = str(selected["rejection_reason"])
+        if (
+            selected.get("material_digest")
+            and self._supplements.initial_input_digest is None
+        ):
+            self._supplements.initial_input_digest = str(
+                selected["material_digest"]
+            )
+        versions = selected.get("versions") or ()
+        for ver in versions:
+            if (
+                isinstance(ver, Mapping)
+                and ver.get("kind") == "approval"
+                and str(ver.get("version_id", "")).startswith("ver-supp-")
+                and ver.get("output_digest")
+            ):
+                self._supplements.supplement_digests.append(
+                    str(ver["output_digest"])
+                )
 
     @property
     def expected_units(self) -> dict[str, dict[int, str]]:
