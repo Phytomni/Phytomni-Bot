@@ -811,6 +811,24 @@ def test_negated_verify_lists_stopwords_and_empty_targets() -> None:
     assert s_cn is not None
     assert s_cn.targets == VerificationTargets(section_ids=("sec_1", "sec_2"))
 
+    for mixed_query in (
+        "verify section sec_1 and claim c1",
+        "verify claim c1 and section sec_1",
+    ):
+        mixed = extract_verification_intent(mixed_query)
+        assert mixed is not None, mixed_query
+        assert mixed.targets == VerificationTargets(
+            section_ids=("sec_1",), claim_ids=("c1",)
+        ), mixed_query
+
+    claim_hyphen = extract_verification_intent(
+        "verify section sec_1 and claim claim-001"
+    )
+    assert claim_hyphen is not None
+    assert claim_hyphen.targets == VerificationTargets(
+        section_ids=("sec_1",), claim_ids=("claim-001",)
+    )
+
     for empty_query in (
         "核验“”",
         'verify "   "',

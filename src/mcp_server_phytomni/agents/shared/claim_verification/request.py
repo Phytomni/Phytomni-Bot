@@ -155,13 +155,17 @@ _EN_STOP_WORDS: Final[frozenset[str]] = (
     | frozenset({"in", "into", "of", "on", "to", "with", "without", "as"})
     | frozenset({"all", "and", "not", "only", "or", "some", "selected"})
     | frozenset({"that", "these", "this", "those"})
+    | frozenset({"claim", "claims", "section", "sections"})
     | frozenset({"check", "recheck", "supplement", "supplemental", "verify"})
 )
+_TARGET_ID_TOKEN: Final[str] = (
+    r"(?!(?:claims?|sections?)(?![A-Za-z0-9._:-]))"
+    r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
+)
 _EXPLICIT_SECTION_LIST_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:章节|sections?)\s*[:#]?\s*"
-    r"([A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
-    r"(?:\s*(?:[,，、]|和|以及|及|与|\band\b)\s*"
-    r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127})*)",
+    rf"(?:章节|sections?)\s*[:#]?\s*"
+    rf"({_TARGET_ID_TOKEN}"
+    rf"(?:\s*(?:[,，、]|和|以及|及|与|\band\b)\s*{_TARGET_ID_TOKEN})*)",
     re.IGNORECASE,
 )
 _SECTION_TERM_RE: Final[re.Pattern[str]] = re.compile(
@@ -171,10 +175,9 @@ _SECTION_TERM_RE: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 _CLAIM_LIST_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:事实|claims?)\s*[:#]?\s*"
-    r"([A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
-    r"(?:\s*(?:[,，、]|和|以及|及|与|\band\b)\s*"
-    r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127})*)",
+    rf"(?:事实|claims?)\s*[:#]?\s*"
+    rf"({_TARGET_ID_TOKEN}"
+    rf"(?:\s*(?:[,，、]|和|以及|及|与|\band\b)\s*{_TARGET_ID_TOKEN})*)",
     re.IGNORECASE,
 )
 _EMBEDDED_GENE_OPTION_RE: Final[re.Pattern[str]] = re.compile(
