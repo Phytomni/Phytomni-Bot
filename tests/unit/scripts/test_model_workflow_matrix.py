@@ -2,24 +2,46 @@
 # Chinese Academy of Agricultural Sciences. 2024-2026. All rights reserved.
 # Author: xieshang (xieshang0608@gmail.com)
 #         guxiaofeng (guxiaofeng@caas.cn)
-"""Tests for controlled 2x2 model x workflow matrix runner and attribution."""
+"""Tests for controlled 2x2 C5 matrix runner and eight-file pack invariants."""
+
+# Migrated 8-group coverage map (legacy JSON/JSONL -> 8-file C5 exchange pack):
+# 1. 2x2 model x workflow distinct cell/cache/dedup/config digests & invariants
+# 2. Unverified deployment, unknown upstream model, and model mismatch flagging
+# 3. Unknown internal rerank and unmet/degraded external rerank + events
+# 4. Cross-group cache/dedup reuse and non-isolated production-default dedup
+# 5. Same-named requested configs with distinct effective digests never merge
+# 6. Budget overrun (budget_violation) and execution failure retention
+# 7. Server-owned ProfileRegistry chat/retrieve kwargs overlays
+# 8. Caller override guards + official 8-file CLI & negative exit codes
 
 from __future__ import annotations
 
-import json
+import hashlib
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 from scripts.run_model_workflow_matrix import (
-    CellObservation,
-    CellObservationOverrides,
-    MatrixCellContext,
-    MatrixQuestion,
-    MatrixRunOptions,
-    group_matrix_records,
+    build_matrix_profiles,
+    default_synthetic_matrix_executor,
+    execute_matrix_pack,
     main,
-    run_matrix,
+)
+from tests.support.c5_cases import (
+    SYNTH_CONTRACT_MANIFEST_SHA256,
+    SYNTH_PRODUCER_SHA,
+    build_projection_bundle,
+    load_sealed_pack,
+)
+from tests.support.c5_matrix_fakes import (
+    build_matrix_cli_argv,
+    know_hybrid_arm,
+    make_matrix_arm,
+    make_matrix_projection_body,
+    stage_matrix_cli_job,
+    two_by_two_arms,
+    two_replicate_cells,
+    verified_deployment_manifest,
 )
 
 from mcp_server_phytomni.agents.chat import service as chat_service
@@ -28,417 +50,421 @@ from mcp_server_phytomni.agents.shared.options import (
     reject_chat_provider_overrides,
 )
 from mcp_server_phytomni.agents.shared.profiles import (
-    DEFAULT_PROFILE_REGISTRY,
     ModelGenerationConfig,
     ModelProfile,
     ProfileRegistry,
-    WorkflowGraphOptions,
-    WorkflowProfile,
-    WorkflowRetrievalPolicy,
     current_evaluation_profile,
     evaluation_profile_scope,
 )
 from mcp_server_phytomni.config.defaults import ChatConfig, KnowledgeConfig
 from mcp_server_phytomni.config.settings import SensitiveConfig
+from mcp_server_phytomni.contracts.bot_run_config import (
+    JSONL_FILENAMES,
+    Pack,
+    Row,
+    freeze_row,
+    thaw_row,
+)
+from mcp_server_phytomni.contracts.canonical_json import load_strict_json_bytes
+from mcp_server_phytomni.contracts.run_batch import validate_batch
+from mcp_server_phytomni.experiments import (
+    RunContext,
+    load_witness_directory,
+    reconcile_pack_with_witness,
+)
 from mcp_server_phytomni.mcp.handler_support import (
     chat_kwargs,
     retrieve_kwargs,
 )
+from mcp_server_phytomni.runtime import agent_registry
 
 pytestmark = pytest.mark.unit
 
+_NOW_TS = "2026-12-19T12:00:00.000Z"
 
-def _write_matrix_manifest(tmp_path: Path) -> Path:
-    manifest = tmp_path / "matrix_manifest.json"
-    services = {
-        "phyto-llm-primary": {
-            "build_version": "2026.12.10",
-            "deployment_digest": "deploy-digest-a-2026.12",
-        },
-        "phyto-llm-secondary": {
-            "build_version": "2026.12.11",
-            "deployment_digest": "deploy-digest-b-2026.12",
-        },
-    }
-    manifest.write_text(
-        json.dumps({"services": services}),
-        encoding="utf-8",
+
+def _run_pack(
+    tmp_path: Path,
+    name: str,
+    body: dict[str, Any],
+    *,
+    verified_manifest: bool = True,
+    executor: Any | None = None,
+) -> Pack:
+    """Execute one matrix projection and return its validated 8-file Pack."""
+    proj_bytes, binding, trust = build_projection_bundle(
+        body, observation_id="obs-unit-001"
     )
-    return manifest
+    out_dir = tmp_path / name
+    manifest = verified_deployment_manifest() if verified_manifest else None
+    profs = build_matrix_profiles(deployment_manifest=manifest)
+    execute_matrix_pack(
+        proj_bytes,
+        binding,
+        trust,
+        out_dir,
+        allowed_profiles=profs,
+        executor=executor,
+        expected_shas={"producer_sha": SYNTH_PRODUCER_SHA},
+        now_ts=_NOW_TS,
+        producer_commit=SYNTH_PRODUCER_SHA,
+        contract_manifest_sha256=SYNTH_CONTRACT_MANIFEST_SHA256,
+    )
+    pack, raw_files, _ = load_sealed_pack(out_dir)
+    assigned = tuple(
+        freeze_row({"cell_id": str(c["cell_id"])})
+        for c in body["assigned_cells"]
+    )
+    validate_batch(pack, assigned, raw_files=raw_files)
+    assert {str(r["observation_mode"]) for r in pack.runs} == {"synthetic"}
+    return pack
 
 
-def test_two_models_by_two_workflows(tmp_path: Path) -> None:
-    """2x2 matrix emits 4 distinct cell identities and preserves invariants."""
-    manifest = _write_matrix_manifest(tmp_path)
-    questions = [
-        MatrixQuestion(
-            question_id="q-rice-001",
-            item_id="eval-item-001",
-            prompt="Summarize Os01g0100100 evidence in rice.",
+def _override_executor(patch: dict[str, Any]) -> Any:
+    """Wrap the default synthetic double with per-field overrides."""
+
+    async def _exec(cell_input: Row, ctx: RunContext) -> Row:
+        base = thaw_row(
+            await default_synthetic_matrix_executor(cell_input, ctx)
         )
-    ]
+        base.update(patch)
+        return freeze_row(base)
 
-    result = run_matrix(
-        model_profiles=("model-profile-a", "model-profile-b"),
-        workflow_profiles=("knowledge-hybrid-v1", "chat-direct-v1"),
-        questions=questions,
-        options=MatrixRunOptions(
-            seed=42,
-            budget=10,
-            replicate_id="rep-1",
-            manifest_path=str(manifest),
-        ),
+    return _exec
+
+
+def _know_arm() -> dict[str, Any]:
+    """Return a single KnowledgeAgent arm definition."""
+    return know_hybrid_arm()
+
+
+def test_two_models_by_two_workflows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Group 1: 2x2 matrix emits 4 distinct cell identities in 8-file pack."""
+    clear_calls = 0
+
+    def _forbid_clear() -> None:
+        nonlocal clear_calls
+        clear_calls += 1
+
+    monkeypatch.setattr(agent_registry, "clear_agent_registry", _forbid_clear)
+    pack = _run_pack(
+        tmp_path,
+        "two-by-two",
+        make_matrix_projection_body(two_by_two_arms()),
     )
+    assert clear_calls == 0
 
-    records = result["records"]
-    assert len(records) == 4
-    assert result["summary"]["total_cells"] == 4
-    assert result["summary"]["attributable_cells"] == 4
-    assert result["summary"]["non_attributable_cells"] == 0
-    assert result["summary"]["distinct_effective_groups"] == 4
+    assert len(pack.scenarios) == 4
+    assert len(pack.runs) == 4
+    assert len(pack.stages) == 4
+    assert len(pack.attempts) == 4
+    assert len({str(st["cache_identity"]) for st in pack.stages}) == 4
+    assert len({str(st["dedup_identity"]) for st in pack.stages}) == 4
+    assert len({str(r["effective_config_digest"]) for r in pack.runs}) == 4
 
-    assert len({rec["cache_identity"] for rec in records}) == 4
-    assert len({rec["dedup_identity"] for rec in records}) == 4
-    assert len({rec["effective_config_id"] for rec in records}) == 4
-
-    by_cell = {
-        (rec["model_profile"], rec["workflow_profile"]): rec for rec in records
+    sc_by_cid = {str(s["cell_id"]): s for s in pack.scenarios}
+    run_by_arm = {
+        str(sc_by_cid[str(r["cell_id"])]["arm_id"]): r for r in pack.runs
     }
-    a_know = by_cell[("model-profile-a", "knowledge-hybrid-v1")]
-    b_know = by_cell[("model-profile-b", "knowledge-hybrid-v1")]
-    a_chat = by_cell[("model-profile-a", "chat-direct-v1")]
-    b_chat = by_cell[("model-profile-b", "chat-direct-v1")]
+    st_by_arm = {
+        str(sc_by_cid[str(st["cell_id"])]["arm_id"]): st for st in pack.stages
+    }
+    att_by_arm = {
+        str(sc_by_cid[str(a["cell_id"])]["arm_id"]): a for a in pack.attempts
+    }
 
-    # Changing only model_profile preserves workflow_signature.
-    assert a_know["workflow_signature"] == b_know["workflow_signature"]
-    assert a_chat["workflow_signature"] == b_chat["workflow_signature"]
-    assert a_know["workflow_signature"] != a_chat["workflow_signature"]
-
-    # Changing only workflow_profile preserves model deployment identity.
-    assert a_know["service_alias"] == a_chat["service_alias"]
     assert (
-        a_know["deployment_verified_version"]
-        == a_chat["deployment_verified_version"]
+        run_by_arm["arm-a-know"]["workflow_profile"]
+        == run_by_arm["arm-b-know"]["workflow_profile"]
     )
-    assert a_know["configured_model"] == a_chat["configured_model"]
     assert (
-        a_know["upstream_reported_model"] == a_chat["upstream_reported_model"]
+        run_by_arm["arm-a-know"]["workflow_version"]
+        == run_by_arm["arm-b-know"]["workflow_version"]
+    )
+    assert (
+        st_by_arm["arm-a-know"]["retrieval_policy"]
+        == st_by_arm["arm-b-know"]["retrieval_policy"]
+    )
+    assert (
+        run_by_arm["arm-a-chat"]["workflow_profile"]
+        != run_by_arm["arm-a-know"]["workflow_profile"]
     )
 
-    for rec in records:
-        assert rec["attributable"] is True
-        assert rec["non_attributable_reason"] is None
-        assert rec["question_id"] == "q-rice-001"
-        assert rec["item_id"] == "eval-item-001"
-        assert rec["budget"] == {"max_calls": 10, "used_calls": 1}
-        for required_key in (
-            "requested_config",
-            "effective_config",
-            "evidence_mode",
-            "model_version",
-            "workflow_version",
-            "internal_rerank_effective",
-            "external_rerank_effective",
-            "cache_identity",
-            "dedup_identity",
-        ):
-            assert required_key in rec
+    for key in (
+        "requested_model",
+        "bound_model",
+        "reported_model",
+        "deployment_verified_version",
+    ):
+        assert att_by_arm["arm-a-know"][key] == att_by_arm["arm-a-chat"][key]
+        assert att_by_arm["arm-b-know"][key] == att_by_arm["arm-b-chat"][key]
+        assert att_by_arm["arm-a-know"][key] != att_by_arm["arm-b-know"][key]
+
+    for run in pack.runs:
+        assert run["run_status"] == "succeeded"
+        assert not run["non_attributable_reasons"]
+        assert not run["missing_evidence_reasons"]
+        assert run["observation_mode"] == "synthetic"
 
 
 def test_matrix_flags_unverified_deployment_and_unknown_upstream(
     tmp_path: Path,
 ) -> None:
-    """Missing manifest, unknown model, or model substitution is flagged."""
-    no_manifest = run_matrix(
-        model_profiles=("model-profile-a",),
-        workflow_profiles=("knowledge-hybrid-v1",),
-        options=MatrixRunOptions(manifest_path=None),
+    """Group 2: Missing manifest, unknown model, or substitution is flagged."""
+    body = make_matrix_projection_body([_know_arm()])
+
+    pack_no_man = _run_pack(
+        tmp_path, "no-manifest", body, verified_manifest=False
     )
-    rec_unverified = no_manifest["records"][0]
-    assert rec_unverified["deployment_verified_version"] == "unverified"
-    assert rec_unverified["attributable"] is False
+    assert pack_no_man.attempts[0]["deployment_verified_version"] is None
     assert (
-        rec_unverified["non_attributable_reason"]
-        == "deployment_manifest_unavailable"
+        "deployment_manifest_unavailable"
+        in pack_no_man.runs[0]["missing_evidence_reasons"]
     )
-
-    manifest = _write_matrix_manifest(tmp_path)
-    opts = MatrixRunOptions(manifest_path=str(manifest))
-
-    def unknown_upstream(_ctx: MatrixCellContext) -> CellObservation:
-        return CellObservation(
-            relay_bound_model="phyto-model-a",
-            upstream_reported_model="unknown",
-            internal_rerank_effective="enabled",
-            external_rerank_effective="enabled",
-        )
-
-    res_unknown = run_matrix(
-        model_profiles=("model-profile-a",),
-        workflow_profiles=("knowledge-hybrid-v1",),
-        options=opts,
-        executor=unknown_upstream,
-    )
-    assert res_unknown["records"][0]["attributable"] is False
     assert (
-        res_unknown["records"][0]["non_attributable_reason"]
-        == "unknown_upstream_model"
+        "deployment_manifest_unavailable"
+        in pack_no_man.runs[0]["non_attributable_reasons"]
     )
 
-    def mismatched_model(_ctx: MatrixCellContext) -> CellObservation:
-        return CellObservation(
-            relay_bound_model="unexpected-relay-model",
-            upstream_reported_model="phyto-model-a",
-            internal_rerank_effective="enabled",
-            external_rerank_effective="enabled",
-        )
-
-    res_mismatch = run_matrix(
-        model_profiles=("model-profile-a",),
-        workflow_profiles=("knowledge-hybrid-v1",),
-        options=opts,
-        executor=mismatched_model,
+    pack_unknown = _run_pack(
+        tmp_path,
+        "unknown-upstream",
+        body,
+        executor=_override_executor({"reported_model": "unknown"}),
     )
-    assert res_mismatch["records"][0]["attributable"] is False
     assert (
-        res_mismatch["records"][0]["non_attributable_reason"]
-        == "effective_model_mismatch"
+        "unknown_upstream_model"
+        in pack_unknown.runs[0]["non_attributable_reasons"]
+    )
+
+    pack_mismatch = _run_pack(
+        tmp_path,
+        "mismatch-model",
+        body,
+        executor=_override_executor(
+            {
+                "bound_model": "unexpected-relay-model",
+                "reported_model": "phyto-model-a",
+            }
+        ),
+    )
+    assert (
+        "effective_model_mismatch"
+        in pack_mismatch.runs[0]["non_attributable_reasons"]
     )
 
 
 def test_matrix_flags_unknown_or_degraded_rerank(tmp_path: Path) -> None:
-    """Unknown internal rerank or unmet/degraded external rerank is flagged."""
-    manifest = _write_matrix_manifest(tmp_path)
-    opts = MatrixRunOptions(manifest_path=str(manifest))
+    """Group 3: Unknown internal or unmet/degraded external rerank flagged."""
+    body = make_matrix_projection_body([_know_arm()])
 
-    def unknown_internal(_ctx: MatrixCellContext) -> CellObservation:
-        return CellObservation(
-            relay_bound_model="phyto-model-a",
-            upstream_reported_model="phyto-model-a",
-            internal_rerank_effective="unknown",
-            external_rerank_effective="enabled",
-        )
-
-    res_internal = run_matrix(
-        model_profiles=("model-profile-a",),
-        workflow_profiles=("knowledge-hybrid-v1",),
-        options=opts,
-        executor=unknown_internal,
-    )
-    assert res_internal["records"][0]["attributable"] is False
-    assert (
-        res_internal["records"][0]["non_attributable_reason"]
-        == "unknown_internal_rerank_state"
-    )
-
-    def unmet_external(_ctx: MatrixCellContext) -> CellObservation:
-        return CellObservation(
-            relay_bound_model="phyto-model-a",
-            upstream_reported_model="phyto-model-a",
-            internal_rerank_effective="enabled",
-            external_rerank_effective="unmet_unavailable",
-            overrides=CellObservationOverrides(
-                rerank_degraded_reason="external_rerank_service_unavailable",
-            ),
-        )
-
-    res_unmet = run_matrix(
-        model_profiles=("model-profile-a",),
-        workflow_profiles=("knowledge-hybrid-v1",),
-        options=opts,
-        executor=unmet_external,
-    )
-    assert res_unmet["records"][0]["attributable"] is False
-    assert (
-        res_unmet["records"][0]["non_attributable_reason"]
-        == "external_rerank_unmet"
-    )
-
-    registry = ProfileRegistry(
-        models=dict(DEFAULT_PROFILE_REGISTRY.models),
-        workflows=dict(DEFAULT_PROFILE_REGISTRY.workflows),
-    )
-    registry.register_workflow(
-        WorkflowProfile(
-            name="knowledge-auto-v1",
-            workflow_version="wf-knowledge-auto-v1",
-            graph=WorkflowGraphOptions(
-                agent_name="KnowledgeAgent",
-                evidence_mode="retrieval_hybrid",
-            ),
-            retrieval=WorkflowRetrievalPolicy(
-                use_retrieval=True,
-                internal_rerank_policy=True,
-                external_rerank_policy="auto",
-            ),
-        )
-    )
-
-    def degraded_auto(_ctx: MatrixCellContext) -> CellObservation:
-        return CellObservation(
-            relay_bound_model="phyto-model-a",
-            upstream_reported_model="phyto-model-a",
-            internal_rerank_effective="enabled",
-            external_rerank_effective="degraded_off",
-            overrides=CellObservationOverrides(
-                rerank_degraded_reason="external_rerank_service_unavailable",
-            ),
-        )
-
-    res_degraded = run_matrix(
-        model_profiles=("model-profile-a",),
-        workflow_profiles=("knowledge-auto-v1",),
-        options=MatrixRunOptions(
-            manifest_path=str(manifest), registry=registry
+    pack_int = _run_pack(
+        tmp_path,
+        "unknown-internal-rerank",
+        body,
+        executor=_override_executor(
+            {
+                "internal_rerank": {
+                    "applicable": True,
+                    "policy": "on",
+                    "raw_status": "unknown",
+                    "effective": "unknown",
+                    "degraded_reason": None,
+                }
+            }
         ),
-        executor=degraded_auto,
     )
-    assert res_degraded["records"][0]["attributable"] is False
     assert (
-        res_degraded["records"][0]["non_attributable_reason"]
-        == "external_rerank_degraded"
+        "unknown_internal_rerank_state"
+        in pack_int.runs[0]["non_attributable_reasons"]
     )
+
+    pack_unmet = _run_pack(
+        tmp_path,
+        "unmet-external-rerank",
+        body,
+        executor=_override_executor(
+            {
+                "external_rerank": {
+                    "applicable": True,
+                    "policy": "on",
+                    "raw_status": "unmet_unavailable",
+                    "effective": "disabled",
+                    "degraded_reason": "external_rerank_service_unavailable",
+                }
+            }
+        ),
+    )
+    assert (
+        "external_rerank_unmet"
+        in pack_unmet.runs[0]["non_attributable_reasons"]
+    )
+    assert any(
+        ev["event_type"] == "rerank_degraded" for ev in pack_unmet.events
+    )
+
+    auto_arm = make_matrix_arm(
+        "arm-a-auto",
+        "cfg-know-auto-a-v1",
+        "knowledge-auto-v1",
+        "model-profile-a",
+        "matched_retrieval_autonomous",
+    )
+    pack_deg = _run_pack(
+        tmp_path,
+        "degraded-auto-rerank",
+        make_matrix_projection_body([auto_arm]),
+        executor=_override_executor(
+            {
+                "external_rerank": {
+                    "applicable": True,
+                    "policy": "auto",
+                    "raw_status": "degraded_off",
+                    "effective": "disabled",
+                    "degraded_reason": "external_rerank_service_unavailable",
+                }
+            }
+        ),
+    )
+    assert (
+        "external_rerank_degraded"
+        in pack_deg.runs[0]["non_attributable_reasons"]
+    )
+    assert any(ev["event_type"] == "rerank_degraded" for ev in pack_deg.events)
 
 
 def test_matrix_flags_cross_group_cache_and_dedup_reuse(
     tmp_path: Path,
 ) -> None:
-    """Cross-group cache or dedup reuse invalidates attribution."""
-    manifest = _write_matrix_manifest(tmp_path)
-    opts = MatrixRunOptions(manifest_path=str(manifest))
+    """Group 4: Cross-group cache/dedup collisions invalidate attribution."""
+    body = make_matrix_projection_body(two_by_two_arms())
 
-    def shared_cache_executor(ctx: MatrixCellContext) -> CellObservation:
-        return CellObservation(
-            relay_bound_model=ctx.model_profile.model_id,
-            upstream_reported_model=ctx.model_profile.model_id,
-            internal_rerank_effective=(
-                "enabled"
-                if ctx.workflow_profile.internal_rerank_policy
-                else "disabled"
-            ),
-            external_rerank_effective=(
-                "enabled" if ctx.workflow_profile.use_retrieval else "disabled"
-            ),
-            overrides=CellObservationOverrides(
-                cache_identity="chat-cache-v2:shared-collision"
-            ),
-        )
-
-    res_cache = run_matrix(options=opts, executor=shared_cache_executor)
-    assert all(not rec["attributable"] for rec in res_cache["records"])
-    assert all(
-        rec["non_attributable_reason"] == "cross_group_cache_reuse"
-        for rec in res_cache["records"]
+    pack_cache = _run_pack(
+        tmp_path,
+        "shared-cache",
+        body,
+        executor=_override_executor(
+            {
+                "cache_identity": "chat-cache-v2:shared-collision",
+                "cache_hit_scope": "cross_arm",
+            }
+        ),
     )
-
-    def shared_dedup_executor(ctx: MatrixCellContext) -> CellObservation:
-        return CellObservation(
-            relay_bound_model=ctx.model_profile.model_id,
-            upstream_reported_model=ctx.model_profile.model_id,
-            internal_rerank_effective=(
-                "enabled"
-                if ctx.workflow_profile.internal_rerank_policy
-                else "disabled"
-            ),
-            external_rerank_effective=(
-                "enabled" if ctx.workflow_profile.use_retrieval else "disabled"
-            ),
-            overrides=CellObservationOverrides(
-                dedup_identity="production-default"
-            ),
-        )
-
-    res_dedup = run_matrix(options=opts, executor=shared_dedup_executor)
-    assert all(not rec["attributable"] for rec in res_dedup["records"])
     assert all(
-        rec["non_attributable_reason"] == "non_isolated_dedup_identity"
-        for rec in res_dedup["records"]
+        "cross_group_cache_reuse" in run["non_attributable_reasons"]
+        for run in pack_cache.runs
     )
+    assert any(ev["event_type"] == "cache_hit" for ev in pack_cache.events)
+
+    pack_dedup = _run_pack(
+        tmp_path,
+        "shared-dedup",
+        body,
+        executor=_override_executor(
+            {
+                "dedup_identity": "production-default",
+                "dedup_hit_scope": "cross_arm",
+            }
+        ),
+    )
+    assert all(
+        "non_isolated_dedup_identity" in run["non_attributable_reasons"]
+        and "cross_group_dedup_reuse" in run["non_attributable_reasons"]
+        for run in pack_dedup.runs
+    )
+    assert any(ev["event_type"] == "dedup_hit" for ev in pack_dedup.events)
 
 
-def test_same_named_requested_configs_different_effective_never_merge() -> (
-    None
-):
-    """Same requested config names with distinct effective configs split."""
-    records = [
-        {
-            "model_profile": "model-profile-a",
-            "workflow_profile": "knowledge-hybrid-v1",
-            "effective_config_id": "eff-001",
-            "effective_config": {"external_rerank_effective": "enabled"},
-            "attributable": True,
-            "non_attributable_reason": None,
-        },
-        {
-            "model_profile": "model-profile-a",
-            "workflow_profile": "knowledge-hybrid-v1",
-            "effective_config_id": "eff-002",
-            "effective_config": {"external_rerank_effective": "degraded_off"},
-            "attributable": False,
-            "non_attributable_reason": "external_rerank_degraded",
-        },
-    ]
-    groups = group_matrix_records(records)
-    assert len(groups) == 2
-    assert {group["effective_config_id"] for group in groups} == {
-        "eff-001",
-        "eff-002",
-    }
-    assert all(group["effective_config_drifted"] is True for group in groups)
-    assert all(group["group_attributable"] is False for group in groups)
+def test_same_named_requested_configs_different_effective_never_merge(
+    tmp_path: Path,
+) -> None:
+    """Group 5: Same requested_config with differing realized terms split."""
+    arm = make_matrix_arm(
+        "arm-a-auto",
+        "cfg-know-auto-a-v1",
+        "knowledge-auto-v1",
+        "model-profile-a",
+        "matched_retrieval_autonomous",
+    )
+    cells = two_replicate_cells("arm-a-auto", "cell-eff-0")
+    body = make_matrix_projection_body([arm], cells=cells)
+
+    async def _drift_exec(cell_input: Row, ctx: RunContext) -> Row:
+        base = thaw_row(
+            await default_synthetic_matrix_executor(cell_input, ctx)
+        )
+        if cell_input["cell_id"] == "cell-eff-02":
+            base["external_rerank"] = {
+                "applicable": True,
+                "policy": "auto",
+                "raw_status": "degraded_off",
+                "effective": "disabled",
+                "degraded_reason": "external_rerank_service_unavailable",
+            }
+        return freeze_row(base)
+
+    pack = _run_pack(tmp_path, "eff-split", body, executor=_drift_exec)
+    r1, r2 = pack.runs
+    assert r1["requested_config"] == r2["requested_config"]
+    assert r1["effective_config_digest"] != r2["effective_config_digest"]
+    assert not r1["non_attributable_reasons"]
+    assert "external_rerank_degraded" in r2["non_attributable_reasons"]
 
 
 def test_matrix_flags_budget_exceeded_and_execution_failure(
     tmp_path: Path,
 ) -> None:
-    """Budget overrun or failed execution marks cell non-attributable."""
-    manifest = _write_matrix_manifest(tmp_path)
+    """Group 6: Budget overrun or failed execution is retained and flagged."""
+    body = make_matrix_projection_body([_know_arm()], budget_caps=(2, 2))
 
-    def over_budget(_ctx: MatrixCellContext) -> CellObservation:
-        return CellObservation(
-            relay_bound_model="phyto-model-a",
-            upstream_reported_model="phyto-model-a",
-            internal_rerank_effective="enabled",
-            external_rerank_effective="enabled",
-            used_calls=3,
-        )
-
-    res_budget = run_matrix(
-        model_profiles=("model-profile-a",),
-        workflow_profiles=("knowledge-hybrid-v1",),
-        options=MatrixRunOptions(budget=2, manifest_path=str(manifest)),
-        executor=over_budget,
+    pack_budget = _run_pack(
+        tmp_path,
+        "over-budget",
+        body,
+        executor=_override_executor(
+            {
+                "call_category": "retrieval",
+                "counts_against_tool_budget": True,
+                "usage": {
+                    "tool_attempts_charged": 3,
+                    "tool_attempts_pending": 0,
+                    "model_calls": 0,
+                    "prompt_tokens": None,
+                    "completion_tokens": None,
+                    "cost_usd": 0.01,
+                    "duration_ms": 90,
+                    "has_unknown_usage": False,
+                },
+            }
+        ),
     )
-    assert res_budget["records"][0]["attributable"] is False
+    assert pack_budget.scenarios[0]["budget_violation"] is True
+    assert "budget_exceeded" in pack_budget.runs[0]["non_attributable_reasons"]
+
+    pack_failed = _run_pack(
+        tmp_path,
+        "failed-exec",
+        body,
+        executor=_override_executor(
+            {
+                "outcome": "failed",
+                "error_code": "synthetic_backend_503",
+                "output_digest": None,
+                "response_digest": None,
+            }
+        ),
+    )
+    assert pack_failed.scenarios[0]["terminal_status"] == "failed"
+    assert pack_failed.runs[0]["run_status"] == "failed"
     assert (
-        res_budget["records"][0]["non_attributable_reason"]
-        == "budget_exceeded"
-    )
-
-    def failed_exec(_ctx: MatrixCellContext) -> CellObservation:
-        return CellObservation(
-            relay_bound_model="phyto-model-a",
-            upstream_reported_model="phyto-model-a",
-            internal_rerank_effective="enabled",
-            external_rerank_effective="enabled",
-            status="failed",
-        )
-
-    res_failed = run_matrix(
-        model_profiles=("model-profile-a",),
-        workflow_profiles=("knowledge-hybrid-v1",),
-        options=MatrixRunOptions(manifest_path=str(manifest)),
-        executor=failed_exec,
-    )
-    assert res_failed["records"][0]["attributable"] is False
-    assert (
-        res_failed["records"][0]["non_attributable_reason"]
-        == "execution_failed"
+        "execution_failed" in pack_failed.runs[0]["non_attributable_reasons"]
     )
 
 
 def test_custom_profile_generation_and_retrieve_kwargs_overlays() -> None:
-    """Custom profile overrides apply to chat/retrieve kwargs and bypass."""
+    """Group 7: Custom profile overrides apply to chat/retrieve kwargs."""
     registry = ProfileRegistry()
     custom_model = ModelProfile(
         name="custom-m",
@@ -474,7 +500,7 @@ def test_custom_profile_generation_and_retrieve_kwargs_overlays() -> None:
 async def test_external_caller_cannot_bypass_provider_or_profile_guards() -> (
     None
 ):
-    """HTTP/MCP caller overrides stay blocked and ContextVar always resets."""
+    """Group 8a: HTTP/MCP caller overrides stay blocked and scope resets."""
     cfg = ChatConfig()
     sensitive = SensitiveConfig.load()
 
@@ -519,69 +545,42 @@ async def test_external_caller_cannot_bypass_provider_or_profile_guards() -> (
     assert current_evaluation_profile() is None
 
 
-def test_matrix_cli_outputs_json_and_jsonl(tmp_path: Path) -> None:
-    """CLI emits JSON/JSONL provenance files and fails cleanly on bad args."""
-    manifest = _write_matrix_manifest(tmp_path)
-    questions_path = tmp_path / "questions.json"
-    questions_path.write_text(
-        json.dumps(
-            {
-                "questions": [
-                    {
-                        "question_id": "q-cli-1",
-                        "item_id": "item-cli-1",
-                        "prompt": "Explain Os01g0100100 regulation.",
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
+def test_matrix_cli_publishes_eight_file_pack_and_rejects_bad_args(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Group 8b: Official CLI writes 8-file pack + witness and fails safe."""
+    job = stage_matrix_cli_job(tmp_path, observation_id="obs-cli-001")
+    monkeypatch.setenv("PHYTOMNI_TESTING", "1")
+    monkeypatch.setenv("C5_TEST_TRUST", str(job.trust))
+    assert main(build_matrix_cli_argv(job, with_witness=True)) == 0
+    assert sorted(p.name for p in job.delivery_dir.iterdir()) == sorted(
+        ["manifest.json", *JSONL_FILENAMES]
     )
-    json_out = tmp_path / "matrix.json"
-    rc_json = main(
-        [
-            "--model-profiles",
-            "model-profile-a,model-profile-b",
-            "--workflow-profiles",
-            "knowledge-hybrid-v1,chat-direct-v1",
-            "--questions",
-            str(questions_path),
-            "--seed",
-            "7",
-            "--budget",
-            "5",
-            "--manifest-path",
-            str(manifest),
-            "--output",
-            str(json_out),
-        ]
+    pack, raw_files, mbytes = load_sealed_pack(job.delivery_dir)
+    assigned = tuple(
+        freeze_row({"cell_id": f"cell-{idx:02d}"}) for idx in range(1, 5)
     )
-    assert rc_json == 0
-    parsed_json = json.loads(json_out.read_text(encoding="utf-8"))
-    assert parsed_json["summary"]["total_cells"] == 4
-    assert parsed_json["summary"]["attributable_cells"] == 4
+    validate_batch(pack, assigned, raw_files=raw_files)
+    reg_doc = load_strict_json_bytes(
+        (job.delivery_dir.parent / "registration.json").read_bytes()
+    )
+    assert reg_doc["manifest_sha256"] == hashlib.sha256(mbytes).hexdigest()
 
-    jsonl_out = tmp_path / "matrix.jsonl"
-    rc_jsonl = main(
-        [
-            "--questions",
-            str(questions_path),
-            "--manifest-path",
-            str(manifest),
-            "--output",
-            str(jsonl_out),
-        ]
+    wit = load_witness_directory(
+        job.witness_dir,
+        expected_witness_sha256=str(pack.manifest["witness_manifest_sha256"]),
     )
-    assert rc_jsonl == 0
-    lines = [
-        json.loads(line)
-        for line in jsonl_out.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    assert len(lines) == 4
-    assert all(line["question_id"] == "q-cli-1" for line in lines)
+    assert reconcile_pack_with_witness(pack, wit).verified is True
 
+    # Existing output dir, missing --synthetic, and legacy flags fail closed.
+    assert main(build_matrix_cli_argv(job)) == 2
     assert (
-        main(["--model-profiles", "nonexistent-profile", "--budget", "5"]) == 2
+        main(
+            build_matrix_cli_argv(
+                job, synthetic=False, output_dir=tmp_path / "no-syn"
+            )
+        )
+        == 2
     )
     assert main(["--budget", "0"]) == 2

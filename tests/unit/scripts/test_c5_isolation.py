@@ -513,9 +513,22 @@ def test_subprocess_isolation(tmp_path: Path, scenario: str) -> None:
                 rt = scope.bootstrap_runtime()
                 _touch_all_six(rt)
                 from scripts.run_model_workflow_matrix import main as mat_main
-                out_file = ROOT / "matrix.json"
-                assert mat_main(["--output", str(out_file)]) == 0
-                assert out_file.is_file()
+                from tests.support.c5_matrix_fakes import (
+                    build_matrix_cli_argv,
+                    stage_matrix_cli_job,
+                )
+                job = stage_matrix_cli_job(
+                    ROOT / "cli-stage", observation_id="obs-iso-cli-1"
+                )
+                os.environ["C5_TEST_TRUST"] = str(job.trust)
+                # Use InMemoryWitnessCustodian here because Python's open
+                # audit hook omits dir_fd for WitnessCustodian; on-disk
+                # --test-witness-dir is covered in test_c5_matrix*.py.
+                assert mat_main(build_matrix_cli_argv(job)) == 0
+                assert (job.delivery_dir / "manifest.json").is_file()
+                assert (
+                    job.delivery_dir.parent / "registration.json"
+                ).is_file()
         elif SCENARIO == "cancellation":
             started = asyncio.Event()
 

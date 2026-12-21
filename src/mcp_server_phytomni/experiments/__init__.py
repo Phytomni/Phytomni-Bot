@@ -81,7 +81,13 @@ from .evidence import (
     map_retrieval_mode,
     resolve_evidence,
 )
-from .export import SealOptions, seal_batch
+from .export import (
+    BatchRow,
+    SealOptions,
+    revise_batch,
+    seal_batch,
+    seal_cutoff_snapshot,
+)
 from .intervention import (
     COMPONENT_KINDS,
     DESIGN_ROLES,
@@ -156,7 +162,9 @@ from .recovery import (
     verify_sqlite_integrity,
 )
 from .runner import (
+    CutoffGate,
     ProjectionOptions,
+    execute_projection,
     read_projection,
     run_cell,
     run_controlled_data_agent,
@@ -208,6 +216,7 @@ __all__ = [
     "AUTHORIZED_C5_TOOLS",
     "AuthorityProvider",
     "BUSINESS_STATUSES",
+    "BatchRow",
     "BudgetLedger",
     "BudgetStore",
     "CALL_CATEGORIES",
@@ -217,6 +226,7 @@ __all__ = [
     "CellObserver",
     "CellScopeInfo",
     "CellVerification",
+    "CutoffGate",
     "DEFAULT_MAX_MATERIAL_BYTES",
     "DEFAULT_MAX_WORKSPACE_BYTES",
     "DESIGN_ROLES",
@@ -328,6 +338,7 @@ __all__ = [
     "egress_control_scope",
     "evaluate_dialogue_script",
     "evaluate_effective_change_scope",
+    "execute_projection",
     "extract_exporter_reference",
     "freeze_graph_checkpoint",
     "get_permit",
@@ -355,6 +366,7 @@ __all__ = [
     "resolve_role",
     "resume_graph_once",
     "resume_units",
+    "revise_batch",
     "revoke_generation_permits",
     "route_turn",
     "run_cell",
@@ -362,6 +374,7 @@ __all__ = [
     "run_projection",
     "scan_backup_directory_safety",
     "seal_batch",
+    "seal_cutoff_snapshot",
     "settle",
     "store_material",
     "usage_summary",

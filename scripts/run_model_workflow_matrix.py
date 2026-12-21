@@ -3,929 +3,749 @@
 # Chinese Academy of Agricultural Sciences. 2024-2026. All rights reserved.
 # Author: xieshang (xieshang0608@gmail.com)
 #         guxiaofeng (guxiaofeng@caas.cn)
-"""Offline 2x2 model x workflow matrix runner with provenance verification."""
+"""Official C5 model x workflow matrix CLI publishing atomic 8-file packs.
+
+Top-level imports stay stdlib-only so ``--help`` and fail-closed authorization
+checks run cleanly in stripped environments without loading ``.env``.
+"""
 
 from __future__ import annotations
 
 import argparse
+import asyncio
+import concurrent.futures
+import contextlib
+import errno
 import hashlib
-import json
+import importlib
+import os
+import re
+import stat
+import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from functools import lru_cache
-from importlib import import_module
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
-
-from pydantic import SecretStr
+from typing import TYPE_CHECKING, Any, Final, NoReturn, TypedDict, Unpack
 
 if TYPE_CHECKING:
-    from mcp_server_phytomni.agents.knowledge.retrieval_result import (
-        ExternalRerankEffective,
-        InternalRerankEffective,
-    )
-    from mcp_server_phytomni.agents.shared.profiles import (
-        ModelProfile,
-        ProfileRegistry,
-        WorkflowProfile,
-    )
-    from mcp_server_phytomni.config.defaults import KnowledgeConfig
-    from mcp_server_phytomni.config.settings import SensitiveConfig
-    from mcp_server_phytomni.graphs import SubgraphRegistry
-    from mcp_server_phytomni.runtime.outbound.lifecycle import (
-        EffectiveEndpointSummary,
-    )
+    from mcp_server_phytomni.contracts.bot_run_config import Row
+    from mcp_server_phytomni.experiments import RunContext
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+__all__ = [
+    "DEFAULT_CUTOFF_TS",
+    "DEFAULT_EXPORTED_TS",
+    "MATRIX_PRODUCER_ID",
+    "MatrixPackOptions",
+    "build_matrix_profiles",
+    "default_synthetic_matrix_executor",
+    "execute_matrix_pack",
+    "main",
+]
 
+REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[1]
+MATRIX_PRODUCER_ID: Final[str] = "bot-c5-matrix"
+DEFAULT_CUTOFF_TS: Final[str] = "2026-12-19T10:05:00.000Z"
+DEFAULT_EXPORTED_TS: Final[str] = "2026-12-19T10:06:00.000Z"
 
-@lru_cache(maxsize=1)
-def _matrix_deps() -> dict[str, Any]:
-    """Bootstrap repo path + offline env defaults and load runtime modules."""
-    if (root := str(REPO_ROOT)) not in sys.path:
-        sys.path.insert(0, root)
-    load = import_module("scripts._cli_bootstrap").load_cli_module
-    return {
-        "profiles": load("mcp_server_phytomni.agents.shared.profiles"),
-        "defaults": load("mcp_server_phytomni.config.defaults"),
-        "settings": load("mcp_server_phytomni.config.settings"),
-        "graphs": load("mcp_server_phytomni.graphs"),
-        "handler": load("mcp_server_phytomni.mcp.handler_support"),
-        "agent_reg": load("mcp_server_phytomni.runtime.agent_registry"),
-        "lifecycle": load("mcp_server_phytomni.runtime.outbound.lifecycle"),
-        "dedup": load("mcp_server_phytomni.runtime.task_dedup"),
-    }
-
-
-SCHEMA_VERSION = 1
-
-DEFAULT_SYNTHETIC_QUESTIONS: tuple[dict[str, str], ...] = (
+_CONTRACT_MANIFEST_REL: Final[Path] = Path(
+    "docs/contracts/bot-run-config/v1/MANIFEST.sha256"
+)
+_TESTING_ENV: Final[str] = "PHYTOMNI_TESTING"
+_TRUST_ENV: Final[str] = "C5_TEST_TRUST"
+_MAX_INPUT_BYTES: Final[int] = 16 * 1024 * 1024
+_CLOCK_ORIGIN: Final[datetime] = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
+_NON_TOOL_CATS: Final[frozenset[str]] = frozenset({"model", "relay_gateway"})
+_TS_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$"
+)
+_MATRIX_OPT_KEYS: Final[frozenset[str]] = frozenset(
     {
-        "question_id": "q-syn-001",
-        "item_id": "eval-item-001",
-        "prompt": "Summarize Os01g0100100 pathway evidence in rice.",
-    },
+        "allowed_profiles",
+        "executor",
+        "witness_dir",
+        "registration_path",
+        "expected_shas",
+        "now_ts",
+        "cutoff_ts",
+        "exported_ts",
+        "producer_commit",
+        "contract_manifest_sha256",
+    }
 )
 
 
-@dataclass(frozen=True, slots=True)
-class MatrixQuestion:
-    """One offline evaluation prompt item."""
+class MatrixPackOptions(TypedDict, total=False):
+    """Optional overrides accepted by ``execute_matrix_pack``."""
 
-    question_id: str
-    item_id: str
-    prompt: str
-
-
-@dataclass(frozen=True, slots=True)
-class MatrixRunOptions:
-    """Execution parameters for one matrix run."""
-
-    seed: int = 0
-    budget: int = 10
-    replicate_id: str = "rep-1"
-    manifest_path: str | None = None
-    registry: ProfileRegistry | None = None
+    allowed_profiles: Mapping[str, Row] | None
+    executor: Any | None
+    witness_dir: Path | None
+    registration_path: Path | None
+    expected_shas: Mapping[str, str] | None
+    now_ts: str | None
+    cutoff_ts: str
+    exported_ts: str
+    producer_commit: str | None
+    contract_manifest_sha256: str | None
 
 
-@dataclass(frozen=True, slots=True)
-class ResolvedProfileKwargs:
-    """Resolved server-side chat and retrieve kwargs for one matrix cell."""
+class _MatrixCliError(ValueError):
+    """Sanitized CLI error carrying only a safe code and logical path."""
 
-    chat: dict[str, Any]
-    retrieve: dict[str, Any]
-
-
-@dataclass(frozen=True, slots=True)
-class CellIdentities:
-    """Deterministic workflow, cache, and dedup identities for one cell."""
-
-    workflow_signature: str
-    cache_identity: str
-    dedup_identity: str
+    def __init__(self, code: str, path: str) -> None:
+        super().__init__(f"{code} at {path}")
+        self.code = code
+        self.path = path
 
 
-@dataclass(frozen=True, slots=True)
-class MatrixCellContext:
-    """Resolved server-side inputs passed to a matrix cell executor."""
+def _abort(code: str, path: str) -> NoReturn:
+    raise _MatrixCliError(code, path) from None
 
-    question: MatrixQuestion
-    model_profile: ModelProfile
-    workflow_profile: WorkflowProfile
-    profile_kwargs: ResolvedProfileKwargs
-    endpoint_summary: EffectiveEndpointSummary
-    identities: CellIdentities
-    run_options: MatrixRunOptions
 
-    @property
-    def chat_kwargs(self) -> dict[str, Any]:
-        """Return resolved chat kwargs."""
-        return self.profile_kwargs.chat
+class _StrictParser(argparse.ArgumentParser):
+    """Argument parser raising sanitized ``_MatrixCliError`` on bad flags."""
 
-    @property
-    def retrieve_kwargs(self) -> dict[str, Any]:
-        """Return resolved retrieval kwargs."""
-        return self.profile_kwargs.retrieve
-
-    @property
-    def workflow_signature(self) -> str:
-        """Return behavior-only workflow signature."""
-        return self.identities.workflow_signature
-
-    @property
-    def cache_identity(self) -> str:
-        """Return isolated chat cache identity."""
-        return self.identities.cache_identity
-
-    @property
-    def dedup_identity(self) -> str:
-        """Return isolated analyst dedup identity."""
-        return self.identities.dedup_identity
-
-    @property
-    def budget(self) -> int:
-        """Return per-cell call budget."""
-        return self.run_options.budget
-
-    @property
-    def seed(self) -> int:
-        """Return evaluation seed."""
-        return self.run_options.seed
-
-    @property
-    def replicate_id(self) -> str:
-        """Return replicate identifier."""
-        return self.run_options.replicate_id
+    def error(self, message: str) -> NoReturn:
+        del message
+        _abort("invalid_arguments", "cli")
 
 
 @dataclass(frozen=True, slots=True)
-class CellObservationOverrides:
-    """Optional provenance overrides reported by a cell executor."""
+class _CliPaths:
+    """Validated input, custody, and destination paths."""
 
-    rerank_degraded_reason: str | None = None
-    deployment_verified_version: str | None = None
-    missing_evidence_reason: str | None = None
-    cache_identity: str | None = None
-    dedup_identity: str | None = None
-    call_id: str | None = None
+    projection: Path
+    binding: Path
+    output_dir: Path
+    trust: Path
+    witness_dir: Path | None
+    registration: Path
 
 
 @dataclass(frozen=True, slots=True)
-class CellObservation:
-    """Observed effective execution behavior for one matrix cell."""
+class _CliRequest:
+    """Validated paths and timestamps parsed from CLI options."""
 
-    relay_bound_model: str
-    upstream_reported_model: str
-    internal_rerank_effective: InternalRerankEffective
-    external_rerank_effective: ExternalRerankEffective
-    used_calls: int = 1
-    status: Literal["succeeded", "failed"] = "succeeded"
-    overrides: CellObservationOverrides = field(
-        default_factory=CellObservationOverrides
+    paths: _CliPaths
+    cutoff_ts: str
+    exported_ts: str
+
+
+@dataclass(frozen=True, slots=True)
+class _BotDeps:
+    """Lazily imported Bot contract, profile, and experiment modules."""
+
+    cfg: Any
+    cjson: Any
+    exp: Any
+    rec: Any
+    profiles: Any
+    mat_profiles: Any
+
+
+@dataclass(frozen=True, slots=True)
+class _BridgeMeta:
+    """Immutable partition identity bound to one witness bridge."""
+
+    experiment_id: str
+    batch_id: str
+    holder_ref: str
+    process_identity: str
+    generation: int
+    deps: _BotDeps
+
+
+@dataclass(slots=True)
+class _BridgeState:
+    """Mutable stream watermark tracking for one witness bridge."""
+
+    registered: set[str] = field(default_factory=set)
+    dispatched: set[str] = field(default_factory=set)
+    pending_seq: dict[tuple[str, str, str], int] = field(default_factory=dict)
+
+
+def _ensure_import_paths() -> None:
+    for entry in (str(REPO_ROOT / "src"), str(REPO_ROOT)):
+        if entry not in sys.path:
+            sys.path.insert(0, entry)
+
+
+def _run_coro(coro: Any) -> Any:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def _load_deps() -> _BotDeps:
+    _ensure_import_paths()
+    imp = importlib.import_module
+    return _BotDeps(
+        cfg=imp("mcp_server_phytomni.contracts.bot_run_config"),
+        cjson=imp("mcp_server_phytomni.contracts.canonical_json"),
+        exp=imp("mcp_server_phytomni.experiments"),
+        rec=imp("mcp_server_phytomni.experiments.recording"),
+        profiles=imp("mcp_server_phytomni.agents.shared.profiles"),
+        mat_profiles=imp("scripts._c5_matrix_profiles"),
     )
 
 
-@dataclass(frozen=True, slots=True)
-class _MatrixRuntimeBundle:
-    """Shared offline runtime objects passed across matrix cells."""
-
-    config: KnowledgeConfig
-    sensitive: SensitiveConfig
-    subgraph_registry: SubgraphRegistry
-    profile_registry: ProfileRegistry
-    run_options: MatrixRunOptions
-
-
-MatrixCellExecutor = Callable[[MatrixCellContext], CellObservation]
-
-
-def _short_sha256(payload: Any, *, length: int = 12) -> str:
-    encoded = json.dumps(
-        payload, sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()[:length]
-
-
-def _make_subgraph_factory(sub_id: str) -> Callable[[], dict[str, str]]:
-    def _build() -> dict[str, str]:
-        return {"subgraph": sub_id}
-
-    return _build
-
-
-def _default_subgraph_registry() -> SubgraphRegistry:
-    graphs = _matrix_deps()["graphs"]
-    registry: SubgraphRegistry = graphs.SubgraphRegistry()
-    for sub_id in ("knowledge", "chat"):
-        registry.register(
-            graphs.SubgraphSpec(
-                id=sub_id,
-                factory=_make_subgraph_factory(sub_id),
-            )
-        )
-    return registry
-
-
-def _compute_cache_identity(
-    question: MatrixQuestion,
-    model_profile: ModelProfile,
-    workflow_profile: WorkflowProfile,
-    resolved_chat: Mapping[str, Any],
-) -> str:
-    if model_profile.bypass_cache or resolved_chat.get("bypass_cache"):
-        return "bypassed"
-    key_payload = {
-        "deployment_version": resolved_chat.get("deployment_version"),
-        "evidence_mode": workflow_profile.evidence_mode,
-        "frequency_penalty": resolved_chat.get("frequency_penalty"),
-        "locale": str(resolved_chat.get("locale")),
-        "max_tokens": resolved_chat.get("max_tokens"),
-        "model": resolved_chat.get("model"),
-        "n": resolved_chat.get("n"),
-        "presence_penalty": resolved_chat.get("presence_penalty"),
-        "prompt_path": resolved_chat.get("prompt_path"),
-        "question_id": question.question_id,
-        "reasoning_effort": resolved_chat.get("reasoning_effort"),
-        "response_format": resolved_chat.get("response_format"),
-        "temperature": resolved_chat.get("temperature"),
-        "top_p": resolved_chat.get("top_p"),
-        "workflow_profile": workflow_profile.name,
-    }
-    return f"chat-cache-v2:{_short_sha256(key_payload, length=8)}"
-
-
-def _compute_dedup_identity(
-    question: MatrixQuestion,
-    model_profile: ModelProfile,
-    workflow_profile: WorkflowProfile,
-    workflow_signature: str,
-    run_options: MatrixRunOptions,
-) -> str:
-    plan_digest = _short_sha256(
-        {
-            "evidence_mode": workflow_profile.evidence_mode,
-            "seed": run_options.seed,
-            "workflow_signature": workflow_signature,
-        },
-        length=16,
-    )
-    dedup = _matrix_deps()["dedup"]
-    context = dedup.ExperimentContext(
-        workflow_version=workflow_profile.workflow_version,
-        effective_model=model_profile.model_id,
-        plan_digest=plan_digest,
-        replicate_id=run_options.replicate_id,
-    )
-    fp = dedup.analyst_task_fingerprint(
-        goal_description=question.prompt,
-        data_list={"question_id": question.question_id},
-        obs_file_list=None,
-        experiment_context=context,
-    )
+def _utc_ms(moment: datetime) -> str:
     return (
-        f"experiment:{workflow_profile.workflow_version}:"
-        f"{model_profile.model_id}:{run_options.replicate_id}:{fp[:8]}"
+        moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.")
+        + f"{moment.microsecond // 1000:03d}Z"
     )
 
 
-def _offline_config_and_sensitive(
-    manifest_path: str | None,
-) -> tuple[KnowledgeConfig, SensitiveConfig]:
-    deps = _matrix_deps()
-    config = (
-        deps["defaults"]
-        .KnowledgeConfig()
-        .model_copy(update={"DEPLOYMENT_MANIFEST_PATH": manifest_path})
-    )
-    sensitive = deps["settings"].SensitiveConfig.model_construct(
-        MODEL_ID="default-model",
-        API_KEY=SecretStr("offline-placeholder"),
-        BASE_URL="",
-        RELAY_API_KEY=SecretStr("offline-relay"),
-    )
-    return config, sensitive
+def _make_clock(start: datetime = _CLOCK_ORIGIN) -> Callable[[], str]:
+    cur = start
+
+    def _next() -> str:
+        nonlocal cur
+        val = _utc_ms(cur)
+        cur += timedelta(seconds=1)
+        return val
+
+    return _next
 
 
-def _default_offline_executor(context: MatrixCellContext) -> CellObservation:
-    """Deterministic fake-backend executor using resolved profile state."""
-    workflow = context.workflow_profile
-    internal_eff: InternalRerankEffective = (
-        "enabled" if workflow.internal_rerank_policy else "disabled"
-    )
-    external_eff: ExternalRerankEffective = (
-        "disabled"
-        if not workflow.use_retrieval
-        or workflow.external_rerank_policy == "off"
-        else "enabled"
-    )
-    return CellObservation(
-        relay_bound_model=context.model_profile.model_id,
-        upstream_reported_model=context.model_profile.model_id,
-        internal_rerank_effective=internal_eff,
-        external_rerank_effective=external_eff,
-        used_calls=1,
-        status="succeeded",
-    )
+def _assert_no_symlinks(path: Path, err_path: str) -> None:
+    raw = str(path)
+    if not raw or "\x00" in raw:
+        _abort("invalid_path", err_path)
+    try:
+        for base in (path, Path(os.path.abspath(path))):
+            for node in (base, *base.parents):
+                if node.is_symlink():
+                    _abort("invalid_path", err_path)
+    except OSError:
+        _abort("invalid_path", err_path)
 
 
-def _evaluate_rerank_attribution(
-    workflow: WorkflowProfile,
-    obs: CellObservation,
-) -> str | None:
-    reason: str | None = None
-    if workflow.use_retrieval:
-        expected_internal = (
-            "enabled" if workflow.internal_rerank_policy else "disabled"
+def _check_new_dest(path: Path, err_path: str) -> None:
+    _assert_no_symlinks(path, err_path)
+    if _stat_mode(path, err_path) is not None:
+        _abort("destination_exists", err_path)
+    p_mode = _stat_mode(path.parent, err_path)
+    if p_mode is None or not stat.S_ISDIR(p_mode):
+        _abort("invalid_path", err_path)
+
+
+def _check_ts_window(cutoff_ts: Any, exported_ts: Any, prefix: str) -> None:
+    for val, label in ((cutoff_ts, "cutoff_ts"), (exported_ts, "exported_ts")):
+        if not isinstance(val, str) or not _TS_RE.fullmatch(val):
+            _abort("invalid_format", f"{prefix}.{label}")
+    if exported_ts < cutoff_ts:
+        _abort("invalid_evidence_timeline", f"{prefix}.exported_ts")
+
+
+def _stat_mode(path: Path, err_path: str) -> int | None:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        _abort("invalid_path", err_path)
+    return info.st_mode
+
+
+def _abs_path(path: Path) -> Path:
+    return Path(os.path.abspath(path))
+
+
+def _paths_overlap(first: Path, second: Path) -> bool:
+    a, b = _abs_path(first), _abs_path(second)
+    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def _read_bounded_file(path: Path, err_path: str) -> bytes:
+    _assert_no_symlinks(path, err_path)
+    flags = os.O_RDONLY
+    for flag_name in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC"):
+        flags |= getattr(os, flag_name, 0)
+    fd = -1
+    try:
+        fd = os.open(path, flags)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            _abort("invalid_path", err_path)
+        if info.st_size > _MAX_INPUT_BYTES:
+            _abort("file_too_large", err_path)
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            data = stream.read(_MAX_INPUT_BYTES + 1)
+    except OSError as exc:
+        code = "invalid_path" if exc.errno == errno.ELOOP else "missing_file"
+        _abort(code, err_path)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > _MAX_INPUT_BYTES:
+        _abort("file_too_large", err_path)
+    return data
+
+
+def _read_strict_object(
+    path: Path, err_path: str, deps: _BotDeps
+) -> dict[str, Any]:
+    raw = _read_bounded_file(path, err_path)
+    try:
+        obj = deps.cjson.load_strict_json_bytes(raw)
+    except deps.cjson.CanonicalJsonError as exc:
+        code = (
+            "duplicate_key" if "duplicate key" in str(exc) else "invalid_json"
         )
-        if obs.internal_rerank_effective == "unknown":
-            reason = "unknown_internal_rerank_state"
-        elif obs.internal_rerank_effective != expected_internal:
-            reason = "internal_rerank_mismatch"
-        elif (
-            workflow.external_rerank_policy == "on"
-            and obs.external_rerank_effective != "enabled"
-        ):
-            reason = "external_rerank_unmet"
-        elif (
-            workflow.external_rerank_policy == "off"
-            and obs.external_rerank_effective != "disabled"
-        ):
-            reason = "external_rerank_mismatch"
-        elif (
-            workflow.external_rerank_policy == "auto"
-            and obs.external_rerank_effective
-            in {"degraded_off", "unmet_unavailable"}
-        ):
-            reason = "external_rerank_degraded"
-    return reason
+        _abort(code, err_path)
+    if not isinstance(obj, dict):
+        _abort("invalid_type", err_path)
+    return obj
 
 
-def _evaluate_cell_attribution(
-    context: MatrixCellContext,
-    obs: CellObservation,
-    deployment_version: str,
-    missing_reason: str | None,
-) -> str | None:
-    if obs.status != "succeeded":
-        return "execution_failed"
-    if obs.used_calls > context.budget:
-        return "budget_exceeded"
-    if deployment_version == "unverified":
-        return missing_reason or "deployment_unverified"
-    if obs.upstream_reported_model == "unknown":
-        return "unknown_upstream_model"
-    expected_model = context.model_profile.model_id
-    if (
-        obs.relay_bound_model != expected_model
-        or obs.upstream_reported_model != expected_model
-    ):
-        return "effective_model_mismatch"
-    return _evaluate_rerank_attribution(context.workflow_profile, obs)
+def _write_registration_atomic(
+    dest: Path, payload: bytes, err_path: str
+) -> None:
+    _assert_no_symlinks(dest, err_path)
+    if _stat_mode(dest, err_path) is not None:
+        _abort("destination_exists", err_path)
+    if not dest.parent.is_dir():
+        _abort("invalid_path", err_path)
+    tmp_path: Path | None = None
+    committed = False
+    try:
+        fd, raw_name = tempfile.mkstemp(prefix=".c5-mreg-", dir=dest.parent)
+        tmp_path = Path(raw_name)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if _stat_mode(dest, err_path) is not None:
+            _abort("destination_exists", err_path)
+        os.replace(tmp_path, dest)
+        committed = True
+        dir_fd = os.open(dest.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        _abort("publish_failed", err_path)
+    finally:
+        if not committed and tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
 
 
-def _requested_config_dict(context: MatrixCellContext) -> dict[str, Any]:
-    return {
-        "evidence_mode": context.workflow_profile.evidence_mode,
-        "external_rerank_policy": (
-            context.workflow_profile.external_rerank_policy
-        ),
-        "internal_rerank_policy": (
-            context.workflow_profile.internal_rerank_policy
-        ),
-        "model_id": context.model_profile.model_id,
-        "model_profile": context.model_profile.name,
-        "model_version": context.model_profile.model_version,
-        "replicate_id": context.replicate_id,
-        "seed": context.seed,
-        "service_alias": context.model_profile.service_alias,
-        "workflow_profile": context.workflow_profile.name,
-        "workflow_version": context.workflow_profile.workflow_version,
-    }
+def _resolve_head_commit(repo_root: Path = REPO_ROOT) -> str:
+    cmd = ("git", "-C", str(repo_root), "rev-parse", "HEAD")
+    try:
+        proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    except OSError:
+        _abort("producer_commit_unavailable", "repo.head")
+    if proc.returncode != 0:
+        _abort("producer_commit_unavailable", "repo.head")
+    sha = proc.stdout.strip()
+    if len(sha) != 40 or any(ch not in "0123456789abcdef" for ch in sha):
+        _abort("invalid_commit_sha", "repo.producer_commit")
+    return sha
 
 
-def _effective_config_dict(
-    context: MatrixCellContext,
-    obs: CellObservation,
-    dep_version: str,
-) -> dict[str, Any]:
-    return {
-        "configured_model": context.model_profile.model_id,
-        "deployment_verified_version": dep_version,
-        "evidence_mode": context.workflow_profile.evidence_mode,
-        "external_rerank_effective": obs.external_rerank_effective,
-        "internal_rerank_effective": obs.internal_rerank_effective,
-        "relay_bound_model": obs.relay_bound_model,
-        "service_alias": context.endpoint_summary.service_alias,
-        "upstream_reported_model": obs.upstream_reported_model,
-        "workflow_profile": context.workflow_profile.name,
-        "workflow_signature": context.workflow_signature,
-        "workflow_version": context.workflow_profile.workflow_version,
-    }
-
-
-def _build_cell_record(
-    context: MatrixCellContext,
-    obs: CellObservation,
-) -> dict[str, Any]:
-    ov = obs.overrides
-    summary = context.endpoint_summary
-    dep_version = (
-        ov.deployment_verified_version or summary.deployment_verified_version
+def _resolve_contract_sha(repo_root: Path = REPO_ROOT) -> str:
+    raw = _read_bounded_file(
+        repo_root / _CONTRACT_MANIFEST_REL, "contract.manifest"
     )
-    missing_reason = (
-        ov.missing_evidence_reason
-        if ov.deployment_verified_version is not None
-        else summary.missing_evidence_reason
-    )
-    cache_id = ov.cache_identity or context.cache_identity
-    dedup_id = ov.dedup_identity or context.dedup_identity
-    call_digest = _short_sha256(
-        [context.question.question_id, cache_id], length=8
-    )
-    effective_config = _effective_config_dict(context, obs, dep_version)
-    reason = _evaluate_cell_attribution(
-        context, obs, dep_version, missing_reason
-    )
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "case_id": (
-            f"{context.question.question_id}:"
-            f"{context.model_profile.name}:"
-            f"{context.workflow_profile.name}"
-        ),
-        "question_id": context.question.question_id,
-        "item_id": context.question.item_id,
-        "call_id": ov.call_id or f"call-{call_digest}",
-        "service_alias": summary.service_alias,
-        "configured_model": context.model_profile.model_id,
-        "relay_bound_model": obs.relay_bound_model,
-        "upstream_reported_model": obs.upstream_reported_model,
-        "deployment_verified_version": dep_version,
-        "missing_evidence_reason": missing_reason,
-        "model_profile": context.model_profile.name,
-        "model_version": (
-            context.model_profile.model_version
-            if reason is None
-            else obs.upstream_reported_model
-        ),
-        "workflow_profile": context.workflow_profile.name,
-        "workflow_version": context.workflow_profile.workflow_version,
-        "workflow_signature": context.workflow_signature,
-        "evidence_mode": context.workflow_profile.evidence_mode,
-        "internal_rerank_policy": (
-            context.workflow_profile.internal_rerank_policy
-        ),
-        "internal_rerank_effective": obs.internal_rerank_effective,
-        "external_rerank_policy": (
-            context.workflow_profile.external_rerank_policy
-        ),
-        "external_rerank_effective": obs.external_rerank_effective,
-        "rerank_degraded_reason": ov.rerank_degraded_reason,
-        "cache_identity": cache_id,
-        "dedup_identity": dedup_id,
-        "requested_config": _requested_config_dict(context),
-        "effective_config": effective_config,
-        "effective_config_id": _short_sha256(effective_config, length=12),
-        "budget": {"max_calls": context.budget, "used_calls": obs.used_calls},
-        "status": obs.status,
-        "attributable": reason is None,
-        "non_attributable_reason": reason,
-    }
+    return hashlib.sha256(raw).hexdigest()
 
 
-def _flag_non_attributable(record: dict[str, Any], reason: str) -> None:
-    if record.get("attributable", True):
-        record["attributable"] = False
-        record["non_attributable_reason"] = reason
+class _MatrixWitnessBridge:
+    """Adapt ``WitnessSink`` callbacks onto Task 10 ``WitnessCustodian``."""
 
+    def __init__(self, custodian: Any, meta: _BridgeMeta) -> None:
+        self._custodian = custodian
+        self._meta = meta
+        self._state = _BridgeState()
 
-def apply_cross_cell_invariants(
-    records: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Flag cross-group cache/dedup reuse or non-isolated dedup entries."""
-    by_question: dict[str, list[dict[str, Any]]] = {}
-    for rec in records:
-        if rec.get("dedup_identity") == "production-default":
-            _flag_non_attributable(rec, "non_isolated_dedup_identity")
-        by_question.setdefault(str(rec["question_id"]), []).append(rec)
+    def pre_register_cells(self, plan: Row, producer_id: str) -> None:
+        """Pre-register zero-seq streams for every assigned cell."""
+        for cell in plan["assigned_cells"]:
+            cid = str(cell["cell_id"])
+            sid = self._meta.deps.rec.derive_scoped_id("stream", cid)
+            self._ensure_stream(cid, producer_id, sid, 0)
 
-    for q_records in by_question.values():
-        cache_groups: dict[str, set[tuple[str, str, str]]] = {}
-        dedup_groups: dict[str, set[tuple[str, str, str]]] = {}
-        for rec in q_records:
-            cell_key = (
-                str(rec["model_profile"]),
-                str(rec["workflow_profile"]),
-                str(rec["effective_config_id"]),
-            )
-            cache_id = str(rec["cache_identity"])
-            if cache_id != "bypassed":
-                cache_groups.setdefault(cache_id, set()).add(cell_key)
-            dedup_groups.setdefault(str(rec["dedup_identity"]), set()).add(
-                cell_key
-            )
-        for rec in q_records:
-            cache_id = str(rec["cache_identity"])
-            if len(cache_groups.get(cache_id, set())) > 1:
-                _flag_non_attributable(rec, "cross_group_cache_reuse")
-            if len(dedup_groups.get(str(rec["dedup_identity"]), set())) > 1:
-                _flag_non_attributable(rec, "cross_group_dedup_reuse")
-    return records
-
-
-def group_matrix_records(
-    records: Sequence[Mapping[str, Any]],
-) -> list[dict[str, Any]]:
-    """Aggregate records strictly by requested + effective config identity.
-
-    Same-named requested configs with differing ``effective_config`` are
-    never merged into one attribution group.
-    """
-    grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
-    requested_to_effective: dict[tuple[str, str], set[str]] = {}
-    for rec in records:
-        mp = str(rec["model_profile"])
-        wp = str(rec["workflow_profile"])
-        eff_id = str(rec["effective_config_id"])
-        requested_to_effective.setdefault((mp, wp), set()).add(eff_id)
-        key = (mp, wp, eff_id)
-        bucket = grouped.get(key)
-        if bucket is None:
-            bucket = {
-                "model_profile": mp,
-                "workflow_profile": wp,
-                "effective_config_id": eff_id,
-                "effective_config": dict(rec["effective_config"]),
-                "record_count": 0,
-                "attributable_count": 0,
-                "non_attributable_reasons": [],
+    def _ensure_stream(
+        self, cell_id: str, producer_id: str, stream_id: str, last_seq: int
+    ) -> None:
+        payload = self._meta.deps.cfg.freeze_row(
+            {
+                "experiment_id": self._meta.experiment_id,
+                "batch_id": self._meta.batch_id,
+                "cell_id": cell_id,
+                "producer_id": producer_id,
+                "stream_id": stream_id,
+                "metering_boundary": "synthetic_transport",
+                "last_seq": last_seq,
             }
-            grouped[key] = bucket
-        bucket["record_count"] += 1
-        if rec.get("attributable"):
-            bucket["attributable_count"] += 1
-        else:
-            reason = rec.get("non_attributable_reason")
-            if reason and reason not in bucket["non_attributable_reasons"]:
-                bucket["non_attributable_reasons"].append(reason)
-
-    for (mp, wp, _eff_id), bucket in grouped.items():
-        drifted = len(requested_to_effective.get((mp, wp), set())) > 1
-        bucket["effective_config_drifted"] = drifted
-        bucket["group_attributable"] = (
-            not drifted
-            and bucket["attributable_count"] == bucket["record_count"]
         )
-    return list(grouped.values())
+        self._custodian.register_stream(payload)
+        self._state.registered.add(stream_id)
 
+    def register_stream(self, stream: Row) -> None:
+        """Track stream watermark without double-counting dispatch seq."""
+        cid = str(stream["cell_id"])
+        pid = str(stream["producer_id"])
+        sid = str(stream["stream_id"])
+        target_seq = int(stream["last_seq"])
+        skey = (cid, pid, sid)
+        if sid not in self._state.registered:
+            self._ensure_stream(cid, pid, sid, 0)
+        prev = self._state.pending_seq.get(skey, 0)
+        self._state.pending_seq[skey] = max(prev, target_seq)
+        if sid in self._state.dispatched and target_seq > 0:
+            self._ensure_stream(cid, pid, sid, target_seq)
 
-def _resolve_profiles(
-    model_profile_names: Sequence[str],
-    workflow_profile_names: Sequence[str],
-    registry: ProfileRegistry,
-) -> tuple[list[ModelProfile], list[WorkflowProfile]]:
-    models = [registry.get_model(name) for name in model_profile_names]
-    workflows = [
-        registry.get_workflow(name) for name in workflow_profile_names
-    ]
-    return models, workflows
-
-
-def _resolve_cell_context(
-    question: MatrixQuestion,
-    model_profile: ModelProfile,
-    workflow_profile: WorkflowProfile,
-    bundle: _MatrixRuntimeBundle,
-) -> MatrixCellContext:
-    deps = _matrix_deps()
-    sub_id = workflow_profile.subgraph_id or "knowledge"
-    with deps["profiles"].evaluation_profile_scope(
-        model_profile=model_profile,
-        workflow_profile=workflow_profile,
-        registry=bundle.profile_registry,
-    ):
-        resolved_chat = deps["handler"].chat_kwargs(
-            bundle.config, bundle.sensitive
+    def record_dispatch(self, dispatch: Row) -> None:
+        """Forward outbound send attempt to Task 10 ``WitnessCustodian``."""
+        cid, pid, sid = (
+            str(dispatch["cell_id"]),
+            str(dispatch["producer_id"]),
+            str(dispatch["stream_id"]),
         )
-        resolved_retrieve = deps["handler"].retrieve_kwargs(bundle.config)
-        bundle.subgraph_registry.get_or_compile(
-            sub_id,
-            fingerprint_values={
-                "model_profile": model_profile.name,
-                "workflow_profile": workflow_profile.name,
-            },
-            workflow_profile=workflow_profile,
+        did, cat = str(dispatch["dispatch_id"]), str(dispatch["call_category"])
+        conf, ts = str(dispatch["dispatch_confirmation"]), str(dispatch["ts"])
+        if sid not in self._state.registered:
+            self._ensure_stream(cid, pid, sid, 0)
+        settle = {
+            "confirmed_sent": "settled_consumed",
+            "proved_unsent": "settled_released",
+        }.get(conf, "pending_unknown")
+        deps = self._meta.deps
+        row = deps.cfg.freeze_row(
+            {
+                "experiment_id": self._meta.experiment_id,
+                "batch_id": self._meta.batch_id,
+                "cell_id": cid,
+                "turn_id": deps.rec.derive_scoped_id("turn", cid, "-1"),
+                "turn_seq": 1,
+                "run_id": str(dispatch["run_id"]),
+                "producer_id": pid,
+                "stream_id": sid,
+                "call_id": str(dispatch["call_id"]),
+                "attempt_no": int(dispatch["attempt_no"]),
+                "dispatch_id": did,
+                "permit_id": deps.rec.derive_scoped_id("perm", did),
+                "generation": self._meta.generation,
+                "halt_version": 0,
+                "holder_ref": self._meta.holder_ref,
+                "process_identity": self._meta.process_identity,
+                "metering_boundary": "synthetic_transport",
+                "call_category": cat,
+                "counts_against_tool_budget": cat not in _NON_TOOL_CATS,
+                "request_digest": deps.rec.hash_canonical_json(
+                    {"cell_id": cid, "dispatch_id": did},
+                    "witness.request_digest",
+                ),
+                "recorded_ts": ts,
+                "dispatch_confirmation": conf,
+                "outcome": str(dispatch["outcome"]),
+                "settlement_state": settle,
+                "settled_ts": ts,
+            }
         )
-        deps["agent_reg"].get_cached_agent(
-            workflow_profile.agent_name,
-            lambda: {"agent": workflow_profile.agent_name},
-            deps["agent_reg"].agent_fingerprint_values(
-                workflow_profile=workflow_profile,
-                config=bundle.config,
-                sensitive_config=bundle.sensitive,
-            ),
-        )
-        workflow_sig = bundle.subgraph_registry.workflow_signature(
-            sub_id,
-            workflow_profile=workflow_profile,
-        )
-        agent_sig = deps["agent_reg"].agent_workflow_signature(
-            workflow_profile.agent_name,
-            workflow_profile=workflow_profile,
-        )
-        endpoint_summary = deps[
-            "lifecycle"
-        ].resolve_effective_endpoint_summary(
-            bundle.config,
-            service_alias=model_profile.service_alias,
-        )
-    identities = CellIdentities(
-        workflow_signature=workflow_sig,
-        cache_identity=_compute_cache_identity(
-            question, model_profile, workflow_profile, resolved_chat
-        ),
-        dedup_identity=_compute_dedup_identity(
-            question,
-            model_profile,
-            workflow_profile,
-            f"{workflow_sig[:16]}:{agent_sig[:8]}",
-            bundle.run_options,
-        ),
-    )
-    return MatrixCellContext(
-        question=question,
-        model_profile=model_profile,
-        workflow_profile=workflow_profile,
-        profile_kwargs=ResolvedProfileKwargs(
-            chat=resolved_chat, retrieve=resolved_retrieve
-        ),
-        endpoint_summary=endpoint_summary,
-        identities=identities,
-        run_options=bundle.run_options,
-    )
+        self._custodian.record_dispatch(row)
+        self._state.dispatched.add(sid)
+        pending = self._state.pending_seq.get((cid, pid, sid), 0)
+        if pending > 1:
+            self._ensure_stream(cid, pid, sid, pending)
+
+    def close_boundary(self, cutoff: Row) -> Row:
+        """Close custodian boundary and return read-only 2-key exporter ref."""
+        receipt = self._custodian.close_boundary(cutoff)
+        return self._meta.deps.exp.extract_exporter_reference(receipt)
 
 
-def _run_single_cell(
-    question: MatrixQuestion,
-    model_profile: ModelProfile,
-    workflow_profile: WorkflowProfile,
-    bundle: _MatrixRuntimeBundle,
-    executor: MatrixCellExecutor,
-) -> dict[str, Any]:
-    context = _resolve_cell_context(
-        question, model_profile, workflow_profile, bundle
-    )
-    return _build_cell_record(context, executor(context))
-
-
-def _default_questions() -> list[MatrixQuestion]:
-    return [
-        MatrixQuestion(
-            question_id=q["question_id"],
-            item_id=q["item_id"],
-            prompt=q["prompt"],
-        )
-        for q in DEFAULT_SYNTHETIC_QUESTIONS
-    ]
-
-
-def _build_matrix_summary(
-    records: Sequence[Mapping[str, Any]],
-    groups: Sequence[Mapping[str, Any]],
-) -> dict[str, int]:
-    attributable = sum(1 for rec in records if rec["attributable"])
-    return {
-        "total_cells": len(records),
-        "attributable_cells": attributable,
-        "non_attributable_cells": len(records) - attributable,
-        "distinct_effective_groups": len(groups),
-    }
-
-
-def _build_runtime_bundle(
-    run_options: MatrixRunOptions,
-) -> _MatrixRuntimeBundle:
-    profile_reg = (
-        run_options.registry
-        or _matrix_deps()["profiles"].DEFAULT_PROFILE_REGISTRY
-    )
-    config, sensitive = _offline_config_and_sensitive(
-        run_options.manifest_path
-    )
-    return _MatrixRuntimeBundle(
-        config=config,
-        sensitive=sensitive,
-        subgraph_registry=_default_subgraph_registry(),
-        profile_registry=profile_reg,
-        run_options=run_options,
-    )
-
-
-def run_matrix(
+def build_matrix_profiles(
     *,
-    model_profiles: Sequence[str] = (
-        "model-profile-a",
-        "model-profile-b",
-    ),
-    workflow_profiles: Sequence[str] = (
-        "knowledge-hybrid-v1",
-        "chat-direct-v1",
-    ),
-    questions: Sequence[MatrixQuestion] | None = None,
-    options: MatrixRunOptions | None = None,
-    executor: MatrixCellExecutor | None = None,
-) -> dict[str, Any]:
-    """Execute a controlled model x workflow evaluation matrix offline."""
-    run_options = options or MatrixRunOptions()
-    if run_options.budget < 1:
-        raise ValueError("budget must be >= 1")
-    bundle = _build_runtime_bundle(run_options)
-    models, workflows = _resolve_profiles(
-        model_profiles, workflow_profiles, bundle.profile_registry
+    registry: Any | None = None,
+    deployment_manifest: Mapping[str, Mapping[str, Any]] | None = None,
+) -> Row:
+    """Build the finite server-owned C5 matrix profile catalog."""
+    deps = _load_deps()
+    return deps.mat_profiles.build_matrix_profiles_impl(
+        deps, registry=registry, deployment_manifest=deployment_manifest
     )
-    resolved_questions = (
-        list(questions) if questions is not None else _default_questions()
-    )
-    if not resolved_questions:
-        raise ValueError("questions must not be empty")
 
-    _matrix_deps()["agent_reg"].clear_agent_registry()
-    cell_executor = executor or _default_offline_executor
-    records = [
-        _run_single_cell(
-            question, model_profile, workflow_profile, bundle, cell_executor
-        )
-        for question in resolved_questions
-        for model_profile in models
-        for workflow_profile in workflows
-    ]
-    apply_cross_cell_invariants(records)
-    groups = group_matrix_records(records)
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "seed": run_options.seed,
-        "replicate_id": run_options.replicate_id,
-        "model_profiles": [m.name for m in models],
-        "workflow_profiles": [w.name for w in workflows],
-        "records": records,
-        "groups": groups,
-        "summary": _build_matrix_summary(records, groups),
+
+async def default_synthetic_matrix_executor(
+    cell_input: Row, context: RunContext
+) -> Row:
+    """Deterministic offline double sharing ``execute_projection``."""
+    return _load_deps().mat_profiles.default_synthetic_matrix_executor_impl(
+        cell_input, context, _load_deps(), _abort
+    )
+
+
+def _open_witness_bridge(
+    plan: Row, trust: Row, witness_dir: Path | None, deps: _BotDeps
+) -> _MatrixWitnessBridge:
+    exp_id, batch_id = str(plan["experiment_id"]), str(plan["batch_id"])
+    assigned = tuple(str(c["cell_id"]) for c in plan["assigned_cells"])
+    common = {
+        "experiment_id": exp_id,
+        "batch_id": batch_id,
+        "witness_ref": deps.rec.derive_scoped_id("wit", batch_id),
+        "assigned_cell_ids": assigned,
     }
+    custodian = (
+        deps.exp.WitnessCustodian(**common, witness_dir=witness_dir)
+        if witness_dir is not None
+        else deps.exp.InMemoryWitnessCustodian(**common)
+    )
+    holder = str(trust["holder_ref"])
+    gen = deps.rec.require_int(
+        trust["authority_generation"], "trust.authority_generation", minimum=1
+    )
+    bridge = _MatrixWitnessBridge(
+        custodian,
+        _BridgeMeta(
+            experiment_id=exp_id,
+            batch_id=batch_id,
+            holder_ref=holder,
+            process_identity=deps.exp.mint_process_identity(holder),
+            generation=gen,
+            deps=deps,
+        ),
+    )
+    bridge.pre_register_cells(plan, MATRIX_PRODUCER_ID)
+    return bridge
 
 
-def load_questions_file(path: Path) -> list[MatrixQuestion]:
-    """Load matrix evaluation questions from a JSON or JSONL file."""
-    raw = path.read_text(encoding="utf-8")
-    items: Any
-    if path.suffix.lower() == ".jsonl":
-        items = [json.loads(line) for line in raw.splitlines() if line.strip()]
-    else:
-        parsed = json.loads(raw)
-        items = (
-            parsed["questions"]
-            if isinstance(parsed, Mapping) and "questions" in parsed
-            else parsed
+@dataclass(frozen=True, slots=True)
+class _SealInputs:
+    """Grouped execution outputs passed into boundary closing and sealing."""
+
+    plan: Row
+    binding: Row
+    snapshot: Row
+    witness_bridge: _MatrixWitnessBridge
+    commit_sha: str
+
+
+def _close_and_seal_pack(
+    inputs: _SealInputs,
+    output_dir: Path,
+    options: Mapping[str, Any],
+    deps: _BotDeps,
+) -> Row:
+    cutoff_ts = str(options.get("cutoff_ts", DEFAULT_CUTOFF_TS))
+    exported_ts = str(options.get("exported_ts", DEFAULT_EXPORTED_TS))
+    exporter_ref = inputs.witness_bridge.close_boundary(
+        deps.cfg.freeze_row(
+            {
+                "experiment_id": str(inputs.plan["experiment_id"]),
+                "batch_id": str(inputs.plan["batch_id"]),
+                "observation_id": str(inputs.binding["observation_id"]),
+                "cutoff_ts": cutoff_ts,
+                "assigned_cell_ids": tuple(
+                    str(c["cell_id"]) for c in inputs.plan["assigned_cells"]
+                ),
+            }
         )
-    if not isinstance(items, list) or not items:
-        raise ValueError("questions file must contain a non-empty list")
-    questions: list[MatrixQuestion] = []
-    for idx, item in enumerate(items, start=1):
-        if not isinstance(item, Mapping):
-            raise ValueError(f"question entry #{idx} must be an object")
-        qid = str(item.get("question_id") or f"q-{idx:03d}")
-        item_id = str(item.get("item_id") or qid)
-        prompt = str(item.get("prompt") or item.get("user_query") or "")
-        if not prompt.strip():
-            raise ValueError(f"question {qid} is missing prompt text")
-        questions.append(
-            MatrixQuestion(question_id=qid, item_id=item_id, prompt=prompt)
+    )
+    contract_sha = (
+        options.get("contract_manifest_sha256") or _resolve_contract_sha()
+    )
+    registration = deps.exp.seal_batch(
+        inputs.snapshot,
+        output_dir,
+        witness_ref=str(exporter_ref["witness_ref"]),
+        witness_manifest_sha256=str(exporter_ref["witness_manifest_sha256"]),
+        contract_manifest_sha256=contract_sha,
+        producer_commit=inputs.commit_sha,
+        observation_id=str(inputs.binding["observation_id"]),
+        cutoff_ts=cutoff_ts,
+        exported_ts=exported_ts,
+    )
+    reg_path = options.get("registration_path")
+    if reg_path is not None:
+        reg_bytes = (
+            deps.rec.encode_canonical_json(
+                deps.cfg.thaw_row(registration), "registration"
+            )
+            + b"\n"
         )
-    return questions
+        _write_registration_atomic(reg_path, reg_bytes, "registration")
+    return registration
 
 
-def _parse_csv_list(raw_values: Sequence[str]) -> list[str]:
-    result: list[str] = []
-    for entry in raw_values:
-        for part in entry.split(","):
-            cleaned = part.strip()
-            if cleaned and cleaned not in result:
-                result.append(cleaned)
-    return result
+def execute_matrix_pack(
+    projection_bytes: bytes,
+    binding: Row,
+    trust: Row,
+    output_dir: Path,
+    **options: Unpack[MatrixPackOptions],
+) -> Row:
+    """Validate projection, run ``execute_projection``, witness, and seal."""
+    deps = _load_deps()
+    deps.rec.validate_option_keys(
+        options, required=frozenset(), allowed=_MATRIX_OPT_KEYS, prefix="opt"
+    )
+    _check_new_dest(output_dir, "dest")
+    reg_path = options.get("registration_path")
+    if reg_path is not None:
+        _check_new_dest(reg_path, "registration")
+    _check_ts_window(
+        options.get("cutoff_ts", DEFAULT_CUTOFF_TS),
+        options.get("exported_ts", DEFAULT_EXPORTED_TS),
+        "seal",
+    )
+    profs = options.get("allowed_profiles") or build_matrix_profiles()
+    commit_sha = options.get("producer_commit") or _resolve_head_commit()
+    shas = dict(options.get("expected_shas") or {"producer_sha": commit_sha})
+    plan = deps.exp.read_projection(
+        projection_bytes,
+        binding,
+        trust,
+        allowed_profiles=profs,
+        expected_shas=shas,
+        now_ts=options.get("now_ts") or _utc_ms(datetime.now(UTC)),
+    )
+    if trust["contract_version"] != int(deps.cfg.SCHEMA_VERSION):
+        _abort("invalid_contract_version", "trust.contract_version")
+    if trust["allowed_scope"] != "offline_synthetic":
+        _abort("disallowed_scope", "trust.allowed_scope")
+    witness_bridge = _open_witness_bridge(
+        plan, trust, options.get("witness_dir"), deps
+    )
+    ctx = deps.exp.RunContext(
+        projection=plan,
+        executor=options.get("executor") or default_synthetic_matrix_executor,
+        recorder=deps.exp.Recorder(),
+        clock=_make_clock(),
+        allowed_profiles=profs,
+        observation_mode="synthetic",
+        producer_id=MATRIX_PRODUCER_ID,
+        witness=witness_bridge,
+    )
+    snapshot = _run_coro(deps.exp.execute_projection(plan, ctx))
+    return _close_and_seal_pack(
+        _SealInputs(plan, binding, snapshot, witness_bridge, commit_sha),
+        output_dir,
+        options,
+        deps,
+    )
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--model-profiles",
-        nargs="+",
-        default=["model-profile-a", "model-profile-b"],
-        help="Model profile names (comma-separated or space-separated).",
+def _build_parser() -> _StrictParser:
+    parser = _StrictParser(
+        prog="run_model_workflow_matrix",
+        allow_abbrev=False,
+        description="Run a validated C5 projection and seal an 8-file pack.",
     )
-    parser.add_argument(
-        "--workflow-profiles",
-        nargs="+",
-        default=["knowledge-hybrid-v1", "chat-direct-v1"],
-        help="Workflow profile names (comma-separated or space-separated).",
-    )
-    parser.add_argument(
-        "--questions",
-        type=Path,
-        default=None,
-        help="Optional JSON or JSONL file with evaluation questions.",
-    )
-    parser.add_argument(
-        "--seed",
-        type=int,
-        default=0,
-        help="Deterministic evaluation seed.",
-    )
-    parser.add_argument(
-        "--budget",
-        type=int,
-        default=10,
-        help="Maximum call budget per matrix cell.",
-    )
-    parser.add_argument(
-        "--replicate-id",
-        default="rep-1",
-        help="Replicate identifier for task dedup isolation.",
-    )
-    parser.add_argument(
-        "--manifest-path",
-        type=Path,
-        default=None,
-        help="Optional deployment manifest JSON path.",
-    )
-    parser.add_argument(
-        "--format",
-        choices=("json", "jsonl"),
-        default=None,
-        help="Output format (defaults to jsonl for .jsonl output, else json).",
-    )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=None,
-        help="Output path (defaults to stdout).",
-    )
+    add = parser.add_argument
+    add("--projection", type=Path, required=True, help="Projection JSON path.")
+    add("--binding", type=Path, required=True, help="External binding path.")
+    add("--output-dir", type=Path, required=True, help="New pack directory.")
+    add("--synthetic", action="store_true", help="Authorize offline double.")
+    add("--test-witness-dir", type=Path, default=None, help="Test witness.")
+    add("--registration-out", type=Path, default=None, help="Out-of-band reg.")
+    add("--cutoff-ts", default=DEFAULT_CUTOFF_TS, help="UTC ms cutoff ts.")
+    add("--exported-ts", default=DEFAULT_EXPORTED_TS, help="UTC ms export ts.")
     return parser
 
 
+def _validate_witness_path(
+    wit_dir: Path,
+    forbidden_paths: tuple[Path, ...],
+) -> None:
+    _assert_no_symlinks(wit_dir, "cli.test_witness_dir")
+    for forbidden in forbidden_paths:
+        if _paths_overlap(wit_dir, forbidden):
+            _abort("witness_inside_run_dir", "cli.test_witness_dir")
+    w_mode = _stat_mode(wit_dir, "cli.test_witness_dir")
+    if w_mode is not None:
+        if not stat.S_ISDIR(w_mode):
+            _abort("invalid_path", "cli.test_witness_dir")
+        if list(wit_dir.iterdir()):
+            _abort("witness_dir_not_empty", "cli.test_witness_dir")
+
+
+def _validate_trust_env(ns: argparse.Namespace) -> Path:
+    is_testing = os.environ.get(_TESTING_ENV) == "1"
+    raw_trust = os.environ.get(_TRUST_ENV, "")
+    if not is_testing:
+        if raw_trust:
+            _abort("test_trust_requires_testing_env", f"env.{_TRUST_ENV}")
+        if ns.test_witness_dir is not None:
+            _abort("test_witness_requires_testing_env", "cli.test_witness_dir")
+        _abort("missing_trust_lock", f"env.{_TRUST_ENV}")
+    if not raw_trust.strip() or "\x00" in raw_trust:
+        _abort("missing_trust_lock", f"env.{_TRUST_ENV}")
+    trust_path = Path(raw_trust)
+    _assert_no_symlinks(trust_path, f"env.{_TRUST_ENV}")
+    t_mode = _stat_mode(trust_path, f"env.{_TRUST_ENV}")
+    if t_mode is None or not stat.S_ISREG(t_mode):
+        _abort("missing_trust_file", f"env.{_TRUST_ENV}")
+    return trust_path
+
+
+def _validate_cli_request(argv: Sequence[str] | None) -> _CliRequest:
+    ns = _build_parser().parse_args(argv)
+    if not ns.synthetic:
+        _abort("live_authorization_required", "cli.authorization")
+    trust = _validate_trust_env(ns)
+    proj, bind, out = ns.projection, ns.binding, ns.output_dir
+    wit, reg = ns.test_witness_dir, ns.registration_out or (
+        out.parent / "registration.json"
+    )
+    _assert_no_symlinks(proj, "cli.projection")
+    _assert_no_symlinks(bind, "cli.binding")
+    _check_new_dest(out, "cli.output_dir")
+    _check_new_dest(reg, "cli.registration_out")
+    _check_ts_window(ns.cutoff_ts, ns.exported_ts, "cli")
+    if any(_paths_overlap(trust, p) for p in (proj.parent, bind.parent, out)):
+        _abort("trust_inside_run_dir", f"env.{_TRUST_ENV}")
+    if _paths_overlap(reg, out) or _paths_overlap(reg, trust):
+        _abort("registration_inside_output_dir", "cli.registration_out")
+    if wit is not None:
+        _validate_witness_path(
+            wit, (out, proj.parent, bind.parent, trust, reg)
+        )
+    paths = _CliPaths(proj, bind, out, trust, wit, reg)
+    return _CliRequest(paths, str(ns.cutoff_ts), str(ns.exported_ts))
+
+
+def _emit_cli_error(code: str, path: str) -> int:
+    sys.stderr.write(f"{code} at {path}\n")
+    return 2
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint for offline model x workflow matrix execution."""
-    parser = _build_parser()
-    args = parser.parse_args(argv)
+    """Run the official C5 matrix CLI and return 0 on success or 2 on error."""
     try:
-        questions = (
-            load_questions_file(args.questions)
-            if args.questions is not None
-            else None
+        req = _validate_cli_request(argv)
+    except _MatrixCliError as exc:
+        return _emit_cli_error(exc.code, exc.path)
+    deps = _load_deps()
+    try:
+        proj_bytes = _read_bounded_file(req.paths.projection, "projection")
+        binding = _read_strict_object(req.paths.binding, "binding", deps)
+        trust = _read_strict_object(req.paths.trust, "trust", deps)
+        execute_matrix_pack(
+            proj_bytes,
+            binding,
+            trust,
+            req.paths.output_dir,
+            witness_dir=req.paths.witness_dir,
+            registration_path=req.paths.registration,
+            cutoff_ts=req.cutoff_ts,
+            exported_ts=req.exported_ts,
         )
-        run_options = MatrixRunOptions(
-            seed=args.seed,
-            budget=args.budget,
-            replicate_id=args.replicate_id,
-            manifest_path=(
-                str(args.manifest_path)
-                if args.manifest_path is not None
-                else None
-            ),
-        )
-        result = run_matrix(
-            model_profiles=_parse_csv_list(args.model_profiles),
-            workflow_profiles=_parse_csv_list(args.workflow_profiles),
-            questions=questions,
-            options=run_options,
-        )
-    except (
-        FileNotFoundError,
-        KeyError,
-        ValueError,
-        json.JSONDecodeError,
-    ) as exc:
-        print(f"run_model_workflow_matrix: {exc}", file=sys.stderr)
-        return 2
-
-    output_format = args.format
-    if output_format is None:
-        if args.output is not None and args.output.suffix.lower() == ".jsonl":
-            output_format = "jsonl"
-        else:
-            output_format = "json"
-
-    if output_format == "jsonl":
-        rendered = "".join(
-            json.dumps(rec, sort_keys=True) + "\n" for rec in result["records"]
-        )
-    else:
-        rendered = json.dumps(result, indent=2, sort_keys=True) + "\n"
-
-    if args.output is None or str(args.output) == "-":
-        sys.stdout.write(rendered)
-        return 0
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(rendered, encoding="utf-8")
+    except (_MatrixCliError, deps.exp.ExperimentError) as exc:
+        return _emit_cli_error(exc.code, exc.path)
     return 0
 
 

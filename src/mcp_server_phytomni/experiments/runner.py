@@ -44,6 +44,12 @@ from ._runner_dispatch import (
     notify_witness,
     run_controlled_data_agent,
 )
+from ._runner_projection import (
+    CutoffGate,
+    ExecuteProjectionOptions,
+    ProjectionHooks,
+    execute_projection_impl,
+)
 from .dialogue import advance_turn, route_turn
 from .export import record_cell_facts
 from .intervention import bind_intervention, replay_stage
@@ -51,8 +57,10 @@ from .recording import RunContext, fail, word_set
 from .recovery import check_holder_boundary
 
 __all__ = [
+    "CutoffGate",
     "ProjectionOptions",
     "advance_turn",
+    "execute_projection",
     "read_projection",
     "replay_stage",
     "route_turn",
@@ -873,6 +881,20 @@ async def run_cell(
     return summary
 
 
+async def execute_projection(
+    plan: Row,
+    context: RunContext,
+    **options: Unpack[ExecuteProjectionOptions],
+) -> Row:
+    """Execute a validated projection through the shared scheduling path."""
+    return await execute_projection_impl(
+        plan,
+        context,
+        hooks=ProjectionHooks(run_cell, _enforce_runner_boundary),
+        options=options,
+    )
+
+
 async def run_projection(
     projection: Row,
     context: RunContext,
@@ -881,34 +903,12 @@ async def run_projection(
     holder_guard: Row | None = None,
 ) -> Row:
     """Run every assigned cell in projection and return a frozen snapshot."""
-    if not isinstance(projection, Mapping):
-        fail("invalid_type", "projection")
-    enc = rec.encode_canonical_json
-    if enc(
-        rec.thaw_strict_json(projection, "projection"), "projection"
-    ) != enc(
-        rec.thaw_strict_json(context.projection, "projection"), "projection"
-    ):
-        fail("trust_projection_mismatch", "projection")
-    trusted = context.projection
-    _enforce_runner_boundary(
-        "startup",
-        holder_guard,
-        expected_exp_id=str(trusted["experiment_id"]),
-    )
-    for cell in trusted["assigned_cells"]:
-        await run_cell(
-            cell,
-            context,
-            intervention_catalog=intervention_catalog,
-            holder_guard=holder_guard,
-        )
-    return context.recorder.snapshot(
-        experiment_id=str(trusted["experiment_id"]),
-        batch_id=str(trusted["batch_id"]),
-        plan_digest=str(trusted["plan_digest"]),
-        projection_digest=str(trusted["projection_digest"]),
-        assigned_cell_ids=[
-            str(cell["cell_id"]) for cell in trusted["assigned_cells"]
-        ],
+    return await execute_projection_impl(
+        projection,
+        context,
+        hooks=ProjectionHooks(run_cell, _enforce_runner_boundary),
+        options={
+            "intervention_catalog": intervention_catalog,
+            "holder_guard": holder_guard,
+        },
     )

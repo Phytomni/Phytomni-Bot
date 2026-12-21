@@ -45,6 +45,18 @@ from mcp_server_phytomni.contracts.run_digests import (
     stage_section_digest,
 )
 
+from ._export_cutoff import (
+    BatchRow,
+    ExportHooks,
+    ReviseOptions,
+    check_no_symlinks,
+    extract_assigned,
+    extract_tables,
+    registration_dict,
+    seal_cutoff_snapshot_impl,
+)
+from ._export_revision import revise_batch_impl
+from ._runner_projection import CutoffGate
 from .recording import (
     TABLE_KINDS,
     AttemptOutcome,
@@ -71,7 +83,15 @@ from .recording import (
     word_set,
 )
 
-__all__ = ["SealOptions", "build_pack", "record_cell_facts", "seal_batch"]
+__all__ = [
+    "BatchRow",
+    "SealOptions",
+    "build_pack",
+    "record_cell_facts",
+    "revise_batch",
+    "seal_batch",
+    "seal_cutoff_snapshot",
+]
 
 _SEAL_KEYS: Final[frozenset[str]] = word_set(
     "witness_ref witness_manifest_sha256 contract_manifest_sha256 "
@@ -163,80 +183,15 @@ def _parse_seal_inputs(options: Mapping[str, Any]) -> _SealInputs:
     )
 
 
-def _check_no_symlinks(path: Path) -> None:
-    probe = path
-    while True:
-        if probe.is_symlink():
-            raise ExperimentError("invalid_path", "dest")
-        parent = probe.parent
-        if parent == probe:
-            break
-        probe = parent
-    parts = path.parts
-    if parts:
-        cur = Path(parts[0])
-        if cur.is_symlink():
-            raise ExperimentError("invalid_path", "dest")
-        for part in parts[1:]:
-            cur = cur / part
-            if cur.is_symlink():
-                raise ExperimentError("invalid_path", "dest")
-
-
 def _check_dest_path(dest: Any) -> Path:
     if not isinstance(dest, Path):
         raise ExperimentError("invalid_path", "dest")
-    _check_no_symlinks(dest)
-    _check_no_symlinks(Path(os.path.abspath(dest)))
+    check_no_symlinks(dest, "dest")
     if dest.exists():
         raise ExperimentError("destination_exists", "dest")
     if not dest.parent.is_dir():
         raise ExperimentError("invalid_path", "dest.parent")
     return dest
-
-
-def _extract_assigned(snapshot: Mapping[str, Any]) -> tuple[Rows, list[str]]:
-    raw_assigned = snapshot.get("assigned")
-    if not is_sequence(raw_assigned):
-        raise ExperimentError("invalid_format", "snapshot.assigned")
-    cell_ids: list[str] = []
-    seen: set[str] = set()
-    rows: list[Row] = []
-    for idx, entry in enumerate(raw_assigned):
-        if not isinstance(entry, Mapping) or set(entry.keys()) != {"cell_id"}:
-            raise ExperimentError(
-                "invalid_format", f"snapshot.assigned[{idx}]"
-            )
-        cid = require_token(
-            entry["cell_id"], "id", f"snapshot.assigned[{idx}].cell_id"
-        )
-        if cid in seen:
-            raise ExperimentError(
-                "duplicate_key", f"snapshot.assigned[{idx}].cell_id"
-            )
-        seen.add(cid)
-        cell_ids.append(cid)
-        rows.append(freeze_row({"cell_id": cid}))
-    return tuple(rows), sorted(cell_ids)
-
-
-def _extract_tables(snapshot: Mapping[str, Any]) -> dict[str, Rows]:
-    tables: dict[str, Rows] = {}
-    for kind in TABLE_KINDS:
-        raw_rows = snapshot.get(kind)
-        if not is_sequence(raw_rows):
-            raise ExperimentError("invalid_format", f"snapshot.{kind}")
-        converted: list[Row] = []
-        for idx, item in enumerate(raw_rows):
-            if not isinstance(item, Mapping):
-                raise ExperimentError(
-                    "invalid_format", f"snapshot.{kind}[{idx}]"
-                )
-            converted.append(
-                freeze_row(thaw_strict_json(item, f"snapshot.{kind}[{idx}]"))
-            )
-        tables[kind] = tuple(converted)
-    return tables
 
 
 def _build_manifest_base(
@@ -345,8 +300,8 @@ def _assemble_and_validate_pack(
         raise ExperimentError(
             "invalid_schema_version", "snapshot.schema_version"
         )
-    assigned_rows, assigned_ids = _extract_assigned(snapshot)
-    tables = _extract_tables(snapshot)
+    assigned_rows, assigned_ids = extract_assigned(snapshot)
+    tables = extract_tables(snapshot)
     scenario_ids: set[str] = set()
     for idx, row in enumerate(tables["scenarios"]):
         cid = row.get("cell_id")
@@ -431,14 +386,42 @@ def seal_batch(
     _publish_atomic(target, raw_files, manifest_bytes)
     manifest = final_pack.manifest
     return freeze_row(
-        {
-            "schema_version": SCHEMA_VERSION,
-            "experiment_id": manifest["experiment_id"],
-            "batch_id": manifest["batch_id"],
-            "observation_id": manifest["observation_id"],
-            "batch_revision": manifest["batch_revision"],
-            "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
-        }
+        registration_dict(manifest, hashlib.sha256(manifest_bytes).hexdigest())
+    )
+
+
+def _export_hooks() -> ExportHooks:
+    return ExportHooks(
+        _parse_seal_inputs,
+        _check_dest_path,
+        _assemble_and_validate_pack,
+        _publish_atomic,
+        build_pack,
+    )
+
+
+def seal_cutoff_snapshot(
+    snapshot: Row,
+    dest: Path,
+    *,
+    gate: CutoffGate | None = None,
+    **options: Unpack[SealOptions],
+) -> BatchRow:
+    """Lock cutoff cross-section without cancelling in-flight sends."""
+    return seal_cutoff_snapshot_impl(
+        snapshot, dest, gate=gate, seal_options=options, hooks=_export_hooks()
+    )
+
+
+def revise_batch(
+    prior: Row,
+    snapshot: Row,
+    evidence: Row,
+    **options: Unpack[ReviseOptions],
+) -> BatchRow:
+    """Revise, retransmit, or reconcile a sealed C5 batch under proof."""
+    return revise_batch_impl(
+        prior, snapshot, evidence, options=options, hooks=_export_hooks()
     )
 
 
