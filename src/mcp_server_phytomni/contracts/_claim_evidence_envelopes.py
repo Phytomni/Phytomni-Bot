@@ -41,10 +41,10 @@ from .canonical_json import canonical_sha256
 class EvidenceRef(_Strict):
     """Outer artifact reference for one authorized C3 v2 bundle view."""
 
-    kind: Literal["artifact"] = "artifact"
+    kind: Literal["artifact"]
     id: _Id
-    artifact_type: Literal["claim_evidence"] = "claim_evidence"
-    schema_version: _SchemaVersion2 = 2
+    artifact_type: Literal["claim_evidence"]
+    schema_version: _SchemaVersion2
     answer_identity: AnswerIdentity
     verification_id: _Id
     view_id: _Id
@@ -67,7 +67,7 @@ class InlineTransportMetadata(_Strict):
 class ClaimEvidenceDeliveryEnvelope(_Strict):
     """Tri-state outer envelope enforcing inline/reference/unavailable."""
 
-    schema_version: _SchemaVersion2 = 2
+    schema_version: _SchemaVersion2
     delivery_state: DeliveryState
     bundle: EvidenceBundle | None = None
     transport_metadata: InlineTransportMetadata | None = None
@@ -79,6 +79,10 @@ class ClaimEvidenceDeliveryEnvelope(_Strict):
         state = self.delivery_state
         if state == "inline":
             if self.bundle is None or self.transport_metadata is None:
+                raise ClaimEvidenceContractError(
+                    "invalid_format", "delivery_state"
+                )
+            if self.bundle.answer_identity.kind == "v2":
                 raise ClaimEvidenceContractError(
                     "invalid_format", "delivery_state"
                 )
@@ -125,8 +129,8 @@ class ClaimEvidenceDeliveryEnvelope(_Strict):
 class LegacyUncollectedEnvelope(_Strict):
     """Outer marker for legacy messages collected prior to C3 v2."""
 
-    status: Literal["unverified"] = "unverified"
-    reason: Literal["legacy_not_collected"] = "legacy_not_collected"
+    status: Literal["unverified"]
+    reason: Literal["legacy_not_collected"]
     answer_identity: AnswerIdentity
     source_schema_version: Literal[1] | None = None
 
@@ -190,7 +194,7 @@ def compute_page_sha256(page_body: Mapping[str, Any]) -> str:
 class EvidencePage(_Strict):
     """Authorized paginated inventory or per-claim evidence detail view."""
 
-    schema_version: _SchemaVersion2 = 2
+    schema_version: _SchemaVersion2
     view: Literal["inventory", "detail"]
     claim_id: _Id | None = None
     answer_identity: AnswerIdentity
@@ -245,7 +249,7 @@ class EvidencePage(_Strict):
 class ViewRenewalResult(_Strict):
     """Result of re-authorizing a view reference for an existing record."""
 
-    schema_version: _SchemaVersion2 = 2
+    schema_version: _SchemaVersion2
     verification_id: _Id
     claim_evidence_ref: EvidenceRef
     redacted_material_count: _NonNegInt
@@ -265,7 +269,7 @@ class ViewRenewalResult(_Strict):
 class ReviewVerificationBinding(_Strict):
     """Verification state attached to a Review pause or approval payload."""
 
-    schema_version: _SchemaVersion2 = 2
+    schema_version: _SchemaVersion2
     answer_identity: AnswerIdentity
     verification_id: _Id
     answer_sha256: _Sha256
@@ -303,7 +307,8 @@ class ReviewVerificationBinding(_Strict):
                     "invalid_format", "delivery_state"
                 )
         elif (
-            self.claim_evidence_ref is not None
+            self.answer_identity.kind == "v2"
+            or self.claim_evidence_ref is not None
             or self.unavailable_reason is not None
         ):
             raise ClaimEvidenceContractError(
@@ -320,7 +325,7 @@ class ReviewVerificationBinding(_Strict):
 
 
 class _ExportLineBase(_Strict):
-    schema_version: _SchemaVersion2 = 2
+    schema_version: _SchemaVersion2
     batch_id: _Id
     record_seq: _PosInt
     line_seq: _PosInt
@@ -331,7 +336,7 @@ class _ExportLineBase(_Strict):
 class ClaimExportHeaderLine(_ExportLineBase, _RecordSummaryFields):
     """First JSONL line summarizing one exported verification record."""
 
-    line_type: Literal["header"] = "header"
+    line_type: Literal["header"]
     answer_identity: AnswerIdentity
     verification_id: _Id | None
     record_kind: RecordKind | None
@@ -350,6 +355,7 @@ class ClaimExportHeaderLine(_ExportLineBase, _RecordSummaryFields):
             bad_state = (
                 any(item is not None for item in nullable)
                 or self.inventory_status != "not_collected"
+                or self.verification_status in ("complete", "running")
                 or bool(self.claim_count or self.row_count)
             )
             if bad_state:
@@ -357,6 +363,10 @@ class ClaimExportHeaderLine(_ExportLineBase, _RecordSummaryFields):
                     "invalid_format", "bundle_state"
                 )
             return self
+        if self.inventory_status == "not_collected":
+            raise ClaimEvidenceContractError(
+                "invalid_format", "inventory_status"
+            )
         if (
             self.verification_id is None
             or self.record_kind is None
@@ -388,7 +398,7 @@ class ClaimExportHeaderLine(_ExportLineBase, _RecordSummaryFields):
 class ClaimExportClaimLine(_ExportLineBase):
     """One exported claim inventory record within a JSONL batch."""
 
-    line_type: Literal["claim"] = "claim"
+    line_type: Literal["claim"]
     verification_id: _Id
     claim: ClaimInventoryItem
 
@@ -402,7 +412,7 @@ class ClaimExportClaimLine(_ExportLineBase):
 class ClaimExportEvidenceLine(_ExportLineBase):
     """One exported claim evidence row within a JSONL batch."""
 
-    line_type: Literal["evidence"] = "evidence"
+    line_type: Literal["evidence"]
     verification_id: _Id
     evidence: ClaimEvidenceRow
 
@@ -416,7 +426,7 @@ class ClaimExportEvidenceLine(_ExportLineBase):
 class ClaimExportEndLine(_ExportLineBase):
     """Final JSONL line sealing counts and digest for one record."""
 
-    line_type: Literal["end"] = "end"
+    line_type: Literal["end"]
     verification_id: _Id | None
     claim_count: _NonNegInt
     row_count: _NonNegInt

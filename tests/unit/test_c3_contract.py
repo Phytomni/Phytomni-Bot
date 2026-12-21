@@ -363,8 +363,12 @@ def test_c3_version_pairs_and_s6_boundary() -> None:
         _assert_mutation_err(mutate, "invalid_format", frag)
 
     legacy = LegacyUncollectedEnvelope(
+        status="unverified",
+        reason="legacy_not_collected",
         answer_identity=AnswerIdentityNonV2(
-            answer_id="ans-legacy-1", answer_sha256=_ANSWER_SHA256
+            kind="non_v2",
+            answer_id="ans-legacy-1",
+            answer_sha256=_ANSWER_SHA256,
         ),
         source_schema_version=1,
     )
@@ -530,6 +534,53 @@ def test_unsupported_fields_conflicts_and_limits() -> None:
     ok_conflict["claim_inventory"][0]["has_conflict"] = True
     ok_conflict["claim_evidence"][1]["relation"] = "contradicts"
     assert parse_bundle(_to_bytes(ok_conflict)).claim_inventory[0].has_conflict
+
+    # Required wire keys cannot be omitted.
+    _assert_mutation_err(
+        lambda p: p["claim_evidence"][0].pop("associations"),
+        "invalid_format",
+        "claim_evidence[0].associations",
+    )
+    _assert_mutation_err(
+        lambda p: p["answer_identity"].pop("kind"),
+        "invalid_format",
+        "answer_identity",
+    )
+
+    # Finding 1: unsupported requires claim.check_status == "complete";
+    # non-checkable/unrequested/out-of-scope claims reject literature rows.
+    for bad_status, extra in (
+        ("not_requested", {}),
+        (
+            "out_of_scope",
+            {"in_target_scope": False, "scope_status": "out_of_scope"},
+        ),
+        ("running", {}),
+        ("incomplete", {"incomplete_reason": "timeout"}),
+        ("no_checkable_material", {}),
+    ):
+        _assert_mutation_err(
+            lambda p, st=bad_status, ex=extra: p["claim_inventory"][2].update(
+                check_status=st, **ex
+            ),
+            "invalid_format",
+            "claim_evidence[3].relation",
+        )
+    for lit_blocked, extra in (
+        ("not_requested", {}),
+        (
+            "out_of_scope",
+            {"in_target_scope": False, "scope_status": "out_of_scope"},
+        ),
+        ("no_checkable_material", {}),
+    ):
+        _assert_mutation_err(
+            lambda p, st=lit_blocked, ex=extra: p["claim_inventory"][0].update(
+                check_status=st, **ex
+            ),
+            "invalid_format",
+            "claim_evidence[0].relation",
+        )
 
 
 def test_identity_branches_and_status_rules() -> None:

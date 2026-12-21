@@ -236,7 +236,7 @@ class _Versioned(_Strict):
 class AnswerIdentityV2(_Strict):
     """Execution V2 answer identity bound to one frozen visible digest."""
 
-    kind: Literal["v2"] = "v2"
+    kind: Literal["v2"]
     execution_id: _Id
     message_id: _Id
     output_revision: _NonNegInt
@@ -246,7 +246,7 @@ class AnswerIdentityV2(_Strict):
 class AnswerIdentityNonV2(_Strict):
     """Non-V2 answer identity bound to one stable ID and UTF-8 digest."""
 
-    kind: Literal["non_v2"] = "non_v2"
+    kind: Literal["non_v2"]
     answer_id: _Id
     answer_sha256: _Sha256
 
@@ -432,7 +432,7 @@ class ClaimEvidenceRow(_Strict):
     verification_origin: VerificationOrigin | None = None
     associations: Annotated[
         tuple[EvidenceAssociation, ...], BeforeValidator(_as_tuple)
-    ] = ()
+    ]
 
     @model_validator(mode="after")
     def _check_row(self) -> ClaimEvidenceRow:
@@ -615,6 +615,7 @@ class EvidenceBundle(_RecordSummaryFields):
             if row_key in seen_keys:
                 raise ClaimEvidenceContractError("identifier_conflict", base)
             seen_keys.add(row_key)
+            self._check_claim_status_relation(row, claim, base)
             rels = relations_by_claim.setdefault(row.claim_id, set())
             if row.relation == "unsupported" and rels:
                 raise ClaimEvidenceContractError(
@@ -634,6 +635,26 @@ class EvidenceBundle(_RecordSummaryFields):
                 raise ClaimEvidenceContractError(
                     "invalid_format", f"claim_inventory[{ci}].has_conflict"
                 )
+
+    @staticmethod
+    def _check_claim_status_relation(
+        row: ClaimEvidenceRow,
+        claim: ClaimInventoryItem,
+        base: str,
+    ) -> None:
+        if row.relation == "unsupported":
+            if claim.check_status != "complete":
+                raise ClaimEvidenceContractError(
+                    "invalid_format", f"{base}.relation"
+                )
+        elif claim.check_status in (
+            "not_requested",
+            "out_of_scope",
+            "no_checkable_material",
+        ):
+            raise ClaimEvidenceContractError(
+                "invalid_format", f"{base}.relation"
+            )
 
     def _check_row_associations(
         self,
