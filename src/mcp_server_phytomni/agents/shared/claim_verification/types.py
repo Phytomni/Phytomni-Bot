@@ -23,6 +23,7 @@ from ....contracts.claim_evidence import (
     SourceChannel,
     VerificationTargets,
 )
+from ._check_types import CheckAccounting
 
 DEFAULT_VERIFICATION_RULE_VERSION: Final[str] = "c3-v2-rule-1"
 SUPPORTED_VERIFICATION_AGENTS: Final[frozenset[str]] = frozenset(
@@ -501,6 +502,7 @@ class CheckResult:
     citation_attempts: tuple[OriginalCitationCheck, ...] = ()
     verification_status: InternalVerificationStatus = "not_requested"
     incomplete_reason: str | None = None
+    accounting: CheckAccounting = field(default_factory=CheckAccounting)
 
 
 @dataclass(frozen=True, slots=True)
