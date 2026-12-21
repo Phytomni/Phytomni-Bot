@@ -35,6 +35,7 @@ from .a2ui_projection import (
     ReviewSurfaceProjectionError,
     review_interrupt_result,
 )
+from .attachments import redact_attachment_references
 from .lifecycle_contract import (
     LifecycleInvariantError,
     SafeErrorCode,
@@ -244,6 +245,14 @@ async def run_a2ui_stream(
     )
 
 
+def _stream_attachment_refs(arguments: Mapping[str, Any]) -> tuple[str, ...]:
+    """Collect private file references passed into a Review stream."""
+    files = arguments.get("obs_file_list") or ()
+    return tuple(
+        sorted((str(path) for path in files if path), key=len, reverse=True)
+    )
+
+
 async def stream_review_a2ui_pause(
     *,
     arguments: dict[str, Any],
@@ -259,6 +268,7 @@ async def stream_review_a2ui_pause(
         raise TypeError(f"unexpected keyword argument '{sorted(unknown)[0]}'")
     if "runtime_run_id" not in runtime_options:
         raise TypeError("missing required keyword argument 'runtime_run_id'")
+    refs = _stream_attachment_refs(arguments)
 
     async def _agui_events(
         context: Any, terminal: A2UITerminalState
@@ -268,7 +278,9 @@ async def stream_review_a2ui_pause(
         interrupt = detect_interrupt(final_state, context.run_id)
         if interrupt is not None:
             try:
-                interrupt_dict = hooks.project_interrupt(dict(interrupt))
+                interrupt_dict = hooks.project_interrupt(
+                    redact_attachment_references(dict(interrupt), refs)
+                )
             except ReviewSurfaceProjectionError:
                 terminal.record("failed", empty_agent_result())
                 yield run_error(
@@ -304,8 +316,11 @@ async def stream_review_a2ui_pause(
                 if isinstance(a2ui_value, Mapping):
                     yield custom(A2UI_CUSTOM_NAME, dict(a2ui_value))
         else:
-            result = await dependencies.persistence.format_review_result(
-                final_state, arguments=arguments
+            result = redact_attachment_references(
+                await dependencies.persistence.format_review_result(
+                    final_state, arguments=arguments
+                ),
+                refs,
             )
             terminal.record("succeeded", result)
         yield run_finished(context.run_id)

@@ -816,6 +816,7 @@ async def _invoke_review_interrupt(
     execution = await _app_attr("_run_review_with_interrupt")(
         arguments=request["arguments"],
         request_info=prepared.request_info,
+        attachment_evidence=request.get("attachment_evidence"),
     )
     return (
         _app_attr("_review_run_body")(

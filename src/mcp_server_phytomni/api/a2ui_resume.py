@@ -37,6 +37,7 @@ from ..runtime.decision_events import (
 )
 from ..runtime.error_types import LOCAL_DURABLE_ERRORS
 from ..runtime.execution_instrumentation_v2 import current_execution_boundary
+from ..runtime.langgraph_runner import build_runnable_config
 from ..runtime.locale import (
     bind_effective_locale,
     resolve_effective_locale,
@@ -60,6 +61,7 @@ from .a2ui_projection import (
 from .a2ui_projection import (
     review_projection_error as _review_projection_error,
 )
+from .attachments import redact_attachment_references
 from .lifecycle_contract import (
     SafeApiError,
     SafeErrorCode,
@@ -95,6 +97,20 @@ class _GraphResumeRequest:
     payload: Mapping[str, Any]
     resume_graph: Any
     failure_detail: str
+
+
+async def _review_attachment_refs(graph: Any, run_id: str) -> tuple[str, ...]:
+    """Recover private inputs omitted by Review's output-only graph schema."""
+    saver = getattr(graph, "checkpointer", None)
+    if saver is None:
+        return ()
+    checkpoint = await saver.aget(build_runnable_config(run_id))
+    if checkpoint is None:
+        raise _checkpoint_error()
+    files = checkpoint["channel_values"].get("obs_file_list") or ()
+    return tuple(
+        sorted((path for path in files if path), key=len, reverse=True)
+    )
 
 
 async def _invoke_graph(
@@ -529,6 +545,11 @@ async def resume_a2ui_run(
     )
     if not await dependencies.graphs.has_checkpoint(context.graph, run_id):
         raise _checkpoint_error()
+    references = (
+        await _review_attachment_refs(context.graph, run_id)
+        if context.agent == "review"
+        else ()
+    )
     db_path = dependencies.persistence.tasks_db_path()
     final_state, last_step = await _invoke_resume_tracked(
         db_path,
@@ -548,7 +569,9 @@ async def resume_a2ui_run(
         return _settled_action_interrupt(
             run_id=run_id,
             context=context,
-            interrupt=interrupt_after,
+            interrupt=redact_attachment_references(
+                interrupt_after, references
+            ),
         )
 
     _record_terminal_resume(
@@ -558,10 +581,13 @@ async def resume_a2ui_run(
         operation_id=body.action_id,
         info=(context.surface, context.resume_payload, last_step),
     )
-    result = await _terminal_action_result(
-        context=context,
-        final_state=final_state,
-        format_review_result=dependencies.persistence.format_review_result,
+    result = redact_attachment_references(
+        await _terminal_action_result(
+            context=context,
+            final_state=final_state,
+            format_review_result=dependencies.persistence.format_review_result,
+        ),
+        references,
     )
     response_result = result if debug else strip_agent_result(result)
     return (
@@ -695,6 +721,7 @@ async def resume_review_run(
     graph = dependencies.graphs.review_graph()
     if not await dependencies.graphs.has_checkpoint(graph, thread_id):
         raise _checkpoint_error()
+    references = await _review_attachment_refs(graph, thread_id)
     prior_surface = context.prior_surface
     assert prior_surface is not None
     validate_a2ui_surface(prior_surface)
@@ -721,7 +748,7 @@ async def resume_review_run(
         return _review_reinterrupt_response(
             context=context,
             thread_id=thread_id,
-            interrupt=interrupt,
+            interrupt=redact_attachment_references(interrupt, references),
         )
     _record_terminal_resume(
         db_path=db_path,
@@ -730,13 +757,20 @@ async def resume_review_run(
         operation_id=op_id,
         info=(prior_surface, resume_payload, last_step),
     )
-    result = {
-        **(await dependencies.persistence.format_review_result(final_state)),
-        "a2ui": submitted_a2ui_value(
-            prior_surface,
-            {"approved": payload.approved},
-        ),
-    }
+    result = redact_attachment_references(
+        {
+            **(
+                await dependencies.persistence.format_review_result(
+                    final_state
+                )
+            ),
+            "a2ui": submitted_a2ui_value(
+                prior_surface,
+                {"approved": payload.approved},
+            ),
+        },
+        references,
+    )
     return (
         review_run_body(
             ReviewExecution(

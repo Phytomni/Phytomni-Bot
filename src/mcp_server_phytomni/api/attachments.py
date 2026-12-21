@@ -48,6 +48,7 @@ __all__ = [
     "is_managed_upload_path",
     "normalize_asset_attachments",
     "legacy_dataset_path_allowed",
+    "redact_attachment_references",
     "redact_managed_attachment_values",
     "redact_streaming_attachment_response",
     "validate_agent_attachments",
@@ -505,6 +506,16 @@ def _validate_dataset_description(
         "attachment_description_required",
         "Dataset descriptions must be nonblank.",
     )
+
+
+def redact_attachment_references(
+    value: Any,
+    references: tuple[str, ...],
+) -> Any:
+    """Sanitize values when only the private graph references remain."""
+    if not references:
+        return value
+    return _redact_managed_attachment_value(value, references)
 
 
 def redact_managed_attachment_values(

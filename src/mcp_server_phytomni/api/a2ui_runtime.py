@@ -260,13 +260,14 @@ def _persist_review_interrupt(
 ) -> ReviewExecution:
     """Persist one Review pause after projecting its interrupt surface."""
     try:
-        interrupt_dict = project_review_interrupt(request.interrupt)
+        interrupt_dict = project_review_interrupt(
+            _redact_review_payload(
+                dict(request.interrupt), request.attachment_evidence
+            )
+        )
     except ReviewSurfaceProjectionError as exc:
         raise review_projection_error() from exc
-    result = _redact_review_payload(
-        review_interrupt_result(interrupt_dict),
-        request.attachment_evidence,
-    )
+    result = review_interrupt_result(interrupt_dict)
     if not request.registry.update_active_result(
         request.run_id,
         owner=request.owner,
@@ -300,14 +301,13 @@ async def execute_review_with_run_id(
     )
     interrupt = detect_interrupt(final_state, run_id)
     if interrupt is not None:
-        interrupt_dict = project_review_interrupt(interrupt)
+        interrupt_dict = project_review_interrupt(
+            _redact_review_payload(dict(interrupt), attachment_evidence)
+        )
         return ReviewExecution(
             run_id=run_id,
             status="input_required",
-            result=_redact_review_payload(
-                review_interrupt_result(interrupt_dict),
-                attachment_evidence,
-            ),
+            result=review_interrupt_result(interrupt_dict),
             interrupt=interrupt_dict,
         )
     result = _redact_review_payload(
