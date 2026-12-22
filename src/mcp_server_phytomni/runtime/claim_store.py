@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import sqlite3
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -14,7 +15,6 @@ from pathlib import Path
 from typing import Any, Final, TypedDict, Unpack
 
 from ..agents.shared.claim_verification.types import AccessContext
-from ..contracts.canonical_json import load_strict_json_bytes
 from ..contracts.claim_evidence import (
     EvidenceBundle,
     EvidencePage,
@@ -41,6 +41,7 @@ from ._claim_store_records import (
     artifact_id_for,
     collect_referenced_relpaths,
     delete_expired_records,
+    deserialize_material_manifest,
     identity_key,
     insert_record_and_view,
     insert_view_row,
@@ -49,15 +50,18 @@ from ._claim_store_records import (
     read_inline_view_bytes,
     record_key_for,
     require_live_v2_run,
+    require_record_live,
     row_to_record,
     row_to_view,
 )
 from ._claim_store_schema import (
+    DEFAULT_TMP_GRACE_SECONDS,
     CursorPayload,
     CursorScope,
     build_controlled_relpaths,
     build_evidence_page,
     build_evidence_ref,
+    check_canonical_identity_match,
     cursor_matches,
     decode_cursor,
     encode_cursor,
@@ -74,9 +78,11 @@ from ._claim_store_schema import (
     remove_controlled_file,
     resolve_controlled_path,
     resolve_expires_at,
+    slice_indexed_spans,
+    slice_inline_json_items,
     validate_non_v2_binding,
-    write_verified_bundle_file,
-    write_verified_index_file,
+    write_bundle_if_absent,
+    write_index_if_absent,
 )
 from .claim_projection import (
     DEFAULT_STREAM_CHUNK_BYTES,
@@ -86,6 +92,7 @@ from .claim_projection import (
     ProjectedBundle,
     check_owner_tenant_access,
     compute_view_id,
+    evaluate_manifest_decisions,
     evaluate_material_decisions,
     project_bundle,
 )
@@ -136,25 +143,25 @@ class _ViewPrepRequest:
 
 
 def _check_canonical_match(
-    existing: RecordRow,
-    incoming_size: int,
-    incoming_sha: str,
-    bundle: EvidenceBundle,
+    existing: RecordRow, incoming: tuple[int, str], bundle: EvidenceBundle
 ) -> None:
-    if (
-        incoming_sha != existing.storage.canonical_sha256
-        or incoming_size != existing.storage.canonical_size_bytes
-        or bundle.record_kind != existing.scope.record_kind
-        or bundle.parent_verification_id
-        != existing.scope.parent_verification_id
-        or bundle.answer_identity.answer_sha256
-        != existing.answer_identity.answer_sha256
-    ):
+    inc_size, inc_sha = incoming
+    stored = (
+        existing.storage.canonical_sha256,
+        existing.storage.canonical_size_bytes,
+        existing.scope.record_kind,
+        existing.scope.parent_verification_id,
+        existing.answer_identity.answer_sha256,
+    )
+    cand = (
+        inc_sha,
+        inc_size,
+        bundle.record_kind,
+        bundle.parent_verification_id,
+        bundle.answer_identity.answer_sha256,
+    )
+    if not check_canonical_identity_match(stored, cand):
         raise ClaimStoreConflictError("verification_record_conflict")
-
-
-def _slot_files(slot: StoredSlot) -> list[str]:
-    return [p for p in (slot.file_relpath, slot.index_relpath) if p]
 
 
 class ClaimEvidenceStore:
@@ -183,66 +190,70 @@ class ClaimEvidenceStore:
 
     def _store_payload_slot(
         self, req: _SlotWriteRequest
-    ) -> tuple[StoredSlot, BundleOffsetIndex | None]:
-        inline_bytes, size_bytes, content_sha = measure_inline_or_none(
-            req.bundle
-        )
-        identity = req.bundle.answer_identity
-        if inline_bytes is not None:
-            mode = (
-                "execution_json_v2"
-                if identity.kind == "v2"
-                else "sqlite_inline"
+    ) -> tuple[StoredSlot, BundleOffsetIndex | None, list[str]]:
+        inline, size, sha = measure_inline_or_none(req.bundle)
+        if inline is not None:
+            is_v2 = req.bundle.answer_identity.kind == "v2"
+            slot = StoredSlot(
+                mode="execution_json_v2" if is_v2 else "sqlite_inline",
+                size_bytes=size,
+                content_sha256=sha,
+                target_id=req.target_id if is_v2 else None,
+                inline_blob=inline,
             )
-            return (
-                StoredSlot(
-                    mode=mode,
-                    size_bytes=size_bytes,
-                    content_sha256=content_sha,
-                    target_id=req.target_id if identity.kind == "v2" else None,
-                    inline_blob=inline_bytes,
-                ),
-                None,
-            )
+            return slot, None, []
+        return self._write_file_slot(req, sha[:16])
+
+    def _write_file_slot(
+        self, req: _SlotWriteRequest, tag: str
+    ) -> tuple[StoredSlot, BundleOffsetIndex | None, list[str]]:
+        stem = req.filename.removesuffix(".json")
         final_rel, tmp_rel = build_controlled_relpaths(
             owner_id=req.owner_id,
             record_key=req.record_key,
-            filename=req.filename,
+            filename=f"{stem}-{tag}.json",
             created_at=req.created_at,
         )
         created: list[str] = []
         try:
-            summary = write_verified_bundle_file(
+            summary, made = write_bundle_if_absent(
                 self.storage_root, final_rel, tmp_rel, req.bundle
             )
-            created.append(final_rel)
-            index_rel: str | None = None
-            if req.write_index:
-                idx_final, idx_tmp = build_controlled_relpaths(
-                    owner_id=req.owner_id,
-                    record_key=req.record_key,
-                    filename=f"{req.filename}.index.json",
-                    created_at=req.created_at,
-                )
-                write_verified_index_file(
-                    self.storage_root, idx_final, idx_tmp, summary.index
-                )
-                created.append(idx_final)
-                index_rel = idx_final
-            return (
-                StoredSlot(
-                    mode="file",
-                    size_bytes=summary.size_bytes,
-                    content_sha256=summary.content_sha256,
-                    file_relpath=final_rel,
-                    index_relpath=index_rel,
-                ),
-                summary.index,
+            if made:
+                created.append(final_rel)
+            idx_rel = self._maybe_write_index(
+                req, f"{stem}-{tag}.index.json", summary.index, created
             )
+            slot = StoredSlot(
+                mode="file",
+                size_bytes=summary.size_bytes,
+                content_sha256=summary.content_sha256,
+                file_relpath=final_rel,
+                index_relpath=idx_rel,
+            )
+            return slot, summary.index, created
         except BaseException:
-            for rel in created:
-                remove_controlled_file(self.storage_root, rel)
+            self._cleanup_created_files(created)
             raise
+
+    def _maybe_write_index(
+        self,
+        req: _SlotWriteRequest,
+        index_name: str,
+        index: BundleOffsetIndex,
+        created: list[str],
+    ) -> str | None:
+        if not req.write_index:
+            return None
+        idx_final, idx_tmp = build_controlled_relpaths(
+            owner_id=req.owner_id,
+            record_key=req.record_key,
+            filename=index_name,
+            created_at=req.created_at,
+        )
+        if write_index_if_absent(self.storage_root, idx_final, idx_tmp, index):
+            created.append(idx_final)
+        return idx_final
 
     def _project_or_deny(
         self,
@@ -275,17 +286,13 @@ class ClaimEvidenceStore:
                 idx_rel = c_slot.index_relpath
                 created: list[str] = []
             else:
-                idx_rel = self._ensure_canonical_index(
+                idx_rel, made_idx = self._ensure_canonical_index(
                     req.existing_rec,
                     (owner_id, rec_key, req.now),
                     c_slot,
                     req.bundle,
                 )
-                created = (
-                    [idx_rel]
-                    if idx_rel and idx_rel != c_slot.index_relpath
-                    else []
-                )
+                created = [idx_rel] if idx_rel and made_idx else []
             return (
                 StoredSlot(
                     mode="canonical_alias",
@@ -295,7 +302,7 @@ class ClaimEvidenceStore:
                 ),
                 created,
             )
-        view_slot, _ = self._store_payload_slot(
+        view_slot, _idx, v_created = self._store_payload_slot(
             _SlotWriteRequest(
                 owner_id=owner_id,
                 record_key=rec_key,
@@ -306,7 +313,7 @@ class ClaimEvidenceStore:
                 write_index=True,
             )
         )
-        return view_slot, _slot_files(view_slot)
+        return view_slot, v_created
 
     def _resolve_canonical_for_publish(
         self,
@@ -325,8 +332,13 @@ class ClaimEvidenceStore:
     ]:
         existing = self._lookup_record_by_key(rec_key)
         if existing is not None:
+            require_record_live(
+                existing.lifecycle.tombstoned_at,
+                existing.lifecycle.expires_at,
+                now,
+            )
             _buf, inc_size, inc_sha = measure_inline_or_none(bundle)
-            _check_canonical_match(existing, inc_size, inc_sha, bundle)
+            _check_canonical_match(existing, (inc_size, inc_sha), bundle)
             return (
                 existing,
                 self._slot_from_existing_record(existing),
@@ -334,7 +346,7 @@ class ClaimEvidenceStore:
                 (inc_size, inc_sha),
                 [],
             )
-        c_slot, c_index = self._store_payload_slot(
+        c_slot, c_index, c_created = self._store_payload_slot(
             _SlotWriteRequest(
                 owner_id=owner_id,
                 record_key=rec_key,
@@ -350,8 +362,19 @@ class ClaimEvidenceStore:
             c_slot,
             c_index,
             (c_slot.size_bytes, c_slot.content_sha256),
-            _slot_files(c_slot),
+            c_created,
         )
+
+    def _preflight_publish(
+        self, bundle: EvidenceBundle, access: AccessContext
+    ) -> None:
+        if bundle.answer_identity.kind == "v2":
+            with sqlite_transaction(self.db_path) as connection:
+                require_live_v2_run(
+                    connection,
+                    access.owner_id,
+                    bundle.answer_identity.execution_id,
+                )
 
     def publish(
         self,
@@ -369,6 +392,9 @@ class ClaimEvidenceStore:
             active_binding.session_id,
         )
         now = self._now()
+        expires_at = resolve_expires_at(
+            active_binding.expires_at, active_binding.ttl_seconds, now
+        )
         projected = self._project_or_deny(
             bundle,
             access,
@@ -376,6 +402,7 @@ class ClaimEvidenceStore:
             tenant_id=access.tenant_id,
             policy=policy,
         )
+        self._preflight_publish(bundle, access)
         rec_key = record_key_for(
             access.owner_id,
             access.tenant_id,
@@ -390,7 +417,7 @@ class ClaimEvidenceStore:
                 bundle,
                 projected,
                 active_binding,
-                (rec_key, art_id, now),
+                (rec_key, art_id, now, expires_at),
             )
             self._commit_insert_payload(payload)
         except BaseException:
@@ -410,17 +437,18 @@ class ClaimEvidenceStore:
         bundle: EvidenceBundle,
         projected: ProjectedBundle,
         binding: PublishBinding,
-        meta: tuple[str, str, datetime],
+        meta: tuple[str, str, datetime, str | None],
     ) -> tuple[StoredSlot, InsertPayload, list[str]]:
-        canonical_info = self._resolve_canonical_for_publish(
-            rec_key=meta[0],
-            owner_id=access.owner_id,
-            bundle=bundle,
-            now=meta[2],
-            write_index=(projected.redacted_material_count == 0),
-        )
-        created = list(canonical_info[4])
+        created: list[str] = []
         try:
+            canonical_info = self._resolve_canonical_for_publish(
+                rec_key=meta[0],
+                owner_id=access.owner_id,
+                bundle=bundle,
+                now=meta[2],
+                write_index=(projected.redacted_material_count == 0),
+            )
+            created.extend(canonical_info[4])
             view_slot, v_files = self._prepare_view_slot(
                 _ViewPrepRequest(
                     ids=(access.owner_id, meta[0], meta[1]),
@@ -432,33 +460,31 @@ class ClaimEvidenceStore:
                 )
             )
             created.extend(v_files)
+            view_meta = ViewInsertMeta(
+                record_key=meta[0],
+                owner_id=access.owner_id,
+                tenant_id=access.tenant_id,
+                artifact_id=meta[1],
+                created_at=meta[2].isoformat(),
+                expires_at=meta[3],
+            )
+            payload = InsertPayload(
+                record_key=meta[0],
+                bundle=bundle,
+                incoming=canonical_info[3],
+                binding=(binding.run_id, binding.session_id),
+                canonical_slot=canonical_info[1],
+                view=ViewInsertSpec(
+                    meta=view_meta,
+                    identity=bundle.answer_identity,
+                    projected=projected,
+                    view_slot=view_slot,
+                ),
+            )
+            return view_slot, payload, created
         except BaseException:
             self._cleanup_created_files(created)
             raise
-        view_meta = ViewInsertMeta(
-            record_key=meta[0],
-            owner_id=access.owner_id,
-            tenant_id=access.tenant_id,
-            artifact_id=meta[1],
-            created_at=meta[2].isoformat(),
-            expires_at=resolve_expires_at(
-                binding.expires_at, binding.ttl_seconds, meta[2]
-            ),
-        )
-        payload = InsertPayload(
-            record_key=meta[0],
-            bundle=bundle,
-            incoming=canonical_info[3],
-            binding=(binding.run_id, binding.session_id),
-            canonical_slot=canonical_info[1],
-            view=ViewInsertSpec(
-                meta=view_meta,
-                identity=bundle.answer_identity,
-                projected=projected,
-                view_slot=view_slot,
-            ),
-        )
-        return view_slot, payload, created
 
     def _commit_insert_payload(self, payload: InsertPayload) -> None:
         with sqlite_transaction(self.db_path, timeout=10) as connection:
@@ -470,7 +496,11 @@ class ClaimEvidenceStore:
     def _cleanup_created_files(self, relpaths: list[str]) -> None:
         if not relpaths:
             return
-        referenced = collect_referenced_relpaths(self.db_path)
+        try:
+            referenced = collect_referenced_relpaths(self.db_path)
+        except sqlite3.Error:
+            # Keep files intact if DB state is unknown to avoid clobbering.
+            return
         for rel in relpaths:
             if rel not in referenced:
                 remove_controlled_file(self.storage_root, rel)
@@ -481,10 +511,9 @@ class ClaimEvidenceStore:
         fallback: tuple[str, str, datetime],
         canonical_slot: StoredSlot,
         bundle: EvidenceBundle,
-    ) -> str | None:
-        owner_id, record_key, now = fallback
+    ) -> tuple[str | None, bool]:
         if canonical_slot.mode != "file":
-            return None
+            return None, False
         if existing_rec is not None:
             with sqlite_transaction(self.db_path) as connection:
                 row = connection.execute(
@@ -494,32 +523,35 @@ class ClaimEvidenceStore:
                     (existing_rec.record_key,),
                 ).fetchone()
             if row is not None and row[0]:
-                return str(row[0])
+                return str(row[0]), False
         if canonical_slot.index_relpath:
-            return canonical_slot.index_relpath
+            return canonical_slot.index_relpath, False
         owner = (
             existing_rec.scope.owner_id
             if existing_rec is not None
-            else owner_id
+            else fallback[0]
         )
         rec_key = (
-            existing_rec.record_key if existing_rec is not None else record_key
+            existing_rec.record_key
+            if existing_rec is not None
+            else fallback[1]
         )
         created = (
             parse_iso_utc(existing_rec.lifecycle.created_at)
             if existing_rec is not None
-            else now
+            else fallback[2]
         )
+        tag = canonical_slot.content_sha256[:16]
         idx_final, idx_tmp = build_controlled_relpaths(
             owner_id=owner,
             record_key=rec_key,
-            filename="canonical.json.index.json",
+            filename=f"canonical-{tag}.index.json",
             created_at=created,
         )
-        write_verified_index_file(
+        made = write_index_if_absent(
             self.storage_root, idx_final, idx_tmp, encode_noop_index(bundle)
         )
-        return idx_final
+        return idx_final, made
 
     def _slot_from_existing_record(self, rec: RecordRow) -> StoredSlot:
         return StoredSlot(
@@ -606,44 +638,33 @@ class ClaimEvidenceStore:
             raise ClaimAccessDeniedError("ref_mismatch")
         return record, view
 
-    def _verify_view_access_with_bundle(
+    def _check_record_view_id(
         self,
         ref: EvidenceRef,
+        record: RecordRow,
         access: AccessContext,
         policy: MaterialPolicy | None,
-    ) -> tuple[RecordRow, ViewRow, EvidenceBundle]:
-        record, view = self._require_live_view_row(ref, access)
-        canonical = load_canonical_bundle(
-            self.db_path, self.storage_root, record
-        )
-        projected = self._project_or_deny(
-            canonical,
-            access,
-            owner_id=record.scope.owner_id,
-            tenant_id=record.scope.tenant_id,
-            policy=policy,
-        )
-        if projected.view_id != ref.view_id:
-            raise ClaimAccessDeniedError("view_authorization_changed")
-        return record, view, canonical
-
-    def _recheck_live_view_access(
-        self,
-        ref: EvidenceRef,
-        access: AccessContext,
-        policy: MaterialPolicy | None,
-        canonical: EvidenceBundle,
     ) -> None:
-        record, _view = self._require_live_view_row(ref, access)
         active_policy = self._policy if policy is None else policy
+        manifest = deserialize_material_manifest(
+            record.storage.material_manifest_json
+        )
         try:
-            decisions = evaluate_material_decisions(
-                canonical, access, active_policy
-            )
+            if manifest is not None:
+                decisions = evaluate_manifest_decisions(
+                    manifest, access, active_policy
+                )
+            else:
+                canonical = load_canonical_bundle(
+                    self.db_path, self.storage_root, record
+                )
+                decisions = evaluate_material_decisions(
+                    canonical, access, active_policy
+                )
         except ClaimProjectionDeniedError as exc:
             raise ClaimAccessDeniedError(exc.reason_code) from None
         current_view_id = compute_view_id(
-            verification_id=canonical.verification_id,
+            verification_id=record.scope.verification_id,
             owner_id=record.scope.owner_id,
             tenant_id=record.scope.tenant_id,
             access=access,
@@ -651,6 +672,16 @@ class ClaimEvidenceStore:
         )
         if current_view_id != ref.view_id:
             raise ClaimAccessDeniedError("view_authorization_changed")
+
+    def _verify_view_access(
+        self,
+        ref: EvidenceRef,
+        access: AccessContext,
+        policy: MaterialPolicy | None,
+    ) -> tuple[RecordRow, ViewRow]:
+        record, view = self._require_live_view_row(ref, access)
+        self._check_record_view_id(ref, record, access, policy)
+        return record, view
 
     def read_page(
         self,
@@ -665,9 +696,7 @@ class ClaimEvidenceStore:
         policy = options.get("policy")
         if isinstance(limit, bool) or limit < 1:
             raise ValueError("limit must be a positive integer")
-        record, view, _canonical = self._verify_view_access_with_bundle(
-            ref, access, policy
-        )
+        record, view = self._verify_view_access(ref, access, policy)
         return self._read_verified_page(
             ref, claim_id, cursor, access, (record, view, limit)
         )
@@ -770,28 +799,18 @@ class ClaimEvidenceStore:
         claim_id: str | None,
         bounds: tuple[int, int],
     ) -> tuple[list[dict[str, Any]], int]:
-        offset, end = bounds
         index = read_index_file(self.storage_root, index_relpath)
-        if claim_id is None:
-            all_spans = index["claims"]
-            return (
-                read_bundle_items_at(
-                    self.storage_root, rel, all_spans[offset:end]
-                ),
-                len(all_spans),
-            )
-        spans = index["rows_by_claim"].get(claim_id, [])
-        if not spans:
-            items = read_bundle_items_at(
-                self.storage_root, rel, index["claims"]
-            )
+        spans, total, needs_scan = slice_indexed_spans(index, claim_id, bounds)
+        if spans is None:
+            raise ClaimNotFoundError("claim_not_found")
+        if needs_scan:
+            items = read_bundle_items_at(self.storage_root, rel, spans)
             if not any(item["claim_id"] == claim_id for item in items):
                 raise ClaimNotFoundError("claim_not_found")
             return [], 0
-        return (
-            read_bundle_items_at(self.storage_root, rel, spans[offset:end]),
-            len(spans),
-        )
+        if not spans:
+            return [], 0
+        return read_bundle_items_at(self.storage_root, rel, spans), total
 
     def _slice_inline_items(
         self,
@@ -800,23 +819,14 @@ class ClaimEvidenceStore:
         claim_id: str | None,
         bounds: tuple[int, int],
     ) -> tuple[list[dict[str, Any]], int]:
-        offset, end = bounds
-        parsed = load_strict_json_bytes(
-            read_inline_view_bytes(self.db_path, record, view)
+        result = slice_inline_json_items(
+            read_inline_view_bytes(self.db_path, record, view),
+            claim_id,
+            bounds,
         )
-        if claim_id is None:
-            inv = parsed["claim_inventory"]
-            return inv[offset:end], len(inv)
-        if not any(
-            item["claim_id"] == claim_id for item in parsed["claim_inventory"]
-        ):
+        if result is None:
             raise ClaimNotFoundError("claim_not_found")
-        rows = [
-            row
-            for row in parsed["claim_evidence"]
-            if row["claim_id"] == claim_id
-        ]
-        return rows[offset:end], len(rows)
+        return result
 
     def open_content(
         self,
@@ -829,9 +839,7 @@ class ClaimEvidenceStore:
         """Stream canonical bytes while re-verifying auth between chunks."""
         if isinstance(chunk_size, bool) or chunk_size < 1:
             raise ValueError("chunk_size must be a positive integer")
-        record, view, canonical = self._verify_view_access_with_bundle(
-            ref, access, policy
-        )
+        record, view = self._verify_view_access(ref, access, policy)
 
         def _stream() -> Iterator[bytes]:
             hasher = hashlib.sha256()
@@ -855,7 +863,7 @@ class ClaimEvidenceStore:
                     self.db_path, record, view, chunk_size
                 )
             for chunk in chunks:
-                self._recheck_live_view_access(ref, access, policy, canonical)
+                self._verify_view_access(ref, access, policy)
                 hasher.update(chunk)
                 sent += len(chunk)
                 yield chunk
@@ -959,10 +967,14 @@ class ClaimEvidenceStore:
             self.db_path, self.storage_root, self._now()
         )
 
-    def purge_orphans(self) -> int:
-        """Remove temp residue and unreferenced controlled files on disk."""
+    def purge_orphans(
+        self, *, min_tmp_age_seconds: float = DEFAULT_TMP_GRACE_SECONDS
+    ) -> int:
+        """Remove aged temp residue and unreferenced controlled files."""
         return purge_unreferenced_files(
-            self.storage_root, collect_referenced_relpaths(self.db_path)
+            self.storage_root,
+            collect_referenced_relpaths(self.db_path),
+            min_tmp_age_seconds=min_tmp_age_seconds,
         )
 
 

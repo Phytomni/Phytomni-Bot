@@ -30,7 +30,14 @@ from ._claim_store_schema import (
     remove_controlled_file,
     resolve_controlled_path,
 )
-from .claim_projection import DEFAULT_STREAM_CHUNK_BYTES, ProjectedBundle
+from .claim_projection import (
+    DEFAULT_STREAM_CHUNK_BYTES,
+    MaterialManifestEntry,
+    MaterialType,
+    ProjectedBundle,
+    SourceChannel,
+    extract_material_manifest,
+)
 from .sqlite import sqlite_transaction
 
 JSON_MEDIA_TYPE: Final[str] = "application/json"
@@ -43,7 +50,7 @@ SQL_SELECT_RECORD = (
     "answer_sha256, verification_id, record_kind, parent_verification_id, "
     "claim_count, row_count, canonical_sha256, canonical_size_bytes, "
     "canonical_storage_mode, canonical_target_id, canonical_file_relpath, "
-    "created_at, expires_at, tombstoned_at "
+    "created_at, expires_at, tombstoned_at, material_manifest_json "
     "FROM claim_evidence_records WHERE verification_id = ?"
 )
 
@@ -53,7 +60,7 @@ SQL_SELECT_RECORD_BY_KEY = (
     "answer_sha256, verification_id, record_kind, parent_verification_id, "
     "claim_count, row_count, canonical_sha256, canonical_size_bytes, "
     "canonical_storage_mode, canonical_target_id, canonical_file_relpath, "
-    "created_at, expires_at, tombstoned_at "
+    "created_at, expires_at, tombstoned_at, material_manifest_json "
     "FROM claim_evidence_records WHERE record_key = ?"
 )
 
@@ -144,6 +151,7 @@ class RecordStorage:
     mode: str
     target_id: str | None
     file_relpath: str | None
+    material_manifest_json: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -378,18 +386,96 @@ def _identity_columns(
     return ("non_v2", None, None, None, identity.answer_id)
 
 
+def serialize_material_manifest(bundle: EvidenceBundle) -> str:
+    """Serialize lightweight material metadata for auth checks without I/O."""
+    entries = [entry.to_dict() for entry in extract_material_manifest(bundle)]
+    return canonical_json_bytes(entries).decode("utf-8")
+
+
+def deserialize_material_manifest(
+    raw: str | None,
+) -> tuple[MaterialManifestEntry, ...] | None:
+    """Decode persisted lightweight material metadata, or return None."""
+    if raw is None:
+        return None
+    parsed = load_strict_json_bytes(raw.encode("utf-8"))
+    if not isinstance(parsed, list):
+        return None
+    valid_types: dict[str, MaterialType] = {
+        "paper": "paper",
+        "preprint": "preprint",
+        "patent": "patent",
+        "book": "book",
+        "database_annotation": "database_annotation",
+        "uploaded_document": "uploaded_document",
+    }
+    valid_channels: dict[str, SourceChannel] = {
+        "retrieval": "retrieval",
+        "upload": "upload",
+        "database": "database",
+        "supplement": "supplement",
+    }
+    entries: list[MaterialManifestEntry] = []
+    for item in parsed:
+        if not isinstance(item, dict):
+            return None
+        mat_raw = item.get("material_type")
+        mat_type = (
+            valid_types.get(mat_raw) if isinstance(mat_raw, str) else None
+        )
+        raw_channels = item.get("source_channels", [])
+        if not isinstance(raw_channels, list):
+            return None
+        channels: tuple[SourceChannel, ...] = tuple(
+            valid_channels[ch]
+            for ch in raw_channels
+            if isinstance(ch, str) and ch in valid_channels
+        )
+        entries.append(
+            MaterialManifestEntry(
+                doc_id=str(item["doc_id"]),
+                version=(
+                    None
+                    if item.get("version") is None
+                    else str(item["version"])
+                ),
+                material_type=mat_type,
+                source_channels=channels,
+            )
+        )
+    return tuple(entries)
+
+
+def require_record_live(
+    tombstoned_at: str | None,
+    expires_at: str | None,
+    now: datetime,
+) -> None:
+    """Reject tombstoned or expired records using a UTC timestamp."""
+    if tombstoned_at is not None:
+        raise ClaimAccessDeniedError("record_tombstoned")
+    if expires_at is not None and now >= _parse_utc(str(expires_at)):
+        raise ClaimRecordExpiredError("record_expired")
+
+
 def insert_record_and_view(
     connection: sqlite3.Connection, payload: InsertPayload
 ) -> None:
     """Atomically insert record (if absent) and view with read-back check."""
     identity = payload.bundle.answer_identity
+    v_meta = payload.view.meta
+    if isinstance(identity, AnswerIdentityV2):
+        require_live_v2_run(connection, v_meta.owner_id, identity.execution_id)
     existing = connection.execute(
         "SELECT canonical_sha256, canonical_size_bytes, record_kind, "
-        "parent_verification_id, answer_sha256 "
+        "parent_verification_id, answer_sha256, tombstoned_at, expires_at "
         "FROM claim_evidence_records WHERE record_key = ?",
         (payload.record_key,),
     ).fetchone()
     if existing is not None:
+        require_record_live(
+            existing[5], existing[6], _parse_utc(v_meta.created_at)
+        )
         incoming_size, incoming_sha = payload.incoming
         expected = (
             incoming_sha,
@@ -398,7 +484,7 @@ def insert_record_and_view(
             payload.bundle.parent_verification_id,
             identity.answer_sha256,
         )
-        if tuple(existing) != expected:
+        if tuple(existing[:5]) != expected:
             raise ClaimStoreConflictError("verification_record_conflict")
     else:
         _insert_new_record(connection, payload)
@@ -422,6 +508,7 @@ def _insert_new_record(
     kind, exec_id, msg_id, out_rev, ans_id = _identity_columns(identity)
     run_id, session_id = payload.binding
     blob = c_slot.inline_blob if c_slot.mode == "sqlite_inline" else None
+    manifest_json = serialize_material_manifest(payload.bundle)
     connection.execute(
         "INSERT INTO claim_evidence_records ("
         "record_key, owner_id, tenant_id, identity_kind, "
@@ -430,9 +517,10 @@ def _insert_new_record(
         "record_kind, parent_verification_id, claim_count, row_count, "
         "canonical_sha256, canonical_size_bytes, canonical_storage_mode, "
         "canonical_target_id, canonical_inline_blob, "
-        "canonical_file_relpath, created_at, expires_at, tombstoned_at"
+        "canonical_file_relpath, material_manifest_json, "
+        "created_at, expires_at, tombstoned_at"
         ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-        "?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+        "?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
         (
             payload.record_key,
             v_meta.owner_id,
@@ -456,6 +544,7 @@ def _insert_new_record(
             c_slot.target_id,
             blob,
             c_slot.file_relpath,
+            manifest_json,
             v_meta.created_at,
             v_meta.expires_at,
         ),
@@ -485,6 +574,18 @@ def insert_view_row(
     """Insert or idempotently confirm one authorized view row."""
     view_slot = spec.view_slot
     meta = spec.meta
+    if isinstance(spec.identity, AnswerIdentityV2):
+        require_live_v2_run(
+            connection, meta.owner_id, spec.identity.execution_id
+        )
+    parent = connection.execute(
+        "SELECT tombstoned_at, expires_at FROM claim_evidence_records "
+        "WHERE record_key = ?",
+        (meta.record_key,),
+    ).fetchone()
+    if parent is None:
+        raise ClaimNotFoundError("record_not_found")
+    require_record_live(parent[0], parent[1], _parse_utc(meta.created_at))
     existing = connection.execute(
         "SELECT content_sha256, size_bytes, artifact_id "
         "FROM claim_evidence_views WHERE record_key = ? AND view_id = ?",
@@ -595,6 +696,7 @@ def row_to_record(row: tuple[Any, ...]) -> RecordRow:
             mode=row[18],
             target_id=row[19],
             file_relpath=row[20],
+            material_manifest_json=row[24],
         ),
         lifecycle=RecordLifecycle(
             created_at=row[21],

@@ -2,20 +2,16 @@
 # Chinese Academy of Agricultural Sciences. 2024-2026. All rights reserved.
 # Author: xieshang (xieshang0608@gmail.com)
 #         guxiaofeng (guxiaofeng@caas.cn)
-"""Additive SQLite schema, controlled file I/O, and cursor helpers."""
+"""Additive SQLite schema, cursor signing, and page/expiry helpers."""
 
 from __future__ import annotations
 
 import base64
-import contextlib
 import hashlib
 import hmac
-import os
 import secrets
-from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any, Final
 
 from ..contracts.canonical_json import (
@@ -30,16 +26,25 @@ from ..contracts.claim_evidence import (
     EvidenceRef,
     compute_page_sha256,
 )
-from ..storage.path_policy import (
-    RunIdentity,
-    safe_path_segment,
-    task_output_key,
-    task_tmp_key,
+from ._claim_store_io import (
+    DEFAULT_TMP_GRACE_SECONDS,
+    build_controlled_relpaths,
+    iter_file_chunks,
+    purge_unreferenced_files,
+    read_bundle_items_at,
+    read_index_file,
+    remove_controlled_file,
+    resolve_controlled_path,
+    slice_indexed_spans,
+    slice_inline_json_items,
+    verify_file_digest,
+    write_bundle_if_absent,
+    write_index_if_absent,
+    write_verified_bundle_file,
+    write_verified_index_file,
 )
 from .claim_projection import (
-    DEFAULT_STREAM_CHUNK_BYTES,
     BundleOffsetIndex,
-    EncodedBundleSummary,
     encode_bundle_stream,
     iter_canonical_bundle_chunks,
 )
@@ -50,7 +55,6 @@ from .execution_store_support_v2 import (
 )
 from .sqlite import sqlite_transaction
 
-_CLAIM_TASK_NAME: Final[str] = "claim_evidence"
 _CURSOR_SECRET_KEY: Final[str] = "cursor_hmac_key"
 
 _CREATE_CLAIM_META = """
@@ -88,6 +92,7 @@ CREATE TABLE IF NOT EXISTS claim_evidence_records (
     canonical_target_id TEXT,
     canonical_inline_blob BLOB,
     canonical_file_relpath TEXT,
+    material_manifest_json TEXT,
     created_at TEXT NOT NULL,
     expires_at TEXT,
     tombstoned_at TEXT,
@@ -218,6 +223,17 @@ def init_claim_store_schema(db_path: str) -> None:
         connection.execute("BEGIN IMMEDIATE")
         connection.execute(_CREATE_CLAIM_META)
         connection.execute(_CREATE_CLAIM_RECORDS)
+        existing_cols = {
+            row[1]
+            for row in connection.execute(
+                "PRAGMA table_info(claim_evidence_records)"
+            )
+        }
+        if "material_manifest_json" not in existing_cols:
+            connection.execute(
+                "ALTER TABLE claim_evidence_records "
+                "ADD COLUMN material_manifest_json TEXT"
+            )
         connection.execute(_CREATE_CLAIM_VIEWS)
         for statement in _INDEX_DDL:
             connection.execute(statement)
@@ -318,10 +334,17 @@ def decode_cursor(token: str, secret: bytes) -> CursorPayload | None:
     if len(parts) != 2 or not parts[0] or not parts[1]:
         return None
     encoded, sig = parts
-    expected = hmac.new(
-        secret, encoded.encode("ascii"), hashlib.sha256
-    ).hexdigest()
-    if not hmac.compare_digest(sig, expected):
+    try:
+        encoded_bytes = encoded.encode("ascii")
+        sig_bytes = sig.encode("ascii")
+        expected_bytes = (
+            hmac.new(secret, encoded_bytes, hashlib.sha256)
+            .hexdigest()
+            .encode("ascii")
+        )
+    except (UnicodeEncodeError, TypeError):
+        return None
+    if not hmac.compare_digest(sig_bytes, expected_bytes):
         return None
     padding = "=" * (-len(encoded) % 4)
     try:
@@ -330,219 +353,6 @@ def decode_cursor(token: str, secret: bytes) -> CursorPayload | None:
     except (ValueError, CanonicalJsonError):
         return None
     return _parse_cursor_dict(parsed)
-
-
-def build_controlled_relpaths(
-    *,
-    owner_id: str,
-    record_key: str,
-    filename: str,
-    created_at: datetime,
-) -> tuple[str, str]:
-    """Build final and temporary relative keys using storage.path_policy."""
-    safe_owner = safe_path_segment(owner_id, "anonymous")
-    safe_run = safe_path_segment(f"claim-{record_key[:24]}", "claim")
-    safe_name = safe_path_segment(filename, "bundle.json")
-    utc_time = (
-        created_at.replace(tzinfo=UTC)
-        if created_at.tzinfo is None
-        else created_at.astimezone(UTC)
-    )
-    identity = RunIdentity(
-        user_id=safe_owner,
-        run_id=safe_run,
-        created_at=utc_time,
-    )
-    final_relpath = f"{task_output_key(identity, _CLAIM_TASK_NAME)}{safe_name}"
-    tmp_name = f"{safe_name}.tmp-{secrets.token_hex(6)}"
-    tmp_relpath = task_tmp_key(identity, _CLAIM_TASK_NAME, tmp_name)
-    return final_relpath, tmp_relpath
-
-
-def resolve_controlled_path(storage_root: Path, relpath: str) -> Path:
-    """Resolve a controlled relative key while blocking traversal/symlinks."""
-    if not relpath or relpath.startswith(("/", "\\")) or "\\" in relpath:
-        raise ValueError("invalid_storage_key")
-    if ".." in relpath.split("/"):
-        raise ValueError("invalid_storage_key")
-    root_resolved = storage_root.resolve()
-    candidate = root_resolved / relpath
-    probe = root_resolved
-    for segment in Path(relpath).parts:
-        probe = probe / segment
-        if probe.is_symlink():
-            raise ValueError("invalid_storage_key")
-    resolved = candidate.resolve()
-    if not resolved.is_relative_to(root_resolved):
-        raise ValueError("invalid_storage_key")
-    return resolved
-
-
-def iter_file_chunks(
-    path: Path, chunk_size: int = DEFAULT_STREAM_CHUNK_BYTES
-) -> Iterator[bytes]:
-    """Yield bounded byte chunks from one local controlled file."""
-    with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(chunk_size)
-            if not chunk:
-                break
-            yield chunk
-
-
-def verify_file_digest(
-    path: Path,
-    *,
-    expected_size: int,
-    expected_sha256: str,
-    chunk_size: int = DEFAULT_STREAM_CHUNK_BYTES,
-) -> bool:
-    """Re-read a controlled file in bounded chunks and verify size/SHA-256."""
-    hasher = hashlib.sha256()
-    actual_size = 0
-    for chunk in iter_file_chunks(path, chunk_size):
-        actual_size += len(chunk)
-        hasher.update(chunk)
-    return (
-        actual_size == expected_size and hasher.hexdigest() == expected_sha256
-    )
-
-
-def _unlink_quietly(path: Path) -> None:
-    with contextlib.suppress(OSError):
-        path.unlink()
-
-
-def write_verified_bundle_file(
-    storage_root: Path,
-    final_relpath: str,
-    tmp_relpath: str,
-    bundle: EvidenceBundle,
-) -> EncodedBundleSummary:
-    """Stream canonical bundle to temp file, verify read-back, then swap."""
-    final_path = resolve_controlled_path(storage_root, final_relpath)
-    tmp_path = resolve_controlled_path(storage_root, tmp_relpath)
-    tmp_path.parent.mkdir(parents=True, exist_ok=True)
-    final_path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        with tmp_path.open("wb") as handle:
-            summary = encode_bundle_stream(bundle, handle.write)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if not verify_file_digest(
-            tmp_path,
-            expected_size=summary.size_bytes,
-            expected_sha256=summary.content_sha256,
-        ):
-            raise RuntimeError("bundle_write_verification_failed")
-        os.replace(tmp_path, final_path)
-        return summary
-    except BaseException:
-        _unlink_quietly(tmp_path)
-        _unlink_quietly(final_path)
-        raise
-
-
-def write_verified_index_file(
-    storage_root: Path,
-    final_relpath: str,
-    tmp_relpath: str,
-    index: BundleOffsetIndex,
-) -> None:
-    """Atomically persist and verify the compact byte-offset slice index."""
-    final_path = resolve_controlled_path(storage_root, final_relpath)
-    tmp_path = resolve_controlled_path(storage_root, tmp_relpath)
-    tmp_path.parent.mkdir(parents=True, exist_ok=True)
-    final_path.parent.mkdir(parents=True, exist_ok=True)
-    raw = canonical_json_bytes(index.to_payload())
-    expected_sha = hashlib.sha256(raw).hexdigest()
-    try:
-        with tmp_path.open("wb") as handle:
-            handle.write(raw)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if not verify_file_digest(
-            tmp_path, expected_size=len(raw), expected_sha256=expected_sha
-        ):
-            raise RuntimeError("index_write_verification_failed")
-        os.replace(tmp_path, final_path)
-    except BaseException:
-        _unlink_quietly(tmp_path)
-        _unlink_quietly(final_path)
-        raise
-
-
-def read_index_file(storage_root: Path, relpath: str) -> dict[str, Any]:
-    """Load and strictly parse a controlled compact byte-offset index."""
-    path = resolve_controlled_path(storage_root, relpath)
-    parsed = load_strict_json_bytes(path.read_bytes())
-    if not isinstance(parsed, dict):
-        raise ValueError("invalid_index_format")
-    return parsed
-
-
-def read_bundle_items_at(
-    storage_root: Path,
-    relpath: str,
-    spans: Sequence[Sequence[int]],
-) -> list[dict[str, Any]]:
-    """Seek and decode requested item slices from one controlled file."""
-    path = resolve_controlled_path(storage_root, relpath)
-    items: list[dict[str, Any]] = []
-    with path.open("rb") as handle:
-        for span in spans:
-            if len(span) != 2:
-                raise ValueError("invalid_index_span")
-            offset, length = int(span[0]), int(span[1])
-            handle.seek(offset)
-            raw = handle.read(length)
-            if len(raw) != length:
-                raise ValueError("truncated_bundle_slice")
-            parsed = load_strict_json_bytes(raw)
-            if not isinstance(parsed, dict):
-                raise ValueError("invalid_bundle_item")
-            items.append(parsed)
-    return items
-
-
-def remove_controlled_file(storage_root: Path, relpath: str | None) -> bool:
-    """Delete one controlled file safely if it exists."""
-    if not relpath:
-        return False
-    try:
-        path = resolve_controlled_path(storage_root, relpath)
-    except ValueError:
-        return False
-    if not path.is_file():
-        return False
-    try:
-        path.unlink()
-    except OSError:
-        return False
-    return True
-
-
-def purge_unreferenced_files(
-    storage_root: Path, referenced_relpaths: set[str]
-) -> int:
-    """Delete temp residue and unreferenced files under ``storage_root``."""
-    base = storage_root / "agent_data"
-    if not base.exists():
-        return 0
-    root_resolved = storage_root.resolve()
-    removed = 0
-    for path in sorted(base.rglob("*"), reverse=True):
-        if path.is_symlink() or not path.is_file():
-            continue
-        rel = path.resolve().relative_to(root_resolved).as_posix()
-        if rel in referenced_relpaths and ".tmp-" not in path.name:
-            continue
-        try:
-            path.unlink()
-            removed += 1
-        except OSError:
-            continue
-    return removed
 
 
 def normalize_utc(value: datetime) -> datetime:
@@ -677,3 +487,54 @@ def cursor_matches(parsed: CursorPayload, expected: CursorPayload) -> bool:
         and parsed.claim_id == expected.claim_id
         and parsed.scope == expected.scope
     )
+
+
+def slot_files(
+    file_relpath: str | None, index_relpath: str | None
+) -> list[str]:
+    """Return non-empty controlled relative paths owned by a stored slot."""
+    return [path for path in (file_relpath, index_relpath) if path]
+
+
+def check_canonical_identity_match(
+    stored: tuple[str, int, str, str | None, str],
+    incoming: tuple[str, int, str, str | None, str],
+) -> bool:
+    """Return whether stored and incoming canonical record headers match."""
+    return stored == incoming
+
+
+__all__ = [
+    "CursorPayload",
+    "CursorScope",
+    "DEFAULT_TMP_GRACE_SECONDS",
+    "build_controlled_relpaths",
+    "build_evidence_page",
+    "build_evidence_ref",
+    "check_canonical_identity_match",
+    "cursor_matches",
+    "decode_cursor",
+    "encode_cursor",
+    "encode_noop_index",
+    "get_or_create_cursor_secret",
+    "init_claim_store_schema",
+    "iter_file_chunks",
+    "measure_inline_or_none",
+    "normalize_utc",
+    "parse_iso_utc",
+    "purge_unreferenced_files",
+    "read_bundle_items_at",
+    "read_index_file",
+    "remove_controlled_file",
+    "resolve_controlled_path",
+    "resolve_expires_at",
+    "slice_indexed_spans",
+    "slice_inline_json_items",
+    "slot_files",
+    "validate_non_v2_binding",
+    "verify_file_digest",
+    "write_bundle_if_absent",
+    "write_index_if_absent",
+    "write_verified_bundle_file",
+    "write_verified_index_file",
+]

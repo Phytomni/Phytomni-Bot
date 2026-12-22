@@ -660,6 +660,6 @@ def test_unseparable_content_and_interrupted_publish_cleanup(
     stray = storage_root / "agent_data/user_data/alice/stray.tmp-abc123"
     stray.parent.mkdir(parents=True, exist_ok=True)
     stray.write_bytes(b"partial")
-    assert big_store.purge_orphans() == 1
+    assert big_store.purge_orphans(min_tmp_age_seconds=0.0) == 1
     assert not stray.exists()
-    assert big_store.purge_orphans() == 0
+    assert big_store.purge_orphans(min_tmp_age_seconds=0.0) == 0

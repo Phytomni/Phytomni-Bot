@@ -13,6 +13,7 @@ import pytest
 from tests.support.c3_store_helpers import (
     FIXED_NOW,
     MIB_16,
+    MutableClock,
     ToggleUploadPolicy,
     make_non_v2_bundle,
     seed_v2_run,
@@ -157,7 +158,8 @@ def test_non_v2_expiry_and_inline_integrity_check(tmp_path: Path) -> None:
     """Expired records purge files; tampered inline blobs fail integrity."""
     db_path = tmp_path / "integrity.db"
     root = tmp_path / "integrity-root"
-    store = ClaimEvidenceStore(db_path, root, clock=lambda: FIXED_NOW)
+    clock = MutableClock()
+    store = ClaimEvidenceStore(db_path, root, clock=clock)
     access = AccessContext(owner_id="alice", tenant_id="tenant-a")
     big_bundle = make_non_v2_bundle(target_bytes=MIB_16 + 1, with_upload=False)
     store.publish(
@@ -165,7 +167,7 @@ def test_non_v2_expiry_and_inline_integrity_check(tmp_path: Path) -> None:
         access,
         binding=PublishBinding(
             run_id="run-nv2",
-            expires_at=(FIXED_NOW - timedelta(seconds=5)).isoformat(),
+            expires_at=(FIXED_NOW + timedelta(seconds=10)).isoformat(),
         ),
     )
     small = make_non_v2_bundle(verification_id="ver-nv2-small")
@@ -174,7 +176,7 @@ def test_non_v2_expiry_and_inline_integrity_check(tmp_path: Path) -> None:
         access,
         binding=PublishBinding(
             session_id="sess-small",
-            expires_at=FIXED_NOW - timedelta(seconds=1),
+            expires_at=FIXED_NOW + timedelta(seconds=10),
         ),
     )
     assert small_ref.size_bytes < MIB_16
@@ -186,6 +188,7 @@ def test_non_v2_expiry_and_inline_integrity_check(tmp_path: Path) -> None:
             None,
             access,
         )
+    clock.advance(timedelta(seconds=20))
     assert store.cleanup_expired() == 2
     assert not [p for p in root.rglob("*") if p.is_file()]
 

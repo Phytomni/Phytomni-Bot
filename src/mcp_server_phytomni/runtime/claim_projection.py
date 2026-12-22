@@ -168,16 +168,37 @@ class ProjectedBundle:
 
 
 @dataclass(frozen=True, slots=True)
+class MaterialManifestEntry:
+    """Lightweight authorization metadata stored without private text."""
+
+    doc_id: str
+    version: str | None
+    material_type: MaterialType | None
+    source_channels: tuple[SourceChannel, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-serializable manifest entry with no paths."""
+        return {
+            "doc_id": self.doc_id,
+            "version": self.version,
+            "material_type": self.material_type,
+            "source_channels": list(self.source_channels),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class BundleOffsetIndex:
     """Compact byte-range index for streaming random-access paging."""
 
     claims: tuple[tuple[int, int], ...]
     rows_by_claim: dict[str, list[tuple[int, int]]]
+    claim_ids: tuple[str, ...] = ()
 
     def to_payload(self) -> dict[str, object]:
         """Return a JSON-serializable representation with no private text."""
         return {
             "claims": [[off, length] for off, length in self.claims],
+            "claim_ids": list(self.claim_ids),
             "rows_by_claim": {
                 claim_id: [[off, length] for off, length in spans]
                 for claim_id, spans in sorted(self.rows_by_claim.items())
@@ -207,6 +228,7 @@ class _StreamEmitter:
         self._hasher = hashlib.sha256()
         self.offset = 0
         self.claims: list[tuple[int, int]] = []
+        self.claim_ids: list[str] = []
         self.rows_by_claim: dict[str, list[tuple[int, int]]] = {}
 
     def emit(self, raw: bytes) -> None:
@@ -233,6 +255,7 @@ class _StreamEmitter:
             span = (start, len(item_bytes))
             if is_claim:
                 self.claims.append(span)
+                self.claim_ids.append(item.claim_id)
             else:
                 self.rows_by_claim.setdefault(item.claim_id, []).append(span)
         self.emit(b"]")
@@ -245,6 +268,7 @@ class _StreamEmitter:
             index=BundleOffsetIndex(
                 claims=tuple(self.claims),
                 rows_by_claim=self.rows_by_claim,
+                claim_ids=tuple(self.claim_ids),
             ),
         )
 
@@ -348,26 +372,42 @@ def _filter_source_channels(
     return tuple(ch for ch in _SOURCE_CHANNELS if ch in raw_channels)
 
 
-def evaluate_material_decisions(
+def extract_material_manifest(
     bundle: EvidenceBundle,
+) -> tuple[MaterialManifestEntry, ...]:
+    """Extract sorted lightweight material entries for authorization checks."""
+    materials = _collect_materials(bundle)
+    return tuple(
+        MaterialManifestEntry(
+            doc_id=doc_id,
+            version=version,
+            material_type=materials[(doc_id, version)][0],
+            source_channels=_filter_source_channels(
+                materials[(doc_id, version)][1]
+            ),
+        )
+        for doc_id, version in sorted(
+            materials, key=lambda pair: (pair[0], pair[1] or "")
+        )
+    )
+
+
+def evaluate_manifest_decisions(
+    manifest: Sequence[MaterialManifestEntry],
     access: AccessContext,
     policy: MaterialPolicy | None = None,
 ) -> tuple[MaterialDecisionRecord, ...]:
-    """Evaluate authorization for every material referenced by ``bundle``."""
+    """Evaluate authorization directly from a lightweight material manifest."""
     active_policy: MaterialPolicy = (
         DefaultMaterialPolicy() if policy is None else policy
     )
-    materials = _collect_materials(bundle)
     decisions: list[MaterialDecisionRecord] = []
-    for doc_id, version in sorted(
-        materials, key=lambda pair: (pair[0], pair[1] or "")
-    ):
-        mat_type, raw_channels = materials[(doc_id, version)]
+    for entry in manifest:
         decision = active_policy.authorize_material(
-            doc_id=doc_id,
-            version=version,
-            material_type=mat_type,
-            source_channels=_filter_source_channels(raw_channels),
+            doc_id=entry.doc_id,
+            version=entry.version,
+            material_type=entry.material_type,
+            source_channels=entry.source_channels,
             access=access,
         )
         if decision.unseparable:
@@ -375,13 +415,24 @@ def evaluate_material_decisions(
         reason = _sanitize_reason(decision.reason, _DEFAULT_REVOKED_REASON)
         decisions.append(
             MaterialDecisionRecord(
-                doc_id=doc_id,
-                version=version,
+                doc_id=entry.doc_id,
+                version=entry.version,
                 authorized=bool(decision.authorized),
                 reason="" if decision.authorized else reason,
             )
         )
     return tuple(decisions)
+
+
+def evaluate_material_decisions(
+    bundle: EvidenceBundle,
+    access: AccessContext,
+    policy: MaterialPolicy | None = None,
+) -> tuple[MaterialDecisionRecord, ...]:
+    """Evaluate authorization for every material referenced by ``bundle``."""
+    return evaluate_manifest_decisions(
+        extract_material_manifest(bundle), access, policy
+    )
 
 
 def compute_view_id(
@@ -644,7 +695,10 @@ def iter_canonical_bundle_chunks(
     """Yield exact canonical UTF-8 JSON bytes in chunks up to chunk_size."""
     if chunk_size < 1:
         raise ValueError("chunk_size must be positive")
-    dumped = bundle.model_dump(mode="json")
+    scalar_dump = bundle.model_dump(
+        mode="json", exclude={"claim_inventory", "claim_evidence"}
+    )
+    keys = sorted([*scalar_dump.keys(), "claim_inventory", "claim_evidence"])
     pending = bytearray()
 
     def push(raw: bytes) -> Iterator[bytes]:
@@ -662,23 +716,31 @@ def iter_canonical_bundle_chunks(
         pending.extend(tail)
 
     yield from push(b"{")
-    for k_idx, key in enumerate(sorted(dumped)):
+    for k_idx, key in enumerate(keys):
         if k_idx > 0:
             yield from push(b",")
         yield from push(canonical_json_bytes(key) + b":")
-        value = dumped[key]
-        if key in ("claim_inventory", "claim_evidence"):
-            yield from push(b"[")
-            for idx, item in enumerate(value):
-                if idx > 0:
-                    yield from push(b",")
-                yield from push(canonical_json_bytes(item))
-            yield from push(b"]")
+        if key == "claim_inventory":
+            yield from _push_items(bundle.claim_inventory, push)
+        elif key == "claim_evidence":
+            yield from _push_items(bundle.claim_evidence, push)
         else:
-            yield from push(canonical_json_bytes(value))
+            yield from push(canonical_json_bytes(scalar_dump[key]))
     yield from push(b"}")
     if pending:
         yield bytes(pending)
+
+
+def _push_items(
+    items: Sequence[ClaimInventoryItem | ClaimEvidenceRow],
+    push: Callable[[bytes], Iterator[bytes]],
+) -> Iterator[bytes]:
+    yield from push(b"[")
+    for idx, item in enumerate(items):
+        if idx > 0:
+            yield from push(b",")
+        yield from push(canonical_json_bytes(item.model_dump(mode="json")))
+    yield from push(b"]")
 
 
 __all__ = [
@@ -689,12 +751,15 @@ __all__ = [
     "EncodedBundleSummary",
     "MaterialAuthDecision",
     "MaterialDecisionRecord",
+    "MaterialManifestEntry",
     "MaterialPolicy",
     "ProjectedBundle",
     "check_owner_tenant_access",
     "compute_view_id",
     "encode_bundle_stream",
+    "evaluate_manifest_decisions",
     "evaluate_material_decisions",
+    "extract_material_manifest",
     "iter_canonical_bundle_chunks",
     "project_bundle",
     "redacted_doc_id",
