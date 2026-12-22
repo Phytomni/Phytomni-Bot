@@ -482,33 +482,35 @@ class PhytomniMcpClient:
 
     @staticmethod
     def _validate_draft_binding(
-        verified: VerifiedContent, binding: Mapping[str, Any]
+        verified: VerifiedContent,
+        binding: Mapping[str, Any],
+        info: Mapping[str, Any],
     ) -> str | None:
-        binding_ver_id = binding.get("verification_id")
-        if (
-            binding_ver_id is not None
-            and verified.verification_id != binding_ver_id
-        ):
-            return "draft_binding_mismatch"
-        binding_sha = binding.get("answer_sha256")
-        if (
-            binding_sha is not None
-            and verified.answer_identity.answer_sha256 != binding_sha
-        ):
-            return "draft_binding_mismatch"
-        if binding.get("answer_identity") is not None:
-            try:
-                expected_id = AnswerIdentity.from_mapping(
-                    binding["answer_identity"]
-                )
-            except ClaimReaderError:
+        for source in (binding, info):
+            ver_id = source.get("verification_id")
+            if ver_id is not None and verified.verification_id != ver_id:
                 return "draft_binding_mismatch"
-            if verified.answer_identity != expected_id:
+            sha = source.get("answer_sha256")
+            if (
+                sha is not None
+                and verified.answer_identity.answer_sha256 != sha
+            ):
                 return "draft_binding_mismatch"
+            raw_id = source.get("answer_identity")
+            if raw_id is not None:
+                try:
+                    expected_id = AnswerIdentity.from_mapping(raw_id)
+                except ClaimReaderError:
+                    return "draft_binding_mismatch"
+                if verified.answer_identity != expected_id:
+                    return "draft_binding_mismatch"
         return None
 
     async def _fetch_draft_content(
-        self, binding: Mapping[str, Any], delivery_state: Any
+        self,
+        binding: Mapping[str, Any],
+        delivery_state: Any,
+        info: Mapping[str, Any],
     ) -> tuple[VerifiedContent | None, str | None]:
         verified: VerifiedContent | None = None
         error: str | None = None
@@ -537,7 +539,7 @@ class PhytomniMcpClient:
         else:
             error = "invalid_delivery_state"
         if verified is not None:
-            mismatch = self._validate_draft_binding(verified, binding)
+            mismatch = self._validate_draft_binding(verified, binding, info)
             if mismatch is not None:
                 verified.cleanup()
                 return None, mismatch
@@ -562,7 +564,7 @@ class PhytomniMcpClient:
         ver_gap = info.get("verification_gap") or inc_reason
         unavail = binding.get("unavailable_reason")
         verified, fetch_err = await self._fetch_draft_content(
-            binding, delivery_state
+            binding, delivery_state, info
         )
         if fetch_err is not None:
             unavail = fetch_err
@@ -573,8 +575,12 @@ class PhytomniMcpClient:
             unavail = unavail or ver_gap
         return DraftVerificationContext(
             draft_revision=info.get("draft_revision"),
-            verification_id=binding.get("verification_id"),
-            answer_sha256=binding.get("answer_sha256"),
+            verification_id=(
+                binding.get("verification_id") or info.get("verification_id")
+            ),
+            answer_sha256=(
+                binding.get("answer_sha256") or info.get("answer_sha256")
+            ),
             delivery_state=delivery_state,
             verification_status=ver_status,
             incomplete_reason=inc_reason,

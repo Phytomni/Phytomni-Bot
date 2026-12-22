@@ -194,6 +194,7 @@ class HttpClaimEvidenceReader:
             ref.verification_id,
             artifact_id=ref.id,
             execution_id=exec_id,
+            service_owner=self._service_owner,
         )
 
 
@@ -317,6 +318,7 @@ class PhytomniHttpClient:
         artifact_id: str | None = None,
         execution_id: str | None = None,
         answer_id: str | None = None,
+        service_owner: str | None = None,
     ) -> ViewRenewalResult:
         """Re-authorize and renew a C3 v2 view reference same-origin."""
         if execution_id is not None and artifact_id is not None:
@@ -342,7 +344,9 @@ class PhytomniHttpClient:
                 "view",
             )
             params = {"answer_id": answer_id} if answer_id else {}
-        payload = await self.request_claim_json(path_parts, params=params)
+        payload = await self.request_claim_json(
+            path_parts, params=params, service_owner=service_owner
+        )
         return ViewRenewalResult.from_mapping(payload)
 
     def _claim_headers(

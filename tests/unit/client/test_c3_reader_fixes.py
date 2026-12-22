@@ -30,6 +30,7 @@ from tests.unit.client.test_c3_reader import (
 )
 from tests.unit.client.test_c3_reader_clients import _patched_http_client
 
+from mcp_client_phytomni import client as client_mod
 from mcp_client_phytomni import main as cli_main
 from mcp_client_phytomni.claim_reader import (
     ClaimIntegrityError,
@@ -44,10 +45,12 @@ from mcp_client_phytomni.client import (
     current_draft_verification,
 )
 from mcp_client_phytomni.http_client import (
+    HttpClaimEvidenceReader,
     PhytomniHttpClient,
     RunSnapshot,
     VerifiedRunEvidence,
 )
+from mcp_client_phytomni.tool_result_formatters import FormattedToolResult
 
 pytestmark = pytest.mark.unit
 
@@ -170,6 +173,44 @@ async def test_concurrent_bg_elicitation_fails_closed() -> None:
     assert getattr(client, "_approval_decider") is None
 
 
+def _draft_mismatch_cases(
+    bundle: Mapping[str, Any], ref: EvidenceRef
+) -> list[dict[str, Any]]:
+    inline_env = load_fixture("delivery_inline_non_v2.json")
+    return [
+        {
+            "draft_revision": 1,
+            "verification_status": "complete",
+            "verification_binding": {
+                "delivery_state": "reference",
+                "verification_id": "ver-wrong",
+                "answer_sha256": bundle["answer_identity"]["answer_sha256"],
+                "answer_identity": bundle["answer_identity"],
+                "claim_evidence_ref": ref.to_dict(),
+            },
+        },
+        {
+            "draft_revision": 2,
+            "verification_status": "complete",
+            "verification_id": "ver-wrong-inline",
+            "answer_sha256": "0" * 64,
+            "verification_binding": inline_env,
+        },
+        {
+            "draft_revision": 3,
+            "verification_binding": {"delivery_state": "unavailable"},
+        },
+        {
+            "draft_revision": 4,
+            "verification_binding": {"delivery_state": "reference"},
+        },
+        {
+            "draft_revision": 5,
+            "verification_binding": {"delivery_state": "mystery"},
+        },
+    ]
+
+
 async def test_draft_verification_identity_mismatch_and_explicit_gaps() -> (
     None
 ):
@@ -211,56 +252,26 @@ async def test_draft_verification_identity_mismatch_and_explicit_gaps() -> (
         return {"approved": False, "edits": None}
 
     client.session = cast(Any, _DualStubSession(_call))
-    bad_ref_draft = {
-        "draft_revision": 1,
-        "verification_status": "complete",
-        "verification_binding": {
-            "delivery_state": "reference",
-            "verification_id": "ver-wrong",
-            "answer_sha256": bundle["answer_identity"]["answer_sha256"],
-            "answer_identity": bundle["answer_identity"],
-            "claim_evidence_ref": ref.to_dict(),
-        },
-    }
-    inline_env = load_fixture("delivery_inline_non_v2.json")
-    bad_inline_draft = {
-        "draft_revision": 2,
-        "verification_status": "complete",
-        "verification_binding": {
-            **inline_env,
-            "verification_id": "ver-wrong-inline",
-            "answer_sha256": "0" * 64,
-        },
-    }
-    bare_unavail = {
-        "draft_revision": 3,
-        "verification_binding": {"delivery_state": "unavailable"},
-    }
-    missing_ref = {
-        "draft_revision": 4,
-        "verification_binding": {"delivery_state": "reference"},
-    }
-    bad_state = {
-        "draft_revision": 5,
-        "verification_binding": {"delivery_state": "mystery"},
-    }
-    for draft in (
-        bad_ref_draft,
-        bad_inline_draft,
-        bare_unavail,
-        missing_ref,
-        bad_state,
-    ):
+    for draft in _draft_mismatch_cases(bundle, ref):
         await client.call_tool(
             "ReviewAgent", {"draft": draft}, approval_decider=_decider
         )
 
+    expected_gaps = [
+        "draft_binding_mismatch",
+        "draft_binding_mismatch",
+        "unavailable",
+        "missing_claim_evidence_ref",
+        "invalid_delivery_state",
+    ]
     assert len(seen_contexts) == 5
-    for ctx in seen_contexts:
+    for ctx, expected_gap in zip(seen_contexts, expected_gaps, strict=True):
         assert ctx is not None
         assert ctx.verified_content is None
-        assert ctx.verification_gap
-        assert ctx.unavailable_reason
+        assert ctx.verification_gap == expected_gap
+        assert ctx.unavailable_reason == expected_gap
+    assert seen_contexts[1].verification_id == "ver-wrong-inline"
+    assert seen_contexts[1].answer_sha256 == "0" * 64
 
 
 async def test_follow_uses_is_stale_revision_across_same_report_rev(
@@ -406,23 +417,50 @@ async def test_paged_status_handles_running_and_non_checkable() -> None:
     assert paged_empty.summary().verification_status != "complete"
 
 
-async def test_cli_and_draft_callback_clean_up_temp_files(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """CLI call/status/follow and draft decider leave zero temp files."""
-    bundle = make_large_bundle(claim_count=4)
-    ref, raw = make_ref(bundle)
+async def _make_spilled(
+    ref: EvidenceRef, raw: bytes, tmp_path: Path
+) -> tuple[Any, Path]:
     verified = await read_verified(
         ref,
         StreamReader(raw),
         options=ReadOptions(temp_dir=tmp_path, inline_memory_limit_bytes=128),
     )
     assert verified.storage_path is not None and verified.storage_path.exists()
-    spilled_path = verified.storage_path
+    return verified, verified.storage_path
+
+
+def _build_fake_cli_clients(
+    ref: EvidenceRef,
+    status_v: Any,
+    poll_items: tuple[Any, Any],
+    call_v: Any,
+) -> tuple[type[Any], type[Any]]:
+    follow_seq = iter(
+        [
+            VerifiedRunEvidence(
+                snapshot=RunSnapshot(
+                    run_id="run-f", status="running", report_revision=1
+                ),
+                delivery_state="reference",
+                verified_claims=poll_items[0],
+                claim_evidence_ref=ref,
+            ),
+            VerifiedRunEvidence(
+                snapshot=RunSnapshot(
+                    run_id="run-f",
+                    status="succeeded",
+                    answer="# done",
+                    report_revision=2,
+                ),
+                delivery_state="reference",
+                verified_claims=poll_items[1],
+                claim_evidence_ref=ref,
+            ),
+        ]
+    )
 
     class _FakeCliClient:
-        """Fake HTTP client returning a disk-backed VerifiedContent."""
+        """Fake HTTP client returning disk-backed VerifiedContent frames."""
 
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
             pass
@@ -434,15 +472,17 @@ async def test_cli_and_draft_callback_clean_up_temp_files(
             return None
 
         async def fetch_run_claim_evidence(
-            self, _run_id: str, **_kwargs: Any
+            self, run_id: str, **_kwargs: Any
         ) -> VerifiedRunEvidence:
-            """Return a succeeded snapshot referencing spilled temp storage."""
+            """Return status or scripted follow evidence with temp storage."""
+            if run_id == "run-f":
+                return next(follow_seq)
             return VerifiedRunEvidence(
                 snapshot=RunSnapshot(
-                    run_id="run-tmp", status="succeeded", answer="# ok"
+                    run_id=run_id, status="succeeded", answer="# ok"
                 ),
                 delivery_state="reference",
-                verified_claims=verified,
+                verified_claims=status_v,
                 claim_evidence_ref=ref,
             )
 
@@ -450,8 +490,56 @@ async def test_cli_and_draft_callback_clean_up_temp_files(
             """Unused stub satisfying reader symmetry."""
             raise AssertionError("unexpected get_run")
 
+    class _FakeMcpCli:
+        """Fake MCP client returning disk-backed call verified_claims."""
+
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+        async def call_tool(
+            self, _name: str, _args: Mapping[str, Any], **_kwargs: Any
+        ) -> Any:
+            """Return a formatted response holding spilled verified_claims."""
+            return SimpleNamespace(
+                formatted=FormattedToolResult(answer="ok"),
+                verified_claims=call_v,
+                claim_delivery_error=None,
+            )
+
+        async def list_tools(self) -> tuple[Any, ...]:
+            """Unused stub satisfying CLI client symmetry."""
+            return ()
+
+    return _FakeCliClient, _FakeMcpCli
+
+
+async def test_cli_call_status_follow_clean_up_temp_files(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """CLI call, status, and follow delete spilled temp files."""
+    ref, raw = make_ref(make_large_bundle(claim_count=4))
+    status_item = await _make_spilled(ref, raw, tmp_path)
+    poll1 = await _make_spilled(ref, raw, tmp_path)
+    poll2 = await _make_spilled(ref, raw, tmp_path)
+    call_item = await _make_spilled(ref, raw, tmp_path)
+    fake_http, fake_mcp = _build_fake_cli_clients(
+        ref, status_item[0], (poll1[0], poll2[0]), call_item[0]
+    )
+
+    async def _no_sleep(_d: float) -> None:
+        return None
+
     monkeypatch.setenv("PHYTOMNI_API_KEY", "k")
-    monkeypatch.setattr(cli_main, "PhytomniHttpClient", _FakeCliClient)
+    monkeypatch.setattr(cli_main, "PhytomniHttpClient", fake_http)
+    monkeypatch.setattr(cli_main, "PhytomniMcpClient", fake_mcp)
+    monkeypatch.setattr(cli_main.asyncio, "sleep", _no_sleep)
     run_cli = getattr(cli_main, "_main")
     assert (
         await run_cli(
@@ -459,10 +547,39 @@ async def test_cli_and_draft_callback_clean_up_temp_files(
         )
         == 0
     )
-    assert not spilled_path.exists()
+    assert not status_item[1].exists()
+    assert (
+        await run_cli(["--api-url", "https://bot.invalid", "follow", "run-f"])
+        == 0
+    )
+    assert not poll1[1].exists()
+    assert not poll2[1].exists()
+    assert await run_cli(["call", "ChatAgent", '{"user_query":"q"}']) == 0
+    assert not call_item[1].exists()
     _assert_no_spilled_files(tmp_path)
 
-    # Draft elicitation also cleans up spilled temp files after decider runs.
+
+async def test_draft_callback_cleans_up_spilled_temp_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Draft elicitation callback deletes spilled temp files after deciding."""
+    bundle = make_large_bundle(claim_count=4)
+    ref, raw = make_ref(bundle)
+
+    async def _spilling_read_verified(
+        r: EvidenceRef,
+        reader: Any,
+        *,
+        mode: Any = "stream",
+        options: ReadOptions | None = None,
+    ) -> Any:
+        opts = options or ReadOptions(
+            temp_dir=tmp_path, inline_memory_limit_bytes=128
+        )
+        return await read_verified(r, reader, mode=mode, options=opts)
+
+    monkeypatch.setattr(client_mod, "read_verified", _spilling_read_verified)
     client = PhytomniMcpClient()
     draft_paths: list[Path] = []
 
@@ -519,8 +636,10 @@ async def test_cli_and_draft_callback_clean_up_temp_files(
         {"user_query": "q"},
         approval_decider=_draft_decider,
     )
+    assert draft_paths
     for leaked in draft_paths:
         assert not leaked.exists()
+    _assert_no_spilled_files(tmp_path)
 
 
 def _v2_owner_handler(
@@ -583,6 +702,52 @@ async def test_http_v2_requires_service_owner_and_cli_omits_flag(
     help_text = getattr(cli_main, "_build_parser")().format_help()
     assert "service-owner" not in help_text
     assert "X-Phyto-Owner" not in help_text
+
+
+async def test_http_reader_renew_view_forwards_service_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HttpClaimEvidenceReader.renew_view forwards its own service_owner."""
+    v2_bundle = load_fixture("s5_contradict_and_unsupported_bundle.json")
+    v2_ref, _ = make_ref(v2_bundle, artifact_id="art-v2-old")
+    renewed_ref, _ = make_ref(
+        v2_bundle, artifact_id="art-v2-new", view_id="v2"
+    )
+    seen: list[tuple[str, str | None, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(
+            (
+                request.url.path,
+                request.url.params.get("view"),
+                request.headers.get("X-Phyto-Owner"),
+            )
+        )
+        return httpx.Response(
+            200,
+            json={
+                "schema_version": 2,
+                "verification_id": v2_ref.verification_id,
+                "claim_evidence_ref": renewed_ref.to_dict(),
+                "redacted_material_count": 0,
+                "missing_material_reasons": [],
+            },
+        )
+
+    async with (
+        _patched_http_client(monkeypatch, handler) as http,
+        PhytomniHttpClient("https://bot.invalid", "k", client=http) as api,
+    ):
+        reader = HttpClaimEvidenceReader(api, service_owner="owner-svc")
+        result = await reader.renew_view(v2_ref)
+    assert result.claim_evidence_ref.id == "art-v2-new"
+    assert seen == [
+        (
+            "/v2/executions/exec-s5-001/targets/artifact/art-v2-old/content",
+            "renew",
+            "owner-svc",
+        )
+    ]
 
 
 async def test_locked_v2_semantics_and_inline_closed_keys() -> None:
