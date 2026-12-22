@@ -480,6 +480,13 @@ class PhytomniMcpClient:
         """Renew one claim-evidence view on the current live session."""
         return await self.claim_reader().renew_view(ref)
 
+    async def recheck_claim_evidence(
+        self, tool_name: str, recheck_of: str, **kwargs: Any
+    ) -> McpToolResponse:
+        """Request an immutable historical recheck with no fake query."""
+        ver = {"request_kind": "recheck", "recheck_of": recheck_of}
+        return await self.call_tool(tool_name, {}, verification=ver, **kwargs)
+
     @staticmethod
     def _validate_draft_binding(
         verified: VerifiedContent,
@@ -684,9 +691,10 @@ class PhytomniMcpClient:
         call_args = dict(arguments)
         verification = options["verification"]
         if verification is not None:
-            call_args["verification"] = validate_verification_request_mapping(
-                verification
-            )
+            ver = validate_verification_request_mapping(verification)
+            if ver["request_kind"] == "recheck" and call_args:
+                raise ValueError("recheck cannot include business arguments")
+            call_args["verification"] = ver
         result = await self._invoke_scoped_tool(tool_name, call_args, options)
         raw_text = _result_text(result)
         if result.isError:

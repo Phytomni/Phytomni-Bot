@@ -845,7 +845,7 @@ async def _invoke_prepared_agent_run(
     reserved_run_id = _attach_prepared_execution(request, prepared)
     scope_cfg = build_http_c3_scope_config(
         _app_module(),
-        prepared.owner,
+        getattr(prepared, "owner", None),
         run_id=reserved_run_id,
         request=request,
         bind_review_publisher=not (

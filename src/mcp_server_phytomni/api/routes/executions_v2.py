@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ...public_agent_catalog import public_agent_spec
+from ...runtime._execution_c3_recheck import validate_v2_admission_recheck
 from ...runtime.decision_events import (
     latest_decision_event,
     proposal_digest_tag,
@@ -232,6 +233,7 @@ def _register_admission_route(
                 stage="execution_admission",
                 retryable=False,
             )
+        validate_v2_admission_recheck(body.agent_slug, body.arguments)
         repository = SQLiteExecutionReservationRepository(
             dependencies.tasks_db_path()
         )

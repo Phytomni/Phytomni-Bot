@@ -64,6 +64,7 @@ from ..runtime.resume import (
 )
 from ..runtime.task_manager import resolve_tasks_db_path
 from ..storage.path_policy import IdFactory
+from . import _claim_recheck as _recheck
 from . import handlers as _handlers
 from . import schemas as _schemas
 from ._claim_resources import register_claim_resource_handlers
@@ -269,18 +270,12 @@ def _text_response(response: Any) -> list[TextContent]:
 
 
 def validate_tool_arguments(name: Any, arguments: dict[str, Any]) -> Any:
-    """Validate one tool payload without invoking its handler."""
-    tool_name = _tool_name(name)
-    model = TOOL_ARGUMENT_MODELS.get(tool_name)
-    handler = TOOL_HANDLERS.get(tool_name)
-    if model is None or handler is None:
-        raise _invalid_params(f"Unknown tool: {tool_name}")
-    try:
-        return model(**arguments)
-    except ValidationError as exc:
-        raise _invalid_params(
-            _format_validation_error(tool_name, exc)
-        ) from exc
+    """Validate one tool payload (or recheck-only request) without running."""
+    err = (_invalid_params, _format_validation_error)
+    reg = (TOOL_ARGUMENT_MODELS, TOOL_HANDLERS)
+    return _recheck.validate_or_recheck_args(
+        _tool_name(name), arguments, reg, err
+    )
 
 
 def _validate_tool_invocation_options(options: Mapping[str, object]) -> None:
@@ -342,7 +337,12 @@ async def invoke_tool_raw(
             try:
                 result = await instrument_tool_invocation(
                     tool_name,
-                    lambda: TOOL_HANDLERS[tool_name](args),
+                    lambda: _recheck.invoke_handler_or_recheck(
+                        tool_name,
+                        args,
+                        TOOL_HANDLERS,
+                        _handlers.private_agent_state(),
+                    ),
                 )
             except BaseException as exc:
                 duration_ms = max(
@@ -924,6 +924,12 @@ async def dispatch_tool(
 ) -> list[TextContent]:
     """Dispatch one MCP tool and serialize its progress-aware result."""
     tool_name = _tool_name(name)
+    if _recheck.is_recheck_arguments(arguments):
+        reg = (TOOL_ARGUMENT_MODELS, TOOL_HANDLERS)
+        err = (_invalid_params, _format_validation_error)
+        return await _recheck.dispatch_mcp_recheck_text(
+            tool_name, arguments, reg, err
+        )
     token, session, run_id = _stdio_progress_context()
     should_drive_graph = (
         token is not None and tool_name in _GRAPH_PROGRESS_TOOLS
@@ -932,15 +938,7 @@ async def dispatch_tool(
         tool_name == PhytomniAgents.REVIEW_AGENT.value and session is not None
     )
     if should_drive_graph or should_drive_review:
-        model = TOOL_ARGUMENT_MODELS.get(tool_name)
-        if model is None:
-            raise _invalid_params(f"Unknown tool: {tool_name}")
-        try:
-            model(**arguments)
-        except ValidationError as exc:
-            raise _invalid_params(
-                _format_validation_error(tool_name, exc)
-            ) from exc
+        validate_tool_arguments(tool_name, arguments)
         return await _drive_stdio_progress(
             tool_name,
             arguments,

@@ -36,11 +36,13 @@ from ._service_support import (
     combined_cancel_event,
     evaluate_auto_trigger,
     extract_with_controls,
-    is_cacheable_run,
     is_nested_verification_scope,
     resolve_access_context,
     resolve_verification_id,
     scope_summary_for,
+)
+from ._service_support import (
+    store_if_cacheable as _store_if_cacheable,
 )
 from .checks import EvidenceVerifier, check_claims
 from .materials import MaterialAccess, freeze_corpus
@@ -313,22 +315,6 @@ def _finalize_initial_run(result: _InitialResult) -> VerificationRun:
     )
     delivery = assess_delivery(result.plan, draft, result.retrievable)
     return replace(draft, outputs=replace(draft.outputs, delivery=delivery))
-
-
-def _store_if_cacheable(
-    cache: VerificationCache | None,
-    cache_key: str | None,
-    run: VerificationRun,
-    *,
-    retrievable: bool,
-) -> VerificationRun:
-    if (
-        cache is not None
-        and cache_key is not None
-        and is_cacheable_run(run, retrievable=retrievable)
-    ):
-        cache.put(cache_key, run)
-    return run
 
 
 def _initial_cache_key(

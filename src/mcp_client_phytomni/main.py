@@ -127,7 +127,9 @@ def _build_parser() -> argparse.ArgumentParser:
     call_parser.add_argument("tool_name", help="Name of the MCP tool to call.")
     call_parser.add_argument(
         "arguments",
-        help="JSON object containing tool arguments.",
+        nargs="?",
+        default="{}",
+        help="JSON object containing tool arguments (omit for recheck).",
     )
     _add_verification_args(call_parser)
 
@@ -137,7 +139,9 @@ def _build_parser() -> argparse.ArgumentParser:
     submit_parser.add_argument("agent", help="HTTP agent slug.")
     submit_parser.add_argument(
         "arguments",
-        help="JSON object containing agent arguments.",
+        nargs="?",
+        default="{}",
+        help="JSON object containing agent arguments (omit for recheck).",
     )
     _add_verification_args(submit_parser)
 
@@ -238,6 +242,8 @@ def _build_verification_request(
             raise ValueError(
                 "recheck cannot combine with mode, targets, or supplement"
             )
+        if any(k != "verification" for k in arguments):
+            raise ValueError("recheck cannot include business arguments")
     else:
         if mode is None:
             raise ValueError("--verification-mode is required")
@@ -281,6 +287,15 @@ async def _run_http_command(args: argparse.Namespace) -> int:
             if args.command == "submit":
                 parsed_args = _json_object(args.arguments)
                 verification = _build_verification_request(args, parsed_args)
+                if (
+                    verification is not None
+                    and verification["request_kind"] == "recheck"
+                ):
+                    rechecked = await client.recheck(
+                        verification["recheck_of"], agent=args.agent
+                    )
+                    print(json.dumps(rechecked, ensure_ascii=False))
+                    return 0
                 submit_kwargs: dict[str, Any] = {}
                 if verification is not None:
                     submit_kwargs["verification"] = verification

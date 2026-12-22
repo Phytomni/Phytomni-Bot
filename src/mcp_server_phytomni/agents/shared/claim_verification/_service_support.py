@@ -52,6 +52,7 @@ from .types import (
     FrozenAnswer,
     InternalRecordKind,
     Inventory,
+    MaterialRecord,
     SegmentClaimExtractor,
     VerificationPlan,
     VerificationRun,
@@ -252,36 +253,48 @@ def resolve_access_context(
     return access_context
 
 
+def is_checkable_record(rec: MaterialRecord) -> bool:
+    """Return whether a frozen material record is checkable literature."""
+    return (
+        rec.is_checkable_literature
+        and rec.entry.material_type != "database_annotation"
+    )
+
+
+def serialize_material_record(
+    rec: MaterialRecord, *, handles_key: str = "handles"
+) -> dict[str, object]:
+    """Serialize one ``MaterialRecord`` without copying raw text."""
+    return {
+        "material_id": rec.material_id,
+        "entry": rec.entry.model_dump(mode="json"),
+        "citation_refs": list(rec.citation_refs),
+        "is_checkable_literature": rec.is_checkable_literature,
+        "content_hash": rec.content_hash,
+        handles_key: [
+            {
+                "handle_id": h.handle_id,
+                "doc_id": h.doc_id,
+                "version": h.version,
+                "channel": h.channel,
+                "permission_scope": h.permission_scope,
+                "restricted": h.restricted,
+                "acquisition_scope": h.acquisition_scope,
+                "locator_ids": list(h.locator_ids),
+                "content_hash": h.content_hash,
+                "version_byte_length": h.version_byte_length,
+            }
+            for h in rec.channel_handles
+        ],
+    }
+
+
 def _corpus_fingerprint(corpus: Corpus) -> dict[str, object]:
     return {
         "materials": [
             entry.model_dump(mode="json") for entry in corpus.materials
         ],
-        "records": [
-            {
-                "material_id": rec.material_id,
-                "entry": rec.entry.model_dump(mode="json"),
-                "citation_refs": list(rec.citation_refs),
-                "is_checkable_literature": rec.is_checkable_literature,
-                "content_hash": rec.content_hash,
-                "handles": [
-                    {
-                        "handle_id": h.handle_id,
-                        "doc_id": h.doc_id,
-                        "version": h.version,
-                        "channel": h.channel,
-                        "permission_scope": h.permission_scope,
-                        "restricted": h.restricted,
-                        "acquisition_scope": h.acquisition_scope,
-                        "locator_ids": list(h.locator_ids),
-                        "content_hash": h.content_hash,
-                        "version_byte_length": h.version_byte_length,
-                    }
-                    for h in rec.channel_handles
-                ],
-            }
-            for rec in corpus.records
-        ],
+        "records": [serialize_material_record(rec) for rec in corpus.records],
         "raw_citation_bindings": [
             list(pair) for pair in corpus.raw_citation_bindings
         ],
@@ -570,10 +583,7 @@ def _read_candidate_passages(
     for rec in corpus.records:
         if cancel_event is not None and cancel_event.is_set():
             break
-        if (
-            not rec.is_checkable_literature
-            or rec.entry.material_type == "database_annotation"
-        ):
+        if not is_checkable_record(rec):
             continue
         for handle in rec.channel_handles:
             if cancel_event is not None and cancel_event.is_set():
@@ -736,3 +746,20 @@ def build_evidence_bundle(
     )
     validate_against_answer(bundle, answer.text)
     return bundle
+
+
+def store_if_cacheable(
+    cache: VerificationCache | None,
+    cache_key: str | None,
+    run: VerificationRun,
+    *,
+    retrievable: bool,
+) -> VerificationRun:
+    """Store ``run`` in ``cache`` when caching is enabled and eligible."""
+    if (
+        cache is not None
+        and cache_key is not None
+        and is_cacheable_run(run, retrievable=retrievable)
+    ):
+        cache.put(cache_key, run)
+    return run

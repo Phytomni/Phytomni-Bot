@@ -50,6 +50,7 @@ from ..runtime.submit_recorder import records_submission
 from ..runtime.task_reconcile import reconcile_task
 from ..storage.path_policy import RunIdentity
 from ..storage.scratch import ScratchTarget, resolve_scratch_dir
+from ._claim_recheck import maybe_handle_handler_recheck
 from ._claim_stream import (
     attach_mcp_delivery,
     clarification_result,
@@ -225,8 +226,14 @@ async def handle_knowledge_agent(args: KnowledgeAgent) -> HandlerResult:
         KnowledgeAgent response envelope dict.
     """
     knowledge_config = KnowledgeConfig()
-    runtime = load_handler_runtime()
     private_state = private_agent_state()
+    if (
+        recheck_out := await maybe_handle_handler_recheck(
+            "knowledge", args, private_state
+        )
+    ) is not None:
+        return recheck_out
+    runtime = load_handler_runtime()
     forbidden = sorted(
         FORBIDDEN_RETRIEVAL_OVERRIDE_KEYS.intersection(
             str(key).lower() for key in private_state
@@ -353,8 +360,14 @@ async def handle_review_agent(args: ReviewAgent) -> HandlerResult:
         ReviewAgent response envelope dict.
     """
     review_config = ReviewConfig()
-    runtime = load_handler_runtime()
     private_state = private_agent_state()
+    if (
+        recheck_out := await maybe_handle_handler_recheck(
+            "review", args, private_state
+        )
+    ) is not None:
+        return recheck_out
+    runtime = load_handler_runtime()
     clarification = private_state.get("clarification_message")
     if isinstance(clarification, str) and clarification.strip():
         return review_clarification_result(clarification)
@@ -398,8 +411,14 @@ async def handle_brief_gene_agent(args: BriefGeneAgent) -> HandlerResult:
         BriefGeneAgent response envelope dict.
     """
     brief_config = BriefGeneConfig()
-    runtime = load_handler_runtime()
     private_state = private_agent_state()
+    if (
+        recheck_out := await maybe_handle_handler_recheck(
+            "brief_gene", args, private_state
+        )
+    ) is not None:
+        return recheck_out
+    runtime = load_handler_runtime()
     try:
         plan = resolve_mcp_verification_plan(
             "brief_gene", args.user_query, args.verification, private_state

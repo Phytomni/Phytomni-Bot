@@ -39,13 +39,15 @@ _REAL_ASYNC_REQUEST = httpx.AsyncClient.request
 # native conversation envelope, resumable attachment references, the
 # purpose-constrained upload contract in fd19dcbb, the unified attachment
 # contract in 97867888, the always-on conversation-context mutation
-# routes, and the always-on interop capabilities route. The
+# routes, the always-on interop capabilities route, and the recheck-only
+# optionality on ChatCompletionRequest/ExpertQueryRequest (enforced by
+# model validators when request_kind != "recheck"). The
 # owner-scoped private execution-target content route is also part of this
 # literal public surface. The
 # ``_normalized_openapi`` helper removes only unstable version/server
 # fields.
 _OPENAPI_HASH = (
-    "a7a63b4d5679aedb70876a6a20bef425739e0abc4d1dc111daf0ac3976fc928d"
+    "7ef66fb439d9573c4c8a4b149a33f33190eb5864a23fa39df6ec4addf6e56a47"
 )
 
 

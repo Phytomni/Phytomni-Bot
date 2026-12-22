@@ -247,7 +247,7 @@ class ChatCompletionRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     model: str
-    messages: list[ChatMessage]
+    messages: list[ChatMessage] = Field(default_factory=list)
     stream: bool = False
     temperature: float | None = Field(
         default=None, ge=0.0, le=2.0, allow_inf_nan=False
@@ -300,6 +300,29 @@ class ChatCompletionRequest(BaseModel):
     _check_response_format = field_validator("response_format", mode="before")(
         _validate_response_format
     )
+
+    @model_validator(mode="after")
+    def validate_recheck_or_messages(self) -> ChatCompletionRequest:
+        """Require messages normally; forbid business inputs on rechecks."""
+        is_recheck = (
+            self.verification is not None
+            and self.verification.request_kind == "recheck"
+        )
+        if is_recheck:
+            if (
+                self.messages
+                or self.obs_file_list
+                or self.attachments
+                or self.resolve_gene_id
+                or self.conversation is not None
+            ):
+                raise ValueError(
+                    "recheck request must not include messages or attachments"
+                )
+            return self
+        if "messages" not in self.model_fields_set:
+            raise ValueError("messages is required")
+        return self
 
     def chat_generation_overrides(self) -> dict[str, Any]:
         """Return explicitly supplied OpenAI generation overrides."""
@@ -555,7 +578,7 @@ class ExpertQueryRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    user_query: str
+    user_query: str = ""
     history: list[dict[str, Any]] = Field(default_factory=list)
     obs_file_list: list[str] = Field(default_factory=list)
     attachments: list[AttachmentAsset] = Field(
@@ -565,7 +588,7 @@ class ExpertQueryRequest(BaseModel):
         default=None, min_length=1, max_length=320
     )
     dialogue_id: str | None = None
-    allowed_tools: list[str] = Field(min_length=1, max_length=10)
+    allowed_tools: list[str] = Field(default_factory=list, max_length=10)
     forced_tool: str | None = None
     locale: SupportedLocale | None = None
     conversation: ConversationEnvelopeV1 | None = Field(
@@ -584,6 +607,26 @@ class ExpertQueryRequest(BaseModel):
     @model_validator(mode="after")
     def validate_tool_constraints(self) -> ExpertQueryRequest:
         """Ensure Expert routing stays within the caller's tool boundary."""
+        is_recheck = (
+            self.verification is not None
+            and self.verification.request_kind == "recheck"
+        )
+        if is_recheck:
+            if (
+                self.user_query.strip()
+                or self.history
+                or self.obs_file_list
+                or self.attachments
+                or self.conversation is not None
+            ):
+                raise ValueError(
+                    "recheck request must not include query or attachments"
+                )
+        else:
+            if "user_query" not in self.model_fields_set:
+                raise ValueError("user_query is required")
+            if not self.allowed_tools:
+                raise ValueError("allowed_tools is required")
         if len(set(self.allowed_tools)) != len(self.allowed_tools):
             raise ValueError(
                 "allowed_tools must contain unique canonical tool names"

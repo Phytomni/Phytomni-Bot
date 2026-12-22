@@ -37,6 +37,11 @@ from .._c3_channel_hooks import (
     attach_verification_argument,
     resolve_http_verification_plan,
 )
+from .._c3_recheck_hooks import (
+    maybe_handle_chat_recheck,
+    maybe_handle_expert_recheck,
+    maybe_handle_native_recheck,
+)
 from ..advertised_protocols import serialize_protocols
 from ..advertised_protocols import (
     serialize_research_input_descriptor as research_descriptor,
@@ -187,6 +192,12 @@ def _register_chat_route(
         tool_name = dependencies.chat.input.tool_for_model(payload.model)
         if tool_name is None:
             raise HTTPException(404, f"model not found: {payload.model}")
+        if (
+            recheck_resp := await maybe_handle_chat_recheck(
+                tool_name, payload, request, principal, dependencies
+            )
+        ) is not None:
+            return recheck_resp
         attachment_owner = resolve_attachment_owner(
             principal, payload.owner_subject
         )
@@ -560,6 +571,12 @@ def _register_native_routes(
             raise HTTPException(
                 status_code=404, detail=f"agent not found: {agent}"
             )
+        if (
+            recheck_resp := await maybe_handle_native_recheck(
+                agent, payload, request, principal, dependencies
+            )
+        ) is not None:
+            return recheck_resp
         if agent == "data":
             async with trace_data_stage(
                 DataStage.NATIVE_REQUEST,
@@ -645,6 +662,12 @@ def _register_native_routes(
         principal: ApiPrincipal = Depends(dependencies.auth.require_agents),
     ) -> JSONResponse:
         """Autonomously route a query to an agent and return its run."""
+        if (
+            recheck_resp := await maybe_handle_expert_recheck(
+                payload, request, principal, dependencies
+            )
+        ) is not None:
+            return recheck_resp
         attachment_owner = resolve_attachment_owner(
             principal, payload.owner_subject
         )

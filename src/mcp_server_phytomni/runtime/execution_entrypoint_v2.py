@@ -24,6 +24,7 @@ from inspect import Parameter, Signature
 from typing import Any, NotRequired, TypedDict, Unpack
 
 from ..public_agent_catalog import Driver, public_agent_spec
+from ._execution_c3_recheck import guard_entrypoint_recheck
 from .async_iterator_v2 import close_async_iterator
 from .execution_drivers_v2 import CANONICAL_DRIVER_TYPES
 from .execution_event_flags import execution_log_artifact_enabled
@@ -390,6 +391,7 @@ def _run_id_factory(run_id: str | None) -> Callable[[], str] | None:
 
 
 async def _invoke_public_agent(request: _AgentInvocation) -> Any:
+    guard_entrypoint_recheck(request.target.arguments)
     spec = public_agent_spec(request.target.agent_slug)
     if spec is None:
         raise ExecutionRuntimeError("unknown_public_agent")

@@ -12,6 +12,9 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Final, Protocol, runtime_checkable
 
+from ..agents.shared.claim_verification._recheck_support import (
+    authorize_material_entry,
+)
 from ..agents.shared.claim_verification.types import AccessContext
 from ..contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from ..contracts.claim_evidence import (
@@ -403,13 +406,7 @@ def evaluate_manifest_decisions(
     )
     decisions: list[MaterialDecisionRecord] = []
     for entry in manifest:
-        decision = active_policy.authorize_material(
-            doc_id=entry.doc_id,
-            version=entry.version,
-            material_type=entry.material_type,
-            source_channels=entry.source_channels,
-            access=access,
-        )
+        decision = authorize_material_entry(active_policy, entry, access)
         if decision.unseparable:
             raise ClaimProjectionDeniedError(_UNSEPARABLE_REASON)
         reason = _sanitize_reason(decision.reason, _DEFAULT_REVOKED_REASON)

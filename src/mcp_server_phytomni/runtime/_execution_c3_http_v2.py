@@ -43,6 +43,20 @@ CLAIM_EVIDENCE_ARTIFACT_ROLE: Final[str] = "claim_evidence"
 CLAIM_EVIDENCE_ARTIFACT_NAME: Final[str] = "claim-evidence.json"
 CLAIM_EVIDENCE_MEDIA_TYPE: Final[str] = "application/json"
 CLAIM_EVIDENCE_DELIVERY_PREFIX: Final[str] = "claim-evidence:"
+COVERED_C3_SLUGS: Final[frozenset[str]] = frozenset(
+    {
+        "review",
+        "reviewagent",
+        "review_agent",
+        "knowledge",
+        "knowledgeagent",
+        "knowledge_agent",
+        "brief_gene",
+        "briefgene",
+        "briefgeneagent",
+        "brief_gene_agent",
+    }
+)
 DEFAULT_CLAIM_EVIDENCE_STORAGE_DIR: Final[str] = "claim_evidence_storage"
 _NOT_FOUND_ACCESS_CODES: Final[frozenset[str]] = frozenset(
     {
@@ -416,6 +430,7 @@ __all__ = [
     "CLAIM_EVIDENCE_ARTIFACT_ROLE",
     "CLAIM_EVIDENCE_DELIVERY_PREFIX",
     "CLAIM_EVIDENCE_MEDIA_TYPE",
+    "COVERED_C3_SLUGS",
     "ClaimContentRequest",
     "ClaimEvidenceContentQuery",
     "build_claim_evidence_headers",

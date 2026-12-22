@@ -245,19 +245,30 @@ def resolve_mcp_verification_plan(
     )
 
 
-def clarification_result(exc: ClarificationRequiredError) -> dict[str, Any]:
-    """Return a structured non-mutating clarification payload for MCP."""
+def format_notice_payload(
+    reason_code: str,
+    message: str,
+    **flags: Any,
+) -> dict[str, Any]:
+    """Return a structured non-mutating notice payload for MCP callers."""
     return {
-        "clarification_required": True,
-        "reason_code": exc.reason_code,
-        "message": exc.message,
+        **flags,
+        "reason_code": reason_code,
+        "message": message,
         "choices": [
             {
                 "role": "assistant",
-                "message": {"content": exc.message},
+                "message": {"content": message},
             }
         ],
     }
+
+
+def clarification_result(exc: ClarificationRequiredError) -> dict[str, Any]:
+    """Return a structured non-mutating clarification payload for MCP."""
+    return format_notice_payload(
+        exc.reason_code, exc.message, clarification_required=True
+    )
 
 
 def _active_mcp_session(request_ctx_var: Any) -> Any | None:
@@ -507,6 +518,7 @@ __all__ = [
     "clarification_result",
     "encode_and_register_run",
     "extract_v2_from_message",
+    "format_notice_payload",
     "mapping_list_from",
     "mcp_verification_scope",
     "public_claim_result_for_tool",

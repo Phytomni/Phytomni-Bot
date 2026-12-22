@@ -14,6 +14,10 @@ from typing import Any
 
 from fastapi import FastAPI
 
+from ..runtime._execution_c3_recheck import (
+    V2RecheckDispatch,
+    dispatch_v2_recheck,
+)
 from ..runtime.attachment_assets import ResolvedAttachmentBundle
 from ..runtime.conversation_context.models import ConversationEnvelopeV1
 from ..runtime.execution_entrypoint_v2 import (
@@ -501,6 +505,18 @@ def build_execution_command_invoker(
         arguments: dict[str, Any],
         **options: Any,
     ) -> Any:
+        recheck_out = await dispatch_v2_recheck(
+            V2RecheckDispatch(
+                agent_slug=str(options.get("agent_slug") or tool),
+                arguments=arguments,
+                owner=services.current_user() or "anonymous",
+                db_path=str(services.tasks_db_path()),
+                app_state=services.app.state,
+                execution_id=options.get("execution_id"),
+            )
+        )
+        if recheck_out is not None:
+            return recheck_out
         request = _dispatch_request(tool, arguments, options, services)
         if (
             request.conversation.value is not None

@@ -32,6 +32,15 @@ from .materials import (
     iter_authorized_segments,
 )
 from .outcomes import assess_delivery, summarize
+from .recheck import (
+    InMemoryRecheckRegistry,
+    RecheckKwargs,
+    RecheckPrerequisiteError,
+    RecheckReasonCode,
+    RecheckSourceRegistry,
+    RegisteredVerificationSource,
+    recheck,
+)
 from .request import (
     ClarificationRequired,
     ClarificationRequiredError,
@@ -138,6 +147,7 @@ __all__ = [
     "FrozenAnswer",
     "FulfillmentStatus",
     "HandleAccessPolicy",
+    "InMemoryRecheckRegistry",
     "InternalDeliveryState",
     "InternalInventoryStatus",
     "InternalRecordKind",
@@ -151,6 +161,11 @@ __all__ = [
     "PassageContext",
     "PassageMetadata",
     "PlanLock",
+    "RecheckKwargs",
+    "RecheckPrerequisiteError",
+    "RecheckReasonCode",
+    "RecheckSourceRegistry",
+    "RegisteredVerificationSource",
     "SegmentClaimExtractor",
     "SegmentResult",
     "SegmentStatus",
@@ -188,6 +203,7 @@ __all__ = [
     "iter_authorized_segments",
     "lock_plan_at_routing",
     "normalize_agent",
+    "recheck",
     "resolve_request",
     "run_supplement_verification",
     "sanitize_brief_gene_identifier",

@@ -263,9 +263,10 @@ class PhytomniHttpClient:
         if locale is not None:
             request_body["locale"] = locale
         if verification is not None:
-            request_body["verification"] = (
-                validate_verification_request_mapping(verification)
-            )
+            validated_ver = validate_verification_request_mapping(verification)
+            if validated_ver["request_kind"] == "recheck" and arguments:
+                raise ValueError("recheck cannot include business arguments")
+            request_body["verification"] = validated_ver
         payload = await self._request(
             "POST",
             ("v1", "agents", agent, "runs"),
@@ -287,6 +288,37 @@ class PhytomniHttpClient:
             status=status,
             tracking_degraded=tracking_degraded,
         )
+
+    async def recheck(
+        self,
+        source_id: str,
+        *,
+        agent: str,
+        locale: SupportedLocale | None = None,
+        idempotency_key: str | None = None,
+    ) -> Mapping[str, Any]:
+        """Request an immutable historical recheck with no fake query."""
+        if not isinstance(agent, str) or not agent.strip():
+            raise ValueError("agent is required")
+        verification = validate_verification_request_mapping(
+            {"request_kind": "recheck", "recheck_of": source_id}
+        )
+        body: dict[str, Any] = {"arguments": {}, "verification": verification}
+        if locale is not None:
+            body["locale"] = locale
+        extra_headers = (
+            {"Idempotency-Key": idempotency_key}
+            if idempotency_key is not None
+            else None
+        )
+        payload = await self._request(
+            "POST",
+            ("v1", "agents", agent, "runs"),
+            expected_status=200,
+            json_body=body,
+            extra_headers=extra_headers,
+        )
+        return _require_mapping(payload, "recheck")
 
     async def get_run(self, run_id: str) -> RunSnapshot:
         """Read one owner-scoped run snapshot without remote polling."""
@@ -569,14 +601,18 @@ class PhytomniHttpClient:
         *,
         expected_status: int,
         json_body: Mapping[str, Any] | None = None,
+        extra_headers: Mapping[str, str] | None = None,
     ) -> Any:
         """Issue one request and return decoded JSON without echoing data."""
         client = self._get_client()
+        headers = {"Authorization": f"Bearer {self._api_key}"}
+        if extra_headers:
+            headers.update(extra_headers)
         try:
             response = await client.request(
                 method,
                 self._url(path_parts),
-                headers={"Authorization": f"Bearer {self._api_key}"},
+                headers=headers,
                 json=json_body,
             )
         except httpx.TimeoutException:

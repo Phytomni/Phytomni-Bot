@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any
 
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -44,25 +44,13 @@ from ..mcp._claim_stream import (
 )
 from ..mcp.result_formatting import build_tool_result_envelope
 from ..runtime._execution_c3_http_v2 import (
+    COVERED_C3_SLUGS as _COVERED_AGENTS,
+)
+from ..runtime._execution_c3_http_v2 import (
     default_claim_evidence_storage_root,
 )
 from ..runtime.claim_review_store_publisher import StoreBackedReviewPublisher
 from ..runtime.claim_store import ClaimEvidenceStore, PublishBinding
-
-_COVERED_AGENTS: Final[frozenset[str]] = frozenset(
-    {
-        "review",
-        "reviewagent",
-        "review_agent",
-        "knowledge",
-        "knowledgeagent",
-        "knowledge_agent",
-        "brief_gene",
-        "briefgene",
-        "briefgeneagent",
-        "brief_gene_agent",
-    }
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,13 +238,15 @@ def resolve_http_access_context(
 
 def build_http_c3_scope_config(
     app_module: Any,
-    owner: str,
+    owner: str | None,
     *,
     run_id: str | None = None,
     request: Mapping[str, Any] | None = None,
     bind_review_publisher: bool = True,
-) -> HttpC3ScopeConfig:
+) -> HttpC3ScopeConfig | None:
     """Build an ``HttpC3ScopeConfig`` resolving app persistence access."""
+    if not isinstance(owner, str) or not owner.strip():
+        return None
     deps_factory = getattr(app_module, "_a2ui_runtime_dependencies", None)
     persistence = (
         getattr(deps_factory(), "persistence", None)
@@ -350,9 +340,17 @@ def http_c3_verification_scope(
     agent: str,
     user_query: str,
     raw_ver: Any,
-    config: HttpC3ScopeConfig,
+    config: HttpC3ScopeConfig | None,
 ) -> Iterator[PrimaryVerificationContext | None]:
     """Bind locked C3 plan, access context, and Review store for HTTP runs."""
+    if config is None:
+        if raw_ver is not None or agent.strip().lower() in _COVERED_AGENTS:
+            raise HTTPException(
+                status_code=400,
+                detail="verification requires an authenticated owner context",
+            )
+        yield None
+        return
     access = config.to_access()
     active_ctx = current_primary_verification()
     plan = (
@@ -398,12 +396,12 @@ def http_c3_verification_scope(
 def attach_http_recorded_delivery(
     envelope: Any,
     ctx: PrimaryVerificationContext | None,
-    config: HttpC3ScopeConfig,
+    config: HttpC3ScopeConfig | None,
     *,
     tool_name: str,
 ) -> Any:
     """Encode a recorded HTTP VerificationRun onto the tool envelope."""
-    if ctx is None or not ctx.recorded_runs:
+    if config is None or ctx is None or not ctx.recorded_runs:
         return envelope
     raw = getattr(envelope, "raw", None)
     if not isinstance(raw, Mapping):
