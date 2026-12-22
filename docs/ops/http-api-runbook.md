@@ -2104,6 +2104,85 @@ retirement from these offline checks. Record any authorized external evidence
 through the deployment change process and keep the rollback reference with the
 release record.
 
+## Claim-Evidence Operations (C3 v2)
+
+Local offline contract and server tests verify Bot-side C3 v2 behavior only.
+Web/Go forwarding, live backends, staging, and production evidence remain
+`External Pending` until redacted artifacts are recorded for the target SHA.
+
+### Storage boundary and controlled maintenance
+
+- SQLite tables co-located beside `server_tasks.db`: `claim_evidence_meta`,
+  `claim_evidence_records`, `claim_evidence_views`, `c3_recheck_manifests`,
+  and `c3_recheck_idempotency`.
+- Controlled local file root: `claim_evidence_storage` beside
+  `server_tasks.db`.
+- Size boundary: bundles up to `16 MiB` (`16,777,216` bytes,
+  `MAX_INLINE_CLAIM_BUNDLE_BYTES`) may be stored inline in SQLite; larger
+  bundles are written to controlled files under `claim_evidence_storage`.
+- Event cap: Execution V2 `message.completed` events carrying C3 references or
+  unavailable reasons remain within `16,384` bytes (`16 KiB`) and never
+  inline bundle arrays.
+
+Run expiry cleanup and orphan file purge only through the store APIs (never
+delete files manually without correlating `claim_evidence_views`):
+
+- `ClaimEvidenceStore.cleanup_expired()` deletes expired records, views,
+  inline blobs, and their files.
+- `ClaimEvidenceStore.purge_orphans(min_tmp_age_seconds=...)` removes aged
+  `.tmp-*` residue and unreferenced controlled files under
+  `claim_evidence_storage/agent_data`.
+
+Take a recoverable SQLite `.backup` of `API_TASKS_DB_PATH` while the service
+is stopped before any maintenance or schema migration.
+
+### Delivery, revocation, and view-renewal checks
+
+1. Verify canonical byte downloads (`GET /v1/claim-evidence/{artifact_id}` or
+   Execution V2 target-content reads) return `Cache-Control: no-store`,
+   `X-Claim-Evidence-Sha256`, and `X-Claim-Evidence-View-Id`, and confirm the
+   streamed SHA-256 matches `EvidenceRef.content_sha256`.
+1. After revoking or changing owner/tenant/material permissions, confirm old
+   views fail closed and renewal via
+   `GET /v1/claim-evidence/records/{verification_id}/view` or `?view=renew`
+   re-authorizes under current permissions, updating `redacted_material_count`
+   and `missing_material_reasons`.
+1. Keep synthetic blinded-evaluation packs strictly separate from live user
+   records; preserve immutable recheck lineage (`parent_verification_id`).
+
+### C3 error-code triage
+
+- **`400`:** `invalid_claim_cursor`, `recheck_mixed_request`. Check cursor
+  pairing or remove business args/attachments from recheck requests.
+- **`403`:** `claim_content_restricted`, `claim_view_authorization_changed`,
+  `recheck_access_revoked`, `recheck_agent_mismatch`. Re-authorize and renew
+  the view (`?view=renew`); confirm agent matches the source record.
+- **`404`:** `not_found`, `recheck_source_not_found`,
+  `recheck_source_unmapped`, `recheck_source_tombstoned`,
+  `recheck_owner_mismatch`, `recheck_tenant_mismatch`. Verify owner/tenant
+  scope and confirm the record was not tombstoned or pruned.
+- **`409`:** `claim_evidence_conflict`, `recheck_material_missing`,
+  `recheck_version_mismatch`, `recheck_answer_mismatch`,
+  `recheck_source_inaccessible`, `recheck_source_incomplete`,
+  `recheck_idempotency_conflict`. Check stale Review approval binding,
+  material version drift, or idempotency key reuse.
+- **`410`:** `claim_evidence_expired`, `recheck_source_expired`. Record TTL
+  elapsed; run a new verification rather than resurrecting expired rows.
+- **`422`:** `invalid_claim_query`, `verification_clarification_required`.
+  Fix `view`/`claim_id`/`cursor`/`page_size` args or clarify ambiguous targets.
+- **`503`:** `claim_evidence_integrity_failed`,
+  `claim_evidence_file_unavailable`, `recheck_material_access_unavailable`,
+  `recheck_integrity_failed`. Halt purges, inspect `claim_evidence_storage`
+  permissions/disk, and verify digest logs.
+
+### Rollback guidance
+
+If a Bot rollback is required, deploy the prior binary/configuration while
+keeping `claim_evidence_*` and `c3_recheck_*` tables, audit logs, and
+`claim_evidence_storage` files intact (no destructive schema drops or record
+deletions). Restore the SQLite `.backup` only under incident-recovery
+authority with the service stopped.
+
 ## Restart and Upgrade
 
 Restart:

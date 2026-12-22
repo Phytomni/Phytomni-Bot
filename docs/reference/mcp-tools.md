@@ -323,6 +323,68 @@ write still reads `succeeded` from its persisted report. This liveness
 check is process-local, so run the API single-worker (see the runbook's
 multi-worker caveat).
 
+## Claim-Evidence Verification (C3 v2)
+
+Claim-evidence verification follows the Draft `schema_version = 2` contract at
+[`docs/contracts/claim-evidence/v2/README.md`](../contracts/claim-evidence/v2/README.md).
+The optional `verification` tool argument is accepted by three tools:
+`KnowledgeAgent`, `BriefGeneAgent`, and `ReviewAgent`. Other tools reject it.
+
+- Initial request (`mode` is `auto`, `all`, or `selected`, optional `targets`
+  with `section_ids`, `quotes`, `claim_ids`, and optional `supplement`):
+
+  ```json
+  {
+    "request_kind": "initial",
+    "mode": "selected",
+    "targets": {"section_ids": ["sec-results"], "quotes": [], "claim_ids": []},
+    "supplement": false
+  }
+  ```
+
+- Recheck request: `{"request_kind": "recheck", "recheck_of": "<id>"}`. Creates
+  a new immutable verification record linked by `parent_verification_id`.
+
+Auto-trigger behavior under `mode = "auto"`:
+
+- **`ReviewAgent`:** Verifies all claims by default (`agent_default_review`).
+- **`KnowledgeAgent`:** Triggers on `quantitative_comparison`,
+  `causal_mechanism`, or `decision_advice`; else `not_requested`.
+- **`BriefGeneAgent`:** Triggers on `quantitative_comparison`,
+  `causal_mechanism`, or `decision_advice`; else `not_requested`.
+
+### Tri-state delivery and MCP resources
+
+Blocking responses carry `claim_delivery` and streams emit
+`phyto.claim_evidence` custom events without legacy aliases:
+
+- `inline`: non-V2 only, within the `64 KiB` channel limit.
+- `reference`: carries a closed `EvidenceRef`; mandatory for Execution V2 and
+  oversized non-V2 payloads (Execution V2 never inlines).
+- `unavailable`: carries a sanitized `unavailable_reason` with no empty bundle.
+
+Reference bundles are exposed as session-scoped MCP resources at
+`phytomni://claim-evidence/{id}` (isolated to the session that created the
+artifact). Query parameters mirror the HTTP contract:
+`view=inventory` (no `claim_id`), `view=detail` (requires `claim_id`),
+`view=renew` (no paging args), optional `cursor`, and `page_size` (`1..200`,
+default `50`). Every read performs live owner/material re-authorization and
+fails closed with `INVALID_PARAMS` (denied, missing, expired, invalid cursor,
+or conflict) or `INTERNAL_ERROR` (integrity/storage failure).
+
+### D32 and E1 semantics
+
+- **D32:** When every original citation is attempted and confirmed inaccessible
+  with `inaccessible_reason`, `relation` stays `null` while `check_status` may
+  reach `complete`; the citation remains unverified in the original citation
+  denominator.
+- **E1:** Database-annotation-only claims with no valid literature or
+  supplement authorization report `no_checkable_material` with zero evidence
+  rows, never `unsupported`.
+
+Offline contract checks cover Bot behavior only; live backend, Web/Go, and
+production verification remain `External Pending`.
+
 ## Progress Notifications
 
 MCP stdio clients may subscribe to in-band progress during long

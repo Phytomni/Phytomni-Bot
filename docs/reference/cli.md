@@ -100,6 +100,61 @@ Live backend tests and remote-ref publication are deployment-owner activities
 separate from the local CLI smoke; this reference does not claim production or
 cross-repository acceptance.
 
+### Claim-evidence verification and readback
+
+`phytomni call` and `phytomni submit` accept explicit C3 v2 verification flags
+for `KnowledgeAgent` (`knowledge`), `BriefGeneAgent` (`brief_gene`), and
+`ReviewAgent` (`review`):
+
+```text
+--verification-mode {auto,all,selected}
+--verification-section SECTION_ID   (repeatable)
+--verification-quote QUOTE          (repeatable)
+--verification-claim-id CLAIM_ID    (repeatable)
+--verification-supplement
+--verification-recheck-of VERIFICATION_ID
+```
+
+`--verification-recheck-of` cannot be combined with `--verification-mode`,
+target flags, `--verification-supplement`, or business tool arguments; omit
+the JSON arguments object (or pass `{}`). `status` and `follow` accept
+`--execution-id EXECUTION_ID` to fetch authorized Execution V2 target-content
+claim-evidence references.
+
+Synthetic examples (no real user material, keys read from environment only):
+
+```bash
+phytomni call KnowledgeAgent \
+  '{"user_query":"Compare OsSYN1 phenotypes.","obs_file_list":[]}' \
+  --verification-mode selected \
+  --verification-section sec-results
+
+phytomni submit knowledge '{}' \
+  --verification-recheck-of ver-s5-001
+
+phytomni status run-example --execution-id exec-s5-001
+```
+
+In Python, `mcp_client_phytomni.claim_reader.read_verified` verifies reference
+bundles strictly in either `mode="stream"` or `mode="page"` (validating
+`content_sha256`, byte length, counts, pagination continuity, and two-table
+invariants) and cleans up temporary spill files on exit or error.
+
+The CLI verification summary line separates checked claims from supported
+claims and never emits `verification=complete` while running, unavailable,
+incomplete, `not_requested`, or waiting on `pending_fetch` (emitted on one
+line; wrapped here for readability):
+
+```text
+verification=complete claims=6 checked=4 supported=1 contradicted=2
+  conflict=1 unsupported=1 inaccessible_citations=1 no_checkable_material=1
+```
+
+Under **D32**, `inaccessible_citations=<N>` discloses original citations that
+remained unverified even when `check_status` reached `complete` (`checked=`
+never implies `supported=`). `no_checkable_material=<N>` marks
+database-annotation-only claims (E1), distinct from `unsupported`.
+
 For full response models, use `mcp_client_phytomni.client.PhytomniMcpClient`
 from Python.
 

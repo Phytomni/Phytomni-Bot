@@ -22,6 +22,18 @@ citation database](docs/ops/upgrading.md).
 
 ### Added
 
+- **C3 v2 claim-evidence verification** — Added Draft `schema_version = 2`
+  claim-evidence verification across `KnowledgeAgent`, `BriefGeneAgent`, and
+  `ReviewAgent`, with tri-state delivery (`inline` for non-V2 within 64 KiB,
+  `reference`, `unavailable`; Execution V2 never inlines and stays within the
+  16 KiB event cap), authorized paging/view renewal routes
+  (`GET /v1/claim-evidence/{artifact_id}`,
+  `GET /v1/claim-evidence/records/{verification_id}/view`, and V2 target
+  content), immutable `recheck_of` historical rechecks, session-scoped
+  `phytomni://claim-evidence/{id}` MCP resources, Review draft
+  `verification_binding` stale-approval protection (HTTP 409), D32/E1
+  disclosures, `phytomni` CLI `--verification-*` flags, and
+  `mcp_client_phytomni.claim_reader.read_verified`.
 - Direct deployments can supply configuration through the process
   environment without a local file. The stdio client forwards required
   settings by their canonical names, the citation path and CSS TLS options.

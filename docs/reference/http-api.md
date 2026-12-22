@@ -2761,6 +2761,165 @@ curl -s -X POST http://127.0.0.1:8080/v1/query/route \
   }'
 ```
 
+## Claim-Evidence Verification (C3 v2)
+
+Claim-evidence verification uses the Draft `schema_version = 2` contract pack
+at [`docs/contracts/claim-evidence/v2/README.md`](../contracts/claim-evidence/v2/README.md).
+Frozen `docs/contracts/claim-evidence/v1/` remains unchanged for archival
+compatibility. This reference describes the Bot-side implementation and
+offline contract only; Web/Go forwarding, live backends, staging, and
+production verification remain `External Pending`.
+
+### Delivery states and transport limits
+
+`ClaimEvidenceDeliveryEnvelope` uses three mutually exclusive outer states:
+
+- `inline` — allowed only for `AnswerIdentityNonV2` when the canonical UTF-8
+  bundle fits the channel limit (`64 KiB`, `DEFAULT_CHANNEL_INLINE_LIMIT_BYTES`).
+  Carries `bundle` and `transport_metadata`; forbids `claim_evidence_ref` and
+  `unavailable_reason`.
+- `reference` — required for oversized non-V2 payloads and for all available
+  Execution V2 results. Carries `claim_evidence_ref` (`EvidenceRef`) with no
+  embedded or truncated bundle arrays.
+- `unavailable` — carries a non-blank sanitized `unavailable_reason` with no
+  empty bundle or `claim_evidence_ref`.
+
+Execution V2 forbids `inline` in `ClaimEvidenceDeliveryEnvelope`,
+`MessagePublicPayload`, and `ReviewVerificationBinding`. On Execution V2
+message completion, only the final chunk carries `claim_evidence_state`
+(`"reference"` or `"unavailable"`), `claim_evidence_ref` (when `"reference"`),
+or `claim_evidence_unavailable_reason` (when `"unavailable"`), within the
+`16,384`-byte (`16 KiB`) event cap. Out-of-order older `output_revision`
+frames are archived and must not overwrite newer revisions (S20).
+
+Legacy messages collected before C3 v2 use `LegacyUncollectedEnvelope`
+(`status = "unverified"`, `reason = "legacy_not_collected"`) outside
+`EvidenceBundle` and never imply `unsupported`.
+
+On the storage side, bundles up to `16 MiB` (`16,777,216` bytes,
+`MAX_INLINE_CLAIM_BUNDLE_BYTES`) may be stored inline in SQLite; larger
+bundles are written to the controlled local `claim_evidence_storage` directory
+co-located beside `server_tasks.db`.
+
+### Trigger matrix and request shapes
+
+Primary claim verification covers three agents: `knowledge`, `brief_gene`, and
+`review`. Other agents reject explicit `verification` requests.
+
+- **`review`:** Verifies all claims by default (`agent_default_review`).
+  Explicit modes: `auto`, `all`, `selected`.
+- **`knowledge`:** Triggers on `quantitative_comparison`, `causal_mechanism`,
+  or `decision_advice`; else `not_requested`. Explicit modes: `auto`, `all`,
+  `selected`.
+- **`brief_gene`:** Triggers on `quantitative_comparison`, `causal_mechanism`,
+  or `decision_advice`; else `not_requested`. Explicit modes: `auto`, `all`,
+  `selected`.
+
+`VerificationRequest` splits initial requests from historical rechecks:
+
+- Initial request (`mode = "selected"` requires non-empty `targets`):
+
+  ```json
+  {
+    "request_kind": "initial",
+    "mode": "selected",
+    "targets": {"section_ids": ["sec-results"], "quotes": [], "claim_ids": []},
+    "supplement": false
+  }
+  ```
+
+- Recheck request (`POST /v1/agents/{agent}/runs`, `POST /v1/query/route`,
+  and `POST /v1/chat/completions`, intercepted pre-routing). Supply
+  `{"request_kind": "recheck", "recheck_of": "<id>"}` in `verification`.
+  Mixing business arguments, `attachments`, `conversation`, `dialogue_id`,
+  `stream`, or `debug` returns HTTP `400` (`recheck_mixed_request`). Successful
+  rechecks create a new immutable record linked via `parent_verification_id`
+  and return HTTP `200` with `Cache-Control: no-store`:
+
+  ```json
+  {
+    "object": "claim_evidence.recheck",
+    "status": "succeeded",
+    "verification_id": "ver-recheck-001",
+    "record_kind": "recheck",
+    "parent_verification_id": "ver-s5-001",
+    "agent": "knowledge",
+    "answer_identity": {},
+    "claim_delivery": {},
+    "idempotent_replay": false,
+    "d32_applied": false
+  }
+  ```
+
+### Authorized read, paging, and view renewal
+
+- `GET /v1/claim-evidence/{artifact_id}` — streams authorized canonical JSON
+  bytes with `Cache-Control: no-store`,
+  `Content-Disposition: attachment; filename="claim-evidence.json"`,
+  `Content-Length`, `X-Claim-Evidence-Sha256`, and
+  `X-Claim-Evidence-View-Id`. Supplying query parameters selects paging or
+  renewal instead of streaming:
+  - `view=inventory` (forbids `claim_id`) returns `EvidencePage` items from
+    `claim_inventory`.
+  - `view=detail` (requires `claim_id`) returns `EvidencePage` items from
+    `claim_evidence` for that claim.
+  - `cursor` and `page_size` (`1..200`, default `50`) bound paged reads.
+  - `view=renew` (forbids `claim_id`, `cursor`, and `page_size`) returns
+    `ViewRenewalResult` disclosing `redacted_material_count` and
+    `missing_material_reasons`.
+- `GET /v1/claim-evidence/records/{verification_id}/view` — re-authorizes and
+  renews a view reference by `verification_id` (optional `answer_id` query
+  parameter) under current owner and tenant permissions, with
+  `Cache-Control: no-store`.
+- Execution V2 target-content reads use
+  `GET /v2/executions/{execution_id}/targets/artifact/{target_id}/content`
+  with the same `view=inventory`, `view=detail`, `view=renew`, `claim_id`,
+  `cursor`, and `page_size` query parameters, returning
+  `X-Claim-Evidence-Sha256`, `X-Claim-Evidence-View-Id`, and
+  `Cache-Control: no-store` on canonical byte streams.
+
+### D32 dual-state, Review draft binding, and errors
+
+- **D32 (inaccessible original citation):** When every original citation is
+  attempted and confirmed inaccessible with a non-blank `inaccessible_reason`,
+  `relation` remains `null` (never `supports` or `contradicts`). The claim
+  `check_status` may still reach `complete` while the citation remains
+  unverified in the original citation denominator.
+- **E1 (no checkable material):** Claims backed only by database annotations
+  without valid literature or supplement authorization emit
+  `check_status = "no_checkable_material"` and zero evidence rows (never
+  `unsupported`).
+- **E2 (Review draft binding and stale approval):** Review pauses surface
+  `verification_binding` (`ReviewVerificationBinding`) bound to
+  `answer_identity`, `answer_sha256`, `verification_id`, `delivery_state`, and
+  `verification_status`. `POST /v1/runs/{thread_id}/resume` accepts optional
+  `expected_answer_sha256`, `expected_verification_id`,
+  `expected_draft_revision`, `expected_answer_id`, and `verification_binding`;
+  mismatches or modified drafts fail closed with HTTP `409`
+  (`StaleApprovalError`). Approving `unavailable` or `incomplete` verification
+  preserves the gap and never waives required checks.
+
+Error codes across read, renewal, resume, and recheck paths fail closed:
+
+- **`400`:** `invalid_claim_cursor`, `recheck_mixed_request`.
+- **`403`:** `claim_content_restricted`, `claim_view_authorization_changed`,
+  `recheck_access_revoked`, `recheck_agent_mismatch`.
+- **`404`:** `not_found`, `recheck_source_not_found`,
+  `recheck_source_unmapped`, `recheck_source_tombstoned`,
+  `recheck_owner_mismatch`, `recheck_tenant_mismatch`.
+- **`409`:** `claim_evidence_conflict`, `StaleApprovalError` detail,
+  `recheck_material_missing`, `recheck_version_mismatch`,
+  `recheck_answer_mismatch`, `recheck_source_inaccessible`,
+  `recheck_source_incomplete`, `recheck_idempotency_conflict`.
+- **`410`:** `claim_evidence_expired`, `recheck_source_expired`.
+- **`422`:** `invalid_claim_query`, `verification_clarification_required`.
+- **`503`:** `claim_evidence_integrity_failed`,
+  `claim_evidence_file_unavailable`, `recheck_material_access_unavailable`,
+  `recheck_integrity_failed`.
+
+Synthetic contract vectors (including blinded-evaluation pack artifacts) stay
+separate from live user data under `docs/contracts/claim-evidence/v2/`.
+
 ## Response Projection
 
 The default projection excludes `raw`. On routes supporting debug, request
