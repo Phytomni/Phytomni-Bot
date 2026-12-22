@@ -400,6 +400,30 @@ def _reassess_with_approval(
     )
 
 
+def _classify_non_edit_decision(
+    dec_map: Mapping[str, Any],
+) -> tuple[str, bool, bool]:
+    """Separate transport form submission from an explicit approval."""
+    if dec_map.get("cancelled") is True:
+        return "cancelled", False, False
+    content = dec_map.get("content")
+    nested_approved = (
+        content.get("approved") if isinstance(content, Mapping) else None
+    )
+    if dec_map.get("approved") is False or nested_approved is False:
+        return "rejected", False, False
+    if dec_map.get("approved") is True:
+        is_auto = _is_auto_approve_decision(dec_map)
+        return ("auto_approve" if is_auto else "human"), (not is_auto), True
+    if (
+        dec_map.get("fields") is not None
+        or dec_map.get("selected") is not None
+        or "approved" not in dec_map
+    ):
+        return "missing_decision", False, False
+    return "rejected", False, False
+
+
 def _settle_non_edit_decision(
     publisher: ReviewVerificationPublisher,
     pending: Mapping[str, Any],
@@ -410,19 +434,7 @@ def _settle_non_edit_decision(
 ) -> dict[str, Any]:
     handle_id = str(pending["handle_id"])
     snap = publisher.get(handle_id)
-    if dec_map.get("cancelled") is True:
-        origin, human_ok, approved_flag = "cancelled", False, False
-    elif (
-        dec_map.get("fields") is not None
-        or dec_map.get("selected") is not None
-        or dec_map.get("approved")
-    ):
-        is_auto = _is_auto_approve_decision(dec_map)
-        origin = "auto_approve" if is_auto else "human"
-        human_ok = not is_auto
-        approved_flag = True
-    else:
-        origin, human_ok, approved_flag = "rejected", False, False
+    origin, human_ok, approved_flag = _classify_non_edit_decision(dec_map)
     delivery = (
         _reassess_with_approval(snap, human_approved=human_ok)
         if snap is not None

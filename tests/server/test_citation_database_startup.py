@@ -310,6 +310,16 @@ async def test_mcp_valid_startup_orders_validation_transport_and_cleanup(
             events.append("register_call_tool")
             return lambda function: function
 
+        def list_resources(self) -> Callable[[Any], Any]:
+            """Record list-resources handler registration."""
+            events.append("register_list_resources")
+            return lambda function: function
+
+        def read_resource(self) -> Callable[[Any], Any]:
+            """Record read-resource handler registration."""
+            events.append("register_read_resource")
+            return lambda function: function
+
         def create_initialization_options(self) -> object:
             """Return one opaque initialization-options sentinel."""
             events.append("options")
@@ -370,6 +380,8 @@ async def test_mcp_valid_startup_orders_validation_transport_and_cleanup(
         "server",
         "register_list_tools",
         "register_call_tool",
+        "register_list_resources",
+        "register_read_resource",
         "options",
         "runtime_init",
         "stdio_enter",

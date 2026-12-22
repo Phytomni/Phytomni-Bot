@@ -24,6 +24,10 @@ from ...agents.shared.citation_metadata import (
 from ...common.responses import message_content, parse_json_object_fragment
 from ...config import CitationConfig
 from ..universal_failures import project_universal_failure_metadata
+from ._claim_delivery_codec import (
+    extract_v2_delivery_mapping,
+    is_v2_claim_delivery,
+)
 from ._shared import (
     first_message,
     follow_up_questions,
@@ -112,6 +116,42 @@ def format_message_result(
     )
 
 
+def _v2_formatted_result(
+    answer: str,
+    message: Mapping[str, Any],
+    metadata: dict[str, Any],
+    references: tuple[Mapping[str, Any], ...] = (),
+) -> FormattedToolResult | None:
+    delivery = extract_v2_delivery_mapping(message)
+    if delivery is None:
+        raw_nested = message.get("claim_delivery")
+        if is_v2_claim_delivery(raw_nested) and isinstance(
+            raw_nested, Mapping
+        ):
+            delivery = extract_v2_delivery_mapping(raw_nested)
+    if delivery is None:
+        return None
+    if delivery.get("delivery_state") == "inline":
+        inv = tuple(mapping_sequence(delivery.get("claim_inventory")))
+        rows = tuple(mapping_sequence(delivery.get("claim_evidence")))
+        return FormattedToolResult(
+            answer=answer,
+            follow_up_questions=follow_up_questions(message),
+            metadata=metadata,
+            references=references,
+            claim_evidence=rows,
+            claim_inventory=inv,
+            claim_delivery=delivery,
+        )
+    return FormattedToolResult(
+        answer=answer,
+        follow_up_questions=follow_up_questions(message),
+        metadata=metadata,
+        references=references,
+        claim_delivery=delivery,
+    )
+
+
 def format_cited_message_result(
     content: Mapping[str, Any],
     *,
@@ -135,8 +175,12 @@ def format_cited_message_result(
         else {}
     )
     doc_list = tuple(mapping_sequence(message.get("doc_list")))
-    raw_claims = tuple(mapping_sequence(message.get("claim_evidence")))
     if not doc_list:
+        clean_answer = _ANNOTATION_MARKER_PATTERN.sub("", answer)
+        v2_result = _v2_formatted_result(clean_answer, message, metadata)
+        if v2_result is not None:
+            return v2_result
+        raw_claims = tuple(mapping_sequence(message.get("claim_evidence")))
         claim_evidence = (
             redact_claim_evidence(
                 validate_claim_evidence_bindings(raw_claims, ())
@@ -145,16 +189,29 @@ def format_cited_message_result(
             else ()
         )
         return FormattedToolResult(
-            answer=_ANNOTATION_MARKER_PATTERN.sub("", answer),
+            answer=clean_answer,
             follow_up_questions=follow_up_questions(message),
             metadata=metadata,
             claim_evidence=claim_evidence,
         )
+    has_v2 = is_v2_claim_delivery(message) or is_v2_claim_delivery(
+        message.get("claim_delivery")
+    )
+    raw_claims = (
+        ()
+        if has_v2
+        else tuple(mapping_sequence(message.get("claim_evidence")))
+    )
     normalized = _normalize_citations_detailed(
         answer, doc_list, raw_claims=raw_claims
     )
     if normalized.metadata_degraded:
         metadata["citation_metadata_degraded"] = True
+    v2_result = _v2_formatted_result(
+        normalized.answer, message, metadata, normalized.references
+    )
+    if v2_result is not None:
+        return v2_result
     return FormattedToolResult(
         answer=normalized.answer,
         follow_up_questions=follow_up_questions(message),
@@ -705,7 +762,9 @@ def _binding_for_doc(
     doc_id = resolve_stable_doc_id(doc, fallback_index=idx)
     doc_ver, ver_src = resolve_document_version(doc)
     locator, snippet = select_best_segment(doc, claim_text)
-    relation = coerce_claim_relation(doc.get("relation"), default="supports")
+    relation = coerce_claim_relation(
+        doc.get("relation"), default="related_only"
+    )
     origin = coerce_verification_origin(doc.get("verification_origin"))
     if relation == "unsupported":
         return unsupported_claim_binding(origin)
@@ -775,7 +834,7 @@ def _verifier_prompt(
         doc_ver, _src = resolve_document_version(doc)
         segments = [
             {"locator": loc, "snippet": bound_snippet(txt) or ""}
-            for loc, txt in extract_document_segments(doc)[:8]
+            for loc, txt in extract_document_segments(doc)
         ]
         doc_entries.append(
             {
@@ -854,17 +913,10 @@ async def verify_claim_evidence_post_hoc(
     try:
         response = await verifier_chat(prompt)
     except (RuntimeError, ValueError, TypeError, LookupError, OSError):
-        return extract_deterministic_claim_evidence(
-            answer_text, doc_list, max_claims=max_claims
-        )
+        return ()
     normalized = _parse_verifier_claims(response, max_claims)
-    validated = (
+    return (
         validate_claim_evidence_bindings(normalized, doc_list)
         if normalized
         else ()
-    )
-    if validated:
-        return validated
-    return extract_deterministic_claim_evidence(
-        answer_text, doc_list, max_claims=max_claims
     )

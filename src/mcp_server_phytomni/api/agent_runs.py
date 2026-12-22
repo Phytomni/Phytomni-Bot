@@ -59,6 +59,7 @@ from ..runtime.submission_outcome import (
     project_submission_warnings as _project_warnings,
 )
 from . import research_capabilities, run_lifecycle
+from ._c3_channel_hooks import resolve_http_verification_plan
 from .agent_run_pipeline import (
     AgentRunPreflight as _AgentRunPreflight,
 )
@@ -835,6 +836,10 @@ async def _invoke_prepared_agent_run(
 ) -> tuple[dict[str, Any], int]:
     """Format and settle a request after structural and semantic setup."""
     agent = request["agent"]
+    raw_ver = request["arguments"].get("verification")
+    if raw_ver is not None:
+        q = str(request["arguments"].get("user_query") or "")
+        resolve_http_verification_plan(agent, q, raw_ver)
     reserved_run_id = _attach_prepared_execution(request, prepared)
     if agent == "review" and not _has_review_adapter(request):
         return await _invoke_review_interrupt(request, prepared)

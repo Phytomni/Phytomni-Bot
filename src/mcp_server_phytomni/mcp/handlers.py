@@ -27,6 +27,9 @@ from ..agents.network.agent import network_analysis
 from ..agents.research.agent import in_silico_research
 from ..agents.review.agent import review_agent_function
 from ..agents.review.conversation import review_clarification_result
+from ..agents.shared.claim_verification.request import (
+    ClarificationRequiredError,
+)
 from ..agents.shared.profiles import FORBIDDEN_RETRIEVAL_OVERRIDE_KEYS
 from ..config.defaults import (
     AnalystConfig,
@@ -45,6 +48,11 @@ from ..runtime.submit_recorder import records_submission
 from ..runtime.task_reconcile import reconcile_task
 from ..storage.path_policy import RunIdentity
 from ..storage.scratch import ScratchTarget, resolve_scratch_dir
+from ._claim_stream import (
+    clarification_result,
+    mcp_verification_scope,
+    resolve_mcp_verification_plan,
+)
 from .handler_support import (
     analysis_platform_kwargs,
     chat_call_kwargs,
@@ -229,18 +237,29 @@ async def handle_knowledge_agent(args: KnowledgeAgent) -> HandlerResult:
     thread_kwargs: dict[str, Any] = {}
     if (thread_id := private_agent_thread_id()) is not None:
         thread_kwargs["thread_id"] = thread_id
-    return await multi_retrieve_generate(
-        user_query=args.user_query,
-        obs_file_list=args.obs_file_list,
-        server_dir=scratch_server_dir(knowledge_config, "knowledge"),
-        conversation_messages=private_conversation_messages(),
-        retrieval_query=private_state.get("retrieval_query"),
-        answer_context=private_state.get("answer_context", ""),
-        **chat_kwargs(knowledge_config, runtime.sensitive, locale=args.locale),
-        **retrieve_kwargs(knowledge_config),
-        **obs_kwargs(knowledge_config, runtime.obs_credentials),
-        **thread_kwargs,
-    )
+    try:
+        plan = resolve_mcp_verification_plan(
+            "knowledge", args.user_query, args.verification, private_state
+        )
+    except ClarificationRequiredError as exc:
+        return clarification_result(exc)
+    with mcp_verification_scope(
+        "knowledge", plan, run_id=private_agent_thread_id()
+    ):
+        return await multi_retrieve_generate(
+            user_query=args.user_query,
+            obs_file_list=args.obs_file_list,
+            server_dir=scratch_server_dir(knowledge_config, "knowledge"),
+            conversation_messages=private_conversation_messages(),
+            retrieval_query=private_state.get("retrieval_query"),
+            answer_context=private_state.get("answer_context", ""),
+            **chat_kwargs(
+                knowledge_config, runtime.sensitive, locale=args.locale
+            ),
+            **retrieve_kwargs(knowledge_config),
+            **obs_kwargs(knowledge_config, runtime.obs_credentials),
+            **thread_kwargs,
+        )
 
 
 async def handle_data_agent(args: DataAgent) -> HandlerResult:
@@ -331,18 +350,29 @@ async def handle_review_agent(args: ReviewAgent) -> HandlerResult:
     clarification = private_state.get("clarification_message")
     if isinstance(clarification, str) and clarification.strip():
         return review_clarification_result(clarification)
-    return await review_agent_function(
-        user_query=args.user_query,
-        obs_file_list=args.obs_file_list,
-        server_dir=scratch_server_dir(review_config, "review"),
-        **chat_kwargs(review_config, runtime.sensitive, locale=args.locale),
-        **retrieve_kwargs(review_config),
-        **obs_kwargs(review_config, runtime.obs_credentials),
-        thread_id=private_agent_thread_id(),
-        review_adapter=private_state.get("review_adapter"),
-        review_projection=private_state.get("review_projection"),
-        review_turn_id=private_state.get("review_turn_id"),
-    )
+    try:
+        plan = resolve_mcp_verification_plan(
+            "review", args.user_query, args.verification, private_state
+        )
+    except ClarificationRequiredError as exc:
+        return review_clarification_result(exc.message)
+    with mcp_verification_scope(
+        "review", plan, run_id=private_agent_thread_id()
+    ):
+        return await review_agent_function(
+            user_query=args.user_query,
+            obs_file_list=args.obs_file_list,
+            server_dir=scratch_server_dir(review_config, "review"),
+            **chat_kwargs(
+                review_config, runtime.sensitive, locale=args.locale
+            ),
+            **retrieve_kwargs(review_config),
+            **obs_kwargs(review_config, runtime.obs_credentials),
+            thread_id=private_agent_thread_id(),
+            review_adapter=private_state.get("review_adapter"),
+            review_projection=private_state.get("review_projection"),
+            review_turn_id=private_state.get("review_turn_id"),
+        )
 
 
 async def handle_brief_gene_agent(args: BriefGeneAgent) -> HandlerResult:
@@ -357,15 +387,24 @@ async def handle_brief_gene_agent(args: BriefGeneAgent) -> HandlerResult:
     brief_config = BriefGeneConfig()
     runtime = load_handler_runtime()
     private_state = private_agent_state()
-    return await brief_gene_function(
-        user_query=args.user_query,
-        max_concurrency=brief_config.MAX_CONCURRENCY,
-        **chat_kwargs(brief_config, runtime.sensitive, locale=args.locale),
-        **retrieve_kwargs(brief_config),
-        thread_id=private_agent_thread_id(),
-        conversation_adapter=private_state.get("brief_gene_adapter"),
-        conversation_projection=private_state.get("brief_gene_projection"),
-    )
+    try:
+        plan = resolve_mcp_verification_plan(
+            "brief_gene", args.user_query, args.verification, private_state
+        )
+    except ClarificationRequiredError as exc:
+        return clarification_result(exc)
+    with mcp_verification_scope(
+        "brief_gene", plan, run_id=private_agent_thread_id()
+    ):
+        return await brief_gene_function(
+            user_query=args.user_query,
+            max_concurrency=brief_config.MAX_CONCURRENCY,
+            **chat_kwargs(brief_config, runtime.sensitive, locale=args.locale),
+            **retrieve_kwargs(brief_config),
+            thread_id=private_agent_thread_id(),
+            conversation_adapter=private_state.get("brief_gene_adapter"),
+            conversation_projection=private_state.get("brief_gene_projection"),
+        )
 
 
 @records_submission("deep_genome")

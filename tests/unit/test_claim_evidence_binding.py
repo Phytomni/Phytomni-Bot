@@ -16,16 +16,6 @@ from tests.support.contract_fixtures import load_contract_json
 
 from mcp_server_phytomni.agents.knowledge.agent import KnowledgeAgent
 from mcp_server_phytomni.agents.knowledge.state import KnowledgeState
-from mcp_server_phytomni.agents.research.document_evidence import (
-    compute_content_hash_version,
-    document_has_segment,
-    extract_deterministic_claim_evidence,
-    extract_document_segments,
-    extract_document_text,
-    resolve_document_version,
-    resolve_stable_doc_id,
-    validate_claim_evidence_bindings,
-)
 from mcp_server_phytomni.agents.review.helpers import (
     renumber_citations_with_evidence,
 )
@@ -35,7 +25,15 @@ from mcp_server_phytomni.config.defaults import KnowledgeConfig, ReviewConfig
 from mcp_server_phytomni.mcp import app as mcp_app
 from mcp_server_phytomni.mcp.formatting.cited import (
     build_claim_evidence_artifact_descriptor,
+    compute_content_hash_version,
+    document_has_segment,
+    extract_deterministic_claim_evidence,
+    extract_document_segments,
+    extract_document_text,
     format_cited_message_result,
+    resolve_document_version,
+    resolve_stable_doc_id,
+    validate_claim_evidence_bindings,
 )
 from mcp_server_phytomni.mcp.formatting.models import (
     ExecutionProjection,
@@ -868,5 +866,5 @@ def test_same_file_id_different_content_without_explicit_version() -> None:
         doc_b["content"]
     )
     assert bind_a["doc_version"] != bind_b["doc_version"]
-    assert bind_a["relation"] == "supports"
-    assert bind_b["relation"] == "supports"
+    assert bind_a["relation"] == "related_only"
+    assert bind_b["relation"] == "related_only"

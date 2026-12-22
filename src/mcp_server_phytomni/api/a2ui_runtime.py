@@ -27,6 +27,7 @@ from pydantic import ValidationError
 
 from ..agents.chat.a2ui_builder import build_chat_a2ui_graph
 from ..agents.review.agent import review_stream_target
+from ..agents.review.claim_review_publisher import current_review_publisher
 from ..agents.shared.a2ui import A2UI_CUSTOM_NAME
 from ..config.defaults import ChatConfig
 from ..mcp.handler_support import chat_kwargs, load_handler_runtime
@@ -55,6 +56,10 @@ from ..runtime.run_registry import (
     RunRecord,
     RunRegistry,
     RunRequestInfo,
+)
+from ._c3_channel_hooks import (
+    resolve_http_verification_plan,
+    review_c3_runtime_scope,
 )
 from .a2ui_projection import (
     ReviewSurfaceProjectionError,
@@ -357,11 +362,27 @@ async def run_review_with_interrupt(
         raise HTTPException(
             status_code=500, detail="review persistence failed"
         )
-    final_state = await invoke_graph(
-        dependencies.graphs.review_graph(),
-        dependencies.graphs.review_initial_state(args),
-        config=build_runnable_config(run_id),
-    )
+    if current_review_publisher() is not None:
+        final_state = await invoke_graph(
+            dependencies.graphs.review_graph(),
+            dependencies.graphs.review_initial_state(args),
+            config=build_runnable_config(run_id),
+        )
+    else:
+        plan = resolve_http_verification_plan(
+            "review", args.user_query, args.verification
+        )
+        with review_c3_runtime_scope(
+            dependencies.persistence.tasks_db_path(),
+            owner,
+            run_id=run_id,
+            plan=plan,
+        ):
+            final_state = await invoke_graph(
+                dependencies.graphs.review_graph(),
+                dependencies.graphs.review_initial_state(args),
+                config=build_runnable_config(run_id),
+            )
     interrupt = detect_interrupt(final_state, run_id)
     if interrupt is not None:
         return _persist_review_interrupt(

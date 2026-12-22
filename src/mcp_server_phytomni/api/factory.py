@@ -87,6 +87,7 @@ from .research_input import (
 )
 from .routes import admin as admin_routes
 from .routes import agents as agent_routes
+from .routes import claim_evidence as claim_evidence_routes
 from .routes import conversation_context as conversation_context_routes
 from .routes import executions_v2 as execution_v2_routes
 from .routes import memory as memory_routes
@@ -893,6 +894,14 @@ def build_app(
     _register_memory_and_admin_routes(app, runtime, adapters)
     agent_routes.register_agent_routes(app, agent_dependencies)
     _register_conversation_context_routes(app, runtime, context_executor)
+    claim_evidence_routes.register_claim_evidence_routes(
+        app,
+        claim_evidence_routes.ClaimEvidenceRouteDependencies(
+            require_agents=scope("agents"),
+            current_user=_app_attr("current_request_user"),
+            tasks_db_path=_tasks_db_path,
+        ),
+    )
     _register_run_routes(app, runtime, adapters)
     _register_a2a_routes(app, scope)
     app.include_router(_app_attr("create_relay_router")())

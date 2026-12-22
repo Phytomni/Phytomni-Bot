@@ -45,7 +45,7 @@ _REAL_ASYNC_REQUEST = httpx.AsyncClient.request
 # ``_normalized_openapi`` helper removes only unstable version/server
 # fields.
 _OPENAPI_HASH = (
-    "0c03af09d0f3f079dede650c2ca9ae06a090194c3cd7d7491589f8ff17214d0e"
+    "a7a63b4d5679aedb70876a6a20bef425739e0abc4d1dc111daf0ac3976fc928d"
 )
 
 
@@ -252,6 +252,22 @@ _DEFAULT_ROUTES = (
         "ContextMutationResponse",
         ("agents",),
         "tombstone_context",
+    ),
+    _route(
+        "/v1/claim-evidence/records/{verification_id}/view",
+        ("GET",),
+        200,
+        None,
+        ("agents",),
+        "renew_claim_evidence_record_view",
+    ),
+    _route(
+        "/v1/claim-evidence/{artifact_id}",
+        ("GET",),
+        200,
+        None,
+        ("agents",),
+        "get_claim_evidence_artifact",
     ),
     _route(
         "/v1/executions/{execution_id}/events",
@@ -692,9 +708,9 @@ def _all_flag_routes() -> tuple[_RouteContract, ...]:
     return (
         _DEFAULT_ROUTES[:4]
         + _MEMORY_ROUTES
-        + _DEFAULT_ROUTES[4:46]
+        + _DEFAULT_ROUTES[4:48]
         + _A2A_ROUTES
-        + _DEFAULT_ROUTES[46:]
+        + _DEFAULT_ROUTES[48:]
     )
 
 

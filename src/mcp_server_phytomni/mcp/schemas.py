@@ -14,6 +14,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
 
+from ..contracts.claim_evidence import VerificationRequest
 from ..public_agent_catalog import PUBLIC_AGENT_CATALOG
 from ..runtime.locale import SupportedLocale
 
@@ -101,6 +102,15 @@ class KnowledgeAgent(BaseModel):
     ]
     locale: Annotated[
         SupportedLocale | None, Field(description=_LOCALE_DESCRIPTION)
+    ] = None
+    verification: Annotated[
+        VerificationRequest | None,
+        Field(
+            description=(
+                "Optional out-of-band C3 claim verification request "
+                "(initial auto/all/selected or recheck)."
+            )
+        ),
     ] = None
 
 
@@ -327,6 +337,15 @@ class ReviewAgent(BaseModel):
     locale: Annotated[
         SupportedLocale | None, Field(description=_LOCALE_DESCRIPTION)
     ] = None
+    verification: Annotated[
+        VerificationRequest | None,
+        Field(
+            description=(
+                "Optional out-of-band C3 claim verification request "
+                "(initial auto/all/selected or recheck)."
+            )
+        ),
+    ] = None
 
 
 class BriefGeneAgent(BaseModel):
@@ -348,6 +367,15 @@ class BriefGeneAgent(BaseModel):
     ]
     locale: Annotated[
         SupportedLocale | None, Field(description=_LOCALE_DESCRIPTION)
+    ] = None
+    verification: Annotated[
+        VerificationRequest | None,
+        Field(
+            description=(
+                "Optional out-of-band C3 claim verification request kept "
+                "separate from the single gene identifier in user_query."
+            )
+        ),
     ] = None
 
 

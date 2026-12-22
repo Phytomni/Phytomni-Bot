@@ -16,7 +16,12 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from ..agents.shared.claim_verification.types import AccessContext
 from ..api.lifecycle_contract import SafeApiError
-from ..contracts.claim_evidence import AnswerIdentityV2, EvidenceRef
+from ..contracts.claim_evidence import (
+    AnswerIdentity,
+    AnswerIdentityNonV2,
+    AnswerIdentityV2,
+    EvidenceRef,
+)
 from .claim_store import (
     DEFAULT_PAGE_SIZE,
     ClaimAccessDeniedError,
@@ -164,49 +169,31 @@ def is_published_claim_evidence_target(
     return any(str(row[0]) in projected_set for row in rows)
 
 
-def resolve_claim_evidence_ref_for_target(
-    db_path: str,
-    access: AccessContext,
-    execution_id: str,
-    binding: ExecutionTargetBindingV2,
-) -> EvidenceRef:
-    """Resolve and verify an owner/execution-bound ``EvidenceRef``."""
-    with sqlite_transaction(db_path) as connection:
-        row = connection.execute(
-            "SELECT v.view_id, v.artifact_id, v.owner_id, v.tenant_id, "
-            "v.content_sha256, v.size_bytes, v.claim_count, v.row_count, "
-            "r.identity_kind, r.execution_id, r.message_id, "
-            "r.output_revision, r.answer_sha256, r.verification_id "
-            "FROM claim_evidence_views AS v "
-            "INNER JOIN claim_evidence_records AS r "
-            "ON r.record_key = v.record_key "
-            "WHERE v.artifact_id = ?",
-            (binding.target_id,),
-        ).fetchone()
-    if row is None:
-        raise ClaimNotFoundError("record_not_found")
-    if row[2] != access.owner_id:
-        raise ClaimAccessDeniedError("owner_mismatch")
-    if row[3] != access.tenant_id:
-        raise ClaimAccessDeniedError("tenant_mismatch")
-    if row[8] != "v2" or row[9] != execution_id:
-        raise ClaimNotFoundError("record_not_found")
-    expected_ref = claim_evidence_delivery_ref(str(row[13]), str(row[0]))
-    if binding.delivery_ref != expected_ref:
-        raise ClaimNotFoundError("record_not_found")
-    return EvidenceRef(
-        kind="artifact",
-        id=str(row[1]),
-        artifact_type="claim_evidence",
-        schema_version=2,
-        answer_identity=AnswerIdentityV2(
+def _identity_from_view_row(row: tuple[Any, ...]) -> AnswerIdentity:
+    if row[8] == "v2":
+        return AnswerIdentityV2(
             kind="v2",
             execution_id=str(row[9]),
             message_id=str(row[10]),
             output_revision=int(row[11]),
             answer_sha256=str(row[12]),
-        ),
-        verification_id=str(row[13]),
+        )
+    return AnswerIdentityNonV2(
+        kind="non_v2",
+        answer_id=str(row[13]),
+        answer_sha256=str(row[12]),
+    )
+
+
+def build_evidence_ref_from_view_row(row: tuple[Any, ...]) -> EvidenceRef:
+    """Build an ``EvidenceRef`` from a joined view/record SQLite row."""
+    return EvidenceRef(
+        kind="artifact",
+        id=str(row[1]),
+        artifact_type="claim_evidence",
+        schema_version=2,
+        answer_identity=_identity_from_view_row(row),
+        verification_id=str(row[14]),
         view_id=str(row[0]),
         claim_count=int(row[6]),
         row_count=int(row[7]),
@@ -215,9 +202,52 @@ def resolve_claim_evidence_ref_for_target(
     )
 
 
-def _safe_api_error(
+def fetch_authorized_view_row(
+    db_path: str, artifact_id: str, access: AccessContext
+) -> tuple[Any, ...]:
+    """Fetch one view/record join row and enforce owner and tenant match."""
+    with sqlite_transaction(db_path) as connection:
+        row = connection.execute(
+            "SELECT v.view_id, v.artifact_id, v.owner_id, v.tenant_id, "
+            "v.content_sha256, v.size_bytes, v.claim_count, v.row_count, "
+            "r.identity_kind, r.execution_id, r.message_id, "
+            "r.output_revision, r.answer_sha256, r.answer_id, "
+            "r.verification_id "
+            "FROM claim_evidence_views AS v "
+            "INNER JOIN claim_evidence_records AS r "
+            "ON r.record_key = v.record_key "
+            "WHERE v.artifact_id = ?",
+            (artifact_id,),
+        ).fetchone()
+    if row is None:
+        raise ClaimNotFoundError("record_not_found")
+    if row[2] != access.owner_id:
+        raise ClaimAccessDeniedError("owner_mismatch")
+    if row[3] != access.tenant_id:
+        raise ClaimAccessDeniedError("tenant_mismatch")
+    return row
+
+
+def resolve_claim_evidence_ref_for_target(
+    db_path: str,
+    access: AccessContext,
+    execution_id: str,
+    binding: ExecutionTargetBindingV2,
+) -> EvidenceRef:
+    """Resolve and verify an owner/execution-bound ``EvidenceRef``."""
+    row = fetch_authorized_view_row(db_path, binding.target_id, access)
+    if row[8] != "v2" or row[9] != execution_id:
+        raise ClaimNotFoundError("record_not_found")
+    expected_ref = claim_evidence_delivery_ref(str(row[14]), str(row[0]))
+    if binding.delivery_ref != expected_ref:
+        raise ClaimNotFoundError("record_not_found")
+    return build_evidence_ref_from_view_row(row)
+
+
+def safe_claim_api_error(
     status_code: int, code: str, message: str, *, retryable: bool = False
 ) -> SafeApiError:
+    """Construct a sanitized ``SafeApiError`` for claim-evidence routes."""
     return SafeApiError(
         status_code=status_code,
         code=code,
@@ -227,23 +257,24 @@ def _safe_api_error(
     )
 
 
-def _map_claim_store_error(exc: Exception) -> SafeApiError:
+def map_claim_store_error(exc: Exception) -> SafeApiError:
+    """Translate store/access exceptions into sanitized API errors."""
     for exc_type, status_code, code, message in _STORE_ERROR_MAP:
         if isinstance(exc, exc_type):
-            return _safe_api_error(status_code, code, message)
+            return safe_claim_api_error(status_code, code, message)
     if isinstance(exc, ClaimAccessDeniedError):
         if exc.reason_code in _NOT_FOUND_ACCESS_CODES:
-            return _safe_api_error(404, "not_found", "resource not found")
+            return safe_claim_api_error(404, "not_found", "resource not found")
         if exc.reason_code == "view_authorization_changed":
-            return _safe_api_error(
+            return safe_claim_api_error(
                 403,
                 "claim_view_authorization_changed",
                 "claim evidence view requires renewal",
             )
-        return _safe_api_error(
+        return safe_claim_api_error(
             403, "claim_content_restricted", "claim evidence access denied"
         )
-    return _safe_api_error(
+    return safe_claim_api_error(
         503,
         "claim_evidence_file_unavailable",
         "claim evidence content unavailable",
@@ -251,39 +282,62 @@ def _map_claim_store_error(exc: Exception) -> SafeApiError:
     )
 
 
-def _validate_c3_query(query: ClaimEvidenceContentQuery) -> None:
+def _safe_api_error(
+    status_code: int, code: str, message: str, *, retryable: bool = False
+) -> SafeApiError:
+    return safe_claim_api_error(
+        status_code, code, message, retryable=retryable
+    )
+
+
+def validate_c3_query(query: ClaimEvidenceContentQuery) -> None:
+    """Validate C3 download, paging, and view-renewal query combinations."""
     view = query["view"]
     claim_id = query["claim_id"]
     cursor = query["cursor"]
     page_size = query["page_size"]
     if view is None:
         if claim_id is not None or cursor is not None or page_size is not None:
-            raise _safe_api_error(
+            raise safe_claim_api_error(
                 422, "invalid_claim_query", "invalid claim evidence query"
             )
         return
     if view == "inventory" and claim_id is not None:
-        raise _safe_api_error(
+        raise safe_claim_api_error(
             422, "invalid_claim_query", "inventory view forbids claim_id"
         )
     if view == "detail" and claim_id is None:
-        raise _safe_api_error(
+        raise safe_claim_api_error(
             422, "invalid_claim_query", "detail view requires claim_id"
         )
     if view == "renew" and (
         claim_id is not None or cursor is not None or page_size is not None
     ):
-        raise _safe_api_error(
+        raise safe_claim_api_error(
             422, "invalid_claim_query", "renew view forbids paging arguments"
         )
 
 
-def _chain_first_chunk(
+def chain_first_chunk(
     first: bytes | None, rest: Iterator[bytes]
 ) -> Iterator[bytes]:
+    """Yield the prefetched first byte chunk followed by remaining chunks."""
     if first is not None:
         yield first
     yield from rest
+
+
+def build_claim_evidence_headers(ref: EvidenceRef) -> dict[str, str]:
+    """Return standard sanitized download headers for one C3 artifact."""
+    return {
+        "Content-Disposition": (
+            f'attachment; filename="{CLAIM_EVIDENCE_ARTIFACT_NAME}"'
+        ),
+        "Content-Length": str(ref.size_bytes),
+        "X-Claim-Evidence-Sha256": ref.content_sha256,
+        "X-Claim-Evidence-View-Id": ref.view_id,
+        "Cache-Control": "no-store",
+    }
 
 
 def _renew_view_response(
@@ -312,9 +366,22 @@ def _renew_view_response(
     return JSONResponse(result.model_dump(mode="json"))
 
 
+def stream_claim_evidence_response(
+    store: ClaimEvidenceStore, ref: EvidenceRef, access: AccessContext
+) -> StreamingResponse:
+    """Open content stream and return a sanitized ``StreamingResponse``."""
+    stream = store.open_content(ref, access)
+    first = next(stream, None)
+    return StreamingResponse(
+        content=chain_first_chunk(first, stream),
+        media_type=CLAIM_EVIDENCE_MEDIA_TYPE,
+        headers=build_claim_evidence_headers(ref),
+    )
+
+
 def handle_claim_evidence_content(req: ClaimContentRequest) -> Response:
     """Serve authorized C3 streaming download, paging, or view renewal."""
-    _validate_c3_query(req.query)
+    validate_c3_query(req.query)
     db_path = req.dependencies.tasks_db_path()
     store = _resolve_claim_store(req.dependencies, db_path)
     access = _resolve_access_context(req)
@@ -334,24 +401,9 @@ def handle_claim_evidence_content(req: ClaimContentRequest) -> Response:
                 limit=req.query["page_size"] or DEFAULT_PAGE_SIZE,
             )
             return JSONResponse(page.model_dump(mode="json"))
-        stream = store.open_content(ref, access)
-        first = next(stream, None)
+        return stream_claim_evidence_response(store, ref, access)
     except (ClaimStoreError, OSError) as exc:
-        raise _map_claim_store_error(exc) from None
-    headers = {
-        "Content-Disposition": (
-            f'attachment; filename="{CLAIM_EVIDENCE_ARTIFACT_NAME}"'
-        ),
-        "Content-Length": str(ref.size_bytes),
-        "X-Claim-Evidence-Sha256": ref.content_sha256,
-        "X-Claim-Evidence-View-Id": ref.view_id,
-        "Cache-Control": "no-store",
-    }
-    return StreamingResponse(
-        content=_chain_first_chunk(first, stream),
-        media_type=CLAIM_EVIDENCE_MEDIA_TYPE,
-        headers=headers,
-    )
+        raise map_claim_store_error(exc) from None
 
 
 def has_c3_query_args(query: ClaimEvidenceContentQuery) -> bool:
@@ -366,10 +418,18 @@ __all__ = [
     "CLAIM_EVIDENCE_MEDIA_TYPE",
     "ClaimContentRequest",
     "ClaimEvidenceContentQuery",
+    "build_claim_evidence_headers",
+    "build_evidence_ref_from_view_row",
+    "chain_first_chunk",
     "claim_evidence_delivery_ref",
     "default_claim_evidence_storage_root",
+    "fetch_authorized_view_row",
     "handle_claim_evidence_content",
     "has_c3_query_args",
     "is_published_claim_evidence_target",
+    "map_claim_store_error",
     "resolve_claim_evidence_ref_for_target",
+    "safe_claim_api_error",
+    "stream_claim_evidence_response",
+    "validate_c3_query",
 ]

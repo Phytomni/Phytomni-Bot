@@ -313,8 +313,26 @@ def strip_agent_result(result: dict) -> dict:
     return _strip_private_result_fields(result)
 
 
+def _is_v2_delivery_mapping(value: Mapping[str, Any]) -> bool:
+    return value.get("schema_version") == 2 and (
+        "delivery_state" in value or "claim_inventory" in value
+    )
+
+
+def _redact_v2_evidence_row(row: Any) -> Any:
+    if not isinstance(row, Mapping):
+        return row
+    updated = dict(row)
+    for field_name in ("snippet", "doc_title"):
+        val = updated.get(field_name)
+        if isinstance(val, str) and _RESTRICTED_TEXT_RE.search(val):
+            updated[field_name] = None
+    return updated
+
+
 def _strip_private_result_fields(value: Any) -> Any:
     if isinstance(value, Mapping):
+        is_v2 = _is_v2_delivery_mapping(value)
         stripped: dict[str, Any] = {}
         for key, item in value.items():
             if key in {
@@ -324,7 +342,26 @@ def _strip_private_result_fields(value: Any) -> Any:
                 *_PRIVATE_RESEARCH_KEYS,
             }:
                 continue
-            if key == "claim_evidence":
+            if is_v2 and key == "claim_evidence":
+                if isinstance(item, Sequence) and not isinstance(
+                    item, (str, bytes)
+                ):
+                    rows = [_redact_v2_evidence_row(row) for row in item]
+                    stripped[key] = (
+                        tuple(rows) if isinstance(item, tuple) else rows
+                    )
+                else:
+                    stripped[key] = item
+            elif is_v2 and key in {
+                "claim_inventory",
+                "claim_evidence_ref",
+                "transport_metadata",
+                "material_summary",
+                "scope_summary",
+                "answer_identity",
+            }:
+                stripped[key] = _strip_private_result_fields(item)
+            elif key == "claim_evidence":
                 redacted = redact_claim_evidence(item)
                 stripped[key] = (
                     redacted if isinstance(item, tuple) else list(redacted)

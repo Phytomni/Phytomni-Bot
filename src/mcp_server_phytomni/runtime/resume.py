@@ -305,20 +305,72 @@ def detect_interrupt(
     return InterruptInfo(thread_id=thread_id, draft=draft)
 
 
+def _decision_from_elicit_result(result: Any) -> ResumePayload:
+    action = getattr(result, "action", None)
+    raw_content = getattr(result, "content", None)
+    content = raw_content if isinstance(raw_content, Mapping) else {}
+    edits = content.get("edits")
+    if action == "accept":
+        approved = content.get("approved")
+        if approved is True:
+            return {
+                "approved": True,
+                "edits": edits,
+                "human_approved": True,
+                "approval_origin": "human",
+            }
+        origin = "rejected" if approved is False else "missing_decision"
+        return {
+            "approved": False,
+            "edits": edits,
+            "human_approved": False,
+            "approval_origin": origin,
+        }
+    if action == "cancel":
+        return {
+            "approved": False,
+            "cancelled": True,
+            "edits": None,
+            "human_approved": False,
+            "approval_origin": "cancelled",
+        }
+    if action in ("decline", "reject"):
+        return {
+            "approved": False,
+            "edits": None,
+            "human_approved": False,
+            "approval_origin": "rejected",
+        }
+    return {
+        "approved": False,
+        "edits": None,
+        "human_approved": False,
+        "approval_origin": "missing_decision",
+    }
+
+
 async def elicit_review_decision(
     session: Any,
     draft: Any,
 ) -> ResumePayload:
     """Collect a ReviewAgent approval decision through MCP elicitation.
 
-    Clients that do not advertise elicitation support are auto-approved so
-    legacy one-shot stdio calls keep their existing terminal behavior.
+    Transport form submission (``action="accept"``) is strictly separated
+    from the business decision (``content["approved"]``). Missing, non-bool,
+    declined, cancelled, or capability-absent paths never fabricate
+    ``human_approved=True``.
     """
     capable = session.check_client_capability(
         ClientCapabilities(elicitation=ElicitationCapability())
     )
     if not capable:
-        return {"approved": True, "edits": None}
+        return {
+            "approved": True,
+            "edits": None,
+            "auto_approve": True,
+            "human_approved": False,
+            "approval_origin": "auto_approve",
+        }
     result = await session.elicit(
         message=(
             "Review the drafted summary and approve or reject.\n\n"
@@ -333,10 +385,7 @@ async def elicit_review_decision(
             "required": ["approved"],
         },
     )
-    if getattr(result, "action", None) == "accept":
-        content = getattr(result, "content", None) or {}
-        return {"approved": True, "edits": content.get("edits")}
-    return {"approved": False, "edits": None}
+    return _decision_from_elicit_result(result)
 
 
 async def aresume_graph(

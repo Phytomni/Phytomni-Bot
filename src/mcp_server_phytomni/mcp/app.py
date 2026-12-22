@@ -62,9 +62,17 @@ from ..runtime.task_manager import resolve_tasks_db_path
 from ..storage.path_policy import IdFactory
 from . import handlers as _handlers
 from . import schemas as _schemas
+from ._claim_resources import register_claim_resource_handlers
+from ._claim_stream import (
+    StreamClaimState,
+    apply_stream_claim_evidence,
+    build_claim_evidence_event_value,
+    public_claim_result_for_tool,
+    record_stream_custom_event,
+    seed_verification_state,
+)
 from .formatting.models import (
     formatted_result_to_dict,
-    replace_claim_evidence_artifact,
     with_claim_evidence_artifact,
 )
 from .handler_support import chat_stream_call_kwargs, load_chat_runtime
@@ -151,7 +159,7 @@ class _StreamCarrier:
     answer: str = ""
     references: list[Mapping[str, Any]] = field(default_factory=list)
     follow_up_questions: list[str] = field(default_factory=list)
-    claim_evidence: list[Mapping[str, Any]] = field(default_factory=list)
+    claim_state: StreamClaimState = field(default_factory=StreamClaimState)
     terminal_status: str | None = None
 
     def runtime_terminal_ready(self) -> bool:
@@ -169,47 +177,13 @@ class _StreamCarrier:
             formatted["references"] = [dict(ref) for ref in self.references]
         if self.follow_up_questions:
             formatted["follow_up_questions"] = list(self.follow_up_questions)
-        if self.claim_evidence:
-            formatted["claim_evidence"] = [
-                dict(item) for item in self.claim_evidence
-            ]
         result: dict[str, Any] = {
             "formatted": formatted,
             "stream": True,
             "partial": self.terminal_status != "succeeded",
         }
-        if self.claim_evidence:
-            result["execution"] = replace_claim_evidence_artifact(
-                None, self.claim_evidence
-            )
+        apply_stream_claim_evidence(self, formatted, result)
         return result
-
-
-def _mapping_list_from(value: Any, key: str) -> list[Mapping[str, Any]]:
-    if not isinstance(value, Mapping):
-        return []
-    items = value.get(key)
-    if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
-        return []
-    return [dict(item) for item in items if isinstance(item, Mapping)]
-
-
-def _record_stream_custom_event(
-    carrier: _StreamCarrier, event: AguiEvent
-) -> None:
-    """Capture terminal reference, evidence, and follow-up payloads."""
-    name = event.data.get("name")
-    value = event.data.get("value")
-    if name == "phyto.references":
-        carrier.references = _mapping_list_from(value, "doc_list")
-    elif name == "phyto.claim_evidence":
-        carrier.claim_evidence = _mapping_list_from(value, "claims")
-    elif (
-        name == "phyto.follow_up"
-        and isinstance(value, Sequence)
-        and not isinstance(value, (str, bytes))
-    ):
-        carrier.follow_up_questions = [str(item) for item in value]
 
 
 def _tracked_stream_carrier(
@@ -225,7 +199,7 @@ def _tracked_stream_carrier(
                 if isinstance(content, str):
                     carrier.answer += content
             elif event.type == "Custom":
-                _record_stream_custom_event(carrier, event)
+                record_stream_custom_event(carrier, event)
             elif event.type == "RunError":
                 carrier.terminal_status = "failed"
             elif event.type == "RunFinished":
@@ -315,12 +289,11 @@ def _public_result_for_tool(
     """Project formatted output and inline claim-evidence artifacts for V2."""
     formatted = format_tool_result(tool_name, value, arguments=arguments)
     result: dict[str, Any] = {"formatted": formatted_result_to_dict(formatted)}
-    if formatted.claim_evidence:
-        raw_exec = value.get("execution") if isinstance(value, Mapping) else {}
-        result["execution"] = replace_claim_evidence_artifact(
-            raw_exec, formatted.claim_evidence
+    return {
+        "result": public_claim_result_for_tool(
+            tool_name, value, formatted, result
         )
-    return {"result": result}
+    }
 
 
 def _runtime_tool_arguments(
@@ -632,7 +605,7 @@ def _build_graph_stream_target(
             if private_agent_state is not None
             else None
         )
-        return knowledge_stream_target(
+        app, seed = knowledge_stream_target(
             knowledge_args.user_query,
             obs_file_list=knowledge_args.obs_file_list,
             locale=knowledge_args.locale,
@@ -643,14 +616,19 @@ def _build_graph_stream_target(
                 else knowledge_args.user_query
             ),
         )
+        return app, seed_verification_state(seed, args, private_agent_state)
     if tool_name == PhytomniAgents.BRIEF_GENE_AGENT.value:
-        return brief_gene_stream_seed(cast(BriefGeneAgent, args))
+        bg_app, bg_seed = brief_gene_stream_seed(cast(BriefGeneAgent, args))
+        return bg_app, seed_verification_state(
+            bg_seed, args, private_agent_state
+        )
     review_args = cast(ReviewAgent, args)
-    return review_stream_target(
+    rv_app, rv_seed = review_stream_target(
         review_args.user_query,
         obs_file_list=review_args.obs_file_list,
         locale=review_args.locale,
     )
+    return rv_app, seed_verification_state(rv_seed, args, private_agent_state)
 
 
 async def _terminal_graph_events(
@@ -683,11 +661,10 @@ async def _terminal_graph_events(
             "phyto.references",
             {"doc_list": [dict(ref) for ref in formatted.references]},
         )
-    if include_claim_evidence and formatted.claim_evidence:
-        yield custom(
-            "phyto.claim_evidence",
-            {"claims": [dict(item) for item in formatted.claim_evidence]},
-        )
+    if include_claim_evidence:
+        ev_value = build_claim_evidence_event_value(formatted)
+        if ev_value is not None:
+            yield custom("phyto.claim_evidence", ev_value)
     if formatted.metadata.get("citation_metadata_degraded") is True:
         yield custom("phyto.metadata", {"citation_metadata_degraded": True})
     if formatted.follow_up_questions:
@@ -984,6 +961,7 @@ async def serve() -> None:
         """Dispatch one MCP tool call."""
         return await dispatch_tool(name, arguments)
 
+    register_claim_resource_handlers(server, request_ctx)
     options = server.create_initialization_options()
     await init_outbound_runtime()
     try:

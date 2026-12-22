@@ -576,7 +576,7 @@ async def test_stream_emits_redacted_claim_evidence_matching_blocking(
 
     blocking = build_tool_result_envelope("KnowledgeAgent", final_response)
     claim_events = [
-        ev.data["value"]["claims"]
+        ev.data["value"]["claim_evidence"]
         for ev in events
         if ev.type == "Custom" and ev.data["name"] == "phyto.claim_evidence"
     ]

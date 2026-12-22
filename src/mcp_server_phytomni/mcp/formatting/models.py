@@ -153,11 +153,26 @@ class _FormattedToolResultFields:
     tabular: Mapping[str, Any] | None = None
     output_dirs: tuple[str, ...] = ()
     claim_evidence: InitVar[tuple[Mapping[str, Any], ...]] = ()
+    claim_inventory: InitVar[tuple[Mapping[str, Any], ...] | None] = None
+    claim_delivery: InitVar[Mapping[str, Any] | None] = None
 
     def __post_init__(
-        self, claim_evidence: tuple[Mapping[str, Any], ...]
+        self,
+        claim_evidence: tuple[Mapping[str, Any], ...],
+        claim_inventory: tuple[Mapping[str, Any], ...] | None,
+        claim_delivery: Mapping[str, Any] | None,
     ) -> None:
         object.__setattr__(self, "_claim_evidence", tuple(claim_evidence))
+        object.__setattr__(
+            self,
+            "_claim_inventory",
+            None if claim_inventory is None else tuple(claim_inventory),
+        )
+        object.__setattr__(
+            self,
+            "_claim_delivery",
+            None if claim_delivery is None else dict(claim_delivery),
+        )
 
 
 class FormattedToolResult(_FormattedToolResultFields):
@@ -165,12 +180,24 @@ class FormattedToolResult(_FormattedToolResultFields):
 
     if TYPE_CHECKING:
         claim_evidence: tuple[Mapping[str, Any], ...]
+        claim_inventory: tuple[Mapping[str, Any], ...] | None
+        claim_delivery: Mapping[str, Any] | None
     else:
 
         @property
         def claim_evidence(self) -> tuple[Mapping[str, Any], ...]:
-            """Optional redacted claim-to-evidence bindings."""
+            """Optional redacted claim-to-evidence bindings or v2 rows."""
             return getattr(self, "_claim_evidence", ())
+
+        @property
+        def claim_inventory(self) -> tuple[Mapping[str, Any], ...] | None:
+            """Optional C3 v2 claim inventory (None if absent, () if empty)."""
+            return getattr(self, "_claim_inventory", None)
+
+        @property
+        def claim_delivery(self) -> Mapping[str, Any] | None:
+            """Optional C3 v2 tri-state outer delivery envelope."""
+            return getattr(self, "_claim_delivery", None)
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, FormattedToolResult):
@@ -183,6 +210,8 @@ class FormattedToolResult(_FormattedToolResultFields):
             self.tabular,
             self.output_dirs,
             self.claim_evidence,
+            self.claim_inventory,
+            self.claim_delivery,
         ) == (
             other.answer,
             other.follow_up_questions,
@@ -191,6 +220,8 @@ class FormattedToolResult(_FormattedToolResultFields):
             other.tabular,
             other.output_dirs,
             other.claim_evidence,
+            other.claim_inventory,
+            other.claim_delivery,
         )
 
     def __repr__(self) -> str:
@@ -202,8 +233,15 @@ class FormattedToolResult(_FormattedToolResultFields):
             f"tabular={self.tabular!r}, "
             f"output_dirs={self.output_dirs!r}"
         )
+        extras: list[str] = []
         if self.claim_evidence:
-            return f"{base}, claim_evidence={self.claim_evidence!r})"
+            extras.append(f"claim_evidence={self.claim_evidence!r}")
+        if self.claim_inventory is not None:
+            extras.append(f"claim_inventory={self.claim_inventory!r}")
+        if self.claim_delivery is not None:
+            extras.append(f"claim_delivery={self.claim_delivery!r}")
+        if extras:
+            return f"{base}, {', '.join(extras)})"
         return f"{base})"
 
 
@@ -814,6 +852,8 @@ def with_claim_evidence_artifact(
     envelope: ToolResultEnvelope,
 ) -> ToolResultEnvelope:
     """Attach a public ``claim_evidence`` artifact descriptor if missing."""
+    if getattr(envelope.formatted, "claim_delivery", None) is not None:
+        return envelope
     claims = envelope.formatted.claim_evidence
     if not claims:
         return envelope
@@ -848,11 +888,42 @@ def with_claim_evidence_artifact(
 def formatted_result_to_dict(
     formatted: FormattedToolResult,
 ) -> dict[str, Any]:
-    """Serialize a formatted result while omitting empty claim evidence."""
+    """Serialize a formatted result while preserving explicit v2 tables."""
     payload = asdict(formatted)
+    delivery = getattr(formatted, "claim_delivery", None)
+    if (
+        isinstance(delivery, Mapping)
+        and delivery.get("schema_version") == 2
+        and "delivery_state" in delivery
+    ):
+        for key, value in delivery.items():
+            if key in {"claim_inventory", "claim_evidence"}:
+                payload[key] = deepcopy(list(value))
+            else:
+                payload[key] = deepcopy(value)
+        state = delivery.get("delivery_state")
+        if state == "inline":
+            if "claim_inventory" not in payload:
+                inv = getattr(formatted, "claim_inventory", None)
+                payload["claim_inventory"] = (
+                    deepcopy(list(inv)) if inv is not None else []
+                )
+            if "claim_evidence" not in payload:
+                payload["claim_evidence"] = deepcopy(
+                    list(getattr(formatted, "claim_evidence", ()))
+                )
+        else:
+            payload.pop("claim_inventory", None)
+            payload.pop("claim_evidence", None)
+        return payload
+    inv = getattr(formatted, "claim_inventory", None)
+    if inv is not None:
+        payload["claim_inventory"] = deepcopy(list(inv))
     claims = getattr(formatted, "claim_evidence", ())
     if claims:
         payload["claim_evidence"] = deepcopy(claims)
+    elif inv is not None:
+        payload["claim_evidence"] = []
     return payload
 
 

@@ -20,6 +20,7 @@ from pydantic import (
     model_validator,
 )
 
+from ..contracts.claim_evidence import VerificationRequest
 from ..mcp.handler_support import (
     CHAT_GENERATION_OVERRIDE_KEYS,
     CHAT_NUMERIC_GENERATION_KEYS,
@@ -281,6 +282,10 @@ class ChatCompletionRequest(BaseModel):
         default=None,
         exclude_if=lambda value: value is None,
     )
+    verification: VerificationRequest | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
 
     _trim_owner_subject = field_validator("owner_subject", mode="before")(
         _normalize_owner_subject
@@ -466,6 +471,10 @@ class AgentRunRequest(BaseModel):
         default=None,
         exclude_if=lambda value: value is None,
     )
+    verification: VerificationRequest | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
 
     _trim_owner_subject = field_validator("owner_subject", mode="before")(
         _normalize_owner_subject
@@ -560,6 +569,10 @@ class ExpertQueryRequest(BaseModel):
     forced_tool: str | None = None
     locale: SupportedLocale | None = None
     conversation: ConversationEnvelopeV1 | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    verification: VerificationRequest | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
     )

@@ -337,6 +337,19 @@ keeps operator probes and does not repeat the full list.
   cleanup.
 
 - **Method:** `GET`
+  **Path:** `/v1/claim-evidence/records/{verification_id}/view`
+  **Auth:** yes
+  **Purpose:** Re-authorizes and renews a C3 v2 claim-evidence view reference
+  for an existing owner- and tenant-scoped verification record.
+
+- **Method:** `GET`
+  **Path:** `/v1/claim-evidence/{artifact_id}`
+  **Auth:** yes
+  **Purpose:** Streams authorized canonical C3 v2 claim-evidence JSON
+  (`Cache-Control: no-store`), pages `view=inventory` or `view=detail` with
+  `claim_id` and `cursor`, or renews the view with `view=renew`.
+
+- **Method:** `GET`
   **Path:** `/v1/runs/{run_id}/logs`
   **Auth:** yes
   **Purpose:** Returns reconciled task logs for a run.

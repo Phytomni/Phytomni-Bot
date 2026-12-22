@@ -73,6 +73,8 @@ def apply_compatibility_projection(
         tabular=formatted.tabular,
         output_dirs=execution.output_dirs,
         claim_evidence=formatted.claim_evidence,
+        claim_inventory=formatted.claim_inventory,
+        claim_delivery=formatted.claim_delivery,
     )
 
 

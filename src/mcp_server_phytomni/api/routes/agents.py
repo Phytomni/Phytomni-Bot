@@ -33,6 +33,10 @@ from ...runtime.request_context import current_request_id
 from ...runtime.run_registry import RunRegistry
 from ...runtime.stage_trace import DataStage, trace_data_stage
 from .. import research_capabilities
+from .._c3_channel_hooks import (
+    attach_verification_argument,
+    resolve_http_verification_plan,
+)
 from ..advertised_protocols import serialize_protocols
 from ..advertised_protocols import (
     serialize_research_input_descriptor as research_descriptor,
@@ -280,6 +284,7 @@ async def _prepare_ordinary_chat_request(
     }
     if accepts_obs:
         arguments["obs_file_list"] = payload.obs_file_list or []
+    attach_verification_argument(tool_name, arguments, payload.verification)
     arguments, attachment_context = prepare_chat_attachments(
         tool_name=tool_name,
         arguments=arguments,
@@ -575,6 +580,7 @@ def _register_native_routes(
             )
         arguments = dict(payload.arguments)
         arguments["locale"] = locale
+        attach_verification_argument(agent, arguments, payload.verification)
         attachment_owner = resolve_attachment_owner(
             principal, payload.owner_subject
         )
@@ -679,6 +685,10 @@ def _register_native_routes(
             payload.obs_file_list,
         )
         payload = filter_expert_attachment_candidates(payload, requirement)
+        if payload.verification is not None and payload.forced_tool:
+            resolve_http_verification_plan(
+                payload.forced_tool, payload.user_query, payload.verification
+            )
         body, status_code = await dependencies.native.route_expert_query(
             payload,
             debug=dependencies.chat.projection.resolve_debug(None),

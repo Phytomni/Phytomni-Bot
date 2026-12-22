@@ -19,9 +19,16 @@ pytestmark = pytest.mark.server
 
 
 class _FakeSession:
-    def __init__(self, *, capable: bool, action: str) -> None:
+    def __init__(
+        self,
+        *,
+        capable: bool,
+        action: str,
+        content: dict[str, Any] | None = None,
+    ) -> None:
         self._capable = capable
         self._action = action
+        self._content = content
         self.elicit_calls: list[dict[str, Any]] = []
 
     def check_client_capability(self, capability: Any) -> bool:
@@ -38,16 +45,27 @@ class _FakeSession:
 
         return SimpleNamespace(
             action=self._action,
-            content={"edits": None},
+            content=(
+                {"edits": None} if self._content is None else self._content
+            ),
         )
 
 
 @pytest.mark.asyncio
 async def test_elicit_review_decision_accept() -> None:
-    """An accepted elicitation maps to an approved resume payload."""
-    session = _FakeSession(capable=True, action="accept")
+    """An accepted elicitation with approved=True maps to human approval."""
+    session = _FakeSession(
+        capable=True,
+        action="accept",
+        content={"approved": True, "edits": None},
+    )
     payload = await elicit_review_decision(session, {"draft": "DRAFT"})
-    assert payload == {"approved": True, "edits": None}
+    assert payload == {
+        "approved": True,
+        "edits": None,
+        "human_approved": True,
+        "approval_origin": "human",
+    }
     assert session.elicit_calls
 
 
@@ -56,15 +74,24 @@ async def test_elicit_review_decision_decline() -> None:
     """A declined elicitation maps to a rejected resume payload."""
     session = _FakeSession(capable=True, action="decline")
     payload = await elicit_review_decision(session, {"draft": "DRAFT"})
-    assert payload == {"approved": False, "edits": None}
+    assert payload == {
+        "approved": False,
+        "edits": None,
+        "human_approved": False,
+        "approval_origin": "rejected",
+    }
 
 
 @pytest.mark.asyncio
 async def test_elicit_review_decision_degrades_without_capability() -> None:
-    """A client without elicitation support auto-approves without a prompt."""
+    """A client without elicitation support auto-approves, never human."""
     session = _FakeSession(capable=False, action="accept")
     payload = await elicit_review_decision(session, {"draft": "DRAFT"})
-    assert payload == {"approved": True, "edits": None}
+    assert payload["approved"] is True
+    assert payload["edits"] is None
+    assert payload["auto_approve"] is True
+    assert payload["human_approved"] is False
+    assert payload["approval_origin"] == "auto_approve"
     assert not session.elicit_calls
 
 

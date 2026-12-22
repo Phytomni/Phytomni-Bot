@@ -156,6 +156,14 @@ async def test_mcp_serve_starts_and_clears_outbound_runtime(
             """Return a pass-through call-tool decorator."""
             return lambda function: function
 
+        def list_resources(self) -> Any:
+            """Return a pass-through list-resources decorator."""
+            return lambda function: function
+
+        def read_resource(self) -> Any:
+            """Return a pass-through read-resource decorator."""
+            return lambda function: function
+
         def create_initialization_options(self) -> object:
             """Return a minimal initialization-options object."""
             return object()

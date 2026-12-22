@@ -425,7 +425,14 @@ def _record_resume_before(
         db_path=db_path,
     )
     last_app = events[-1] if events else prior
-    act: DecisionAction = events[-1].action if events else "approve"
+    if events:
+        act: DecisionAction = events[-1].action
+    elif resume_payload.get("cancelled") is True:
+        act = "cancel"
+    elif resume_payload.get("approved") is True:
+        act = "approve"
+    else:
+        act = "reject"
     resume_ev = record_decision_event_best_effort(
         stage="resume",
         actor="explicit_user",
@@ -447,13 +454,15 @@ def _is_withdrawn_resume(
 ) -> bool:
     if resume_payload.get("cancelled") is True:
         return True
+    key = "accepted" if agent == "chat" else "approved"
+    if resume_payload.get(key) is False:
+        return True
     if (
         resume_payload.get("fields") is not None
         or resume_payload.get("selected") is not None
     ):
         return False
-    key = "accepted" if agent == "chat" else "approved"
-    return resume_payload.get(key) is False
+    return resume_payload.get(key) is not True
 
 
 def _record_resume_outcome(

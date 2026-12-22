@@ -564,7 +564,7 @@ async def test_claim_evidence_parity_across_blocking_v2_http_and_stream(
         )
     ]
     assert [
-        ev.data["value"]["claims"]
+        ev.data["value"]["claim_evidence"]
         for ev in stream_events
         if ev.type == "Custom" and ev.data["name"] == "phyto.claim_evidence"
     ] == [formatted_claims]

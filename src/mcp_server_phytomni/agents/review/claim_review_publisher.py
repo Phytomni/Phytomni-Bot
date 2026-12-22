@@ -273,6 +273,94 @@ def resolve_delivery_fields(
     return "inline", None, None
 
 
+def build_review_draft_snapshot(
+    run: VerificationRun,
+    *,
+    draft_revision: int,
+    claim_evidence_ref: EvidenceRef | None = None,
+    unavailable_reason: str | None = None,
+    approval_origin: str = "pending",
+) -> ReviewDraftSnapshot:
+    """Build one immutable draft verification snapshot from a run."""
+    if run.answer is None or run.verification_id is None:
+        raise ValueError("VerificationRun requires answer and verification_id")
+    handle_id = _ID_FACTORY.new_id("rvw")
+    ver_status, inc_reason = resolve_verification_status(run)
+    deliv_state, ref, unavail = resolve_delivery_fields(
+        run, claim_evidence_ref, unavailable_reason
+    )
+    delivery = run.delivery
+    return ReviewDraftSnapshot(
+        identity=SnapshotIdentity(
+            handle_id=handle_id,
+            answer_id=answer_id_from_identity(run.answer.answer_identity),
+            answer_sha256=run.answer.answer_sha256,
+            verification_id=run.verification_id,
+            draft_revision=draft_revision,
+        ),
+        status=SnapshotStatus(
+            delivery_state=deliv_state,
+            verification_status=ver_status,
+            incomplete_reason=inc_reason,
+            delivery_status=(
+                delivery.status if delivery is not None else None
+            ),
+            verification_gap=(
+                delivery.verification_gap
+                if delivery is not None
+                else inc_reason
+            ),
+            required_verification=(
+                delivery.required_verification
+                if delivery is not None
+                else run.plan.verification_required
+            ),
+        ),
+        approval=SnapshotApproval(
+            human_approved=(
+                delivery.human_approved if delivery is not None else False
+            ),
+            approval_origin=approval_origin,
+        ),
+        payload=SnapshotPayload(
+            bundle=run.bundle,
+            claim_evidence_ref=ref,
+            unavailable_reason=unavail,
+            run=run,
+        ),
+    )
+
+
+def apply_approval_to_snapshot(
+    existing: ReviewDraftSnapshot,
+    approval: SnapshotApproval,
+    delivery: Delivery | None = None,
+) -> ReviewDraftSnapshot:
+    """Return an updated snapshot with approval provenance preserved."""
+    updated_run = existing.run
+    if updated_run is not None and delivery is not None:
+        updated_run = replace(
+            updated_run,
+            outputs=replace(updated_run.outputs, delivery=delivery),
+        )
+    updated_status = (
+        replace(
+            existing.status,
+            delivery_status=delivery.status,
+            verification_gap=delivery.verification_gap,
+            required_verification=delivery.required_verification,
+        )
+        if delivery is not None
+        else existing.status
+    )
+    return replace(
+        existing,
+        status=updated_status,
+        approval=approval,
+        payload=replace(existing.payload, run=updated_run),
+    )
+
+
 class InMemoryReviewPublisher:
     """In-memory double for Review draft verification publication."""
 
@@ -289,56 +377,14 @@ class InMemoryReviewPublisher:
         approval_origin: str = "pending",
     ) -> ReviewDraftSnapshot:
         """Persist one draft verification snapshot in memory."""
-        if run.answer is None or run.verification_id is None:
-            raise ValueError(
-                "VerificationRun requires answer and verification_id"
-            )
-        handle_id = _ID_FACTORY.new_id("rvw")
-        ver_status, inc_reason = resolve_verification_status(run)
-        deliv_state, ref, unavail = resolve_delivery_fields(
-            run, claim_evidence_ref, unavailable_reason
+        snapshot = build_review_draft_snapshot(
+            run,
+            draft_revision=draft_revision,
+            claim_evidence_ref=claim_evidence_ref,
+            unavailable_reason=unavailable_reason,
+            approval_origin=approval_origin,
         )
-        delivery = run.delivery
-        snapshot = ReviewDraftSnapshot(
-            identity=SnapshotIdentity(
-                handle_id=handle_id,
-                answer_id=answer_id_from_identity(run.answer.answer_identity),
-                answer_sha256=run.answer.answer_sha256,
-                verification_id=run.verification_id,
-                draft_revision=draft_revision,
-            ),
-            status=SnapshotStatus(
-                delivery_state=deliv_state,
-                verification_status=ver_status,
-                incomplete_reason=inc_reason,
-                delivery_status=(
-                    delivery.status if delivery is not None else None
-                ),
-                verification_gap=(
-                    delivery.verification_gap
-                    if delivery is not None
-                    else inc_reason
-                ),
-                required_verification=(
-                    delivery.required_verification
-                    if delivery is not None
-                    else run.plan.verification_required
-                ),
-            ),
-            approval=SnapshotApproval(
-                human_approved=(
-                    delivery.human_approved if delivery is not None else False
-                ),
-                approval_origin=approval_origin,
-            ),
-            payload=SnapshotPayload(
-                bundle=run.bundle,
-                claim_evidence_ref=ref,
-                unavailable_reason=unavail,
-                run=run,
-            ),
-        )
-        self._snapshots[handle_id] = snapshot
+        self._snapshots[snapshot.handle_id] = snapshot
         return snapshot
 
     def get(self, handle_id: str) -> ReviewDraftSnapshot | None:
@@ -357,31 +403,10 @@ class InMemoryReviewPublisher:
         existing = self._snapshots.get(handle_id)
         if existing is None:
             return None
-        updated_run = existing.run
-        if updated_run is not None and delivery is not None:
-            updated_run = replace(
-                updated_run,
-                outputs=replace(updated_run.outputs, delivery=delivery),
-            )
-        updated_status = (
-            replace(
-                existing.status,
-                delivery_status=delivery.status,
-                verification_gap=delivery.verification_gap,
-                required_verification=delivery.required_verification,
-            )
-            if delivery is not None
-            else existing.status
+        approval = SnapshotApproval(
+            human_approved=human_approved, approval_origin=approval_origin
         )
-        updated = replace(
-            existing,
-            status=updated_status,
-            approval=SnapshotApproval(
-                human_approved=human_approved,
-                approval_origin=approval_origin,
-            ),
-            payload=replace(existing.payload, run=updated_run),
-        )
+        updated = apply_approval_to_snapshot(existing, approval, delivery)
         self._snapshots[handle_id] = updated
         return updated
 
@@ -396,6 +421,11 @@ def review_publisher_scope(
         yield publisher
     finally:
         _PUBLISHER_CTX.reset(token)
+
+
+def current_review_publisher() -> ReviewVerificationPublisher | None:
+    """Return the currently scoped Review publisher, if any."""
+    return _PUBLISHER_CTX.get()
 
 
 def get_review_publisher(agent: Any) -> ReviewVerificationPublisher:
@@ -419,6 +449,9 @@ __all__ = [
     "SnapshotPayload",
     "SnapshotStatus",
     "answer_id_from_identity",
+    "apply_approval_to_snapshot",
+    "build_review_draft_snapshot",
+    "current_review_publisher",
     "get_review_publisher",
     "is_delivery_retrievable",
     "resolve_delivery_fields",

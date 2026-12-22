@@ -92,6 +92,7 @@ from . import factory as _factory
 from . import ratelimit as _ratelimit
 from . import relay as _relay
 from . import resolvers as _resolvers
+from ._c3_channel_hooks import attach_and_lock_expert_verification
 from .a2a import card as _a2a_card
 from .a2a import runtime as a2a_runtime
 from .a2a.executor import (
@@ -397,6 +398,13 @@ async def _route_expert_query(
         payload=payload,
         resolved_input=resolved,
         db_path=resolve_tasks_db_path(),
+    )
+    attach_and_lock_expert_verification(
+        selection.tool_name,
+        slug,
+        payload.user_query,
+        arguments,
+        payload.verification,
     )
     try:
         body, status_code = await _invoke_agent_run(

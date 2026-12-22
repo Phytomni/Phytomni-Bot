@@ -479,6 +479,18 @@ Operator probes used in the deployment checklist:
   **Operational use:** Tombstone one conversation context.
 
 - **Method:** `GET`
+  **Path:** `/v1/claim-evidence/records/{verification_id}/view`
+  **Auth:** yes
+  **Operational use:** Re-authorize and renew a C3 v2 claim-evidence view
+  reference by verification ID under current owner/tenant permissions.
+
+- **Method:** `GET`
+  **Path:** `/v1/claim-evidence/{artifact_id}`
+  **Auth:** yes
+  **Operational use:** Stream authorized C3 v2 claim-evidence JSON
+  (`Cache-Control: no-store`), page inventory/detail views, or renew a view.
+
+- **Method:** `GET`
   **Path:** `/v1/runs/{run_id}/logs`
   **Auth:** yes
   **Operational use:** Reconciled task logs for a run.
