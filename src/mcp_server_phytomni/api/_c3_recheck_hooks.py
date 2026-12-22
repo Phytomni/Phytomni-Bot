@@ -17,6 +17,7 @@ from ..agents.shared.claim_verification._recheck_support import (
     RecheckPrerequisiteError,
     fail,
 )
+from ..agents.shared.claim_verification.request import normalize_agent
 from ..agents.shared.claim_verification.types import AccessContext
 from ..contracts.claim_evidence import VerificationRequest
 from ..runtime._execution_c3_recheck import (
@@ -48,6 +49,7 @@ class _HttpRecheckCall:
     owner_subject: str | None
     dependencies: Any
     expected_agent: str | None
+    allowed_agents: frozenset[str] | None = None
 
 
 def _resolve_principal_access(
@@ -108,6 +110,7 @@ async def _run_http_recheck(
         runtime,
         RecheckCallOptions(
             expected_agent=call.expected_agent,
+            allowed_agents=call.allowed_agents,
             idempotency_key=call.request.headers.get("Idempotency-Key"),
         ),
     )
@@ -130,7 +133,12 @@ async def maybe_handle_native_recheck(
             return None
         if not is_covered_recheck_agent(agent):
             raise fail("recheck_agent_mismatch", req.recheck_of)
-        if _present(payload.attachments) or _present(payload.conversation):
+        if (
+            _present(payload.attachments)
+            or _present(payload.conversation)
+            or _present(payload.dialogue_id)
+            or payload.debug is not None
+        ):
             raise fail("recheck_mixed_request", req.recheck_of)
         validate_recheck_only_arguments(payload.arguments)
         return await _run_http_recheck(
@@ -166,11 +174,19 @@ async def maybe_handle_expert_recheck(
             )
         ):
             raise fail("recheck_mixed_request", req.recheck_of)
-        if any(
-            not is_covered_recheck_agent(tool)
-            for tool in payload.allowed_tools
-        ):
-            raise fail("recheck_agent_mismatch", req.recheck_of)
+        allowed_agents: frozenset[str] | None = None
+        if payload.allowed_tools:
+            normalized_tools: set[str] = set()
+            for tool in payload.allowed_tools:
+                if not is_covered_recheck_agent(tool):
+                    raise fail("recheck_agent_mismatch", req.recheck_of)
+                try:
+                    normalized_tools.add(normalize_agent(tool))
+                except ValueError:
+                    raise fail(
+                        "recheck_agent_mismatch", req.recheck_of
+                    ) from None
+            allowed_agents = frozenset(normalized_tools)
         expected = payload.forced_tool
         if expected is not None and not is_covered_recheck_agent(expected):
             raise fail("recheck_agent_mismatch", req.recheck_of)
@@ -182,6 +198,7 @@ async def maybe_handle_expert_recheck(
                 payload.owner_subject,
                 dependencies,
                 expected,
+                allowed_agents=allowed_agents,
             ),
         )
     except RecheckPrerequisiteError as exc:

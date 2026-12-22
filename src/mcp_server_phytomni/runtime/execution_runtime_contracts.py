@@ -241,6 +241,7 @@ class ClaimEvidenceManifestHint:
     agent: str | None = None
     corpus: Any = None
     segment_digests: Mapping[str, Any] | None = None
+    material_access: Any = None
 
 
 @dataclass(frozen=True, slots=True)

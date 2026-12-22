@@ -17,7 +17,6 @@ from typing import Any
 
 from ..agents.shared.claim_verification._recheck_support import (
     IdempotencyLookup,
-    RecheckPrerequisiteError,
     RegisteredVerificationSource,
     SourceLifecycleFlags,
     SourceManifestState,
@@ -71,6 +70,7 @@ from .sqlite import sqlite_transaction
 _PENDING_PREFIX = "pending:"
 _PENDING_WAIT_ATTEMPTS = 50
 _PENDING_WAIT_SECONDS = 0.02
+_DEFAULT_PENDING_TTL_SECONDS = 30.0
 _SQL_SELECT_COMMITTED_REF = (
     "SELECT v.view_id, v.artifact_id, v.owner_id, v.tenant_id, "
     "v.content_sha256, v.size_bytes, v.claim_count, v.row_count, "
@@ -298,10 +298,15 @@ class StoreBackedRecheckRegistry:
     """Read immutable ``ClaimEvidenceStore`` records and append rechecks."""
 
     def __init__(
-        self, store: ClaimEvidenceStore, db_path: str | Path | None = None
+        self,
+        store: ClaimEvidenceStore,
+        db_path: str | Path | None = None,
+        *,
+        pending_ttl_seconds: float = _DEFAULT_PENDING_TTL_SECONDS,
     ) -> None:
         self.store = store
         self.db_path = str(db_path if db_path is not None else store.db_path)
+        self.pending_ttl_seconds = float(pending_ttl_seconds)
         _init_schema(self.db_path)
 
     def register_manifest(self, entry: ManifestRegistration) -> None:
@@ -510,6 +515,57 @@ class StoreBackedRecheckRegistry:
             ).fetchone()
         return build_evidence_ref_from_view_row(row) if row else None
 
+    def _try_recover_pending_slot(
+        self,
+        existing: tuple[Any, ...],
+        run: VerificationRun,
+        access: AccessContext,
+        key: str,
+    ) -> tuple[bool, EvidenceRef | None]:
+        """Repair committed pending slots or reclaim stale crashed ones."""
+        assert run.verification_id is not None
+        assert run.parent_verification_id is not None
+        pending_id = str(existing[2])
+        raw_ver_id = pending_id.removeprefix(_PENDING_PREFIX)
+        t_key = _tenant_key(access.tenant_id)
+        committed_ref = self._load_committed_ref(raw_ver_id, access)
+        if committed_ref is not None:
+            with sqlite_transaction(self.db_path) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "UPDATE c3_recheck_idempotency "
+                    "SET recheck_verification_id = ? "
+                    "WHERE owner_id = ? AND tenant_key = ? "
+                    "AND idempotency_key = ? AND recheck_verification_id = ?",
+                    (raw_ver_id, access.owner_id, t_key, key, pending_id),
+                )
+                conn.commit()
+            return True, committed_ref
+        created_at = parse_iso_utc(str(existing[3]))
+        age = (self._store_now() - created_at).total_seconds()
+        if age < self.pending_ttl_seconds:
+            return False, None
+        new_pending = f"{_PENDING_PREFIX}{run.verification_id}"
+        now_iso = self._store_now().isoformat()
+        with sqlite_transaction(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
+                "UPDATE c3_recheck_idempotency "
+                "SET recheck_verification_id = ?, created_at = ? "
+                "WHERE owner_id = ? AND tenant_key = ? "
+                "AND idempotency_key = ? AND recheck_verification_id = ?",
+                (
+                    new_pending,
+                    now_iso,
+                    access.owner_id,
+                    t_key,
+                    key,
+                    pending_id,
+                ),
+            )
+            conn.commit()
+            return (cur.rowcount == 1), None
+
     def _reserve_or_get_existing(
         self, run: VerificationRun, access: AccessContext, key: str
     ) -> EvidenceRef | None:
@@ -518,12 +574,12 @@ class StoreBackedRecheckRegistry:
         t_key = _tenant_key(access.tenant_id)
         pending_id = f"{_PENDING_PREFIX}{run.verification_id}"
         for _ in range(_PENDING_WAIT_ATTEMPTS):
-            now = datetime.now(UTC).isoformat()
+            now = self._store_now().isoformat()
             with sqlite_transaction(self.db_path) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 existing = conn.execute(
-                    "SELECT source_id, agent, recheck_verification_id "
-                    "FROM c3_recheck_idempotency "
+                    "SELECT source_id, agent, recheck_verification_id, "
+                    "created_at FROM c3_recheck_idempotency "
                     "WHERE owner_id = ? AND tenant_key = ? "
                     "AND idempotency_key = ?",
                     (access.owner_id, t_key, key),
@@ -558,6 +614,11 @@ class StoreBackedRecheckRegistry:
                 prior_id = str(existing[2])
                 conn.commit()
             if prior_id.startswith(_PENDING_PREFIX):
+                handled, recovered_ref = self._try_recover_pending_slot(
+                    existing, run, access, key
+                )
+                if handled:
+                    return recovered_ref
                 time.sleep(_PENDING_WAIT_SECONDS)
                 continue
             ref = self._load_committed_ref(prior_id, access)
@@ -570,20 +631,31 @@ class StoreBackedRecheckRegistry:
         self, run: VerificationRun, access: AccessContext, key: str
     ) -> None:
         assert run.verification_id is not None
+        assert run.parent_verification_id is not None
+        t_key = _tenant_key(access.tenant_id)
+        pending_id = f"{_PENDING_PREFIX}{run.verification_id}"
         with sqlite_transaction(self.db_path) as conn:
-            conn.execute(
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
                 "UPDATE c3_recheck_idempotency "
                 "SET recheck_verification_id = ? "
                 "WHERE owner_id = ? AND tenant_key = ? "
                 "AND idempotency_key = ? AND recheck_verification_id = ?",
-                (
-                    run.verification_id,
-                    access.owner_id,
-                    _tenant_key(access.tenant_id),
-                    key,
-                    f"{_PENDING_PREFIX}{run.verification_id}",
-                ),
+                (run.verification_id, access.owner_id, t_key, key, pending_id),
             )
+            if cur.rowcount != 1:
+                row = conn.execute(
+                    "SELECT recheck_verification_id "
+                    "FROM c3_recheck_idempotency "
+                    "WHERE owner_id = ? AND tenant_key = ? "
+                    "AND idempotency_key = ?",
+                    (access.owner_id, t_key, key),
+                ).fetchone()
+                if row is None or str(row[0]).startswith(_PENDING_PREFIX):
+                    conn.rollback()
+                    raise fail(
+                        "recheck_integrity_failed", run.parent_verification_id
+                    )
             conn.commit()
 
     def _release_idempotency_slot(
@@ -679,16 +751,26 @@ def _restricted_doc_permissions(
     return frozenset(perms)
 
 
-def register_initial_manifest(
-    store: ClaimEvidenceStore, item: InitialManifestInput
-) -> bool:
-    """Register digest-only recheck manifest metadata for an initial bundle."""
+def _prepare_complete_manifest(
+    item: InitialManifestInput,
+) -> (
+    tuple[
+        VerificationAgent,
+        Corpus,
+        Mapping[str, Iterable[tuple[str, str]]] | None,
+    ]
+    | None
+):
     if item.bundle.record_kind != "initial":
-        return False
+        return None
     try:
         canonical_agent = normalize_agent(item.agent)
     except ValueError:
-        return False
+        return None
+    has_checkable = any(
+        s.material_type != "database_annotation"
+        for s in item.bundle.material_summary
+    )
     corpus = (
         item.corpus
         if item.corpus is not None
@@ -696,12 +778,36 @@ def register_initial_manifest(
             materials=item.bundle.material_summary, access_scope=item.access
         )
     )
+    required_handles = [
+        h.handle_id
+        for rec in corpus.records
+        if is_checkable_record(rec)
+        for h in rec.channel_handles
+    ]
+    if (item.corpus is None and has_checkable) or (
+        has_checkable and not required_handles
+    ):
+        return None
     digests = item.segment_digests
-    if digests is None and item.material_access is not None and corpus.records:
-        try:
-            digests = compute_segment_digests(corpus, item.material_access)
-        except RecheckPrerequisiteError:
-            digests = None
+    if digests is None and required_handles:
+        if item.material_access is None:
+            return None
+        digests = compute_segment_digests(corpus, item.material_access)
+    if digests is not None and any(
+        not digests.get(hid) for hid in required_handles
+    ):
+        return None
+    return canonical_agent, corpus, digests
+
+
+def register_initial_manifest(
+    store: ClaimEvidenceStore, item: InitialManifestInput
+) -> bool:
+    """Register only complete digest-only manifest metadata for an initial."""
+    prepared = _prepare_complete_manifest(item)
+    if prepared is None:
+        return False
+    canonical_agent, corpus, digests = prepared
     perms = _restricted_doc_permissions(corpus, item.bundle)
     StoreBackedRecheckRegistry(store, store.db_path).register_manifest(
         ManifestRegistration(

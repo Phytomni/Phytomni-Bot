@@ -635,7 +635,7 @@ async def test_legacy_owner_scope_and_idempotency_lifecycle(
 
 
 def test_initial_publish_auto_registers_manifest(tmp_path: Path) -> None:
-    """encode_delivery reference publish registers recheck manifest."""
+    """encode_delivery skips incomplete manifests instead of poisoning."""
     db_path = tmp_path / "init.db"
     RunRegistry(str(db_path)).create_run(
         RunSpec("run-auto-1", "owner-auto", "knowledge", "local"),
@@ -654,13 +654,20 @@ def test_initial_publish_auto_registers_manifest(tmp_path: Path) -> None:
         ),
     )
     assert encoded["delivery_state"] == "reference"
+    assert run.verification_id is not None
+    registry = StoreBackedRecheckRegistry(store, db_path)
     with closing(sqlite3.connect(str(db_path))) as conn:
         count = conn.execute(
             "SELECT COUNT(*) FROM c3_recheck_manifests "
             "WHERE verification_id = ?",
             (run.verification_id,),
         ).fetchone()[0]
-    assert count == 1
+    assert count == 0
+    with pytest.raises(RecheckPrerequisiteError) as exc_unmapped:
+        registry.load_source(
+            run.verification_id, AccessContext(owner_id="owner-auto")
+        )
+    assert exc_unmapped.value.reason_code == "recheck_source_unmapped"
 
 
 async def test_manifest_registration_and_slot_release_edges(
@@ -710,17 +717,19 @@ async def test_manifest_registration_and_slot_release_edges(
     denied = type(fx.material_access)(
         segments=fx.material_access.segments, denied_handles={"hdl-sup-1"}
     )
-    assert register_initial_manifest(
-        fx.store,
-        InitialManifestInput(
-            source_id="ver-inacc-ma",
-            access=fx.owner_access,
-            agent="knowledge",
-            bundle=fx.bundle,
-            corpus=fx.corpus,
-            material_access=denied,
-        ),
-    )
+    with pytest.raises(RecheckPrerequisiteError) as exc_inacc:
+        register_initial_manifest(
+            fx.store,
+            InitialManifestInput(
+                source_id="ver-inacc-ma",
+                access=fx.owner_access,
+                agent="knowledge",
+                bundle=fx.bundle,
+                corpus=fx.corpus,
+                material_access=denied,
+            ),
+        )
+    assert exc_inacc.value.reason_code == "recheck_access_revoked"
 
     # Verify failed store.publish releases the pending idempotency slot.
     run_ok = await _run_recheck(fx, idempotency_key="idem-rel-1")

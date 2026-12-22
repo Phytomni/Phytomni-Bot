@@ -101,6 +101,7 @@ class RecheckCallOptions:
     """Optional agent lock, idempotency key, and publish binding."""
 
     expected_agent: str | None = None
+    allowed_agents: frozenset[str] | None = None
     idempotency_key: str | None = None
     binding: PublishBinding | None = None
 
@@ -290,11 +291,20 @@ async def execute_recheck_envelope(
             normalize_agent(opts.expected_agent)
         except ValueError:
             raise fail("recheck_agent_mismatch", source_id) from None
+    if opts.allowed_agents is not None:
+        if not opts.allowed_agents:
+            raise fail("recheck_agent_mismatch", source_id)
+        for raw_agent in opts.allowed_agents:
+            try:
+                normalize_agent(raw_agent)
+            except ValueError:
+                raise fail("recheck_agent_mismatch", source_id) from None
     kwargs: RecheckKwargs = {
         "source_registry": runtime.registry,
         "material_access_factory": _wrap_material_access_factory(runtime),
         "answer_loader": runtime.answer_loader,
         "expected_agent": opts.expected_agent,
+        "allowed_agents": opts.allowed_agents,
         "verifier": runtime.verifier,
         "idempotency_key": opts.idempotency_key,
         "policy": runtime.policy,

@@ -8,10 +8,15 @@ from __future__ import annotations
 
 import hashlib
 import re
+import sqlite3
 from collections.abc import Iterable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Final
 
+from ...agents.shared.claim_verification._recheck_support import (
+    RecheckPrerequisiteError,
+)
 from ...agents.shared.claim_verification.materials import MaterialAccess
 from ...agents.shared.claim_verification.types import (
     AccessContext,
@@ -164,18 +169,21 @@ def _publish_reference(
             binding=options.binding,
             policy=options.policy,
         )
-        register_initial_manifest(
-            options.store,
-            InitialManifestInput(
-                source_id=run.bundle.verification_id,
-                access=access,
-                agent=run.plan.agent,
-                bundle=run.bundle,
-                corpus=run.corpus,
-                segment_digests=options.segment_digests,
-                material_access=options.material_access,
-            ),
-        )
+        with suppress(
+            RecheckPrerequisiteError, sqlite3.Error, OSError, ValueError
+        ):
+            register_initial_manifest(
+                options.store,
+                InitialManifestInput(
+                    source_id=run.bundle.verification_id,
+                    access=access,
+                    agent=run.plan.agent,
+                    bundle=run.bundle,
+                    corpus=run.corpus,
+                    segment_digests=options.segment_digests,
+                    material_access=options.material_access,
+                ),
+            )
     except (ClaimStoreError, OSError, ValueError) as exc:
         reason = getattr(exc, "reason_code", None) or "store_publish_failed"
         return _unavailable_payload(str(reason), run)

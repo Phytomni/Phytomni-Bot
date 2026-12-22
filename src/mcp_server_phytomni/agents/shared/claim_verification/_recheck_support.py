@@ -235,12 +235,37 @@ def fail(
     return RecheckPrerequisiteError(reason_code, message, source_id=source_id)
 
 
+def _validate_agent_constraints(
+    source: RegisteredVerificationSource,
+    source_id: str,
+    expected_agent: str | None,
+    allowed_agents: Iterable[str] | None,
+) -> None:
+    if expected_agent is not None:
+        try:
+            canonical = normalize_agent(expected_agent)
+        except ValueError:
+            raise fail("recheck_agent_mismatch", source_id) from None
+        if canonical != source.agent:
+            raise fail("recheck_agent_mismatch", source_id)
+    if allowed_agents is not None:
+        normalized: set[str] = set()
+        for raw_agent in allowed_agents:
+            try:
+                normalized.add(normalize_agent(raw_agent))
+            except ValueError:
+                raise fail("recheck_agent_mismatch", source_id) from None
+        if source.agent not in normalized:
+            raise fail("recheck_agent_mismatch", source_id)
+
+
 def validate_source_and_access(
     source_id: str,
     source: RegisteredVerificationSource | None,
     access: AccessContext,
     *,
     expected_agent: str | None = None,
+    allowed_agents: Iterable[str] | None = None,
 ) -> RegisteredVerificationSource:
     """Verify source lifecycle, owner/tenant scope, agent, and base perms."""
     if source is None:
@@ -255,13 +280,9 @@ def validate_source_and_access(
         raise fail("recheck_owner_mismatch", source_id)
     if access.tenant_id != source.tenant_id:
         raise fail("recheck_tenant_mismatch", source_id)
-    if expected_agent is not None:
-        try:
-            canonical = normalize_agent(expected_agent)
-        except ValueError:
-            raise fail("recheck_agent_mismatch", source_id) from None
-        if canonical != source.agent:
-            raise fail("recheck_agent_mismatch", source_id)
+    _validate_agent_constraints(
+        source, source_id, expected_agent, allowed_agents
+    )
     if source.bundle.inventory_status == "not_collected":
         raise fail("recheck_source_unmapped", source_id)
     if source.bundle.inventory_status != "complete":

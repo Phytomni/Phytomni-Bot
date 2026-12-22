@@ -67,6 +67,7 @@ _ALLOWED_RECHECK_KWARGS: Final[frozenset[str]] = frozenset(
         "answer_text",
         "answer_loader",
         "expected_agent",
+        "allowed_agents",
         "verifier",
         "options",
         "verification_id",
@@ -100,6 +101,7 @@ class RecheckKwargs(TypedDict, total=False):
         | None
     )
     expected_agent: str | None
+    allowed_agents: frozenset[str] | None
     verifier: EvidenceVerifier | None
     options: CheckExecutionOptions | None
     verification_id: str | None
@@ -445,6 +447,7 @@ async def recheck_detailed(
         registry.load_source(source_id, access),
         access,
         expected_agent=kwargs.get("expected_agent"),
+        allowed_agents=kwargs.get("allowed_agents"),
     )
     answer = verify_answer_text(
         source, _resolve_answer_text(source, access, kwargs)

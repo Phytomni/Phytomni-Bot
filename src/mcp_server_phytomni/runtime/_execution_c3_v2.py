@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import Any, Final, Literal
 
@@ -16,6 +17,9 @@ from ..agents.shared.claim_verification._primary_hooks import (
     PrimaryVerificationContext,
     current_primary_verification,
     primary_verification_scope,
+)
+from ..agents.shared.claim_verification._recheck_support import (
+    RecheckPrerequisiteError,
 )
 from ..agents.shared.claim_verification.types import (
     AccessContext,
@@ -532,23 +536,29 @@ def _publish_c3_record(
     try:
         ref = stores.claim_store.publish(pub.bundle, access, binding=binding)
         hint = pub.manifest
-        register_initial_manifest(
-            stores.claim_store,
-            InitialManifestInput(
-                source_id=pub.bundle.verification_id,
-                access=access,
-                agent=(
-                    hint.agent
-                    if hint is not None and hint.agent
-                    else call.context.agent.slug
+        with suppress(
+            RecheckPrerequisiteError, sqlite3.Error, OSError, ValueError
+        ):
+            register_initial_manifest(
+                stores.claim_store,
+                InitialManifestInput(
+                    source_id=pub.bundle.verification_id,
+                    access=access,
+                    agent=(
+                        hint.agent
+                        if hint is not None and hint.agent
+                        else call.context.agent.slug
+                    ),
+                    bundle=pub.bundle,
+                    corpus=hint.corpus if hint is not None else None,
+                    segment_digests=(
+                        hint.segment_digests if hint is not None else None
+                    ),
+                    material_access=(
+                        hint.material_access if hint is not None else None
+                    ),
                 ),
-                bundle=pub.bundle,
-                corpus=hint.corpus if hint is not None else None,
-                segment_digests=(
-                    hint.segment_digests if hint is not None else None
-                ),
-            ),
-        )
+            )
     except (ClaimStoreError, OSError, sqlite3.Error, ValueError) as exc:
         return _ResolvedC3Outcome(
             state="unavailable",
