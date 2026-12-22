@@ -73,6 +73,12 @@ from mcp_server_phytomni.runtime.execution_reservation_v2 import (
 )
 from mcp_server_phytomni.runtime.execution_runtime_contracts import (
     ClaimEvidencePublication,
+    DriverOutcome,
+    TransportNeutralResult,
+)
+from mcp_server_phytomni.runtime.execution_target_store_v2 import (
+    ExecutionTargetBindingV2,
+    SQLiteExecutionTargetStore,
 )
 from mcp_server_phytomni.runtime.sqlite import sqlite_transaction
 
@@ -311,6 +317,10 @@ async def _assert_renewal_and_lifecycle(
         f"/v2/executions/{_EXEC_ID}/targets/artifact/"
         f"{renewal.claim_evidence_ref.id}/content"
     )
+    proj_ids = {
+        t.id for t in j_store.get_projection(_EXEC_ID, owner=_OWNER).targets
+    }
+    assert renewal.claim_evidence_ref.id not in proj_ids
     renewed_dl = await client.get(new_base, headers=_OWNER_HEADERS)
     assert renewed_dl.status_code == 200
     assert b"Secret Upload Title" not in renewed_dl.content
@@ -517,3 +527,53 @@ async def test_target_content_aborts_on_midstream_revocation(
     ) as client:
         with pytest.raises(ClaimAccessDeniedError):
             await client.get(url, headers=_OWNER_HEADERS)
+
+
+async def test_unpublished_c3_binding_returns_404_on_content(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Off-projection C3 bindings without a published sibling return 404."""
+    db_path = tmp_path / "unpub.db"
+    c_store = ClaimEvidenceStore(
+        db_path, tmp_path / "unpub-c3", clock=MutableClock()
+    )
+    runtime, _res, _j_store = _build_runtime(
+        db_path,
+        _make_static_handler(
+            DriverOutcome.succeeded(
+                TransportNeutralResult(answer="Plain execution.")
+            )
+        ),
+        claim_store=c_store,
+    )
+    await _run_start(runtime, "knowledge", "c")
+    bundle = _make_v2_bundle(flags=(False, True, 2, 0))
+    ref = c_store.publish(
+        bundle,
+        AccessContext(
+            owner_id=_OWNER, tenant_id=None, material_permissions=frozenset()
+        ),
+    )
+    SQLiteExecutionTargetStore(str(db_path)).put(
+        ExecutionTargetBindingV2(
+            owner=_OWNER,
+            execution_id=_EXEC_ID,
+            kind="artifact",
+            target_id=ref.id,
+            role="claim_evidence",
+            name="claim-evidence.json",
+            media_type="application/json",
+            size_bytes=ref.size_bytes,
+            delivery_ref=claim_evidence_delivery_ref(
+                ref.verification_id, ref.view_id
+            ),
+        )
+    )
+    app = _build_test_app(db_path, c_store)
+    url = f"/v2/executions/{_EXEC_ID}/targets/artifact/{ref.id}/content"
+    async with open_asgi_client(
+        monkeypatch, app, base_url="http://testserver"
+    ) as client:
+        resp = await client.get(url, headers=_OWNER_HEADERS)
+    assert resp.status_code == 404

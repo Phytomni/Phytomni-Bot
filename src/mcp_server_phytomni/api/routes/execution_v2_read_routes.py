@@ -31,6 +31,7 @@ from ...runtime._execution_c3_http_v2 import (
     ClaimEvidenceContentQuery,
     handle_claim_evidence_content,
     has_c3_query_args,
+    is_published_claim_evidence_target,
 )
 from ...runtime.execution_content_stream_v2 import (
     execution_content_stream_for_db,
@@ -696,6 +697,19 @@ def _register_target_content_route(
             and addr["kind"] is PublicTargetKind.ARTIFACT
             and binding.delivery_ref.startswith(CLAIM_EVIDENCE_DELIVERY_PREFIX)
         ):
+            projected_artifacts = {
+                item.id
+                for item in projection.targets
+                if item.kind is PublicTargetKind.ARTIFACT
+            }
+            if not is_published_claim_evidence_target(
+                dependencies.tasks_db_path(),
+                owner,
+                addr["execution_id"],
+                addr["target_id"],
+                projected_artifacts,
+            ):
+                raise _not_found()
             return handle_claim_evidence_content(
                 ClaimContentRequest(
                     dependencies=dependencies,

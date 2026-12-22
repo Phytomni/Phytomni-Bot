@@ -277,11 +277,16 @@ def _apply_output_position(
         "output_revision": incoming[0],
         "output_offset": incoming[1],
     }
-    if incoming[0] > current[0] or (
-        payload.claim_evidence_state is not None
-        and (
-            incoming[1] > current[1] or projection.claim_evidence_state is None
+    can_promote_c3 = (
+        incoming[1] > current[1]
+        or projection.claim_evidence_state is None
+        or (
+            projection.claim_evidence_state == "unavailable"
+            and payload.claim_evidence_state == "reference"
         )
+    )
+    if incoming[0] > current[0] or (
+        payload.claim_evidence_state is not None and can_promote_c3
     ):
         updates.update(
             {

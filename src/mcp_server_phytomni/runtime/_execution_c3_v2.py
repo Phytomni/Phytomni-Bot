@@ -498,7 +498,7 @@ def _preflight_c3_publish(
     return _bundle_matches_identity(pub.bundle, expected)
 
 
-def _persist_and_bind_c3(
+def _publish_c3_record(
     pub: ClaimEvidencePublication,
     call: C3PublishContext,
     stores: C3PublishStores,
@@ -532,6 +532,16 @@ def _persist_and_bind_c3(
             ref=None,
             unavailable_reason=_store_error_reason(exc),
         )
+    return _ResolvedC3Outcome(
+        state="reference", ref=ref, unavailable_reason=None
+    )
+
+
+def _bind_c3_target(
+    ref: EvidenceRef,
+    call: C3PublishContext,
+    target_store: ExecutionTargetStore,
+) -> str | None:
     target_binding = ExecutionTargetBindingV2(
         owner=call.context.owner_ref,
         execution_id=call.context.execution_id,
@@ -546,20 +556,35 @@ def _persist_and_bind_c3(
         ),
     )
     try:
-        stores.target_store.put(target_binding)
+        target_store.put(target_binding)
     except (
         ExecutionTargetBindingConflictError,
         LookupError,
         OSError,
         sqlite3.Error,
     ):
-        return _ResolvedC3Outcome(
-            state="unavailable",
-            ref=None,
-            unavailable_reason="claim_evidence_target_unavailable",
+        return "claim_evidence_target_unavailable"
+    return None
+
+
+def _build_resolved_publications(
+    call: C3PublishContext,
+    body: tuple[str, str, str, tuple[Mapping[str, str | bool], ...]],
+    resolved: _ResolvedC3Outcome,
+) -> tuple[RuntimeEventPublication, ...]:
+    return build_c3_message_publications(
+        C3MessagePlanInput(
+            context=call.context,
+            outcome=call.outcome,
+            body=body,
+            operation_token=call.operation_token,
+            claim_state=(
+                resolved.state,
+                resolved.ref,
+                resolved.unavailable_reason,
+            ),
+            max_event_bytes=call.max_event_bytes,
         )
-    return _ResolvedC3Outcome(
-        state="reference", ref=ref, unavailable_reason=None
     )
 
 
@@ -593,23 +618,20 @@ def publish_outcome_with_c3(
         output_revision,
         content_sha256,
     )
-    resolved = _persist_and_bind_c3(
+    body = (message_id, content, content_sha256, result.references)
+    resolved = _publish_c3_record(
         result.claim_evidence, call, stores, expected
     )
-    publications = build_c3_message_publications(
-        C3MessagePlanInput(
-            context=call.context,
-            outcome=call.outcome,
-            body=(message_id, content, content_sha256, result.references),
-            operation_token=call.operation_token,
-            claim_state=(
-                resolved.state,
-                resolved.ref,
-                resolved.unavailable_reason,
-            ),
-            max_event_bytes=call.max_event_bytes,
-        )
-    )
+    publications = _build_resolved_publications(call, body, resolved)
+    if resolved.ref is not None and stores.target_store is not None:
+        bind_error = _bind_c3_target(resolved.ref, call, stores.target_store)
+        if bind_error is not None:
+            resolved = _ResolvedC3Outcome(
+                state="unavailable",
+                ref=None,
+                unavailable_reason=bind_error,
+            )
+            publications = _build_resolved_publications(call, body, resolved)
     for publication in publications:
         call.append_publication(call.context, publication)
     publish_outcome_artifacts(
@@ -645,6 +667,8 @@ def resolve_driver_v2_identity(
     context: ExecutionContext,
     command: ExecutionCommand,
     services: ExecutionServices,
+    *,
+    output_revision: int = 1,
 ) -> tuple[str, str, int]:
     """Resolve reserved ``(execution_id, message_id, output_revision)``."""
     reservations = getattr(services, "reservations", None)
@@ -658,7 +682,7 @@ def resolve_driver_v2_identity(
     msg_id = assistant_message_id(
         context, command, admitted_message_id=admitted
     )
-    return (context.execution_id, msg_id, 1)
+    return (context.execution_id, msg_id, max(1, output_revision))
 
 
 def _publication_from_run(run: VerificationRun) -> ClaimEvidencePublication:
@@ -718,6 +742,47 @@ def propagate_driver_claim_evidence(
     return replace(outcome, result=replace(result, claim_evidence=pub))
 
 
+def _reconcile_default_scope_revision(
+    outcome: DriverOutcome,
+    default_identity: tuple[str, str, int],
+) -> DriverOutcome:
+    result = outcome.result
+    target_rev = max(1, outcome.provider_revision)
+    if (
+        result is None
+        or result.claim_evidence is None
+        or result.claim_evidence.bundle is None
+        or target_rev == default_identity[2]
+    ):
+        return outcome
+    bundle = result.claim_evidence.bundle
+    identity = bundle.answer_identity
+    if (
+        not isinstance(identity, AnswerIdentityV2)
+        or (
+            identity.execution_id,
+            identity.message_id,
+            identity.output_revision,
+        )
+        != default_identity
+    ):
+        return outcome
+    rebound = bundle.model_copy(
+        update={
+            "answer_identity": identity.model_copy(
+                update={"output_revision": target_rev}
+            )
+        }
+    )
+    return replace(
+        outcome,
+        result=replace(
+            result,
+            claim_evidence=replace(result.claim_evidence, bundle=rebound),
+        ),
+    )
+
+
 async def execute_driver_with_c3(
     handler: Callable[
         [ExecutionContext, ExecutionCommand, ExecutionServices],
@@ -734,20 +799,25 @@ async def execute_driver_with_c3(
             raise ExecutionRuntimeError("invalid_driver_outcome")
         return propagate_driver_claim_evidence(context, outcome, ())
     active = current_primary_verification()
+    default_identity: tuple[str, str, int] | None = None
     if active is not None:
         start_len = len(active.recorded_runs)
         outcome = await handler(context, command, services)
         recorded = tuple(active.recorded_runs[start_len:])
     else:
-        pctx = PrimaryVerificationContext(
-            v2_identity=resolve_driver_v2_identity(context, command, services)
+        default_identity = resolve_driver_v2_identity(
+            context, command, services
         )
+        pctx = PrimaryVerificationContext(v2_identity=default_identity)
         with primary_verification_scope(pctx):
             outcome = await handler(context, command, services)
         recorded = tuple(pctx.recorded_runs)
     if not isinstance(outcome, DriverOutcome):
         raise ExecutionRuntimeError("invalid_driver_outcome")
-    return propagate_driver_claim_evidence(context, outcome, recorded)
+    propagated = propagate_driver_claim_evidence(context, outcome, recorded)
+    if default_identity is None:
+        return propagated
+    return _reconcile_default_scope_revision(propagated, default_identity)
 
 
 def publish_c3_from_runtime(

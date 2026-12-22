@@ -19,7 +19,11 @@ from tests.support.c3_store_helpers import (
     make_row,
     sha256_text,
 )
+from tests.support.execution_projection_v2 import execution_message_payload
 
+from mcp_server_phytomni.agents.shared.claim_verification import (
+    _primary_hooks as primary_hooks,
+)
 from mcp_server_phytomni.agents.shared.claim_verification.request import (
     resolve_request,
 )
@@ -39,8 +43,10 @@ from mcp_server_phytomni.public_agent_catalog import public_agent_spec
 from mcp_server_phytomni.runtime._execution_c3_v2 import (
     C3PublishContext,
     C3PublishStores,
+    execute_driver_with_c3,
     propagate_driver_claim_evidence,
     publish_outcome_with_c3,
+    resolve_driver_v2_identity,
     validate_event_claim_evidence,
     validate_message_claim_evidence,
 )
@@ -58,6 +64,10 @@ from mcp_server_phytomni.runtime.execution_journal_v2 import (
     MessagePublicPayload,
     parse_execution_event_v2,
 )
+from mcp_server_phytomni.runtime.execution_projection_v2 import (
+    apply_execution_event_v2,
+    empty_execution_projection_v2,
+)
 from mcp_server_phytomni.runtime.execution_reservation_v2 import (
     SQLiteExecutionReservationRepository,
 )
@@ -66,6 +76,7 @@ from mcp_server_phytomni.runtime.execution_runtime_contracts import (
     DriverOutcome,
     ExecutionCommand,
     ExecutionContext,
+    ExecutionRuntimeError,
     TransportNeutralResult,
 )
 from mcp_server_phytomni.runtime.execution_target_store_v2 import (
@@ -151,18 +162,9 @@ def test_validate_message_and_event_claim_evidence_rejects_mismatches(
     """Reject non-final refs, non-v2 refs, bad reasons, and wrong exec ID."""
     answer = "OsSYN1 boosts stem length."
     _db, _store, ref = _publish_ref(tmp_path, _bundle(answer=answer))
-    base: dict[str, Any] = {
-        "output_revision": 1,
-        "message_id": "msg-u1",
-        "source_message_id": "msg-u1",
-        "base_offset": 0,
-        "offset": len(answer),
-        "total_length": len(answer),
-        "chunk_index": 0,
-        "chunk_count": 1,
-        "content_sha256": sha256_text(answer),
-        "text": answer,
-    }
+    base: dict[str, Any] = execution_message_payload(
+        answer, output_revision=1, message_id="msg-u1"
+    )
     cases = (
         {
             **base,
@@ -407,3 +409,181 @@ def test_propagate_driver_claim_evidence_variants() -> None:
         C3PublishStores(None, None, None),
     )
     assert not seen
+
+
+def test_event_too_large_does_not_register_target_binding(
+    tmp_path: Path,
+) -> None:
+    """Event overflow raises before target_store.put registers any binding."""
+    db_path = tmp_path / "overflow.db"
+    SQLiteExecutionReservationRepository(str(db_path)).reserve(
+        execution_id="exec-u1",
+        owner="alice",
+        command=ExecutionCommand(agent_slug="knowledge", arguments={}),
+        fingerprint="1" * 64,
+        fingerprint_version=1,
+    )
+    store = ClaimEvidenceStore(db_path, tmp_path / "c3", clock=MutableClock())
+    recorded_puts: list[Any] = []
+
+    class _SpyTargetStore(SQLiteExecutionTargetStore):
+        def put(self, binding: Any) -> Any:
+            recorded_puts.append(binding)
+            return super().put(binding)
+
+    target_store = _SpyTargetStore(str(db_path))
+    events: list[Any] = []
+    call = C3PublishContext(
+        context=_ctx(),
+        outcome=DriverOutcome(
+            status=ExecutionStatus.SUCCEEDED,
+            provider_revision=1,
+            result=TransportNeutralResult(
+                answer="OsSYN1 boosts stem length.",
+                claim_evidence=ClaimEvidencePublication(bundle=_bundle()),
+            ),
+        ),
+        command=ExecutionCommand(
+            agent_slug="knowledge",
+            arguments={"__assistant_message_id": "msg-u1"},
+        ),
+        operation_token="op-overflow",
+        admitted_message_id=None,
+        append_publication=lambda _c, p: events.append(p),
+        max_event_bytes=512,
+    )
+    with pytest.raises(
+        ExecutionRuntimeError, match="claim_evidence_event_too_large"
+    ):
+        publish_outcome_with_c3(
+            call, C3PublishStores(store, target_store, None)
+        )
+    assert not events
+    assert not recorded_puts
+
+
+async def test_execute_driver_with_c3_reconciles_provider_revision() -> None:
+    """Default scope reconciles output_revision when provider returns >= 2."""
+    ctx = _ctx("knowledge")
+    cmd = ExecutionCommand(
+        agent_slug="knowledge",
+        arguments={"__assistant_message_id": "msg-u1"},
+    )
+    services: Any = object()
+    assert resolve_driver_v2_identity(
+        ctx, cmd, services, output_revision=3
+    ) == (
+        "exec-u1",
+        "msg-u1",
+        3,
+    )
+    observed: list[tuple[str, str, int]] = []
+
+    async def _handler(
+        _ctx: ExecutionContext,
+        _cmd: ExecutionCommand,
+        _svc: Any,
+    ) -> DriverOutcome:
+        active = primary_hooks.current_primary_verification()
+        assert active is not None and active.v2_identity is not None
+        observed.append(active.v2_identity)
+        exec_id, msg_id, rev = active.v2_identity
+        bundle = _bundle(
+            execution_id=exec_id, message_id=msg_id, output_revision=rev
+        )
+        run = VerificationRun(
+            plan=resolve_request("knowledge", None, None),
+            outputs=VerificationOutputs(bundle=bundle),
+            meta=VerificationRecordMeta(verification_id="ver-u1"),
+        )
+        active.recorded_runs.append(run)
+        return DriverOutcome(
+            status=ExecutionStatus.SUCCEEDED,
+            provider_revision=2,
+            result=TransportNeutralResult(answer="OsSYN1 boosts stem length."),
+        )
+
+    assert primary_hooks.current_primary_verification() is None
+    outcome = await execute_driver_with_c3(_handler, ctx, cmd, services)
+    assert observed == [("exec-u1", "msg-u1", 1)]
+    assert outcome.result is not None
+    assert outcome.result.claim_evidence is not None
+    assert outcome.result.claim_evidence.bundle is not None
+    assert outcome.result.claim_evidence.bundle.answer_identity.kind == "v2"
+    assert (
+        outcome.result.claim_evidence.bundle.answer_identity.output_revision
+        == 2
+    )
+
+
+def test_projection_upgrades_unavailable_to_reference_at_equal_position(
+    tmp_path: Path,
+) -> None:
+    """Equal (revision, offset) upgrades unavailable->reference, never down."""
+    _db, _store, ref = _publish_ref(tmp_path, _bundle())
+    text = "OsSYN1 boosts stem length."
+    base_payload: dict[str, Any] = execution_message_payload(
+        text, output_revision=1, message_id="msg-u1"
+    )
+
+    def _event(seq: int, extra: dict[str, Any]) -> Any:
+        return parse_execution_event_v2(
+            {
+                "schema_version": 2,
+                "idempotency_key": f"evt-eq-{seq}",
+                "event_id": f"evt-eq-{seq}",
+                "execution_id": "exec-u1",
+                "target": None,
+                "seq": seq,
+                "type": "message.completed",
+                "public_payload": {**base_payload, **extra},
+                "status": "succeeded",
+                "occurred_at": "2026-12-22T01:00:00Z",
+                "source": "message",
+                "span_id": "span-u1",
+                "parent_span_id": None,
+                "work_unit_id": None,
+                "attempt": 1,
+                "summary": {"key": "message.completed", "text": "done"},
+            }
+        )
+
+    proj = empty_execution_projection_v2("exec-u1")
+    proj = apply_execution_event_v2(
+        proj,
+        _event(
+            1,
+            {
+                "claim_evidence_state": "unavailable",
+                "claim_evidence_unavailable_reason": "storage_retry",
+            },
+        ),
+    )
+    assert proj.claim_evidence_state == "unavailable"
+    assert proj.claim_evidence_unavailable_reason == "storage_retry"
+    proj = apply_execution_event_v2(
+        proj,
+        _event(
+            2,
+            {
+                "claim_evidence_state": "reference",
+                "claim_evidence_ref": ref.model_dump(mode="json"),
+            },
+        ),
+    )
+    assert proj.claim_evidence_state == "reference"
+    assert proj.claim_evidence_ref == ref
+    assert proj.claim_evidence_unavailable_reason is None
+    proj = apply_execution_event_v2(
+        proj,
+        _event(
+            3,
+            {
+                "claim_evidence_state": "unavailable",
+                "claim_evidence_unavailable_reason": "late_failure",
+            },
+        ),
+    )
+    assert proj.claim_evidence_state == "reference"
+    assert proj.claim_evidence_ref == ref
+    assert proj.claim_evidence_unavailable_reason is None

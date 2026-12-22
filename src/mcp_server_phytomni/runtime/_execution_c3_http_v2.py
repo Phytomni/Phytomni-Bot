@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal, TypedDict
@@ -132,6 +132,36 @@ def _resolve_access_context(req: ClaimContentRequest) -> AccessContext:
         tenant_id=None,
         material_permissions=frozenset(),
     )
+
+
+def is_published_claim_evidence_target(
+    db_path: str,
+    owner: str,
+    execution_id: str,
+    target_id: str,
+    projected_artifact_ids: Collection[str],
+) -> bool:
+    """Return whether ``target_id`` belongs to a published C3 record."""
+    if target_id in projected_artifact_ids:
+        return True
+    if not projected_artifact_ids:
+        return False
+    projected_set = frozenset(projected_artifact_ids)
+    with sqlite_transaction(db_path) as connection:
+        rows = connection.execute(
+            "SELECT pub.artifact_id "
+            "FROM claim_evidence_views AS v "
+            "INNER JOIN claim_evidence_records AS r "
+            "ON r.record_key = v.record_key "
+            "INNER JOIN claim_evidence_views AS pub "
+            "ON pub.record_key = v.record_key "
+            "WHERE v.artifact_id = ? "
+            "AND v.owner_id = ? "
+            "AND r.identity_kind = 'v2' "
+            "AND r.execution_id = ?",
+            (target_id, owner, execution_id),
+        ).fetchall()
+    return any(str(row[0]) in projected_set for row in rows)
 
 
 def resolve_claim_evidence_ref_for_target(
@@ -340,5 +370,6 @@ __all__ = [
     "default_claim_evidence_storage_root",
     "handle_claim_evidence_content",
     "has_c3_query_args",
+    "is_published_claim_evidence_target",
     "resolve_claim_evidence_ref_for_target",
 ]
