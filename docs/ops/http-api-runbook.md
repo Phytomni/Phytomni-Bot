@@ -2141,7 +2141,11 @@ is stopped before any maintenance or schema migration.
 1. Verify canonical byte downloads (`GET /v1/claim-evidence/{artifact_id}` or
    Execution V2 target-content reads) return `Cache-Control: no-store`,
    `X-Claim-Evidence-Sha256`, and `X-Claim-Evidence-View-Id`, and confirm the
-   streamed SHA-256 matches `EvidenceRef.content_sha256`.
+   streamed SHA-256 matches `EvidenceRef.content_sha256`. On V2 paged/renewal
+   JSON views (`view=inventory|detail|renew`), verify `content_sha256` and
+   `view_id` in the JSON body (those three headers are byte-stream only;
+   `/v1/claim-evidence/{artifact_id}` also sets `Cache-Control: no-store` on
+   JSON views).
 1. After revoking or changing owner/tenant/material permissions, confirm old
    views fail closed and renewal via
    `GET /v1/claim-evidence/records/{verification_id}/view` or `?view=renew`
@@ -2152,8 +2156,11 @@ is stopped before any maintenance or schema migration.
 
 ### C3 error-code triage
 
-- **`400`:** `invalid_claim_cursor`, `recheck_mixed_request`. Check cursor
-  pairing or remove business args/attachments from recheck requests.
+- **`400`:** `invalid_claim_cursor`, `recheck_mixed_request`,
+  `verification_clarification_required`. Check cursor pairing, clarify
+  ambiguous user targets (rendered as the unified sanitized `400` envelope),
+  or remove business args/attachments from native (`AgentRunRequest`, no
+  `stream` field) and chat recheck requests.
 - **`403`:** `claim_content_restricted`, `claim_view_authorization_changed`,
   `recheck_access_revoked`, `recheck_agent_mismatch`. Re-authorize and renew
   the view (`?view=renew`); confirm agent matches the source record.
@@ -2168,8 +2175,10 @@ is stopped before any maintenance or schema migration.
   material version drift, or idempotency key reuse.
 - **`410`:** `claim_evidence_expired`, `recheck_source_expired`. Record TTL
   elapsed; run a new verification rather than resurrecting expired rows.
-- **`422`:** `invalid_claim_query`, `verification_clarification_required`.
-  Fix `view`/`claim_id`/`cursor`/`page_size` args or clarify ambiguous targets.
+- **`422`:** `invalid_claim_query` (plus Pydantic validation on
+  `POST /v1/query/route` for mixed recheck fields or unknown `stream`/`debug`).
+  Fix `view`/`claim_id`/`cursor`/`page_size` args or remove disallowed Expert
+  recheck fields.
 - **`503`:** `claim_evidence_integrity_failed`,
   `claim_evidence_file_unavailable`, `recheck_material_access_unavailable`,
   `recheck_integrity_failed`. Halt purges, inspect `claim_evidence_storage`

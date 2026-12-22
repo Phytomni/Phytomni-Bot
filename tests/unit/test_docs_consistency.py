@@ -6,11 +6,10 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
+import copy
 import re
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -18,6 +17,10 @@ from urllib.parse import unquote, urlsplit
 import pytest
 from markdown_it import MarkdownIt
 from mdit_py_plugins.anchors import anchors_plugin
+from tests.support.c3_doc_checks import (
+    c3_doc_contract_violations,
+    load_c3_docs_and_fixtures,
+)
 from tests.support.markdown import parse_bold_records, project_markdown_files
 
 from mcp_server_phytomni.api.a2a.card import build_agent_card
@@ -31,10 +34,6 @@ from mcp_server_phytomni.mcp.schemas import (
 from mcp_server_phytomni.public_agent_catalog import (
     PUBLIC_AGENT_CATALOG,
     remote_agent_slugs,
-)
-from mcp_server_phytomni.runtime.execution_journal_v2 import (
-    ExecutionJournalValidationError,
-    parse_execution_event_v2,
 )
 
 pytestmark = pytest.mark.unit
@@ -610,267 +609,10 @@ def test_memory_lifecycle_docs_cover_privacy_and_retention_boundaries() -> (
     )
 
 
-_C3_DOC_PATHS: dict[str, Path] = {
-    "http_api": ROOT / "docs/reference/http-api.md",
-    "mcp_tools": ROOT / "docs/reference/mcp-tools.md",
-    "cli": ROOT / "docs/reference/cli.md",
-    "runbook": ROOT / "docs/ops/http-api-runbook.md",
-    "changelog": ROOT / "CHANGELOG.md",
-}
-_C3_FIXTURES_PATH = ROOT / "docs/contracts/execution-runtime/v2/fixtures.json"
-_C3_FORBIDDEN_DOC_PATTERNS: tuple[str, ...] = (
-    ".codex/",
-    ".superpowers/",
-    "task-24-brief",
-    "2026-12-21-p3-c3-claim-evidence-plan",
-    "external acceptance complete",
-    "live acceptance complete",
-    "production acceptance complete",
-)
-_C3_REQUIRED_PHRASES: dict[str, tuple[str, ...]] = {
-    "http_api": (
-        "../contracts/claim-evidence/v2/README.md",
-        "schema_version = 2",
-        "GET /v1/claim-evidence/{artifact_id}",
-        "GET /v1/claim-evidence/records/{verification_id}/view",
-        "GET /v2/executions/{execution_id}/targets/artifact/"
-        "{target_id}/content",
-        "POST /v1/runs/{thread_id}/resume",
-        "view=inventory",
-        "view=detail",
-        "view=renew",
-        "claim_id",
-        "cursor",
-        "page_size",
-        "X-Claim-Evidence-Sha256",
-        "X-Claim-Evidence-View-Id",
-        "Cache-Control: no-store",
-        "AnswerIdentityNonV2",
-        "Execution V2 forbids `inline`",
-        "claim_evidence_state",
-        "claim_evidence_ref",
-        "claim_evidence_unavailable_reason",
-        "LegacyUncollectedEnvelope",
-        "legacy_not_collected",
-        "16 MiB",
-        "16,777,216",
-        "16,384",
-        "16 KiB",
-        "64 KiB",
-        "knowledge",
-        "brief_gene",
-        "review",
-        "agent_default_review",
-        "quantitative_comparison",
-        "causal_mechanism",
-        "decision_advice",
-        "recheck_of",
-        "claim_evidence.recheck",
-        "parent_verification_id",
-        "d32_applied",
-        "D32",
-        "inaccessible_reason",
-        "no_checkable_material",
-        "ReviewVerificationBinding",
-        "verification_binding",
-        "StaleApprovalError",
-        "claim_view_authorization_changed",
-        "claim_evidence_expired",
-        "claim_evidence_conflict",
-        "recheck_access_revoked",
-        "S20",
-        "External Pending",
-    ),
-    "mcp_tools": (
-        "../contracts/claim-evidence/v2/README.md",
-        "KnowledgeAgent",
-        "BriefGeneAgent",
-        "ReviewAgent",
-        "recheck_of",
-        "phytomni://claim-evidence/{id}",
-        "view=inventory",
-        "view=detail",
-        "view=renew",
-        "phyto.claim_evidence",
-        "64 KiB",
-        "agent_default_review",
-        "quantitative_comparison",
-        "causal_mechanism",
-        "decision_advice",
-        "D32",
-        "no_checkable_material",
-        "External Pending",
-    ),
-    "cli": (
-        "--verification-mode",
-        "--verification-section",
-        "--verification-quote",
-        "--verification-claim-id",
-        "--verification-supplement",
-        "--verification-recheck-of",
-        "--execution-id",
-        "read_verified",
-        'mode="stream"',
-        'mode="page"',
-        "verification=complete",
-        "checked=",
-        "supported=",
-        "inaccessible_citations",
-        "no_checkable_material",
-        "pending_fetch",
-        "D32",
-    ),
-    "runbook": (
-        "claim_evidence_meta",
-        "claim_evidence_records",
-        "claim_evidence_views",
-        "c3_recheck_manifests",
-        "c3_recheck_idempotency",
-        "claim_evidence_storage",
-        "16 MiB",
-        "16,777,216",
-        "16,384",
-        "16 KiB",
-        "cleanup_expired()",
-        "purge_orphans(",
-        "GET /v1/claim-evidence/records/{verification_id}/view",
-        "view=renew",
-        "X-Claim-Evidence-Sha256",
-        "X-Claim-Evidence-View-Id",
-        "Cache-Control: no-store",
-        "claim_view_authorization_changed",
-        "claim_evidence_expired",
-        "claim_evidence_conflict",
-        "claim_evidence_integrity_failed",
-        "recheck_access_revoked",
-        ".backup",
-        "parent_verification_id",
-        "External Pending",
-    ),
-}
-_C3_REQUIRED_HTTP_CODES = ("400", "403", "404", "409", "410", "422", "503")
-_C3_EXISTING_FIXTURE_KEYS = (
-    "schema_version",
-    "message_admission",
-    "execution_snapshot",
-    "durable_event",
-    "content_delta",
-    "heartbeat",
-    "action",
-    "cancellation",
-    "typed_target",
-    "errors",
-    "capabilities",
-)
-_C3_BAD_CLI_RECHECK_FLAG = re.compile(r"(?<![A-Za-z0-9-])--recheck-of\b")
-
-
-def _c3_doc_phrase_violations(docs: Mapping[str, str]) -> list[str]:
-    """Return missing phrases, bad flags, or forbidden markers across docs."""
-    errors: list[str] = []
-    for key, text in docs.items():
-        lowered = text.lower()
-        errors.extend(
-            f"{key}: forbidden marker {bad!r}"
-            for bad in _C3_FORBIDDEN_DOC_PATTERNS
-            if bad in lowered
-        )
-    for key, phrases in _C3_REQUIRED_PHRASES.items():
-        errors.extend(
-            f"{key}: missing {phrase!r}"
-            for phrase in phrases
-            if phrase not in docs[key]
-        )
-    for key in ("http_api", "runbook"):
-        errors.extend(
-            f"{key}: missing HTTP status {code}"
-            for code in _C3_REQUIRED_HTTP_CODES
-            if not re.search(rf"\b{code}\b", docs[key])
-        )
-    if _C3_BAD_CLI_RECHECK_FLAG.search(docs["cli"]):
-        errors.append("cli: documents unsupported bare --recheck-of flag")
-    unreleased = (
-        docs["changelog"]
-        .split("## [Unreleased]\n", 1)[1]
-        .split("\n## [", 1)[0]
-    )
-    errors.extend(
-        f"changelog[Unreleased]: missing {phrase!r}"
-        for phrase in (
-            "claim-evidence",
-            "recheck_of",
-            "phytomni://claim-evidence/{id}",
-            "verification_binding",
-            "read_verified",
-        )
-        if phrase not in unreleased
-    )
-    return errors
-
-
-def _c3_single_event_violations(
-    fixtures: Mapping[str, Any], ev_key: str, expected_state: str
-) -> list[str]:
-    """Validate one additive C3 v2 message.completed fixture entry."""
-    raw_ev = fixtures.get(ev_key)
-    if not isinstance(raw_ev, Mapping):
-        return [f"fixtures: missing event {ev_key!r}"]
-    errors: list[str] = []
-    encoded = json.dumps(raw_ev, ensure_ascii=False).encode("utf-8")
-    if len(encoded) > 16_384:
-        errors.append(f"fixtures[{ev_key}]: exceeds 16384 bytes")
-    try:
-        parsed = parse_execution_event_v2(dict(raw_ev))
-    except (ExecutionJournalValidationError, ValueError, TypeError) as exc:
-        return [*errors, f"fixtures[{ev_key}]: invalid event ({exc})"]
-    if parsed.to_public_dict() != raw_ev:
-        errors.append(f"fixtures[{ev_key}]: round-trip mismatch")
-    payload = raw_ev["public_payload"]
-    if payload.get("claim_evidence_state") != expected_state:
-        errors.append(f"fixtures[{ev_key}]: wrong claim_evidence_state")
-    digest = hashlib.sha256(payload["text"].encode("utf-8")).hexdigest()
-    if payload.get("content_sha256") != digest:
-        errors.append(f"fixtures[{ev_key}]: content_sha256 mismatch")
-    if expected_state == "reference":
-        ref = payload.get("claim_evidence_ref")
-        if not isinstance(ref, Mapping) or ref.get("schema_version") != 2:
-            errors.append(f"fixtures[{ev_key}]: invalid v2 ref")
-    elif not payload.get("claim_evidence_unavailable_reason"):
-        errors.append(f"fixtures[{ev_key}]: missing unavailable_reason")
-    return errors
-
-
-def _c3_doc_contract_violations(
-    docs: Mapping[str, str], fixtures: Mapping[str, Any]
-) -> list[str]:
-    """Return contract drift findings across C3 v2 public docs & fixtures."""
-    errors = _c3_doc_phrase_violations(docs)
-    errors.extend(
-        f"fixtures: missing existing key {base_key!r}"
-        for base_key in _C3_EXISTING_FIXTURE_KEYS
-        if base_key not in fixtures
-    )
-    for ev_key, state in (
-        ("claim_evidence_reference_event", "reference"),
-        ("claim_evidence_unavailable_event", "unavailable"),
-    ):
-        errors.extend(_c3_single_event_violations(fixtures, ev_key, state))
-    return errors
-
-
-def _load_c3_docs_and_fixtures() -> tuple[dict[str, str], dict[str, Any]]:
-    docs = {
-        key: path.read_text(encoding="utf-8")
-        for key, path in _C3_DOC_PATHS.items()
-    }
-    fixtures = json.loads(_C3_FIXTURES_PATH.read_text(encoding="utf-8"))
-    return docs, fixtures
-
-
 def test_c3_documented_contract() -> None:
     """Keep C3 v2 public docs and V2 event fixtures aligned with code."""
-    docs, fixtures = _load_c3_docs_and_fixtures()
-    assert not _c3_doc_contract_violations(docs, fixtures)
+    docs, fixtures = load_c3_docs_and_fixtures()
+    assert not c3_doc_contract_violations(docs, fixtures)
 
 
 @pytest.mark.parametrize(
@@ -888,6 +630,20 @@ def test_c3_documented_contract() -> None:
                 "GET /v1/claims/{artifact_id}",
             ),
             "GET /v1/claim-evidence/{artifact_id}",
+        ),
+        (
+            "http_api",
+            lambda t: t.replace(
+                "  `verification_clarification_required` (raised as HTTP "
+                "`400` and rendered\n  through the unified sanitized error "
+                "envelope).",
+                "",
+            ).replace(
+                "- **`422`:** `invalid_claim_query`",
+                "- **`422`:** `invalid_claim_query`, "
+                "`verification_clarification_required`",
+            ),
+            "verification_clarification_required status mismatch",
         ),
         (
             "mcp_tools",
@@ -909,35 +665,99 @@ def test_c3_documented_contract() -> None:
             lambda t: t + "\nSee .codex/internal-note.md\n",
             ".codex/",
         ),
+        (
+            "cli",
+            lambda t: t.replace(
+                "For full response models,",
+                "See task-24 note.\n\nFor full response models,",
+            ),
+            "task-24",
+        ),
+        (
+            "runbook",
+            lambda t: t.replace(
+                "## Restart and Upgrade",
+                "Verified in Batch 3.\n\n## Restart and Upgrade",
+            ),
+            "Batch 3",
+        ),
+        (
+            "changelog",
+            lambda t: t.replace("## [Unreleased]\n", "## [Next]\n"),
+            "missing '## [Unreleased]' section",
+        ),
     ],
 )
 def test_c3_documented_contract_catches_mutations(
     target: str, mutate: Any, expected: str
 ) -> None:
-    """Counterexamples prove wrong versions, routes, flags, or leaks fail."""
-    docs, fixtures = _load_c3_docs_and_fixtures()
+    """Counterexamples prove drift, wrong statuses, flags, or leaks fail."""
+    docs, fixtures = load_c3_docs_and_fixtures()
     tampered = dict(docs)
     tampered[target] = mutate(tampered[target])
-    violations = _c3_doc_contract_violations(tampered, fixtures)
+    violations = c3_doc_contract_violations(tampered, fixtures)
     assert any(expected in item for item in violations), violations
 
 
-def test_c3_fixtures_validator_rejects_inline_and_bad_digest() -> None:
-    """Counterexample proves inline V2 state and bad SHA fail validation."""
-    docs, fixtures = _load_c3_docs_and_fixtures()
-    assert "claim_evidence_reference_event" in fixtures
-    assert "claim_evidence_unavailable_event" in fixtures
-    bad_fixtures = json.loads(json.dumps(fixtures))
-    bad_fixtures["claim_evidence_reference_event"]["public_payload"][
-        "claim_evidence_state"
-    ] = "inline"
-    inline_errs = _c3_doc_contract_violations(docs, bad_fixtures)
-    assert any("claim_evidence_reference_event" in e for e in inline_errs)
-
-    bad_sha = json.loads(json.dumps(fixtures))
-    unavail_payload = bad_sha["claim_evidence_unavailable_event"][
-        "public_payload"
-    ]
-    unavail_payload["content_sha256"] = "0" * 64
-    sha_errs = _c3_doc_contract_violations(docs, bad_sha)
-    assert any("claim_evidence_unavailable_event" in e for e in sha_errs)
+@pytest.mark.parametrize(
+    ("event_key", "path", "value"),
+    [
+        (
+            "claim_evidence_reference_event",
+            ("claim_evidence_state",),
+            "inline",
+        ),
+        (
+            "claim_evidence_unavailable_event",
+            ("content_sha256",),
+            "0" * 64,
+        ),
+        (
+            "claim_evidence_reference_event",
+            ("total_length",),
+            999,
+        ),
+        (
+            "claim_evidence_reference_event",
+            ("claim_evidence_ref", "verification_id"),
+            "ver-tampered",
+        ),
+        (
+            "claim_evidence_reference_event",
+            ("claim_evidence_ref", "answer_identity", "output_revision"),
+            2,
+        ),
+        (
+            "claim_evidence_reference_event",
+            ("claim_evidence_ref", "answer_identity", "answer_sha256"),
+            "1" * 64,
+        ),
+        (
+            "claim_evidence_reference_event",
+            ("claim_evidence_ref", "claim_count"),
+            99,
+        ),
+        (
+            "claim_evidence_reference_event",
+            ("claim_evidence_ref", "row_count"),
+            99,
+        ),
+        (
+            "claim_evidence_reference_event",
+            ("claim_evidence_ref", "size_bytes"),
+            1,
+        ),
+    ],
+)
+def test_c3_fixtures_validator_rejects_tampered_fields(
+    event_key: str, path: tuple[str, ...], value: Any
+) -> None:
+    """Counterexamples prove inline V2, bad refs, counts, or lengths fail."""
+    docs, fixtures = load_c3_docs_and_fixtures()
+    tampered = copy.deepcopy(fixtures)
+    cursor: Any = tampered[event_key]["public_payload"]
+    for step in path[:-1]:
+        cursor = cursor[step]
+    cursor[path[-1]] = value
+    violations = c3_doc_contract_violations(docs, tampered)
+    assert any(event_key in item for item in violations), violations

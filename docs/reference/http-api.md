@@ -2831,10 +2831,18 @@ Primary claim verification covers three agents: `knowledge`, `brief_gene`, and
 - Recheck request (`POST /v1/agents/{agent}/runs`, `POST /v1/query/route`,
   and `POST /v1/chat/completions`, intercepted pre-routing). Supply
   `{"request_kind": "recheck", "recheck_of": "<id>"}` in `verification`.
-  Mixing business arguments, `attachments`, `conversation`, `dialogue_id`,
-  `stream`, or `debug` returns HTTP `400` (`recheck_mixed_request`). Successful
-  rechecks create a new immutable record linked via `parent_verification_id`
-  and return HTTP `200` with `Cache-Control: no-store`:
+  Route-specific rejection behavior for mixed inputs:
+
+  - `POST /v1/agents/{agent}/runs` (`AgentRunRequest` defines no `stream`
+    field) and `POST /v1/chat/completions` return HTTP `400`
+    (`recheck_mixed_request`) for mixed business arguments, `attachments`,
+    `conversation`, `dialogue_id`, `debug`, or (for chat) `stream=true`.
+  - `POST /v1/query/route` (`ExpertQueryRequest`, `extra="forbid"`) rejects
+    mixed fields or unknown `stream`/`debug` via Pydantic request validation
+    (HTTP `422`) before `maybe_handle_expert_recheck` runs.
+    Successful rechecks create a new immutable record linked via
+    `parent_verification_id` and return HTTP `200` with
+    `Cache-Control: no-store`:
 
   ```json
   {
@@ -2858,7 +2866,8 @@ Primary claim verification covers three agents: `knowledge`, `brief_gene`, and
   `Content-Disposition: attachment; filename="claim-evidence.json"`,
   `Content-Length`, `X-Claim-Evidence-Sha256`, and
   `X-Claim-Evidence-View-Id`. Supplying query parameters selects paging or
-  renewal instead of streaming:
+  renewal JSON responses (which still emit `Cache-Control: no-store`) instead
+  of streaming:
   - `view=inventory` (forbids `claim_id`) returns `EvidencePage` items from
     `claim_inventory`.
   - `view=detail` (requires `claim_id`) returns `EvidencePage` items from
@@ -2874,9 +2883,11 @@ Primary claim verification covers three agents: `knowledge`, `brief_gene`, and
 - Execution V2 target-content reads use
   `GET /v2/executions/{execution_id}/targets/artifact/{target_id}/content`
   with the same `view=inventory`, `view=detail`, `view=renew`, `claim_id`,
-  `cursor`, and `page_size` query parameters, returning
+  `cursor`, and `page_size` query parameters. Canonical byte streams emit
   `X-Claim-Evidence-Sha256`, `X-Claim-Evidence-View-Id`, and
-  `Cache-Control: no-store` on canonical byte streams.
+  `Cache-Control: no-store`; paged/renewal JSON responses
+  (`view=inventory|detail|renew`) carry `content_sha256` and `view_id` in the
+  verified JSON body without those three byte-stream headers.
 
 ### D32 dual-state, Review draft binding, and errors
 
@@ -2901,7 +2912,9 @@ Primary claim verification covers three agents: `knowledge`, `brief_gene`, and
 
 Error codes across read, renewal, resume, and recheck paths fail closed:
 
-- **`400`:** `invalid_claim_cursor`, `recheck_mixed_request`.
+- **`400`:** `invalid_claim_cursor`, `recheck_mixed_request`,
+  `verification_clarification_required` (raised as HTTP `400` and rendered
+  through the unified sanitized error envelope).
 - **`403`:** `claim_content_restricted`, `claim_view_authorization_changed`,
   `recheck_access_revoked`, `recheck_agent_mismatch`.
 - **`404`:** `not_found`, `recheck_source_not_found`,
@@ -2912,7 +2925,8 @@ Error codes across read, renewal, resume, and recheck paths fail closed:
   `recheck_answer_mismatch`, `recheck_source_inaccessible`,
   `recheck_source_incomplete`, `recheck_idempotency_conflict`.
 - **`410`:** `claim_evidence_expired`, `recheck_source_expired`.
-- **`422`:** `invalid_claim_query`, `verification_clarification_required`.
+- **`422`:** `invalid_claim_query` (plus Pydantic request validation on
+  `POST /v1/query/route` for mixed recheck fields or unknown `stream`/`debug`).
 - **`503`:** `claim_evidence_integrity_failed`,
   `claim_evidence_file_unavailable`, `recheck_material_access_unavailable`,
   `recheck_integrity_failed`.
