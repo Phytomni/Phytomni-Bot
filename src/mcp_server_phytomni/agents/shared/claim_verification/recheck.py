@@ -28,6 +28,7 @@ from ._recheck_support import (
     fail,
     validate_source_and_access,
     verify_answer_text,
+    verify_corpus_permissions,
     verify_materials_for_recheck,
 )
 from ._service_support import (
@@ -62,6 +63,7 @@ _ALLOWED_RECHECK_KWARGS: Final[frozenset[str]] = frozenset(
     {
         "source_registry",
         "material_access",
+        "material_access_factory",
         "answer_text",
         "answer_loader",
         "expected_agent",
@@ -85,6 +87,13 @@ class RecheckKwargs(TypedDict, total=False):
 
     source_registry: RecheckSourceRegistry
     material_access: MaterialAccess | None
+    material_access_factory: (
+        Callable[
+            [AccessContext, RegisteredVerificationSource],
+            MaterialAccess | None,
+        ]
+        | None
+    )
     answer_text: str | None
     answer_loader: (
         Callable[[RegisteredVerificationSource, AccessContext], str | None]
@@ -105,12 +114,21 @@ class RecheckKwargs(TypedDict, total=False):
 
 
 @dataclass(frozen=True, slots=True)
+class RecheckResult:
+    """Completed recheck run paired with whether it replayed an earlier row."""
+
+    run: VerificationRun
+    idempotent_replay: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class _FinalizeContext:
     source: RegisteredVerificationSource
     answer: FrozenAnswer
     corpus: Corpus
     inventory: Inventory
     plan: VerificationPlan
+    material_access: MaterialAccess | None = None
 
 
 class InMemoryRecheckRegistry:
@@ -283,18 +301,33 @@ def _finalize_recheck_run(
     return replace(draft, outputs=replace(draft.outputs, delivery=delivery))
 
 
+def _resolve_material_access(
+    source: RegisteredVerificationSource,
+    access: AccessContext,
+    kwargs: RecheckKwargs,
+) -> MaterialAccess | None:
+    explicit = kwargs.get("material_access")
+    if explicit is not None:
+        return explicit
+    factory = kwargs.get("material_access_factory")
+    if not callable(factory):
+        return None
+    candidate = factory(access, source)
+    return candidate if isinstance(candidate, MaterialAccess) else None
+
+
 def _publish_recheck(
     registry: RecheckSourceRegistry,
     run: VerificationRun,
     access: AccessContext,
     kwargs: RecheckKwargs,
-) -> None:
+) -> Any:
     if not kwargs.get("publish", True):
-        return
+        return None
     publisher = getattr(registry, "publish_recheck", None)
     if not callable(publisher):
-        return
-    publisher(
+        return None
+    return publisher(
         run,
         access,
         idempotency_key=kwargs.get("idempotency_key"),
@@ -302,34 +335,72 @@ def _publish_recheck(
     )
 
 
+def _attach_answer(
+    run: VerificationRun, answer: FrozenAnswer
+) -> VerificationRun:
+    return replace(run, answer=answer) if run.answer is None else run
+
+
+def _resolve_cache_key(
+    ctx: _FinalizeContext,
+    access: AccessContext,
+    kwargs: RecheckKwargs,
+    base_opts: CheckExecutionOptions,
+) -> str | None:
+    cache = kwargs.get("cache")
+    if cache is None or not kwargs.get("retrievable", True):
+        return None
+    return build_cache_key(
+        ctx.answer,
+        ctx.corpus,
+        ctx.plan,
+        access,
+        CacheScope(
+            "recheck",
+            ctx.source.source_id,
+            base_opts.redact_restricted_snippets,
+        ),
+    )
+
+
+def _resolve_publish_result(
+    ctx: _FinalizeContext,
+    registry: RecheckSourceRegistry,
+    run: VerificationRun,
+    access: AccessContext,
+    kwargs: RecheckKwargs,
+) -> RecheckResult:
+    ref = _publish_recheck(registry, run, access, kwargs)
+    ref_ver_id = getattr(ref, "verification_id", None)
+    if isinstance(ref_ver_id, str) and ref_ver_id != run.verification_id:
+        winner = _lookup_idempotent(
+            registry, ctx.source, access, kwargs.get("idempotency_key")
+        )
+        if winner is not None:
+            return RecheckResult(
+                run=_attach_answer(winner, ctx.answer),
+                idempotent_replay=True,
+            )
+    return RecheckResult(run=run, idempotent_replay=False)
+
+
 async def _execute_and_store(
     ctx: _FinalizeContext,
     registry: RecheckSourceRegistry,
     access: AccessContext,
     kwargs: RecheckKwargs,
-) -> VerificationRun:
+) -> RecheckResult:
     base_opts = kwargs.get("options") or CheckExecutionOptions()
     retrievable = kwargs.get("retrievable", True)
     cache = kwargs.get("cache")
-    cache_key = (
-        build_cache_key(
-            ctx.answer,
-            ctx.corpus,
-            ctx.plan,
-            access,
-            CacheScope(
-                "recheck",
-                ctx.source.source_id,
-                base_opts.redact_restricted_snippets,
-            ),
-        )
-        if cache is not None and retrievable
-        else None
-    )
+    cache_key = _resolve_cache_key(ctx, access, kwargs, base_opts)
     if cache is not None and cache_key is not None:
         cached = cache.get(cache_key)
         if cached is not None:
-            return cached
+            return RecheckResult(
+                run=_attach_answer(cached, ctx.answer),
+                idempotent_replay=False,
+            )
     async with combined_cancel_event(
         base_opts.cancel_event, kwargs.get("cancel_event")
     ) as cancel_event:
@@ -340,7 +411,7 @@ async def _execute_and_store(
             ctx.inventory,
             ctx.corpus,
             ctx.plan,
-            access=kwargs.get("material_access"),
+            access=ctx.material_access,
             verifier=kwargs.get("verifier"),
             options=eff_opts,
         )
@@ -349,23 +420,18 @@ async def _execute_and_store(
         kwargs.get("verification_id"), "rechk", avoid=ctx.source.source_id
     )
     run = _finalize_recheck_run(ctx, checks, ver_id, retrievable)
-    _publish_recheck(registry, run, access, kwargs)
-    return store_if_cacheable(cache, cache_key, run, retrievable=retrievable)
+    outcome = _resolve_publish_result(ctx, registry, run, access, kwargs)
+    if not outcome.idempotent_replay:
+        store_if_cacheable(cache, cache_key, run, retrievable=retrievable)
+    return outcome
 
 
-async def recheck(
+async def recheck_detailed(
     source_id: str,
     access: AccessContext,
     **kwargs: Unpack[RecheckKwargs],
-) -> VerificationRun:
-    """Re-verify an immutable original record using original materials only.
-
-    Always verifies caller ownership/tenant, material permissions, live
-    material existence, version/hash fingerprints, and visible answer SHA-256
-    before running checks or consulting any idempotency/cache hit. Never
-    applies D32's inaccessible-citation completion exception, never calls
-    retrieval or generation, and never mutates the original record.
-    """
+) -> RecheckResult:
+    """Re-verify an original record and report idempotent replay status."""
     _reject_extra_kwargs(dict(kwargs))
     if not isinstance(access, AccessContext):
         raise TypeError("access must be an AccessContext")
@@ -384,31 +450,56 @@ async def recheck(
         source, _resolve_answer_text(source, access, kwargs)
     )
     corpus = build_effective_corpus(source, access)
+    verify_corpus_permissions(
+        source, corpus, access, policy=kwargs.get("policy")
+    )
+    material_access = _resolve_material_access(source, access, kwargs)
     verify_materials_for_recheck(
         source,
         corpus,
         access,
-        kwargs.get("material_access"),
+        material_access,
         policy=kwargs.get("policy"),
     )
     prior = _lookup_idempotent(
         registry, source, access, kwargs.get("idempotency_key")
     )
     if prior is not None:
-        return prior
+        return RecheckResult(
+            run=_attach_answer(prior, answer), idempotent_replay=True
+        )
     ctx = _FinalizeContext(
         source=source,
         answer=answer,
         corpus=corpus,
         inventory=build_recheck_inventory(source),
         plan=_build_recheck_plan(source, access),
+        material_access=material_access,
     )
     return await _execute_and_store(ctx, registry, access, kwargs)
 
 
+async def recheck(
+    source_id: str,
+    access: AccessContext,
+    **kwargs: Unpack[RecheckKwargs],
+) -> VerificationRun:
+    """Re-verify an immutable original record using original materials only.
+
+    Always verifies caller ownership/tenant, material permissions, live
+    material existence, version/hash fingerprints, and visible answer SHA-256
+    before running checks or consulting any idempotency/cache hit. Never
+    applies D32's inaccessible-citation completion exception, never calls
+    retrieval or generation, and never mutates the original record.
+    """
+    return (await recheck_detailed(source_id, access, **kwargs)).run
+
+
 __all__ = [
     "recheck",
+    "recheck_detailed",
     "RecheckKwargs",
+    "RecheckResult",
     "InMemoryRecheckRegistry",
     "RecheckSourceRegistry",
     "RegisteredVerificationSource",

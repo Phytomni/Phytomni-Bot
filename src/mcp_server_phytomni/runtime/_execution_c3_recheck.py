@@ -8,18 +8,20 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from pydantic import ValidationError
 
 from ..agents.shared.claim_verification._recheck_support import (
-    IdempotencyLookup,
     RecheckPrerequisiteError,
     RegisteredVerificationSource,
     fail,
 )
 from ..agents.shared.claim_verification.materials import MaterialAccess
-from ..agents.shared.claim_verification.recheck import RecheckKwargs, recheck
+from ..agents.shared.claim_verification.recheck import (
+    RecheckKwargs,
+    recheck_detailed,
+)
 from ..agents.shared.claim_verification.request import normalize_agent
 from ..agents.shared.claim_verification.types import (
     AccessContext,
@@ -41,29 +43,8 @@ from .claim_store import ClaimEvidenceStore, PublishBinding
 from .execution_reservation_v2 import EXPERT_ROUTER_AGENT_SLUG
 
 COVERED_RECHECK_SLUGS: Final[frozenset[str]] = COVERED_C3_SLUGS
-FORBIDDEN_RECHECK_BUSINESS_KEYS: Final[frozenset[str]] = frozenset(
-    {
-        "user_query",
-        "query",
-        "obs_file_list",
-        "answer_text",
-        "gene_id",
-        "to_id",
-        "species_code",
-        "data_list",
-        "research_topic",
-        "goal_description",
-        "messages",
-        "history",
-        "attachments",
-        "conversation",
-        "resolve_gene_id",
-        "resolve_to_id",
-        "__query",
-        "__attachments",
-        "__conversation",
-        "__forced_tool",
-    }
+ALLOWED_RECHECK_ARGUMENT_KEYS: Final[frozenset[str]] = frozenset(
+    {"verification", "locale"}
 )
 _STATUS_BY_CODE: Final[dict[str, int]] = {
     "recheck_mixed_request": 400,
@@ -87,13 +68,22 @@ _STATUS_BY_CODE: Final[dict[str, int]] = {
 
 
 @dataclass(frozen=True, slots=True)
+class RecheckAccessRequest:
+    """Unified access-resolution input across HTTP, Execution V2, and MCP."""
+
+    owner_id: str
+    channel: Literal["http", "v2", "mcp"]
+    request: Any = None
+    execution_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class RecheckRuntime:
     """Resolved store, material-access, answer-loader, and verifier seams."""
 
     registry: StoreBackedRecheckRegistry
     material_access_factory: (
-        Callable[[AccessContext, RegisteredVerificationSource | None], Any]
-        | None
+        Callable[[AccessContext, RegisteredVerificationSource], Any] | None
     ) = None
     answer_loader: (
         Callable[[RegisteredVerificationSource, AccessContext], str | None]
@@ -101,7 +91,9 @@ class RecheckRuntime:
     ) = None
     verifier: Any = None
     policy: Any = None
-    access_resolver: Callable[[str], AccessContext] | None = None
+    access_resolver: Callable[[RecheckAccessRequest], AccessContext] | None = (
+        None
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,7 +111,7 @@ class V2RecheckDispatch:
 
     agent_slug: str
     arguments: Mapping[str, Any]
-    owner: str
+    owner: str | None
     db_path: str
     app_state: Any
     execution_id: str | None = None
@@ -164,6 +156,18 @@ def extract_recheck_request(
     return parsed
 
 
+def validate_recheck_only_arguments(arguments: Mapping[str, Any]) -> None:
+    """Enforce the strict recheck-only argument allowlist."""
+    if not set(arguments).issubset(ALLOWED_RECHECK_ARGUMENT_KEYS):
+        raise fail("recheck_mixed_request")
+    if "locale" in arguments and arguments["locale"] not in {
+        None,
+        "en-US",
+        "zh-CN",
+    }:
+        raise fail("recheck_mixed_request")
+
+
 def extract_v2_recheck_request(
     arguments: Mapping[str, Any],
 ) -> VerificationRequest | None:
@@ -171,9 +175,7 @@ def extract_v2_recheck_request(
     req = extract_recheck_request(arguments.get("verification"))
     if req is None:
         return None
-    for key in FORBIDDEN_RECHECK_BUSINESS_KEYS:
-        if key in arguments and is_present_value(arguments[key]):
-            raise fail("recheck_mixed_request")
+    validate_recheck_only_arguments(arguments)
     return req
 
 
@@ -224,17 +226,25 @@ def build_recheck_runtime_from_state(
     )
 
 
-def _resolve_material_access(
+def _wrap_material_access_factory(
     runtime: RecheckRuntime,
-    source_id: str,
-    access: AccessContext,
-) -> MaterialAccess | None:
+) -> (
+    Callable[
+        [AccessContext, RegisteredVerificationSource], MaterialAccess | None
+    ]
+    | None
+):
     factory = runtime.material_access_factory
     if not callable(factory):
         return None
-    source = runtime.registry.load_source(source_id, access)
-    candidate = factory(access, source)
-    return candidate if isinstance(candidate, MaterialAccess) else None
+
+    def _build(
+        access: AccessContext, source: RegisteredVerificationSource
+    ) -> MaterialAccess | None:
+        candidate = factory(access, source)
+        return candidate if isinstance(candidate, MaterialAccess) else None
+
+    return _build
 
 
 def format_recheck_envelope(
@@ -280,24 +290,9 @@ async def execute_recheck_envelope(
             normalize_agent(opts.expected_agent)
         except ValueError:
             raise fail("recheck_agent_mismatch", source_id) from None
-    material_access = _resolve_material_access(runtime, source_id, access)
-    prior_id: str | None = None
-    if opts.idempotency_key is not None:
-        source_opt = runtime.registry.load_source(source_id, access)
-        if source_opt is not None:
-            prior = runtime.registry.lookup_idempotent(
-                IdempotencyLookup(
-                    owner_id=access.owner_id,
-                    tenant_id=access.tenant_id,
-                    source_id=source_id,
-                    agent=source_opt.agent,
-                    idempotency_key=opts.idempotency_key,
-                )
-            )
-            prior_id = prior.verification_id if prior is not None else None
     kwargs: RecheckKwargs = {
         "source_registry": runtime.registry,
-        "material_access": material_access,
+        "material_access_factory": _wrap_material_access_factory(runtime),
         "answer_loader": runtime.answer_loader,
         "expected_agent": opts.expected_agent,
         "verifier": runtime.verifier,
@@ -305,13 +300,12 @@ async def execute_recheck_envelope(
         "policy": runtime.policy,
         "publish_binding": opts.binding,
     }
-    run = await recheck(source_id, access, **kwargs)
-    replayed = prior_id is not None and run.verification_id == prior_id
+    outcome = await recheck_detailed(source_id, access, **kwargs)
     return format_recheck_envelope(
-        run,
+        outcome.run,
         access,
         runtime.registry.store,
-        idempotent_replay=replayed,
+        idempotent_replay=outcome.idempotent_replay,
         binding=opts.binding,
     )
 
@@ -383,19 +377,28 @@ async def dispatch_v2_recheck(
 
 
 def _resolve_v2_access(
-    app_state: Any, owner: str, execution_id: str | None
+    app_state: Any, owner: str | None, execution_id: str | None
 ) -> AccessContext:
+    if not isinstance(owner, str) or not owner.strip():
+        raise fail("recheck_access_revoked")
     resolver = getattr(app_state, "c3_recheck_access_resolver", None)
     if callable(resolver):
-        ctx = resolver(owner, execution_id)
+        ctx = resolver(
+            RecheckAccessRequest(
+                owner_id=owner,
+                channel="v2",
+                execution_id=execution_id,
+            )
+        )
         if isinstance(ctx, AccessContext) and ctx.owner_id == owner:
             return ctx
-    return AccessContext(owner_id=owner or "anonymous")
+    return AccessContext(owner_id=owner)
 
 
 __all__ = [
+    "ALLOWED_RECHECK_ARGUMENT_KEYS",
     "COVERED_RECHECK_SLUGS",
-    "FORBIDDEN_RECHECK_BUSINESS_KEYS",
+    "RecheckAccessRequest",
     "RecheckCallOptions",
     "RecheckRuntime",
     "V2RecheckDispatch",
@@ -411,5 +414,6 @@ __all__ = [
     "is_recheck_mapping",
     "recheck_error_status_code",
     "recheck_error_to_safe_api_error",
+    "validate_recheck_only_arguments",
     "validate_v2_admission_recheck",
 ]

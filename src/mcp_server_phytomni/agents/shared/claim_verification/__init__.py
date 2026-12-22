@@ -37,9 +37,11 @@ from .recheck import (
     RecheckKwargs,
     RecheckPrerequisiteError,
     RecheckReasonCode,
+    RecheckResult,
     RecheckSourceRegistry,
     RegisteredVerificationSource,
     recheck,
+    recheck_detailed,
 )
 from .request import (
     ClarificationRequired,
@@ -164,6 +166,7 @@ __all__ = [
     "RecheckKwargs",
     "RecheckPrerequisiteError",
     "RecheckReasonCode",
+    "RecheckResult",
     "RecheckSourceRegistry",
     "RegisteredVerificationSource",
     "SegmentClaimExtractor",
@@ -204,6 +207,7 @@ __all__ = [
     "lock_plan_at_routing",
     "normalize_agent",
     "recheck",
+    "recheck_detailed",
     "resolve_request",
     "run_supplement_verification",
     "sanitize_brief_gene_identifier",

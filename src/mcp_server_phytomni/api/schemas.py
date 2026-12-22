@@ -309,15 +309,20 @@ class ChatCompletionRequest(BaseModel):
             and self.verification.request_kind == "recheck"
         )
         if is_recheck:
-            if (
-                self.messages
-                or self.obs_file_list
-                or self.attachments
-                or self.resolve_gene_id
-                or self.conversation is not None
+            if any(
+                (
+                    self.messages,
+                    self.stream,
+                    self.chat_generation_overrides(),
+                    self.obs_file_list,
+                    self.attachments,
+                    self.resolve_gene_id is not None,
+                    self.dialogue_id is not None,
+                    self.conversation is not None,
+                )
             ):
                 raise ValueError(
-                    "recheck request must not include messages or attachments"
+                    "recheck request must not include messages or overrides"
                 )
             return self
         if "messages" not in self.model_fields_set:
@@ -612,12 +617,15 @@ class ExpertQueryRequest(BaseModel):
             and self.verification.request_kind == "recheck"
         )
         if is_recheck:
-            if (
-                self.user_query.strip()
-                or self.history
-                or self.obs_file_list
-                or self.attachments
-                or self.conversation is not None
+            if any(
+                (
+                    self.user_query.strip(),
+                    self.history,
+                    self.obs_file_list,
+                    self.attachments,
+                    self.dialogue_id is not None,
+                    self.conversation is not None,
+                )
             ):
                 raise ValueError(
                     "recheck request must not include query or attachments"

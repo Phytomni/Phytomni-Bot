@@ -235,6 +235,15 @@ class TransportNeutralTabular:
 
 
 @dataclass(frozen=True, slots=True)
+class ClaimEvidenceManifestHint:
+    """Optional digest-only manifest metadata forwarded on initial publish."""
+
+    agent: str | None = None
+    corpus: Any = None
+    segment_digests: Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ClaimEvidencePublication:
     """Server-internal C3 verification payload handed to V2 publication."""
 
@@ -243,6 +252,7 @@ class ClaimEvidencePublication:
     access: AccessContext | None = None
     ttl_seconds: int | None = None
     expires_at: str | None = None
+    manifest: ClaimEvidenceManifestHint | None = None
 
 
 @dataclass(frozen=True, slots=True)

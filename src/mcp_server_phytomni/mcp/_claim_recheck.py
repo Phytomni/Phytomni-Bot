@@ -20,6 +20,7 @@ from ..agents.shared.claim_verification._recheck_support import (
 from ..agents.shared.claim_verification.types import AccessContext
 from ..contracts.claim_evidence import VerificationRequest
 from ..runtime._execution_c3_recheck import (
+    RecheckAccessRequest,
     RecheckCallOptions,
     RecheckRuntime,
     build_recheck_runtime_from_state,
@@ -107,7 +108,9 @@ def _resolve_mcp_access(
     owner = current_request_user() or "mcp-local"
     resolver = getattr(runtime, "access_resolver", None)
     if callable(resolver):
-        resolved = resolver(owner)
+        resolved = resolver(
+            RecheckAccessRequest(owner_id=owner, channel="mcp")
+        )
         if isinstance(resolved, AccessContext) and resolved.owner_id == owner:
             return resolved
     explicit = private_state.get("access_context")
@@ -186,12 +189,13 @@ async def dispatch_mcp_recheck_text(
     error_builders: tuple[
         Callable[[str], Exception], Callable[[str, ValidationError], str]
     ],
+    private_state: Mapping[str, Any] | None = None,
 ) -> list[TextContent]:
     """Validate and execute one MCP recheck returning raw JSON content."""
     parsed = validate_or_recheck_args(
         tool_name, arguments, registries, error_builders
     )
-    payload = await handle_mcp_recheck(tool_name, parsed, {})
+    payload = await handle_mcp_recheck(tool_name, parsed, private_state or {})
     return [
         TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))
     ]

@@ -20,7 +20,7 @@ from ..agents.shared.claim_verification._recheck_support import (
 from ..agents.shared.claim_verification.types import AccessContext
 from ..contracts.claim_evidence import VerificationRequest
 from ..runtime._execution_c3_recheck import (
-    FORBIDDEN_RECHECK_BUSINESS_KEYS,
+    RecheckAccessRequest,
     RecheckCallOptions,
     build_recheck_runtime_from_state,
     execute_recheck_envelope,
@@ -28,12 +28,17 @@ from ..runtime._execution_c3_recheck import (
     is_covered_recheck_agent,
     is_recheck_mapping,
     recheck_error_to_safe_api_error,
+    validate_recheck_only_arguments,
 )
 from ..runtime._execution_c3_recheck import (
     is_present_value as _present,
 )
 from ._c3_channel_hooks import resolve_http_access_context
 from .auth import ApiPrincipal
+
+_ALLOWED_CHAT_RECHECK_KEYS = frozenset(
+    {"model", "messages", "verification", "locale", "owner_subject"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,7 +59,16 @@ def _resolve_principal_access(
     app_state = call.request.app.state
     resolver = getattr(app_state, "c3_recheck_access_resolver", None)
     if callable(resolver):
-        ctx = resolver(owner, call.request)
+        ctx = resolver(
+            RecheckAccessRequest(
+                owner_id=owner, channel="http", request=call.request
+            )
+        )
+        if isinstance(ctx, AccessContext) and ctx.owner_id == owner:
+            return ctx
+    claim_resolver = getattr(app_state, "claim_access_context", None)
+    if callable(claim_resolver):
+        ctx = claim_resolver(owner, call.request)
         if isinstance(ctx, AccessContext) and ctx.owner_id == owner:
             return ctx
     persistence = getattr(
@@ -118,9 +132,7 @@ async def maybe_handle_native_recheck(
             raise fail("recheck_agent_mismatch", req.recheck_of)
         if _present(payload.attachments) or _present(payload.conversation):
             raise fail("recheck_mixed_request", req.recheck_of)
-        for key in FORBIDDEN_RECHECK_BUSINESS_KEYS:
-            if key in payload.arguments and _present(payload.arguments[key]):
-                raise fail("recheck_mixed_request", req.recheck_of)
+        validate_recheck_only_arguments(payload.arguments)
         return await _run_http_recheck(
             req,
             _HttpRecheckCall(
@@ -150,9 +162,15 @@ async def maybe_handle_expert_recheck(
                 payload.obs_file_list,
                 payload.attachments,
                 payload.conversation,
+                payload.dialogue_id,
             )
         ):
             raise fail("recheck_mixed_request", req.recheck_of)
+        if any(
+            not is_covered_recheck_agent(tool)
+            for tool in payload.allowed_tools
+        ):
+            raise fail("recheck_agent_mismatch", req.recheck_of)
         expected = payload.forced_tool
         if expected is not None and not is_covered_recheck_agent(expected):
             raise fail("recheck_agent_mismatch", req.recheck_of)
@@ -184,17 +202,28 @@ async def maybe_handle_chat_recheck(
             return None
         if not is_covered_recheck_agent(tool_name):
             raise fail("recheck_agent_mismatch", req.recheck_of)
-        if any(
-            _present(val)
-            for val in (
-                payload.messages,
-                payload.obs_file_list,
-                payload.attachments,
-                payload.conversation,
-                payload.resolve_gene_id,
+        if (
+            payload.stream
+            or payload.chat_generation_overrides()
+            or payload.dialogue_id is not None
+            or payload.resolve_gene_id is not None
+            or any(
+                _present(val)
+                for val in (
+                    payload.messages,
+                    payload.obs_file_list,
+                    payload.attachments,
+                    payload.conversation,
+                )
             )
         ):
             raise fail("recheck_mixed_request", req.recheck_of)
+        if hasattr(request, "json"):
+            raw_body = await request.json()
+            if not isinstance(raw_body, Mapping) or not set(raw_body).issubset(
+                _ALLOWED_CHAT_RECHECK_KEYS
+            ):
+                raise fail("recheck_mixed_request", req.recheck_of)
         return await _run_http_recheck(
             req,
             _HttpRecheckCall(

@@ -492,22 +492,23 @@ def _verify_handle_digests(
         )
         if actual_digests != expected_digests:
             raise fail("recheck_version_mismatch", source_id)
-    if handle.content_hash is None:
-        return
-    if (
+    has_verified_hash = handle.content_hash is not None and (
         handle.acquisition_scope == "full_text"
         or handle.version_byte_length is not None
+    )
+    if expected_digests is None and not has_verified_hash:
+        raise fail("recheck_integrity_failed", source_id)
+    if not has_verified_hash:
+        return
+    assert handle.content_hash is not None
+    joined = "".join(seg.text for seg in segments).encode("utf-8", "strict")
+    if (
+        handle.version_byte_length is not None
+        and len(joined) != handle.version_byte_length
     ):
-        joined = "".join(seg.text for seg in segments).encode(
-            "utf-8", "strict"
-        )
-        if (
-            handle.version_byte_length is not None
-            and len(joined) != handle.version_byte_length
-        ):
-            raise fail("recheck_version_mismatch", source_id)
-        if hashlib.sha256(joined).hexdigest() != handle.content_hash:
-            raise fail("recheck_version_mismatch", source_id)
+        raise fail("recheck_version_mismatch", source_id)
+    if hashlib.sha256(joined).hexdigest() != handle.content_hash:
+        raise fail("recheck_version_mismatch", source_id)
 
 
 def _verify_original_citations_present(
@@ -549,6 +550,21 @@ def _verify_original_citations_present(
                     raise fail("recheck_source_inaccessible", source.source_id)
 
 
+def verify_corpus_permissions(
+    source: RegisteredVerificationSource,
+    corpus: Corpus,
+    access: AccessContext,
+    *,
+    policy: Any = None,
+) -> None:
+    """Reject revoked caller permissions before opening material storage."""
+    _verify_original_citations_present(source, corpus)
+    for rec in corpus.records:
+        if not is_checkable_record(rec):
+            continue
+        _check_material_permission(rec, access, source.source_id, policy)
+
+
 def verify_materials_for_recheck(
     source: RegisteredVerificationSource,
     corpus: Corpus,
@@ -560,11 +576,10 @@ def verify_materials_for_recheck(
     """Verify live access, existence, and fingerprints for all materials."""
     if material_access is None:
         raise fail("recheck_material_access_unavailable", source.source_id)
-    _verify_original_citations_present(source, corpus)
+    verify_corpus_permissions(source, corpus, access, policy=policy)
     for rec in corpus.records:
         if not is_checkable_record(rec):
             continue
-        _check_material_permission(rec, access, source.source_id, policy)
         if not rec.channel_handles:
             raise fail("recheck_material_missing", source.source_id)
         for handle in rec.channel_handles:

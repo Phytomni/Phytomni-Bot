@@ -509,7 +509,7 @@ def build_execution_command_invoker(
             V2RecheckDispatch(
                 agent_slug=str(options.get("agent_slug") or tool),
                 arguments=arguments,
-                owner=services.current_user() or "anonymous",
+                owner=services.current_user(),
                 db_path=str(services.tasks_db_path()),
                 app_state=services.app.state,
                 execution_id=options.get("execution_id"),

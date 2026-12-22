@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Final
 
+from ...agents.shared.claim_verification.materials import MaterialAccess
 from ...agents.shared.claim_verification.types import (
     AccessContext,
     VerificationRun,
@@ -25,6 +27,10 @@ from ...runtime.claim_projection import (
     ClaimProjectionDeniedError,
     MaterialPolicy,
     project_bundle,
+)
+from ...runtime.claim_recheck_store import (
+    InitialManifestInput,
+    register_initial_manifest,
 )
 from ...runtime.claim_store import (
     ClaimEvidenceStore,
@@ -55,6 +61,8 @@ class DeliveryEncodeOptions:
     policy: MaterialPolicy | None = None
     binding: PublishBinding | None = None
     unavailable_reason: str | None = None
+    material_access: MaterialAccess | None = None
+    segment_digests: Mapping[str, Iterable[tuple[str, str]]] | None = None
 
 
 def _sanitize_reason(reason: str | None, fallback: str) -> str:
@@ -155,6 +163,18 @@ def _publish_reference(
             access,
             binding=options.binding,
             policy=options.policy,
+        )
+        register_initial_manifest(
+            options.store,
+            InitialManifestInput(
+                source_id=run.bundle.verification_id,
+                access=access,
+                agent=run.plan.agent,
+                bundle=run.bundle,
+                corpus=run.corpus,
+                segment_digests=options.segment_digests,
+                material_access=options.material_access,
+            ),
         )
     except (ClaimStoreError, OSError, ValueError) as exc:
         reason = getattr(exc, "reason_code", None) or "store_publish_failed"

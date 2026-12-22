@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -16,6 +17,7 @@ from typing import Any
 
 from ..agents.shared.claim_verification._recheck_support import (
     IdempotencyLookup,
+    RecheckPrerequisiteError,
     RegisteredVerificationSource,
     SourceLifecycleFlags,
     SourceManifestState,
@@ -26,7 +28,10 @@ from ..agents.shared.claim_verification._service_support import (
     serialize_material_record,
 )
 from ..agents.shared.claim_verification.materials import MaterialAccess
-from ..agents.shared.claim_verification.request import resolve_request
+from ..agents.shared.claim_verification.request import (
+    normalize_agent,
+    resolve_request,
+)
 from ..agents.shared.claim_verification.types import (
     AccessContext,
     ChannelMaterialHandle,
@@ -59,8 +64,23 @@ from ._claim_store_records import (
     row_to_record,
 )
 from ._claim_store_schema import parse_iso_utc
+from ._execution_c3_http_v2 import build_evidence_ref_from_view_row
 from .claim_store import ClaimEvidenceStore, PublishBinding
 from .sqlite import sqlite_transaction
+
+_PENDING_PREFIX = "pending:"
+_PENDING_WAIT_ATTEMPTS = 50
+_PENDING_WAIT_SECONDS = 0.02
+_SQL_SELECT_COMMITTED_REF = (
+    "SELECT v.view_id, v.artifact_id, v.owner_id, v.tenant_id, "
+    "v.content_sha256, v.size_bytes, v.claim_count, v.row_count, "
+    "r.identity_kind, r.execution_id, r.message_id, "
+    "r.output_revision, r.answer_sha256, r.answer_id, r.verification_id "
+    "FROM claim_evidence_views v "
+    "JOIN claim_evidence_records r ON v.record_key = r.record_key "
+    "WHERE r.verification_id = ? AND v.owner_id = ? "
+    "ORDER BY v.created_at DESC LIMIT 1"
+)
 
 _SCHEMA_SQL = (
     """
@@ -111,7 +131,7 @@ def compute_segment_digests(
             continue
         for handle in rec.channel_handles:
             if not material_access.can_access(handle):
-                continue
+                raise fail("recheck_access_revoked")
             pairs = tuple(
                 (
                     seg.locator,
@@ -121,6 +141,8 @@ def compute_segment_digests(
                 )
                 for seg in material_access.iter_segments(handle)
             )
+            if not pairs:
+                raise fail("recheck_material_missing")
             digests[handle.handle_id] = pairs
     return digests
 
@@ -307,13 +329,31 @@ class StoreBackedRecheckRegistry:
             )
             conn.commit()
 
+    def _store_now(self) -> datetime:
+        now = datetime.now(UTC)
+        store_now_fn = getattr(self.store, "_now", None)
+        if callable(store_now_fn):
+            candidate = store_now_fn()
+            if isinstance(candidate, datetime):
+                return candidate
+        return now
+
+    def _check_record_lifecycle(self, rec: RecordRow, source_id: str) -> None:
+        if rec.lifecycle.tombstoned_at is not None:
+            raise fail("recheck_source_tombstoned", source_id)
+        if (
+            rec.lifecycle.expires_at is not None
+            and self._store_now() >= parse_iso_utc(rec.lifecycle.expires_at)
+        ):
+            raise fail("recheck_source_expired", source_id)
+
     def _select_record_row(
         self, source_id: str, access: AccessContext
     ) -> RecordRow | None:
         with sqlite_transaction(self.db_path) as conn:
             rows = conn.execute(SQL_SELECT_RECORD, (source_id,)).fetchall()
         if not rows:
-            if self._is_legacy_unmapped_run(source_id):
+            if self._is_legacy_unmapped_run(source_id, access.owner_id):
                 raise fail("recheck_source_unmapped", source_id)
             return None
         decoded = [row_to_record(raw) for raw in rows]
@@ -325,7 +365,7 @@ class StoreBackedRecheckRegistry:
                 return rec
         return decoded[0]
 
-    def _is_legacy_unmapped_run(self, source_id: str) -> bool:
+    def _is_legacy_unmapped_run(self, source_id: str, owner_id: str) -> bool:
         with sqlite_transaction(self.db_path) as conn:
             exists = conn.execute(
                 "SELECT 1 FROM sqlite_master "
@@ -335,8 +375,9 @@ class StoreBackedRecheckRegistry:
                 return False
             row = conn.execute(
                 "SELECT 1 FROM runs "
-                "WHERE run_id = ? OR execution_id = ? LIMIT 1",
-                (source_id, source_id),
+                "WHERE (run_id = ? OR execution_id = ?) "
+                "AND user_id = ? LIMIT 1",
+                (source_id, source_id, owner_id),
             ).fetchone()
             return row is not None
 
@@ -352,20 +393,21 @@ class StoreBackedRecheckRegistry:
                 (source_id, owner_id, _tenant_key(tenant_id)),
             ).fetchone()
 
-    def _infer_agent(self, rec: RecordRow) -> VerificationAgent:
+    def _infer_agent(
+        self, rec: RecordRow, source_id: str
+    ) -> VerificationAgent:
         if rec.scope.run_id:
             with sqlite_transaction(self.db_path) as conn:
                 row = conn.execute(
                     "SELECT agent FROM runs WHERE run_id = ? LIMIT 1",
                     (rec.scope.run_id,),
                 ).fetchone()
-            if row is not None and row[0] in {
-                "review",
-                "knowledge",
-                "brief_gene",
-            }:
-                return row[0]
-        return "knowledge"
+            if row is not None and isinstance(row[0], str):
+                try:
+                    return normalize_agent(row[0])
+                except ValueError:
+                    raise fail("recheck_source_unmapped", source_id) from None
+        raise fail("recheck_source_unmapped", source_id)
 
     def load_source(
         self, source_id: str, access: AccessContext
@@ -378,31 +420,26 @@ class StoreBackedRecheckRegistry:
             raise fail("recheck_owner_mismatch", source_id)
         if rec.scope.tenant_id != access.tenant_id:
             raise fail("recheck_tenant_mismatch", source_id)
-        tombstoned = rec.lifecycle.tombstoned_at is not None
-        now = datetime.now(UTC)
-        store_now_fn = getattr(self.store, "_now", None)
-        if callable(store_now_fn):
-            candidate = store_now_fn()
-            if isinstance(candidate, datetime):
-                now = candidate
-        expired = (
-            rec.lifecycle.expires_at is not None
-            and now >= parse_iso_utc(rec.lifecycle.expires_at)
-        )
-        if tombstoned:
-            raise fail("recheck_source_tombstoned", source_id)
-        if expired:
-            raise fail("recheck_source_expired", source_id)
+        self._check_record_lifecycle(rec, source_id)
         bundle = load_canonical_bundle(
             self.db_path, self.store.storage_root, rec
         )
         manifest_row = self._load_manifest_row(
             source_id, rec.scope.owner_id, rec.scope.tenant_id
         )
-        agent = self._infer_agent(rec)
-        manifest = SourceManifestState()
-        if manifest_row is not None:
-            agent = manifest_row[0]
+        if manifest_row is None:
+            if any(
+                entry.material_type != "database_annotation"
+                for entry in bundle.material_summary
+            ):
+                raise fail("recheck_source_unmapped", source_id)
+            agent = self._infer_agent(rec, source_id)
+            manifest = SourceManifestState()
+        else:
+            try:
+                agent = normalize_agent(str(manifest_row[0]))
+            except ValueError:
+                raise fail("recheck_source_unmapped", source_id) from None
             corpus, digests = _deserialize_manifest(str(manifest_row[2]))
             manifest = SourceManifestState(
                 corpus=corpus,
@@ -418,7 +455,7 @@ class StoreBackedRecheckRegistry:
             agent=agent,
             bundle=bundle,
             manifest=manifest,
-            flags=SourceLifecycleFlags(tombstoned=tombstoned, expired=expired),
+            flags=SourceLifecycleFlags(),
         )
 
     def lookup_idempotent(
@@ -446,32 +483,69 @@ class StoreBackedRecheckRegistry:
         )
         if prior_src != lookup.source_id or prior_agent != lookup.agent:
             raise fail("recheck_idempotency_conflict", lookup.source_id)
+        if prior_ver_id.startswith(_PENDING_PREFIX):
+            return None
         access = AccessContext(
             owner_id=lookup.owner_id, tenant_id=lookup.tenant_id
         )
         rec = self._select_record_row(prior_ver_id, access)
         if rec is None:
             return None
+        self._check_record_lifecycle(rec, prior_ver_id)
         bundle = load_canonical_bundle(
             self.db_path, self.store.storage_root, rec
         )
         return _build_replayed_run(bundle, lookup.agent, lookup.source_id)
 
-    def _record_idempotency(
+    def _load_committed_ref(
+        self, ver_id: str, access: AccessContext
+    ) -> EvidenceRef | None:
+        rec = self._select_record_row(ver_id, access)
+        if rec is None:
+            return None
+        self._check_record_lifecycle(rec, ver_id)
+        with sqlite_transaction(self.db_path) as conn:
+            row = conn.execute(
+                _SQL_SELECT_COMMITTED_REF, (ver_id, access.owner_id)
+            ).fetchone()
+        return build_evidence_ref_from_view_row(row) if row else None
+
+    def _reserve_or_get_existing(
         self, run: VerificationRun, access: AccessContext, key: str
-    ) -> None:
+    ) -> EvidenceRef | None:
         assert run.verification_id is not None
         assert run.parent_verification_id is not None
-        now = datetime.now(UTC).isoformat()
-        with sqlite_transaction(self.db_path) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            existing = conn.execute(
-                "SELECT source_id, agent FROM c3_recheck_idempotency "
-                "WHERE owner_id = ? AND tenant_key = ? "
-                "AND idempotency_key = ?",
-                (access.owner_id, _tenant_key(access.tenant_id), key),
-            ).fetchone()
-            if existing is not None:
+        t_key = _tenant_key(access.tenant_id)
+        pending_id = f"{_PENDING_PREFIX}{run.verification_id}"
+        for _ in range(_PENDING_WAIT_ATTEMPTS):
+            now = datetime.now(UTC).isoformat()
+            with sqlite_transaction(self.db_path) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                existing = conn.execute(
+                    "SELECT source_id, agent, recheck_verification_id "
+                    "FROM c3_recheck_idempotency "
+                    "WHERE owner_id = ? AND tenant_key = ? "
+                    "AND idempotency_key = ?",
+                    (access.owner_id, t_key, key),
+                ).fetchone()
+                if existing is None:
+                    conn.execute(
+                        "INSERT INTO c3_recheck_idempotency "
+                        "(owner_id, tenant_key, idempotency_key, source_id, "
+                        "agent, recheck_verification_id, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            access.owner_id,
+                            t_key,
+                            key,
+                            run.parent_verification_id,
+                            run.plan.agent,
+                            pending_id,
+                            now,
+                        ),
+                    )
+                    conn.commit()
+                    return None
                 if (
                     str(existing[0]) != run.parent_verification_id
                     or str(existing[1]) != run.plan.agent
@@ -481,22 +555,53 @@ class StoreBackedRecheckRegistry:
                         "recheck_idempotency_conflict",
                         run.parent_verification_id,
                     )
-            else:
-                conn.execute(
-                    "INSERT INTO c3_recheck_idempotency "
-                    "(owner_id, tenant_key, idempotency_key, source_id, "
-                    "agent, recheck_verification_id, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        access.owner_id,
-                        _tenant_key(access.tenant_id),
-                        key,
-                        run.parent_verification_id,
-                        run.plan.agent,
-                        run.verification_id,
-                        now,
-                    ),
-                )
+                prior_id = str(existing[2])
+                conn.commit()
+            if prior_id.startswith(_PENDING_PREFIX):
+                time.sleep(_PENDING_WAIT_SECONDS)
+                continue
+            ref = self._load_committed_ref(prior_id, access)
+            if ref is not None:
+                return ref
+            raise fail("recheck_integrity_failed", run.parent_verification_id)
+        raise fail("recheck_integrity_failed", run.parent_verification_id)
+
+    def _finalize_idempotency_slot(
+        self, run: VerificationRun, access: AccessContext, key: str
+    ) -> None:
+        assert run.verification_id is not None
+        with sqlite_transaction(self.db_path) as conn:
+            conn.execute(
+                "UPDATE c3_recheck_idempotency "
+                "SET recheck_verification_id = ? "
+                "WHERE owner_id = ? AND tenant_key = ? "
+                "AND idempotency_key = ? AND recheck_verification_id = ?",
+                (
+                    run.verification_id,
+                    access.owner_id,
+                    _tenant_key(access.tenant_id),
+                    key,
+                    f"{_PENDING_PREFIX}{run.verification_id}",
+                ),
+            )
+            conn.commit()
+
+    def _release_idempotency_slot(
+        self, run: VerificationRun, access: AccessContext, key: str
+    ) -> None:
+        assert run.verification_id is not None
+        with sqlite_transaction(self.db_path) as conn:
+            conn.execute(
+                "DELETE FROM c3_recheck_idempotency "
+                "WHERE owner_id = ? AND tenant_key = ? "
+                "AND idempotency_key = ? AND recheck_verification_id = ?",
+                (
+                    access.owner_id,
+                    _tenant_key(access.tenant_id),
+                    key,
+                    f"{_PENDING_PREFIX}{run.verification_id}",
+                ),
+            )
             conn.commit()
 
     def publish_recheck(
@@ -507,9 +612,15 @@ class StoreBackedRecheckRegistry:
         idempotency_key: str | None = None,
         binding: PublishBinding | None = None,
     ) -> EvidenceRef:
-        """Append a new recheck bundle into ``ClaimEvidenceStore``."""
+        """Append a new recheck bundle atomically against idempotency."""
         assert run.bundle is not None
         assert run.parent_verification_id is not None
+        if idempotency_key is not None:
+            existing_ref = self._reserve_or_get_existing(
+                run, access, idempotency_key
+            )
+            if existing_ref is not None:
+                return existing_ref
         active_binding = binding
         if active_binding is None and isinstance(
             run.bundle.answer_identity, AnswerIdentityNonV2
@@ -526,14 +637,89 @@ class StoreBackedRecheckRegistry:
             run.bundle.answer_identity, AnswerIdentityV2
         ):
             active_binding = PublishBinding()
-        ref = self.store.publish(run.bundle, access, binding=active_binding)
+        try:
+            ref = self.store.publish(
+                run.bundle, access, binding=active_binding
+            )
+        except BaseException:
+            if idempotency_key is not None:
+                self._release_idempotency_slot(run, access, idempotency_key)
+            raise
         if idempotency_key is not None:
-            self._record_idempotency(run, access, idempotency_key)
+            self._finalize_idempotency_slot(run, access, idempotency_key)
         return ref
 
 
+@dataclass(frozen=True, slots=True)
+class InitialManifestInput:
+    """Inputs for auto-registering an initial C3 verification manifest."""
+
+    source_id: str
+    access: AccessContext
+    agent: str
+    bundle: EvidenceBundle
+    corpus: Corpus | None = None
+    segment_digests: Mapping[str, Iterable[tuple[str, str]]] | None = None
+    material_access: MaterialAccess | None = None
+
+
+def _restricted_doc_permissions(
+    corpus: Corpus, bundle: EvidenceBundle
+) -> frozenset[str]:
+    perms: set[str] = set()
+    for summary in bundle.material_summary:
+        if (
+            summary.material_type == "uploaded_document"
+            or "upload" in summary.source_channels
+        ):
+            perms.add(summary.doc_id)
+    for rec in corpus.records:
+        if any(handle.restricted for handle in rec.channel_handles):
+            perms.add(rec.entry.doc_id)
+    return frozenset(perms)
+
+
+def register_initial_manifest(
+    store: ClaimEvidenceStore, item: InitialManifestInput
+) -> bool:
+    """Register digest-only recheck manifest metadata for an initial bundle."""
+    if item.bundle.record_kind != "initial":
+        return False
+    try:
+        canonical_agent = normalize_agent(item.agent)
+    except ValueError:
+        return False
+    corpus = (
+        item.corpus
+        if item.corpus is not None
+        else Corpus(
+            materials=item.bundle.material_summary, access_scope=item.access
+        )
+    )
+    digests = item.segment_digests
+    if digests is None and item.material_access is not None and corpus.records:
+        try:
+            digests = compute_segment_digests(corpus, item.material_access)
+        except RecheckPrerequisiteError:
+            digests = None
+    perms = _restricted_doc_permissions(corpus, item.bundle)
+    StoreBackedRecheckRegistry(store, store.db_path).register_manifest(
+        ManifestRegistration(
+            source_id=item.source_id,
+            access=item.access,
+            agent=canonical_agent,
+            corpus=corpus,
+            segment_digests=digests,
+            required_permissions=perms,
+        )
+    )
+    return True
+
+
 __all__ = [
+    "InitialManifestInput",
     "ManifestRegistration",
     "StoreBackedRecheckRegistry",
     "compute_segment_digests",
+    "register_initial_manifest",
 ]

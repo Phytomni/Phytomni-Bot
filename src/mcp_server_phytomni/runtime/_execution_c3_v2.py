@@ -32,6 +32,10 @@ from ._execution_c3_http_v2 import (
     CLAIM_EVIDENCE_MEDIA_TYPE,
     claim_evidence_delivery_ref,
 )
+from .claim_recheck_store import (
+    InitialManifestInput,
+    register_initial_manifest,
+)
 from .claim_store import (
     ClaimAccessDeniedError,
     ClaimEvidenceStore,
@@ -53,6 +57,7 @@ from .execution_json_artifact_v2 import (
     publish_outcome_artifacts,
 )
 from .execution_runtime_contracts import (
+    ClaimEvidenceManifestHint,
     ClaimEvidencePublication,
     DriverOutcome,
     ExecutionCommand,
@@ -526,6 +531,24 @@ def _publish_c3_record(
     )
     try:
         ref = stores.claim_store.publish(pub.bundle, access, binding=binding)
+        hint = pub.manifest
+        register_initial_manifest(
+            stores.claim_store,
+            InitialManifestInput(
+                source_id=pub.bundle.verification_id,
+                access=access,
+                agent=(
+                    hint.agent
+                    if hint is not None and hint.agent
+                    else call.context.agent.slug
+                ),
+                bundle=pub.bundle,
+                corpus=hint.corpus if hint is not None else None,
+                segment_digests=(
+                    hint.segment_digests if hint is not None else None
+                ),
+            ),
+        )
     except (ClaimStoreError, OSError, sqlite3.Error, ValueError) as exc:
         return _ResolvedC3Outcome(
             state="unavailable",
@@ -687,7 +710,12 @@ def resolve_driver_v2_identity(
 
 def _publication_from_run(run: VerificationRun) -> ClaimEvidencePublication:
     if run.bundle is not None:
-        return ClaimEvidencePublication(bundle=run.bundle)
+        return ClaimEvidencePublication(
+            bundle=run.bundle,
+            manifest=ClaimEvidenceManifestHint(
+                agent=run.plan.agent, corpus=run.corpus
+            ),
+        )
     reason = (
         run.delivery.unavailable_reason if run.delivery is not None else None
     )

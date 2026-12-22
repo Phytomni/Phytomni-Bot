@@ -928,7 +928,7 @@ async def dispatch_tool(
         reg = (TOOL_ARGUMENT_MODELS, TOOL_HANDLERS)
         err = (_invalid_params, _format_validation_error)
         return await _recheck.dispatch_mcp_recheck_text(
-            tool_name, arguments, reg, err
+            tool_name, arguments, reg, err, _handlers.private_agent_state()
         )
     token, session, run_id = _stdio_progress_context()
     should_drive_graph = (

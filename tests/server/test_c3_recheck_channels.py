@@ -63,7 +63,13 @@ from mcp_server_phytomni.contracts.claim_evidence import VerificationRequest
 from mcp_server_phytomni.mcp import app as mcp_app_mod
 from mcp_server_phytomni.mcp import handlers as mcp_handlers
 from mcp_server_phytomni.mcp.schemas import BriefGeneAgent
-from mcp_server_phytomni.runtime._execution_c3_recheck import RecheckRuntime
+from mcp_server_phytomni.runtime._execution_c3_recheck import (
+    RecheckAccessRequest,
+    RecheckRuntime,
+)
+from mcp_server_phytomni.runtime.claim_recheck_store import (
+    compute_segment_digests,
+)
 from mcp_server_phytomni.runtime.execution_entrypoint_v2 import (
     invoke_public_agent,
 )
@@ -93,6 +99,9 @@ def _configure_http_app(
         allowed = perms["set"] if perms is not None else frozenset({_DOC_CON})
         return AccessContext(owner_id=owner, material_permissions=allowed)
 
+    def resolve_recheck_access(req: RecheckAccessRequest) -> AccessContext:
+        return resolve_access(req.owner_id, req.request)
+
     app = api_app_module.create_app()
     monkeypatch.setattr(api_app_module, "_select_expert_routing", fail_route)
     monkeypatch.setattr(api_app_module, "invoke_tool_enveloped", fail_tool)
@@ -104,7 +113,7 @@ def _configure_http_app(
     )
     app.state.c3_answer_loader = lambda _src, _access: _ANSWER_TEXT
     app.state.c3_recheck_verifier = _fake_verifier
-    app.state.c3_recheck_access_resolver = resolve_access
+    app.state.c3_recheck_access_resolver = resolve_recheck_access
     return app, calls
 
 
@@ -244,8 +253,8 @@ def _configure_v2_app(fx: RecheckFixture) -> FastAPI:
     )
     app.state.c3_answer_loader = lambda _src, _access: _ANSWER_TEXT
     app.state.c3_recheck_verifier = _fake_verifier
-    app.state.c3_recheck_access_resolver = lambda owner, _ctx: AccessContext(
-        owner_id=owner, material_permissions=frozenset({_DOC_CON})
+    app.state.c3_recheck_access_resolver = lambda req: AccessContext(
+        owner_id=req.owner_id, material_permissions=frozenset({_DOC_CON})
     )
     register_execution_v2_routes(
         app,
@@ -477,8 +486,9 @@ async def test_mcp_and_client_cli_recheck_without_fake_query(
             material_access_factory=lambda _a, _s: fx.material_access,
             answer_loader=lambda _s, _a: _ANSWER_TEXT,
             verifier=_fake_verifier,
-            access_resolver=lambda owner: AccessContext(
-                owner_id=owner, material_permissions=frozenset({_DOC_CON})
+            access_resolver=lambda req: AccessContext(
+                owner_id=req.owner_id,
+                material_permissions=frozenset({_DOC_CON}),
             ),
         ),
     )
@@ -528,7 +538,10 @@ async def test_inmemory_registry_and_handler_edges(
         FixtureSpec(owner_id="mcp-local", tenant_id=None, agent="brief_gene"),
     )
     mem = InMemoryRecheckRegistry()
-    manifest = SourceManifestState(corpus=fx.corpus)
+    manifest = SourceManifestState(
+        corpus=fx.corpus,
+        segment_digests=compute_segment_digests(fx.corpus, fx.material_access),
+    )
     mem.register(
         RegisteredVerificationSource(
             source_id=fx.source_id,
@@ -643,6 +656,10 @@ async def _assert_http_replay_and_revocation(
     assert second.status_code == 200
     assert second.json()["verification_id"] == first.json()["verification_id"]
     assert second.json()["idempotent_replay"] is True
+    assert second.json()["claim_delivery"]["delivery_state"] in {
+        "inline",
+        "reference",
+    }
     perms["set"] = frozenset()
     revoked = await client.post(
         "/v1/agents/brief_gene/runs", headers=idem_headers, json=ver_body
@@ -766,6 +783,7 @@ async def test_http_recheck_hooks_mixed_and_unsupported(
     headers = _auth_header(tmp_path, monkeypatch, "user-http-3")
     app, calls = _configure_http_app(fx, monkeypatch)
     app.state.c3_recheck_access_resolver = None
+    app.state.claim_access_context = None
     ver = {"request_kind": "recheck", "recheck_of": fx.source_id}
     async with open_asgi_client(
         monkeypatch, app, base_url="http://api.test"
