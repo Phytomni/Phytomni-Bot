@@ -14,6 +14,8 @@ from typing import NotRequired, TypedDict, Unpack
 
 from ..public_agent_catalog import Driver, PublicAgentSpec, public_agent_spec
 from . import decision_events as _de
+from ._execution_c3_v2 import C3RuntimeDispatch, publish_c3_from_runtime
+from .claim_store import ClaimEvidenceStore
 from .execution_instrumentation_v2 import bind_execution_boundary
 from .execution_journal_store_v2 import (
     ExecutionJournal,
@@ -76,6 +78,7 @@ class _ExecutionRuntimeFields(TypedDict):
     target_store: NotRequired[ExecutionTargetStore | None]
     execution_log_store: NotRequired[ExecutionLogArtifactStore | None]
     json_artifact_store: NotRequired[ExecutionJsonArtifactStore | None]
+    claim_evidence_store: NotRequired[ClaimEvidenceStore | None]
     clock: NotRequired[Callable[[], datetime] | None]
 
 
@@ -147,6 +150,7 @@ class ExecutionRuntime:
             fields.get("target_store"),
             fields.get("execution_log_store"),
             fields.get("json_artifact_store"),
+            fields.get("claim_evidence_store"),
         )
         clock = fields.get("clock")
         self._clock = clock or (lambda: datetime.now(UTC))
@@ -534,6 +538,20 @@ class ExecutionRuntime:
     ) -> None:
         """Publish the public result, never private hand-off data."""
         if outcome.result is None:
+            return
+        if outcome.result.claim_evidence is not None:
+            publish_c3_from_runtime(
+                C3RuntimeDispatch(
+                    context=context,
+                    outcome=outcome,
+                    command=command,
+                    operation_token=operation_token,
+                    journal=self._journal,
+                    reservations=self._reservations,
+                    stores=self._stores,
+                ),
+                self._append_publication,
+            )
             return
         self._publish_message(
             context,

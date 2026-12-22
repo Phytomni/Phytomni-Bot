@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import ClassVar
 
 from ..public_agent_catalog import Driver
+from ._execution_c3_v2 import execute_driver_with_c3
 from .execution_runtime_contracts import (
     DriverOperation,
     DriverOutcome,
@@ -55,10 +56,9 @@ class DelegatingExecutionDriver:
         if not self.supports(operation):
             raise ExecutionRuntimeError("driver_operation_unavailable")
         handler = self._handlers[operation]
-        outcome = await handler(context, command, services)
-        if not isinstance(outcome, DriverOutcome):
-            raise ExecutionRuntimeError("invalid_driver_outcome")
-        return outcome
+        return await execute_driver_with_c3(
+            handler, context, command, services
+        )
 
 
 class LocalGraphDriver(DelegatingExecutionDriver):

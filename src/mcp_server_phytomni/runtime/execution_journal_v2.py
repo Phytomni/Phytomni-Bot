@@ -25,6 +25,7 @@ from pydantic import (
     model_validator,
 )
 
+from ..contracts.claim_evidence import EvidenceRef
 from .execution_event_limits import DEFAULT_EXECUTION_EVENT_LIMITS
 from .execution_stage_v2 import (
     ExecutionStageState,
@@ -423,7 +424,15 @@ class CitationReferencePublicPayload(_PublicModel):
     doi_missing: bool | None = None
 
 
-class MessagePublicPayload(_PublicModel):
+class _ClaimEvidenceFields(_PublicModel):
+    claim_evidence_ref: EvidenceRef | None = None
+    claim_evidence_state: Literal["reference", "unavailable"] | None = None
+    claim_evidence_unavailable_reason: str | None = Field(
+        default=None, min_length=1, max_length=256
+    )
+
+
+class MessagePublicPayload(_ClaimEvidenceFields):
     """One contiguous durable assistant-content chunk.
 
     A bounded event is never allowed to masquerade as the complete answer.
@@ -459,6 +468,16 @@ class MessagePublicPayload(_PublicModel):
             raise ValueError("message chunk exceeds total length")
         if self.chunk_index >= self.chunk_count:
             raise ValueError("message chunk index out of range")
+        if any(
+            (
+                self.claim_evidence_state,
+                self.claim_evidence_ref,
+                self.claim_evidence_unavailable_reason,
+            )
+        ):
+            import_module(
+                "._execution_c3_v2", __package__
+            ).validate_message_claim_evidence(self)
         return self
 
 
@@ -829,7 +848,7 @@ class ExecutionContextStageV2(_PublicModel):
     context_rebuilt: bool
 
 
-class ExecutionProjectionV2(_PublicModel):
+class ExecutionProjectionV2(_ClaimEvidenceFields):
     """Rebuildable bounded read cache for one execution."""
 
     schema_version: Literal[2] = 2
@@ -916,10 +935,9 @@ def _validate_public_event_value(
     )
 
 
-def parse_execution_event_v2(value: object) -> ExecutionEventV2:
-    """Decode one required V2 fact through strict typing and redaction."""
+def _prepare_event_raw(value: object, invalid_code: str) -> dict[str, Any]:
     if not isinstance(value, Mapping):
-        _fail("invalid_event")
+        _fail(invalid_code)
     raw = dict(value)
     event_type_value = raw.get("type")
     if not isinstance(event_type_value, str):
@@ -940,11 +958,25 @@ def parse_execution_event_v2(value: object) -> ExecutionEventV2:
     except ValidationError as exc:
         raise ExecutionJournalValidationError(
             "invalid_public_payload"
+            if invalid_code == "invalid_event"
+            else invalid_code
         ) from exc
+    return raw
+
+
+def parse_execution_event_v2(value: object) -> ExecutionEventV2:
+    """Decode one required V2 fact through strict typing and redaction."""
+    raw = _prepare_event_raw(value, "invalid_event")
     _validate_utc(raw.get("occurred_at"))
     try:
         event = ExecutionEventV2.model_validate(raw)
-    except ValidationError as exc:
+        if isinstance(event.public_payload, MessagePublicPayload) and (
+            event.public_payload.claim_evidence_ref is not None
+        ):
+            import_module(
+                "._execution_c3_v2", __package__
+            ).validate_event_claim_evidence(event)
+    except (ValidationError, ValueError) as exc:
         raise ExecutionJournalValidationError("invalid_event") from exc
     try:
         encoded = json.dumps(event.to_public_dict(), ensure_ascii=False)
@@ -959,25 +991,8 @@ def parse_execution_event_v2(value: object) -> ExecutionEventV2:
 
 def parse_execution_event_intent_v2(value: object) -> ExecutionEventIntentV2:
     """Decode a producer intent through the same finite payload contract."""
-    if not isinstance(value, Mapping):
-        _fail("invalid_event_intent")
-    raw = dict(value)
-    event_type_value = raw.get("type")
-    if not isinstance(event_type_value, str):
-        _fail("unknown_required_event_type")
+    raw = _prepare_event_raw(value, "invalid_event_intent")
     try:
-        event_type = ExecutionEventType(event_type_value)
-    except ValueError:
-        _fail("unknown_required_event_type")
-    try:
-        _validate_public_event_value(raw, event_type)
-    except PublicExecutionDataError as exc:
-        raise ExecutionJournalValidationError(str(exc)) from exc
-    payload_model = _PAYLOAD_MODELS[event_type]
-    try:
-        raw["public_payload"] = payload_model.model_validate(
-            raw.get("public_payload")
-        )
         return ExecutionEventIntentV2.model_validate(raw)
     except ValidationError as exc:
         raise ExecutionJournalValidationError("invalid_event_intent") from exc

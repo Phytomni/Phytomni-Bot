@@ -13,7 +13,7 @@ import tempfile
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime
 from pathlib import Path as FileSystemPath
-from typing import Any, Never, Protocol, TypedDict
+from typing import Any, Literal, Never, Protocol, TypedDict
 
 from fastapi import Depends, FastAPI, Header, Path, Query, Request
 from fastapi.responses import (
@@ -24,6 +24,14 @@ from fastapi.responses import (
 )
 from starlette.background import BackgroundTask
 
+from ...runtime._execution_c3_http_v2 import (
+    CLAIM_EVIDENCE_ARTIFACT_ROLE,
+    CLAIM_EVIDENCE_DELIVERY_PREFIX,
+    ClaimContentRequest,
+    ClaimEvidenceContentQuery,
+    handle_claim_evidence_content,
+    has_c3_query_args,
+)
 from ...runtime.execution_content_stream_v2 import (
     execution_content_stream_for_db,
 )
@@ -608,6 +616,49 @@ def _register_target_route(
         return JSONResponse(response_body)
 
 
+class _TargetContentAddress(TypedDict):
+    """Typed path and optional C3 paging query for target content reads."""
+
+    execution_id: str
+    kind: PublicTargetKind
+    target_id: str
+    claim_query: ClaimEvidenceContentQuery
+
+
+async def _build_claim_content_query(
+    view: Literal["inventory", "detail", "renew"] | None = Query(default=None),
+    claim_id: str | None = Query(default=None, min_length=1, max_length=128),
+    cursor: str | None = Query(default=None, min_length=1, max_length=1024),
+    page_size: int | None = Query(default=None, ge=1, le=200),
+) -> ClaimEvidenceContentQuery:
+    """Collect optional C3 paging and renewal query arguments."""
+    return {
+        "view": view,
+        "claim_id": claim_id,
+        "cursor": cursor,
+        "page_size": page_size,
+    }
+
+
+async def _build_target_content_address(
+    execution_id: str,
+    kind: PublicTargetKind,
+    target_id: str = Path(
+        min_length=1, max_length=128, pattern=_IDENTIFIER_PATTERN
+    ),
+    claim_query: ClaimEvidenceContentQuery = Depends(
+        _build_claim_content_query
+    ),
+) -> _TargetContentAddress:
+    """Collect target address plus optional C3 paging and renewal arguments."""
+    return {
+        "execution_id": execution_id,
+        "kind": kind,
+        "target_id": target_id,
+        "claim_query": claim_query,
+    }
+
+
 def _register_target_content_route(
     app: FastAPI,
     dependencies: ExecutionV2ReadRouteDependencies,
@@ -618,41 +669,62 @@ def _register_target_content_route(
         "/v2/executions/{execution_id}/targets/{kind}/{target_id}/content"
     )
     async def get_execution_target_content(
-        execution_id: str,
-        kind: PublicTargetKind,
-        target_id: str = Path(
-            min_length=1, max_length=128, pattern=_IDENTIFIER_PATTERN
-        ),
+        request: Request,
+        addr: _TargetContentAddress = Depends(_build_target_content_address),
         _service: None = Depends(dependencies.require_service),
         owner: str = Depends(dependencies.owner_header),
     ) -> Response:
         """Materialize one private binding after owner reauthorization."""
         del _service
-        projection = dependencies.journal(owner, execution_id).get_projection(
-            execution_id, owner=owner
-        )
-        if not any(
-            item.kind is kind and item.id == target_id
+        projection = dependencies.journal(
+            owner, addr["execution_id"]
+        ).get_projection(addr["execution_id"], owner=owner)
+        in_projection = any(
+            item.kind is addr["kind"] and item.id == addr["target_id"]
             for item in projection.targets
-        ):
-            raise _not_found()
+        )
         binding = SQLiteExecutionTargetStore(dependencies.tasks_db_path()).get(
             owner=owner,
-            execution_id=execution_id,
-            kind=kind.value,
-            target_id=target_id,
+            execution_id=addr["execution_id"],
+            kind=addr["kind"].value,
+            target_id=addr["target_id"],
         )
         if binding is None:
             raise _not_found()
+        if (
+            binding.role == CLAIM_EVIDENCE_ARTIFACT_ROLE
+            and addr["kind"] is PublicTargetKind.ARTIFACT
+            and binding.delivery_ref.startswith(CLAIM_EVIDENCE_DELIVERY_PREFIX)
+        ):
+            return handle_claim_evidence_content(
+                ClaimContentRequest(
+                    dependencies=dependencies,
+                    owner=owner,
+                    execution_id=addr["execution_id"],
+                    request=request,
+                    binding=binding,
+                    query=addr["claim_query"],
+                )
+            )
+        if not in_projection:
+            raise _not_found()
+        if has_c3_query_args(addr["claim_query"]):
+            raise SafeApiError(
+                status_code=422,
+                code="invalid_claim_query",
+                message="invalid claim evidence query",
+                stage="claim_evidence",
+                retryable=False,
+            )
         if binding.role == "execution_log":
-            if binding.delivery_ref != f"execution-log:{target_id}":
+            if binding.delivery_ref != f"execution-log:{addr['target_id']}":
                 raise _not_found()
             content = SQLiteExecutionLogArtifactStore(
                 dependencies.tasks_db_path()
             ).get(
                 owner=owner,
-                execution_id=execution_id,
-                target_id=target_id,
+                execution_id=addr["execution_id"],
+                target_id=addr["target_id"],
             )
             if content is None:
                 raise _not_found()
@@ -666,14 +738,14 @@ def _register_target_content_route(
                 },
             )
         if binding.delivery_ref.startswith("inline-artifact:"):
-            if binding.delivery_ref != f"inline-artifact:{target_id}":
+            if binding.delivery_ref != f"inline-artifact:{addr['target_id']}":
                 raise _not_found()
             content = SQLiteExecutionJsonArtifactStore(
                 dependencies.tasks_db_path()
             ).get(
                 owner=owner,
-                execution_id=execution_id,
-                target_id=target_id,
+                execution_id=addr["execution_id"],
+                target_id=addr["target_id"],
             )
             if content is None:
                 raise _not_found()

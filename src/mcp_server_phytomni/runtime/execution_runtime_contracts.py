@@ -13,7 +13,15 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Final, Literal, Protocol, Unpack, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Final,
+    Literal,
+    Protocol,
+    Unpack,
+    runtime_checkable,
+)
 
 from ..public_agent_catalog import PublicAgentSpec
 from .execution_journal_store_v2 import ExecutionJournal
@@ -32,6 +40,10 @@ from .execution_work_store_v2 import (
     WorkUnitSpec,
     WorkUnitStatusUpdateFields,
 )
+
+if TYPE_CHECKING:
+    from ..agents.shared.claim_verification.types import AccessContext
+    from ..contracts.claim_evidence import EvidenceBundle
 
 CancellationOutcome = Literal[
     "requested", "confirmed", "best_effort", "unsupported"
@@ -223,17 +235,35 @@ class TransportNeutralTabular:
 
 
 @dataclass(frozen=True, slots=True)
-class TransportNeutralResult:
-    """Canonical business result before HTTP/MCP/OpenAI presentation."""
+class ClaimEvidencePublication:
+    """Server-internal C3 verification payload handed to V2 publication."""
+
+    bundle: EvidenceBundle | None = None
+    unavailable_reason: str | None = None
+    access: AccessContext | None = None
+    ttl_seconds: int | None = None
+    expires_at: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _TransportNeutralContent:
+    """Public content fields shared by a canonical business result."""
 
     answer: str = ""
     follow_up_questions: tuple[str, ...] = ()
     references: tuple[Mapping[str, str | bool], ...] = ()
     tabular: TransportNeutralTabular | None = None
     artifacts: tuple[ExecutionArtifactRef, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class TransportNeutralResult(_TransportNeutralContent):
+    """Canonical business result before HTTP/MCP/OpenAI presentation."""
+
     public_metadata: Mapping[str, str | int | float | bool | None] | None = (
         None
     )
+    claim_evidence: ClaimEvidencePublication | None = None
     # Ephemeral hand-off to the calling transport. Runtime persistence and
     # public projection code must never serialize this value.
     private_value: object | None = None

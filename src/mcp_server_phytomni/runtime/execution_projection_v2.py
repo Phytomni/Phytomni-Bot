@@ -225,6 +225,19 @@ def _apply_published_target(
     event: ExecutionEventV2,
 ) -> ExecutionProjectionV2:
     """Append a unique target and its bounded public result item."""
+    if (
+        isinstance(event.public_payload, MessagePublicPayload)
+        and event.public_payload.claim_evidence_ref is not None
+    ):
+        claim_target = PublicTarget(
+            kind=PublicTargetKind.ARTIFACT,
+            id=event.public_payload.claim_evidence_ref.id,
+        )
+        projection = projection.model_copy(
+            update={
+                "targets": _append_target(projection.targets, claim_target)
+            }
+        )
     if event.target is None:
         return projection
     updates: dict[str, object] = {
@@ -252,21 +265,34 @@ def _apply_output_position(
     projection: ExecutionProjectionV2,
     event: ExecutionEventV2,
 ) -> ExecutionProjectionV2:
-    """Advance the monotonic public message cursor."""
+    """Advance the monotonic public message cursor and active C3 ref."""
     if not isinstance(event.public_payload, MessagePublicPayload):
         return projection
-    incoming = (
-        event.public_payload.output_revision,
-        event.public_payload.offset,
-    )
-    if incoming < (projection.output_revision, projection.output_offset):
+    payload = event.public_payload
+    incoming = (payload.output_revision, payload.offset)
+    current = (projection.output_revision, projection.output_offset)
+    if incoming < current:
         return projection
-    return projection.model_copy(
-        update={
-            "output_revision": incoming[0],
-            "output_offset": incoming[1],
-        }
-    )
+    updates: dict[str, object] = {
+        "output_revision": incoming[0],
+        "output_offset": incoming[1],
+    }
+    if incoming[0] > current[0] or (
+        payload.claim_evidence_state is not None
+        and (
+            incoming[1] > current[1] or projection.claim_evidence_state is None
+        )
+    ):
+        updates.update(
+            {
+                "claim_evidence_ref": payload.claim_evidence_ref,
+                "claim_evidence_state": payload.claim_evidence_state,
+                "claim_evidence_unavailable_reason": (
+                    payload.claim_evidence_unavailable_reason
+                ),
+            }
+        )
+    return projection.model_copy(update=updates)
 
 
 def _apply_tracking_health(

@@ -29,6 +29,7 @@ from .execution_runtime_contracts import (
     ExecutionArtifactRef,
     ExecutionCommand,
     ExecutionContext,
+    TransportNeutralResult,
 )
 from .execution_target_store_v2 import ExecutionTargetBindingV2
 
@@ -112,22 +113,18 @@ class _MessagePublicationPlan:
         }
         if completed and self.references:
             payload["references"] = list(self.references)
+        summary_text, token = message_event_summary_and_token(
+            self.operation_token,
+            output_revision,
+            chunk_index,
+            completed=completed,
+        )
         return RuntimeEventPublication(
             event_type=event_type,
             status=EventStatus(self.outcome.status.value),
             payload=payload,
-            summary=(
-                event_type.value,
-                (
-                    "Message completed"
-                    if completed
-                    else "Message snapshot updated"
-                ),
-            ),
-            operation_token=(
-                f"{self.operation_token}:message:{output_revision}:"
-                f"{chunk_index}"
-            ),
+            summary=(event_type.value, summary_text),
+            operation_token=token,
             source="message",
         )
 
@@ -192,6 +189,40 @@ def utf8_bounded_chunks(value: str, *, max_bytes: int) -> tuple[str, ...]:
     return tuple(chunks)
 
 
+def message_event_summary_and_token(
+    operation_token: str,
+    output_revision: int,
+    chunk_index: int,
+    *,
+    completed: bool,
+) -> tuple[str, str]:
+    """Return consistent message summary text and idempotency token."""
+    summary_text = (
+        "Message completed" if completed else "Message snapshot updated"
+    )
+    token = f"{operation_token}:message:{output_revision}:{chunk_index}"
+    return summary_text, token
+
+
+def message_content_and_sha256(
+    result: TransportNeutralResult,
+) -> tuple[str, str]:
+    """Return canonical visible message text and its raw UTF-8 SHA-256."""
+    content = (
+        json.dumps(
+            result.tabular.to_public_dict(),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        if result.tabular is not None
+        else result.answer
+    )
+    digest = hashlib.sha256(
+        content.encode("utf-8", errors="strict")
+    ).hexdigest()
+    return content, digest
+
+
 def build_message_publications(
     context: ExecutionContext,
     outcome: DriverOutcome,
@@ -203,15 +234,7 @@ def build_message_publications(
     result = outcome.result
     if result is None:
         return ()
-    content = (
-        json.dumps(
-            result.tabular.to_public_dict(),
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-        if result.tabular is not None
-        else result.answer
-    )
+    content, content_sha256 = message_content_and_sha256(result)
     if not content:
         return ()
     chunks = (
@@ -231,9 +254,7 @@ def build_message_publications(
         ),
         content=content,
         chunks=chunks,
-        content_sha256=hashlib.sha256(
-            content.encode("utf-8", errors="strict")
-        ).hexdigest(),
+        content_sha256=content_sha256,
         references=result.references,
         operation_token=operation_token,
     ).events()
