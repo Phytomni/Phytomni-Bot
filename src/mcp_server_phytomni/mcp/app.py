@@ -13,6 +13,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from json import dumps
 from typing import Any, NotRequired, TypedDict, Unpack, cast
@@ -31,6 +32,9 @@ from ..agents.knowledge.agent import knowledge_stream_target
 from ..agents.review.agent import review_stream_target
 from ..agents.shared.citation_database import validate_citation_database
 from ..agents.shared.citation_enrichment import enrich_cited_doc_list
+from ..agents.shared.claim_verification.request import (
+    ClarificationRequiredError,
+)
 from ..agents.shared.gauss import aclose_gauss_pool
 from ..agents.shared.intermediate_state import merge_intermediate_state
 from ..common.logging_config import configure_logging
@@ -66,9 +70,14 @@ from ._claim_resources import register_claim_resource_handlers
 from ._claim_stream import (
     StreamClaimState,
     apply_stream_claim_evidence,
+    attach_mcp_delivery,
     build_claim_evidence_event_value,
+    chunk_content_delta,
+    clarification_result,
+    mcp_verification_scope,
     public_claim_result_for_tool,
     record_stream_custom_event,
+    resolve_stdio_plan_for_tool,
     seed_verification_state,
 )
 from .formatting.models import (
@@ -576,7 +585,7 @@ async def _stream_chat_events(
     chunks = _stream_chat_agent(args, private=private)
     try:
         async for chunk in chunks:
-            delta = _chunk_content_delta(chunk)
+            delta = chunk_content_delta(chunk)
             if not delta:
                 continue
             if not started:
@@ -648,6 +657,9 @@ async def _terminal_graph_events(
     ):
         state_copy["final_response"] = state_copy["main_response"]
     merged = merge_intermediate_state(state_copy)
+    merged = attach_mcp_delivery(
+        merged, run_id=None, request_ctx_var=request_ctx
+    )
     await _maybe_enrich_cited(tool_name, merged)
     envelope = build_tool_result_envelope(tool_name, merged)
     formatted = envelope.formatted
@@ -763,7 +775,8 @@ def _graph_stream_target(
     if tool_name == PhytomniAgents.DATA_AGENT.value:
         return data_stream_seed(cast(DataAgent, args))
     if tool_name == PhytomniAgents.BRIEF_GENE_AGENT.value:
-        return brief_gene_stream_seed(cast(BriefGeneAgent, args))
+        bg_app, bg_seed = brief_gene_stream_seed(cast(BriefGeneAgent, args))
+        return bg_app, seed_verification_state(bg_seed, args, None)
     return None
 
 
@@ -818,6 +831,20 @@ async def _stdio_terminal_payload(
     return _text_response(_envelope_payload(envelope))
 
 
+async def _notify_stdio_tick(
+    session: Any, progress_token: str | int | None, tick: Mapping[str, Any]
+) -> None:
+    if progress_token is not None:
+        await session.send_progress_notification(
+            progress_token=progress_token,
+            progress=float(tick["current"]),
+            total=(
+                float(tick["total"]) if tick.get("total") is not None else None
+            ),
+            message=tick["phase"],
+        )
+
+
 async def _drive_stdio_progress(
     tool_name: str,
     arguments: dict[str, Any],
@@ -834,44 +861,35 @@ async def _drive_stdio_progress(
     target = _graph_stream_target(tool_name, args)
     if target is None:
         raise NotImplementedError(f"no graph progress for {tool_name}")
-    graph_app, initial_state = target
+    try:
+        resolved = resolve_stdio_plan_for_tool(tool_name, args)
+    except ClarificationRequiredError as exc:
+        return _text_response(clarification_result(exc))
     sink: list[Mapping[str, Any]] = []
-    async for tick in _astream_progress_ticks(
-        graph_app, initial_state, run_id, sink
+    with (
+        mcp_verification_scope(resolved[0], resolved[1], run_id=run_id)
+        if resolved is not None
+        else nullcontext()
     ):
-        if progress_token is not None:
-            await session.send_progress_notification(
-                progress_token=progress_token,
-                progress=float(tick["current"]),
-                total=(
-                    float(tick["total"])
-                    if tick.get("total") is not None
-                    else None
-                ),
-                message=tick["phase"],
-            )
-    final_state = sink[0] if sink else None
-    if (
-        tool_name == PhytomniAgents.REVIEW_AGENT.value
-        and final_state is not None
-    ):
-        interrupt = detect_interrupt(final_state, run_id)
-        if interrupt is not None:
+        async for tick in _astream_progress_ticks(
+            target[0], target[1], run_id, sink
+        ):
+            await _notify_stdio_tick(session, progress_token, tick)
+        final_state = sink[0] if sink else None
+        if (
+            tool_name == PhytomniAgents.REVIEW_AGENT.value
+            and final_state is not None
+            and (interrupt := detect_interrupt(final_state, run_id))
+            is not None
+        ):
             decision = await elicit_review_decision(
                 session, interrupt["draft"]
             )
-            final_state = await aresume_graph(graph_app, run_id, decision)
-    return await _stdio_terminal_payload(tool_name, final_state)
-
-
-def _chunk_content_delta(chunk: Mapping[str, Any]) -> str:
-    """Return the assistant content delta from one provider chunk."""
-    choices = chunk.get("choices") or []
-    if not choices:
-        return ""
-    delta = choices[0].get("delta") or {}
-    content = delta.get("content")
-    return content if isinstance(content, str) else ""
+            final_state = await aresume_graph(target[0], run_id, decision)
+        final_state = attach_mcp_delivery(
+            final_state, run_id=run_id, request_ctx_var=request_ctx
+        )
+        return await _stdio_terminal_payload(tool_name, final_state)
 
 
 async def _stream_chat_agent(

@@ -404,16 +404,23 @@ def _classify_non_edit_decision(
     dec_map: Mapping[str, Any],
 ) -> tuple[str, bool, bool]:
     """Separate transport form submission from an explicit approval."""
-    if dec_map.get("cancelled") is True:
+    action = dec_map.get("action")
+    if action == "cancel" or dec_map.get("cancelled") is True:
         return "cancelled", False, False
     content = dec_map.get("content")
     nested_approved = (
         content.get("approved") if isinstance(content, Mapping) else None
     )
-    if dec_map.get("approved") is False or nested_approved is False:
+    if (
+        action in ("decline", "reject")
+        or dec_map.get("approved") is False
+        or nested_approved is False
+    ):
         return "rejected", False, False
     if dec_map.get("approved") is True:
         is_auto = _is_auto_approve_decision(dec_map)
+        if dec_map.get("human_approved") is False and not is_auto:
+            return "rejected", False, False
         return ("auto_approve" if is_auto else "human"), (not is_auto), True
     if (
         dec_map.get("fields") is not None

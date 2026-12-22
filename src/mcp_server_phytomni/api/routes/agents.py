@@ -685,7 +685,7 @@ def _register_native_routes(
             payload.obs_file_list,
         )
         payload = filter_expert_attachment_candidates(payload, requirement)
-        if payload.verification is not None and payload.forced_tool:
+        if payload.forced_tool:
             resolve_http_verification_plan(
                 payload.forced_tool, payload.user_query, payload.verification
             )

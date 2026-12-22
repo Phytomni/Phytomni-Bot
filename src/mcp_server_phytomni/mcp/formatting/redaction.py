@@ -13,6 +13,7 @@ from dataclasses import fields, is_dataclass
 from typing import Any, Literal
 
 from ...agents.shared.citation_metadata import CITATION_STATUS_KEY
+from ._claim_delivery_codec import V2_STATUS_KEYS, is_v2_claim_delivery
 
 _SECRET_KEY_PATTERNS: frozenset[str] = frozenset(
     {
@@ -313,26 +314,41 @@ def strip_agent_result(result: dict) -> dict:
     return _strip_private_result_fields(result)
 
 
-def _is_v2_delivery_mapping(value: Mapping[str, Any]) -> bool:
-    return value.get("schema_version") == 2 and (
-        "delivery_state" in value or "claim_inventory" in value
-    )
+def _v2_inline_has_restricted_text(value: Mapping[str, Any]) -> bool:
+    rows = value.get("claim_evidence")
+    if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
+        return False
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        for field_name in ("snippet", "doc_title"):
+            val = row.get(field_name)
+            if isinstance(val, str) and _RESTRICTED_TEXT_RE.search(val):
+                return True
+    return False
 
 
-def _redact_v2_evidence_row(row: Any) -> Any:
-    if not isinstance(row, Mapping):
-        return row
-    updated = dict(row)
-    for field_name in ("snippet", "doc_title"):
-        val = updated.get(field_name)
-        if isinstance(val, str) and _RESTRICTED_TEXT_RE.search(val):
-            updated[field_name] = None
-    return updated
+def _v2_redacted_unavailable(value: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "schema_version": 2,
+        "delivery_state": "unavailable",
+        "unavailable_reason": "restricted_content_redacted",
+    }
+    for key in V2_STATUS_KEYS:
+        if key in value:
+            out[key] = _strip_private_result_fields(value[key])
+    return out
 
 
 def _strip_private_result_fields(value: Any) -> Any:
     if isinstance(value, Mapping):
-        is_v2 = _is_v2_delivery_mapping(value)
+        is_v2 = is_v2_claim_delivery(value)
+        if (
+            is_v2
+            and value.get("delivery_state") == "inline"
+            and _v2_inline_has_restricted_text(value)
+        ):
+            return _v2_redacted_unavailable(value)
         stripped: dict[str, Any] = {}
         for key, item in value.items():
             if key in {
@@ -342,17 +358,8 @@ def _strip_private_result_fields(value: Any) -> Any:
                 *_PRIVATE_RESEARCH_KEYS,
             }:
                 continue
-            if is_v2 and key == "claim_evidence":
-                if isinstance(item, Sequence) and not isinstance(
-                    item, (str, bytes)
-                ):
-                    rows = [_redact_v2_evidence_row(row) for row in item]
-                    stripped[key] = (
-                        tuple(rows) if isinstance(item, tuple) else rows
-                    )
-                else:
-                    stripped[key] = item
-            elif is_v2 and key in {
+            if is_v2 and key in {
+                "claim_evidence",
                 "claim_inventory",
                 "claim_evidence_ref",
                 "transport_metadata",
@@ -360,7 +367,7 @@ def _strip_private_result_fields(value: Any) -> Any:
                 "scope_summary",
                 "answer_identity",
             }:
-                stripped[key] = _strip_private_result_fields(item)
+                stripped[key] = item
             elif key == "claim_evidence":
                 redacted = redact_claim_evidence(item)
                 stripped[key] = (

@@ -429,7 +429,10 @@ def _record_resume_before(
         act: DecisionAction = events[-1].action
     elif resume_payload.get("cancelled") is True:
         act = "cancel"
-    elif resume_payload.get("approved") is True:
+    elif (
+        resume_payload.get("accepted" if agent == "chat" else "approved")
+        is True
+    ):
         act = "approve"
     else:
         act = "reject"

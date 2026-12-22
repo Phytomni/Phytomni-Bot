@@ -58,6 +58,7 @@ from ..runtime.run_registry import (
     RunRequestInfo,
 )
 from ._c3_channel_hooks import (
+    resolve_http_access_context,
     resolve_http_verification_plan,
     review_c3_runtime_scope,
 )
@@ -369,14 +370,16 @@ async def run_review_with_interrupt(
             config=build_runnable_config(run_id),
         )
     else:
+        access = resolve_http_access_context(owner, dependencies.persistence)
         plan = resolve_http_verification_plan(
-            "review", args.user_query, args.verification
+            "review", args.user_query, args.verification, access=access
         )
         with review_c3_runtime_scope(
             dependencies.persistence.tasks_db_path(),
             owner,
             run_id=run_id,
             plan=plan,
+            access=access,
         ):
             final_state = await invoke_graph(
                 dependencies.graphs.review_graph(),

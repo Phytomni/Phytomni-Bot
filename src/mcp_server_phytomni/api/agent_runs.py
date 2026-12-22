@@ -59,7 +59,12 @@ from ..runtime.submission_outcome import (
     project_submission_warnings as _project_warnings,
 )
 from . import research_capabilities, run_lifecycle
-from ._c3_channel_hooks import resolve_http_verification_plan
+from ._c3_channel_hooks import (
+    HttpC3ScopeConfig,
+    attach_http_recorded_delivery,
+    http_c3_verification_scope,
+    resolve_http_access_context,
+)
 from .agent_run_pipeline import (
     AgentRunPreflight as _AgentRunPreflight,
 )
@@ -837,45 +842,57 @@ async def _invoke_prepared_agent_run(
     """Format and settle a request after structural and semantic setup."""
     agent = request["agent"]
     raw_ver = request["arguments"].get("verification")
-    if raw_ver is not None:
-        q = str(request["arguments"].get("user_query") or "")
-        resolve_http_verification_plan(agent, q, raw_ver)
+    q = str(request["arguments"].get("user_query") or "")
     reserved_run_id = _attach_prepared_execution(request, prepared)
-    if agent == "review" and not _has_review_adapter(request):
-        return await _invoke_review_interrupt(request, prepared)
-    try:
-        envelope = await _invoke_prepared_envelope(request, prepared)
-        result, response_result = await _format_prepared_result(
-            request, prepared, envelope
-        )
-        if agent in _app_attr("_REMOTE_AGENT_SLUGS"):
-            return _app_attr("_remote_agent_run_response")(
+    access = resolve_http_access_context(prepared.owner, request=request)
+    scope_cfg = HttpC3ScopeConfig(
+        db_path=_app_attr("resolve_tasks_db_path")(),
+        owner=prepared.owner,
+        run_id=reserved_run_id,
+        tenant_id=access.tenant_id,
+        material_permissions=access.material_permissions,
+    )
+    with http_c3_verification_scope(agent, q, raw_ver, scope_cfg) as c3_ctx:
+        if agent == "review" and not _has_review_adapter(request):
+            return await _invoke_review_interrupt(request, prepared)
+        try:
+            envelope = await _invoke_prepared_envelope(request, prepared)
+            envelope = attach_http_recorded_delivery(
+                envelope, c3_ctx, scope_cfg, tool_name=prepared.tool_name
+            )
+            result, response_result = await _format_prepared_result(
+                request, prepared, envelope
+            )
+            if agent in _app_attr("_REMOTE_AGENT_SLUGS"):
+                return _app_attr("_remote_agent_run_response")(
+                    agent=agent,
+                    owner=prepared.owner,
+                    request_info=prepared.request_info,
+                    response_result=response_result,
+                )
+            if reserved_run_id is None:
+                raise ExecutionRuntimeError("execution_boundary_required")
+            return await _app_attr("_sync_agent_run_response")(
                 agent=agent,
                 owner=prepared.owner,
                 request_info=prepared.request_info,
+                result=result,
                 response_result=response_result,
+                reserved_run_id=reserved_run_id,
             )
-        if reserved_run_id is None:
-            raise ExecutionRuntimeError("execution_boundary_required")
-        return await _app_attr("_sync_agent_run_response")(
-            agent=agent,
-            owner=prepared.owner,
-            request_info=prepared.request_info,
-            result=result,
-            response_result=response_result,
-            reserved_run_id=reserved_run_id,
-        )
-    except SafeApiError:
-        raise
-    except Exception as exc:
-        safe_error = (
-            getattr(_app_module(), "_factory").project_data_stage_error(exc)
-            if agent == "data"
-            else None
-        )
-        if safe_error is None:
+        except SafeApiError:
             raise
-        raise safe_error from exc
+        except Exception as exc:
+            safe_error = (
+                getattr(_app_module(), "_factory").project_data_stage_error(
+                    exc
+                )
+                if agent == "data"
+                else None
+            )
+            if safe_error is None:
+                raise
+            raise safe_error from exc
 
 
 def _invoke_agent_run(**kwargs: Any) -> Any:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Final
 from urllib.parse import parse_qs, urlsplit
@@ -170,6 +171,10 @@ class ClaimResourceRegistry:
             if entry.session_key == key
         ]
 
+    def entry_for(self, artifact_id: str) -> _BoundClaimResource | None:
+        """Return the bound resource entry for ``artifact_id``, if any."""
+        return self._entries.get(artifact_id)
+
     def read_resource(
         self,
         uri: str | AnyUrl,
@@ -185,6 +190,8 @@ class ClaimResourceRegistry:
         if session is None or _session_key_for(session) != entry.session_key:
             raise ClaimAccessDeniedError("session_mismatch")
         active_access = entry.access if access is None else access
+        if active_access.owner_id != entry.access.owner_id:
+            raise ClaimAccessDeniedError("owner_mismatch")
         view = query["view"]
         if view == "renew":
             result = entry.store.renew_view(
@@ -267,6 +274,9 @@ def register_claim_resource_handlers(
     request_ctx_var: Any,
     *,
     registry: ClaimResourceRegistry = DEFAULT_CLAIM_RESOURCE_REGISTRY,
+    access_resolver: (
+        Callable[[Any, AccessContext], AccessContext] | None
+    ) = None,
 ) -> None:
     """Attach session-scoped claim-evidence resource handlers to ``server``."""
 
@@ -293,7 +303,16 @@ def register_claim_resource_handlers(
                 )
             ) from None
         try:
-            return registry.read_resource(uri, session=session)
+            artifact_id, _ = _parse_claim_uri(uri)
+            entry = registry.entry_for(artifact_id)
+            live_access = (
+                access_resolver(session, entry.access)
+                if access_resolver is not None and entry is not None
+                else None
+            )
+            return registry.read_resource(
+                uri, session=session, access=live_access
+            )
         except ClaimStoreError as exc:
             raise _to_mcp_error(exc) from None
         except OSError as exc:

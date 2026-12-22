@@ -725,27 +725,33 @@ async def test_equivalent_channels(
     ).verification
 
 
-async def _assert_resume_gate_rejects_non_human(
-    rej: dict[str, Any],
-) -> None:
-    pub = InMemoryReviewPublisher()
-    run = make_non_v2_run()
-    snap = pub.publish(run, draft_revision=1)
-    pause = prepare_review_pause(run, draft_revision=1)
-    state = {
+def make_pending_review_state(
+    pub: Any, run: VerificationRun, *, draft_revision: int = 1
+) -> dict[str, Any]:
+    """Publish ``run`` and build the Review ``c3_pending_draft`` state."""
+    snap = pub.publish(run, draft_revision=draft_revision)
+    pause = prepare_review_pause(run, draft_revision=draft_revision)
+    return {
         "summary_content": _ANSWER_TEXT,
         "c3_pending_draft": {
             "handle_id": snap.handle_id,
             "answer_id": snap.answer_id,
             "answer_sha256": snap.answer_sha256,
             "verification_id": snap.verification_id,
-            "draft_revision": 1,
+            "draft_revision": draft_revision,
             "answer_identity": pause["verification_binding"][
                 "answer_identity"
             ],
             "verification_binding": pause["verification_binding"],
         },
     }
+
+
+async def _assert_resume_gate_rejects_non_human(
+    rej: dict[str, Any],
+) -> None:
+    pub = InMemoryReviewPublisher()
+    state = make_pending_review_state(pub, make_non_v2_run())
     agent = SimpleNamespace(_c3_publisher=pub)
     for dec in (
         rej,

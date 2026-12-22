@@ -302,8 +302,35 @@ def _assert_invalid_resource_uris(
             )
 
 
+def make_capturing_resource_server(handlers: dict[str, Any]) -> Any:
+    """Return a minimal MCP server fake capturing resource callbacks."""
+
+    class _FakeServer:
+        """Minimal server recording MCP resource callbacks."""
+
+        def list_resources(self) -> Any:
+            """Capture list_resources handler."""
+
+            def _bind(fn: Any) -> Any:
+                handlers["list"] = fn
+                return fn
+
+            return _bind
+
+        def read_resource(self) -> Any:
+            """Capture read_resource handler."""
+
+            def _bind(fn: Any) -> Any:
+                handlers["read"] = fn
+                return fn
+
+            return _bind
+
+    return _FakeServer()
+
+
 async def _assert_broken_resource_handler(
-    server_cls: type[Any],
+    server_factory: Any,
     ctx_var: ContextVar[Any],
     anon_sess: Any,
     pair: tuple[Any, AccessContext],
@@ -323,7 +350,7 @@ async def _assert_broken_resource_handler(
     )
     token = ctx_var.set(SimpleNamespace(session=anon_sess))
     register_claim_resource_handlers(
-        server_cls(), ctx_var, registry=broken_reg
+        server_factory(), ctx_var, registry=broken_reg
     )
     try:
         with pytest.raises(McpError):
@@ -354,30 +381,10 @@ async def test_claim_resource_handlers_and_uri_validation(
     _assert_invalid_resource_uris(reg, ref.id, anon_sess)
 
     handlers: dict[str, Any] = {}
-
-    class _FakeServer:
-        """Minimal server recording MCP resource callbacks."""
-
-        def list_resources(self) -> Any:
-            """Capture list_resources handler."""
-
-            def _bind(fn: Any) -> Any:
-                handlers["list"] = fn
-                return fn
-
-            return _bind
-
-        def read_resource(self) -> Any:
-            """Capture read_resource handler."""
-
-            def _bind(fn: Any) -> Any:
-                handlers["read"] = fn
-                return fn
-
-            return _bind
-
     ctx_var: ContextVar[Any] = ContextVar("fake_mcp_ctx")
-    register_claim_resource_handlers(_FakeServer(), ctx_var, registry=reg)
+    register_claim_resource_handlers(
+        make_capturing_resource_server(handlers), ctx_var, registry=reg
+    )
     assert await handlers["list"]() == []
     with pytest.raises(McpError) as no_sess_exc:
         await handlers["read"](AnyUrl(uri))
@@ -397,7 +404,11 @@ async def test_claim_resource_handlers_and_uri_validation(
     finally:
         ctx_var.reset(token)
     await _assert_broken_resource_handler(
-        _FakeServer, ctx_var, anon_sess, (ref, access), handlers
+        lambda: make_capturing_resource_server(handlers),
+        ctx_var,
+        anon_sess,
+        (ref, access),
+        handlers,
     )
 
 

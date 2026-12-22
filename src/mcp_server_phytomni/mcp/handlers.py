@@ -16,6 +16,8 @@ from contextvars import ContextVar, Token
 from pathlib import Path
 from typing import Any
 
+from mcp.server.lowlevel.server import request_ctx
+
 from ..agents.analyst.agent import retrieve_plan_submit
 from ..agents.brief_gene.agent import brief_gene_function
 from ..agents.chat.service import phyto_chat_with_follow
@@ -49,6 +51,7 @@ from ..runtime.task_reconcile import reconcile_task
 from ..storage.path_policy import RunIdentity
 from ..storage.scratch import ScratchTarget, resolve_scratch_dir
 from ._claim_stream import (
+    attach_mcp_delivery,
     clarification_result,
     mcp_verification_scope,
     resolve_mcp_verification_plan,
@@ -246,7 +249,7 @@ async def handle_knowledge_agent(args: KnowledgeAgent) -> HandlerResult:
     with mcp_verification_scope(
         "knowledge", plan, run_id=private_agent_thread_id()
     ):
-        return await multi_retrieve_generate(
+        result = await multi_retrieve_generate(
             user_query=args.user_query,
             obs_file_list=args.obs_file_list,
             server_dir=scratch_server_dir(knowledge_config, "knowledge"),
@@ -259,6 +262,11 @@ async def handle_knowledge_agent(args: KnowledgeAgent) -> HandlerResult:
             **retrieve_kwargs(knowledge_config),
             **obs_kwargs(knowledge_config, runtime.obs_credentials),
             **thread_kwargs,
+        )
+        return attach_mcp_delivery(
+            result,
+            run_id=private_agent_thread_id(),
+            request_ctx_var=request_ctx,
         )
 
 
@@ -359,7 +367,7 @@ async def handle_review_agent(args: ReviewAgent) -> HandlerResult:
     with mcp_verification_scope(
         "review", plan, run_id=private_agent_thread_id()
     ):
-        return await review_agent_function(
+        result = await review_agent_function(
             user_query=args.user_query,
             obs_file_list=args.obs_file_list,
             server_dir=scratch_server_dir(review_config, "review"),
@@ -372,6 +380,11 @@ async def handle_review_agent(args: ReviewAgent) -> HandlerResult:
             review_adapter=private_state.get("review_adapter"),
             review_projection=private_state.get("review_projection"),
             review_turn_id=private_state.get("review_turn_id"),
+        )
+        return attach_mcp_delivery(
+            result,
+            run_id=private_agent_thread_id(),
+            request_ctx_var=request_ctx,
         )
 
 
@@ -396,7 +409,7 @@ async def handle_brief_gene_agent(args: BriefGeneAgent) -> HandlerResult:
     with mcp_verification_scope(
         "brief_gene", plan, run_id=private_agent_thread_id()
     ):
-        return await brief_gene_function(
+        result = await brief_gene_function(
             user_query=args.user_query,
             max_concurrency=brief_config.MAX_CONCURRENCY,
             **chat_kwargs(brief_config, runtime.sensitive, locale=args.locale),
@@ -404,6 +417,11 @@ async def handle_brief_gene_agent(args: BriefGeneAgent) -> HandlerResult:
             thread_id=private_agent_thread_id(),
             conversation_adapter=private_state.get("brief_gene_adapter"),
             conversation_projection=private_state.get("brief_gene_projection"),
+        )
+        return attach_mcp_delivery(
+            result,
+            run_id=private_agent_thread_id(),
+            request_ctx_var=request_ctx,
         )
 
 

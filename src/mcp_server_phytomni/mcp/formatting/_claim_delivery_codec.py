@@ -42,6 +42,7 @@ _STATUS_KEYS: Final[tuple[str, ...]] = (
     "verification_status",
     "incomplete_reason",
 )
+V2_STATUS_KEYS: Final[tuple[str, ...]] = _STATUS_KEYS
 _INLINE_FORBIDDEN_KEYS: Final[frozenset[str]] = frozenset(
     {"claim_evidence_ref", "unavailable_reason"}
 )
@@ -72,17 +73,18 @@ def is_v2_claim_delivery(value: Any) -> bool:
     )
 
 
-def _reject_legacy_aliases(obj: Any, path: str = "$") -> None:
+def reject_legacy_aliases(obj: Any, path: str = "$") -> None:
+    """Recursively reject legacy C3 alias keys with the offending path."""
     if isinstance(obj, Mapping):
         for key, item in obj.items():
             if key in LEGACY_ALIAS_KEYS:
                 raise ClaimEvidenceContractError(
                     "invalid_format", f"{path}.{key}"
                 )
-            _reject_legacy_aliases(item, f"{path}.{key}")
+            reject_legacy_aliases(item, f"{path}.{key}")
     elif isinstance(obj, Sequence) and not isinstance(obj, (str, bytes)):
         for idx, item in enumerate(obj):
-            _reject_legacy_aliases(item, f"{path}[{idx}]")
+            reject_legacy_aliases(item, f"{path}[{idx}]")
 
 
 def extract_v2_delivery_mapping(
@@ -91,6 +93,7 @@ def extract_v2_delivery_mapping(
     """Extract only C3 v2 delivery keys from a message or formatted dict."""
     if not is_v2_claim_delivery(source):
         return None
+    reject_legacy_aliases(source)
     state = source.get("delivery_state")
     if state == "inline":
         keys = (*_METADATA_KEYS, "claim_inventory", "claim_evidence")
@@ -228,7 +231,8 @@ def reconstruct_delivery_payload(
     """Strictly validate and reconstruct one C3 v2 delivery payload."""
     if not isinstance(payload, Mapping):
         raise ClaimEvidenceContractError("invalid_format", "delivery")
-    _reject_legacy_aliases(payload)
+    _reject_legacy_aliases_check = reject_legacy_aliases
+    _reject_legacy_aliases_check(payload)
     if payload.get("schema_version") != 2:
         raise ClaimEvidenceContractError("invalid_format", "schema_version")
     state = payload.get("delivery_state")
@@ -270,10 +274,12 @@ def delivery_canonical_digest(payload: Mapping[str, Any]) -> str:
 
 
 __all__ = [
+    "V2_STATUS_KEYS",
     "delivery_canonical_digest",
     "extract_v2_delivery_mapping",
     "is_v2_claim_delivery",
     "reconstruct_delivery_payload",
+    "reject_legacy_aliases",
     "serialize_inline_envelope",
     "to_agui_claim_evidence_event",
     "to_blocking_formatted_fields",

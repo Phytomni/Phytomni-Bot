@@ -27,6 +27,7 @@ from ..universal_failures import project_universal_failure_metadata
 from ._claim_delivery_codec import (
     extract_v2_delivery_mapping,
     is_v2_claim_delivery,
+    reconstruct_delivery_payload,
 )
 from ._shared import (
     first_message,
@@ -131,6 +132,7 @@ def _v2_formatted_result(
             delivery = extract_v2_delivery_mapping(raw_nested)
     if delivery is None:
         return None
+    delivery = reconstruct_delivery_payload(delivery)
     if delivery.get("delivery_state") == "inline":
         inv = tuple(mapping_sequence(delivery.get("claim_inventory")))
         rows = tuple(mapping_sequence(delivery.get("claim_evidence")))
