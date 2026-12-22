@@ -77,6 +77,11 @@ async def test_reader_integrity_mcp_session_and_uri_checks() -> None:
         )
 
     bundle = load_fixture("s5_contradict_and_unsupported_bundle.json")
+    bundle["answer_identity"] = {
+        "kind": "non_v2",
+        "answer_id": "ans-s5-cli",
+        "answer_sha256": bundle["answer_identity"]["answer_sha256"],
+    }
     ref, raw = make_ref(bundle, artifact_id="art-s5")
     client = PhytomniMcpClient()
     called_open: list[bool] = []
@@ -365,7 +370,9 @@ async def test_mcp_approval_callback_sees_verified_draft_or_gap() -> None:
     assert current_draft_verification() is None
 
 
-async def test_http_v2_content_renewal_and_concurrency() -> None:
+async def test_http_v2_content_renewal_and_concurrency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """HTTP client reads v1/v2 targets, renews views, isolates concurrency."""
     bundle_a = load_fixture("s4_two_claims_same_doc_bundle.json")
     ref_a, raw_a = make_ref(bundle_a, artifact_id="art-v1-a", view_id="v-1")
@@ -400,10 +407,13 @@ async def test_http_v2_content_renewal_and_concurrency() -> None:
         return httpx.Response(404)
 
     async with (
-        httpx.AsyncClient(
-            transport=httpx.MockTransport(handler), follow_redirects=False
-        ) as http,
-        PhytomniHttpClient("https://bot.invalid", "k", client=http) as api,
+        _patched_http_client(monkeypatch, handler) as http,
+        PhytomniHttpClient(
+            "https://bot.invalid",
+            "k",
+            client=http,
+            service_owner="owner-1",
+        ) as api,
     ):
         res_a, res_b = await asyncio.gather(
             api.read_claim_evidence(ref_a),
@@ -439,6 +449,11 @@ async def test_cli_never_prints_complete_early_and_distinguishes(
 ) -> None:
     """CLI separates checked vs supported and never claims complete early."""
     bundle = load_fixture("s5_contradict_and_unsupported_bundle.json")
+    bundle["answer_identity"] = {
+        "kind": "non_v2",
+        "answer_id": "ans-s5-cli",
+        "answer_sha256": bundle["answer_identity"]["answer_sha256"],
+    }
     ref, raw = make_ref(bundle, artifact_id="art-s5")
     formatted = FormattedToolResult(answer="Body")
 
@@ -497,9 +512,7 @@ async def test_cli_never_prints_complete_early_and_distinguishes(
                     },
                 },
             )
-        if request.url.path == (
-            "/v2/executions/exec-s5-001/targets/artifact/art-s5/content"
-        ):
+        if request.url.path == "/v1/claim-evidence/art-s5":
             return httpx.Response(200, content=raw)
         return httpx.Response(404)
 
@@ -645,9 +658,7 @@ def _follow_run_handler(
                     },
                 },
             )
-        if request.url.path == (
-            "/v2/executions/exec-s5-001/targets/artifact/art-s5/content"
-        ):
+        if request.url.path == "/v1/claim-evidence/art-s5":
             return httpx.Response(200, content=raw_s5)
         return httpx.Response(404)
 
@@ -659,10 +670,13 @@ async def test_http_fetch_run_evidence_and_follow_stale_guard(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Follow keeps newer evidence and never emits complete while running."""
-    ref_s5, raw_s5 = make_ref(
-        load_fixture("s5_contradict_and_unsupported_bundle.json"),
-        artifact_id="art-s5",
-    )
+    s5_bundle = load_fixture("s5_contradict_and_unsupported_bundle.json")
+    s5_bundle["answer_identity"] = {
+        "kind": "non_v2",
+        "answer_id": "ans-s5-f4",
+        "answer_sha256": s5_bundle["answer_identity"]["answer_sha256"],
+    }
+    ref_s5, raw_s5 = make_ref(s5_bundle, artifact_id="art-s5")
     inline_env = load_fixture("delivery_inline_non_v2.json")
     flat_inline = {
         **inline_env["bundle"],

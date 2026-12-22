@@ -58,6 +58,19 @@ from ._claim_reader_validate import (
     verify_canonical_bundle_bytes,
 )
 
+_INLINE_META_KEYS: Final[frozenset[str]] = frozenset(
+    {"claim_count", "content_sha256", "row_count", "size_bytes", "view_id"}
+)
+_INLINE_NESTED_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "bundle",
+        "claim_evidence_ref",
+        "delivery_state",
+        "schema_version",
+        "transport_metadata",
+        "unavailable_reason",
+    }
+)
 _REF_FORBIDDEN: Final[frozenset[str]] = frozenset(
     {
         "claim_inventory",
@@ -188,15 +201,18 @@ def verify_inline_delivery(payload: Mapping[str, Any]) -> VerifiedContent:
     meta_raw = req_mapping(
         data.get("transport_metadata"), "missing_transport_metadata"
     )
-    bundle_raw = (
-        req_mapping(data.get("bundle"), "missing_bundle")
-        if "bundle" in data
-        else {
+    if set(meta_raw) != _INLINE_META_KEYS:
+        raise ClaimIntegrityError("invalid_transport_metadata")
+    if "bundle" in data:
+        if not set(data).issubset(_INLINE_NESTED_KEYS):
+            raise ClaimIntegrityError("invalid_inline_delivery")
+        bundle_raw = req_mapping(data.get("bundle"), "missing_bundle")
+    else:
+        bundle_raw = {
             k: v
             for k, v in data.items()
             if k not in ("delivery_state", "transport_metadata")
         }
-    )
     identity = AnswerIdentity.from_mapping(bundle_raw.get("answer_identity"))
     if identity.kind == "v2":
         raise ClaimIntegrityError("v2_inline_forbidden")
@@ -404,6 +420,24 @@ async def _collect_pages(
     return pages, items
 
 
+def _derive_paged_status(statuses: set[str]) -> tuple[str, str | None]:
+    if "incomplete" in statuses:
+        return "incomplete", "paged_incomplete"
+    if "running" in statuses:
+        return "running", None
+    if not statuses:
+        return "not_requested", None
+    if "complete" in statuses:
+        return "complete", None
+    if statuses <= {
+        "no_checkable_material",
+        "not_requested",
+        "out_of_scope",
+    }:
+        return "not_requested", None
+    return "incomplete", "unknown_paged_status"
+
+
 def _build_paged_verified(
     ref: EvidenceRef,
     inv_items: list[dict[str, Any]],
@@ -411,11 +445,7 @@ def _build_paged_verified(
     all_pages: list[EvidencePage],
 ) -> VerifiedContent:
     statuses = {str(it.get("check_status")) for it in inv_items}
-    ver_status = (
-        "incomplete"
-        if "incomplete" in statuses
-        else "complete" if "complete" in statuses else "not_requested"
-    )
+    ver_status, inc_reason = _derive_paged_status(statuses)
     synthetic_bundle = {
         "schema_version": 2,
         "answer_identity": ref.answer_identity.to_dict(),
@@ -425,9 +455,7 @@ def _build_paged_verified(
         "scope_summary": "Verified paged bundle view.",
         "inventory_status": "complete",
         "verification_status": ver_status,
-        "incomplete_reason": (
-            "paged_incomplete" if ver_status == "incomplete" else None
-        ),
+        "incomplete_reason": inc_reason,
         "claim_count": len(inv_items),
         "row_count": len(ev_items),
         "material_summary": [],

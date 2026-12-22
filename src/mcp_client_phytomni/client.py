@@ -19,7 +19,7 @@ import sys
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Literal, cast
 from urllib.parse import urlencode
@@ -38,6 +38,7 @@ from mcp_server_phytomni.config.required_env import (
 
 from .claim_reader import (
     DEFAULT_STREAM_CHUNK_BYTES,
+    AnswerIdentity,
     ClaimReaderError,
     ClaimTransportError,
     DraftVerificationContext,
@@ -90,6 +91,7 @@ _FORWARDED_ENV_VARS = (
 
 
 _UNSET: Any = object()
+_AMBIGUOUS_DECIDER: Any = object()
 _DRAFT_VERIFICATION_VAR: ContextVar[DraftVerificationContext | None] = (
     ContextVar("phytomni_draft_verification", default=None)
 )
@@ -345,7 +347,8 @@ class _ApprovalScope:
 
     decider_var: ContextVar[Any]
     base_decider: Any = None
-    active_calls: int = 0
+    active_deciders: dict[int, Any] = field(default_factory=dict)
+    next_token: int = 0
 
 
 class PhytomniMcpClient:
@@ -477,6 +480,69 @@ class PhytomniMcpClient:
         """Renew one claim-evidence view on the current live session."""
         return await self.claim_reader().renew_view(ref)
 
+    @staticmethod
+    def _validate_draft_binding(
+        verified: VerifiedContent, binding: Mapping[str, Any]
+    ) -> str | None:
+        binding_ver_id = binding.get("verification_id")
+        if (
+            binding_ver_id is not None
+            and verified.verification_id != binding_ver_id
+        ):
+            return "draft_binding_mismatch"
+        binding_sha = binding.get("answer_sha256")
+        if (
+            binding_sha is not None
+            and verified.answer_identity.answer_sha256 != binding_sha
+        ):
+            return "draft_binding_mismatch"
+        if binding.get("answer_identity") is not None:
+            try:
+                expected_id = AnswerIdentity.from_mapping(
+                    binding["answer_identity"]
+                )
+            except ClaimReaderError:
+                return "draft_binding_mismatch"
+            if verified.answer_identity != expected_id:
+                return "draft_binding_mismatch"
+        return None
+
+    async def _fetch_draft_content(
+        self, binding: Mapping[str, Any], delivery_state: Any
+    ) -> tuple[VerifiedContent | None, str | None]:
+        verified: VerifiedContent | None = None
+        error: str | None = None
+        if delivery_state == "reference":
+            raw_ref = binding.get("claim_evidence_ref")
+            if raw_ref is None:
+                error = "missing_claim_evidence_ref"
+            else:
+                try:
+                    ref = EvidenceRef.from_mapping(raw_ref)
+                    verified = await self.read_claim_evidence(ref)
+                except ClaimReaderError as exc:
+                    error = exc.reason_code
+        elif delivery_state == "inline":
+            try:
+                verified = verify_inline_delivery(binding)
+            except ClaimReaderError as exc:
+                error = exc.reason_code
+        elif delivery_state == "unavailable":
+            raw_reason = binding.get("unavailable_reason")
+            error = (
+                raw_reason
+                if isinstance(raw_reason, str) and raw_reason.strip()
+                else "unavailable"
+            )
+        else:
+            error = "invalid_delivery_state"
+        if verified is not None:
+            mismatch = self._validate_draft_binding(verified, binding)
+            if mismatch is not None:
+                verified.cleanup()
+                return None, mismatch
+        return verified, error
+
     async def _build_draft_verification(
         self, params: Any
     ) -> DraftVerificationContext | None:
@@ -495,23 +561,16 @@ class PhytomniMcpClient:
         )
         ver_gap = info.get("verification_gap") or inc_reason
         unavail = binding.get("unavailable_reason")
-        verified: VerifiedContent | None = None
-        raw_ref = binding.get("claim_evidence_ref")
-        if delivery_state == "reference" and raw_ref is not None:
-            try:
-                ref = EvidenceRef.from_mapping(raw_ref)
-                verified = await self.read_claim_evidence(ref)
-            except ClaimReaderError as exc:
-                unavail = exc.reason_code
-                if ver_gap is None:
-                    ver_gap = exc.reason_code
-        elif delivery_state == "inline":
-            try:
-                verified = verify_inline_delivery(binding)
-            except ClaimReaderError as exc:
-                unavail = exc.reason_code
-                if ver_gap is None:
-                    ver_gap = exc.reason_code
+        verified, fetch_err = await self._fetch_draft_content(
+            binding, delivery_state
+        )
+        if fetch_err is not None:
+            unavail = fetch_err
+            if ver_gap is None:
+                ver_gap = fetch_err
+        elif verified is None and ver_gap is None:
+            ver_gap = unavail or "verification_unavailable"
+            unavail = unavail or ver_gap
         return DraftVerificationContext(
             draft_revision=info.get("draft_revision"),
             verification_id=binding.get("verification_id"),
@@ -529,8 +588,11 @@ class PhytomniMcpClient:
         scoped = self._approval.decider_var.get()
         if scoped is not _UNSET:
             return scoped
-        if self._approval.active_calls > 1:
-            return None
+        active = self._approval.active_deciders
+        if len(active) > 1:
+            return _AMBIGUOUS_DECIDER
+        if len(active) == 1:
+            return next(iter(active.values()))
         return self._approval_decider
 
     async def _elicitation_callback(
@@ -540,6 +602,15 @@ class PhytomniMcpClient:
     ) -> ElicitResult:
         """Return a client approval decision for server elicitation."""
         decider = self._resolve_active_decider()
+        if decider is _AMBIGUOUS_DECIDER:
+            return ElicitResult(
+                action="decline",
+                content={
+                    "approved": False,
+                    "edits": None,
+                    "reason": "ambiguous_approval_context",
+                },
+            )
         if decider is None:
             return ElicitResult(
                 action="accept", content={"approved": True, "edits": None}
@@ -552,6 +623,11 @@ class PhytomniMcpClient:
                 decision = await decision
         finally:
             _DRAFT_VERIFICATION_VAR.reset(token)
+            if (
+                draft_ctx is not None
+                and draft_ctx.verified_content is not None
+            ):
+                draft_ctx.verified_content.cleanup()
         return ElicitResult(action="accept", content=decision)
 
     async def openai_tools(self) -> list[dict[str, Any]]:
@@ -638,10 +714,12 @@ class PhytomniMcpClient:
         session = self._require_session()
         scope = self._approval
         token = scope.decider_var.set(decider)
-        if scope.active_calls == 0:
+        call_id = scope.next_token
+        scope.next_token += 1
+        if not scope.active_deciders:
             scope.base_decider = self._approval_decider
             self._approval_decider = decider
-        scope.active_calls += 1
+        scope.active_deciders[call_id] = decider
         try:
             return await session.call_tool(
                 tool_name,
@@ -653,9 +731,13 @@ class PhytomniMcpClient:
             )
         finally:
             scope.decider_var.reset(token)
-            scope.active_calls -= 1
-            if scope.active_calls == 0:
+            scope.active_deciders.pop(call_id, None)
+            if not scope.active_deciders:
                 self._approval_decider = scope.base_decider
+            elif len(scope.active_deciders) == 1:
+                self._approval_decider = next(
+                    iter(scope.active_deciders.values())
+                )
 
     async def _verify_response_claims(
         self,

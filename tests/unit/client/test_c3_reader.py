@@ -419,7 +419,7 @@ async def test_reader_integrity_rejects_duplicate_cursor_and_missing() -> None:
             offset=0,
             limit=1,
             items=[inv[0]],
-            total=2,
+            total=3,
             next_cursor="cur-loop",
         ),
         ("inventory", None, "cur-loop"): make_page(
@@ -428,12 +428,13 @@ async def test_reader_integrity_rejects_duplicate_cursor_and_missing() -> None:
             offset=1,
             limit=1,
             items=[inv[1]],
-            total=2,
+            total=3,
             next_cursor="cur-loop",
         ),
     }
-    with pytest.raises(ClaimIntegrityError):
+    with pytest.raises(ClaimIntegrityError) as loop_exc:
         await read_verified(ref, PagedReader(loop_pages), mode="page")
+    assert loop_exc.value.reason_code == "duplicate_cursor"
 
     missing_pages: dict[tuple[str, str | None, str | None], dict[str, Any]] = {
         ("inventory", None, None): make_page(
@@ -446,8 +447,9 @@ async def test_reader_integrity_rejects_duplicate_cursor_and_missing() -> None:
             next_cursor="cur-missing",
         ),
     }
-    with pytest.raises(ClaimTransportError):
+    with pytest.raises(ClaimTransportError) as miss_exc:
         await read_verified(ref, PagedReader(missing_pages), mode="page")
+    assert miss_exc.value.reason_code == "page_missing"
 
     short_pages: dict[tuple[str, str | None, str | None], dict[str, Any]] = {
         ("inventory", None, None): make_page(
@@ -460,8 +462,9 @@ async def test_reader_integrity_rejects_duplicate_cursor_and_missing() -> None:
             next_cursor=None,
         ),
     }
-    with pytest.raises(ClaimIntegrityError):
+    with pytest.raises(ClaimIntegrityError) as short_exc:
         await read_verified(ref, PagedReader(short_pages), mode="page")
+    assert short_exc.value.reason_code == "missing_next_cursor"
 
 
 async def test_reader_integrity_timeout_fails_explicitly() -> None:
@@ -557,29 +560,34 @@ async def test_reader_integrity_shared_inline_and_reference() -> None:
 
 
 @pytest.mark.parametrize(
-    "bad_raw",
+    ("bad_raw", "expected_code"),
     [
-        b"\xef\xbb\xbf{}",
-        b"{}\n",
-        b'{"a":1,"a":2}',
-        b'{"a":NaN}',
-        b'{"a":Infinity}',
-        b'{"claim_text":"legacy"}',
-        b'{"s":"\\ud800"}',
+        (b"\xef\xbb\xbf{}", "bom_rejected"),
+        (b"{}\n", "non_canonical_whitespace"),
+        (b'{"a":1,"a":2}', "duplicate_json_key"),
+        (b'{"a":NaN}', "non_finite_number"),
+        (b'{"a":Infinity}', "non_finite_number"),
+        (b'{"claim_text":"legacy"}', "legacy_alias_rejected"),
+        (b'{"s":"\\ud800"}', "invalid_unicode"),
+        (b'{"b":1,"a":2}', "non_canonical_json"),
+        (b'{"a": 1}', "non_canonical_json"),
+        (b'{"a":"x\\/y"}', "non_canonical_json"),
     ],
 )
 async def test_reader_integrity_rejects_noncanonical_bytes(
     bad_raw: bytes,
+    expected_code: str,
 ) -> None:
-    """BOM, trailing newline, duplicates, NaN, Infinity, aliases fail."""
+    """BOM, whitespace, duplicates, NaN, aliases, and noncanonical fail."""
     bundle = load_fixture("empty_inventory_bundle.json")
     ref, _ = make_ref(
         bundle,
         size_bytes=len(bad_raw),
         content_sha256=sha256_hex(bad_raw),
     )
-    with pytest.raises(ClaimIntegrityError):
+    with pytest.raises(ClaimIntegrityError) as exc:
         await read_verified(ref, StreamReader(bad_raw))
+    assert exc.value.reason_code == expected_code
 
 
 def _assert_temp_parent_exists(storage_path: Path | None, root: Path) -> None:

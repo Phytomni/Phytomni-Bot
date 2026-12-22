@@ -187,6 +187,8 @@ def load_strict_json_bytes(raw: bytes) -> Any:
     except json.JSONDecodeError:
         raise ClaimIntegrityError("invalid_json") from None
     _check_utf8_strings(parsed)
+    if canonical_json_bytes(parsed) != data:
+        raise ClaimIntegrityError("non_canonical_json")
     return parsed
 
 

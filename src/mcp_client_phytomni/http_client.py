@@ -138,9 +138,11 @@ class HttpClaimEvidenceReader:
         owner: PhytomniHttpClient,
         *,
         execution_id: str | None = None,
+        service_owner: str | None = None,
     ) -> None:
         self._owner = owner
         self._execution_id = execution_id
+        self._service_owner = _normalize_service_owner(service_owner)
 
     def _path_parts(self, ref: EvidenceRef) -> tuple[str, ...]:
         exec_id = self._execution_id
@@ -161,7 +163,8 @@ class HttpClaimEvidenceReader:
     async def open_content(self, ref: EvidenceRef) -> AsyncIterator[bytes]:
         """Stream canonical bundle bytes without following any redirect."""
         async for chunk in self._owner.stream_claim_bytes(
-            self._path_parts(ref)
+            self._path_parts(ref),
+            service_owner=self._service_owner,
         ):
             yield chunk
 
@@ -177,7 +180,9 @@ class HttpClaimEvidenceReader:
         """Fetch one same-origin paginated claim-evidence response."""
         params = build_page_query_params(view, claim_id, cursor, page_size)
         return await self._owner.request_claim_json(
-            self._path_parts(ref), params=params
+            self._path_parts(ref),
+            params=params,
+            service_owner=self._service_owner,
         )
 
     async def renew_view(self, ref: EvidenceRef) -> ViewRenewalResult:
@@ -206,11 +211,13 @@ class PhytomniHttpClient:
         api_key: str,
         *,
         client: httpx.AsyncClient | None = None,
+        service_owner: str | None = None,
     ) -> None:
         self._base_url = _normalize_base_url(base_url)
         if not isinstance(api_key, str) or not api_key.strip():
             raise ValueError("api key is required")
         self._api_key = api_key
+        self._service_owner = _normalize_service_owner(service_owner)
         self._client = client
         self._owns_client = client is None
 
@@ -338,17 +345,39 @@ class PhytomniHttpClient:
         payload = await self.request_claim_json(path_parts, params=params)
         return ViewRenewalResult.from_mapping(payload)
 
+    def _claim_headers(
+        self,
+        path_parts: Sequence[str],
+        *,
+        service_owner: str | None = None,
+    ) -> dict[str, str]:
+        headers = {"Authorization": f"Bearer {self._api_key}"}
+        if path_parts and path_parts[0] == "v2":
+            owner = (
+                service_owner
+                if service_owner is not None
+                else self._service_owner
+            )
+            if owner is None:
+                raise ClaimTransportError("v2_service_owner_required")
+            headers["X-Phyto-Owner"] = owner
+        return headers
+
     async def stream_claim_bytes(
-        self, path_parts: Sequence[str]
+        self,
+        path_parts: Sequence[str],
+        *,
+        service_owner: str | None = None,
     ) -> AsyncIterator[bytes]:
         """Stream one same-origin no-redirect claim-evidence GET body."""
         url = self._claim_url(path_parts)
+        headers = self._claim_headers(path_parts, service_owner=service_owner)
         client = self._get_client()
         try:
             async with client.stream(
                 "GET",
                 url,
-                headers={"Authorization": f"Bearer {self._api_key}"},
+                headers=headers,
                 follow_redirects=False,
             ) as response:
                 _check_claim_response_status(response.status_code)
@@ -495,15 +524,17 @@ class PhytomniHttpClient:
         path_parts: Sequence[str],
         *,
         params: Mapping[str, Any],
+        service_owner: str | None = None,
     ) -> Mapping[str, Any]:
         """Issue a same-origin no-redirect GET returning a JSON object."""
         url = self._claim_url(path_parts)
+        headers = self._claim_headers(path_parts, service_owner=service_owner)
         client = self._get_client()
         try:
             async with client.stream(
                 "GET",
                 url,
-                headers={"Authorization": f"Bearer {self._api_key}"},
+                headers=headers,
                 params=dict(params),
                 follow_redirects=False,
             ) as response:
@@ -639,6 +670,19 @@ def _new_run_snapshot(
             else None
         ),
     )
+
+
+def _normalize_service_owner(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or "\r" in value
+        or "\n" in value
+    ):
+        raise ValueError("service_owner must be a non-blank header value")
+    return value.strip()
 
 
 def _normalize_base_url(value: str) -> str:

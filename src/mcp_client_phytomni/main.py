@@ -21,7 +21,11 @@ from dataclasses import replace
 from typing import Any, NoReturn, cast
 
 from .call_output import render_call_output, render_verification_summary
-from .claim_reader import validate_verification_request_mapping
+from .claim_reader import (
+    AnswerIdentity,
+    is_stale_revision,
+    validate_verification_request_mapping,
+)
 from .client import PhytomniMcpClient, server_command_from_target
 from .http_client import (
     HttpClientError,
@@ -83,15 +87,19 @@ async def _main(argv: Sequence[str] | None = None) -> int:
                 parsed_args,
                 **call_kwargs,
             )
-            print(
-                render_call_output(
-                    result.formatted,
-                    verified_claims=getattr(result, "verified_claims", None),
-                    claim_delivery_error=getattr(
-                        result, "claim_delivery_error", None
-                    ),
+            verified_claims = getattr(result, "verified_claims", None)
+            try:
+                print(
+                    render_call_output(
+                        result.formatted,
+                        verified_claims=verified_claims,
+                        claim_delivery_error=getattr(
+                            result, "claim_delivery_error", None
+                        ),
+                    )
                 )
-            )
+            finally:
+                _cleanup_verified(verified_claims)
             return 0
 
     parser.error(f"Unsupported command: {args.command}")
@@ -290,7 +298,10 @@ async def _run_http_command(args: argparse.Namespace) -> int:
                 evidence = await _fetch_run_or_evidence(
                     client, args.run_id, execution_id=execution_id
                 )
-                _print_snapshot(evidence.snapshot, evidence=evidence)
+                try:
+                    _print_snapshot(evidence.snapshot, evidence=evidence)
+                finally:
+                    _cleanup_verified(evidence.verified_claims)
                 return 1 if evidence.snapshot.status in _UNSUCCESSFUL else 0
 
             return await _follow_http_run(
@@ -321,6 +332,95 @@ async def _fetch_run_or_evidence(
     return VerifiedRunEvidence(snapshot=await client.get_run(run_id))
 
 
+def _cleanup_verified(verified: Any) -> None:
+    cleanup = getattr(verified, "cleanup", None)
+    if callable(cleanup):
+        cleanup()
+
+
+def _evidence_identity(evidence: VerifiedRunEvidence) -> AnswerIdentity | None:
+    if evidence.verified_claims is not None:
+        return evidence.verified_claims.answer_identity
+    if evidence.claim_evidence_ref is not None:
+        return evidence.claim_evidence_ref.answer_identity
+    return None
+
+
+def _is_stale_evidence(
+    latest: VerifiedRunEvidence | None, candidate: VerifiedRunEvidence
+) -> bool:
+    if latest is None:
+        return False
+    cand_id = _evidence_identity(candidate)
+    if cand_id is None:
+        return False
+    if is_stale_revision(latest.verified_claims, cand_id):
+        return True
+    if (
+        latest.verified_claims is None
+        and latest.claim_evidence_ref is not None
+    ):
+        cur = latest.claim_evidence_ref.answer_identity
+        return (
+            cur.kind == "v2"
+            and cand_id.kind == "v2"
+            and cur.execution_id == cand_id.execution_id
+            and cur.message_id == cand_id.message_id
+            and cur.output_revision is not None
+            and cand_id.output_revision is not None
+            and cand_id.output_revision < cur.output_revision
+        )
+    return False
+
+
+def _merge_follow_frame(
+    latest: RunSnapshot | None,
+    latest_evidence: VerifiedRunEvidence | None,
+    evidence: VerifiedRunEvidence,
+) -> tuple[RunSnapshot, VerifiedRunEvidence]:
+    snapshot = evidence.snapshot
+    stale_c3 = _is_stale_evidence(latest_evidence, evidence)
+    if latest and snapshot.report_revision < latest.report_revision:
+        if snapshot.status == "running":
+            snapshot = latest
+            if evidence.verified_claims is not None and (
+                latest_evidence is None
+                or evidence.verified_claims
+                is not latest_evidence.verified_claims
+            ):
+                _cleanup_verified(evidence.verified_claims)
+            return snapshot, latest_evidence or evidence
+        snapshot = replace(
+            latest,
+            status=snapshot.status,
+            degraded=latest.degraded or snapshot.degraded,
+            failure_count=(
+                snapshot.failure_count
+                if snapshot.failure_count is not None
+                else latest.failure_count
+            ),
+        )
+        _cleanup_verified(evidence.verified_claims)
+        return (
+            snapshot,
+            (
+                replace(latest_evidence, snapshot=snapshot)
+                if latest_evidence is not None
+                else VerifiedRunEvidence(snapshot=snapshot)
+            ),
+        )
+    if stale_c3 and latest_evidence is not None:
+        _cleanup_verified(evidence.verified_claims)
+        return snapshot, replace(latest_evidence, snapshot=snapshot)
+    if (
+        latest_evidence is not None
+        and latest_evidence.verified_claims is not None
+        and latest_evidence.verified_claims is not evidence.verified_claims
+    ):
+        _cleanup_verified(latest_evidence.verified_claims)
+    return snapshot, evidence
+
+
 async def _follow_http_run(
     client: PhytomniHttpClient,
     run_id: str,
@@ -334,51 +434,36 @@ async def _follow_http_run(
     latest: RunSnapshot | None = None
     latest_evidence: VerifiedRunEvidence | None = None
     visible: RunSnapshot | None = None
-    while True:
-        evidence = await _fetch_run_or_evidence(
-            client, run_id, execution_id=execution_id
-        )
-        snapshot = evidence.snapshot
-        # Run status can settle independently of the report revision.
-        if latest and snapshot.report_revision < latest.report_revision:
-            if snapshot.status == "running":
-                snapshot = latest
-                evidence = latest_evidence or evidence
-            else:
-                snapshot = replace(
-                    latest,
-                    status=snapshot.status,
-                    degraded=latest.degraded or snapshot.degraded,
-                    failure_count=(
-                        snapshot.failure_count
-                        if snapshot.failure_count is not None
-                        else latest.failure_count
-                    ),
-                )
-                evidence = (
-                    replace(latest_evidence, snapshot=snapshot)
-                    if latest_evidence is not None
-                    else VerifiedRunEvidence(snapshot=snapshot)
-                )
-        if (
-            latest is None
-            or snapshot.status != latest.status
-            or snapshot.report_revision > latest.report_revision
-        ):
-            _print_snapshot_metadata(snapshot, evidence=evidence)
-        latest = snapshot
-        latest_evidence = evidence
-        if _new_visible_report(snapshot, visible):
-            visible = snapshot
-        if snapshot.status != "running":
-            _print_snapshot_report(visible or snapshot)
-            return 1 if snapshot.status in _UNSUCCESSFUL else 0
+    try:
+        while True:
+            raw_evidence = await _fetch_run_or_evidence(
+                client, run_id, execution_id=execution_id
+            )
+            snapshot, evidence = _merge_follow_frame(
+                latest, latest_evidence, raw_evidence
+            )
+            if (
+                latest is None
+                or snapshot.status != latest.status
+                or snapshot.report_revision > latest.report_revision
+            ):
+                _print_snapshot_metadata(snapshot, evidence=evidence)
+            latest = snapshot
+            latest_evidence = evidence
+            if _new_visible_report(snapshot, visible):
+                visible = snapshot
+            if snapshot.status != "running":
+                _print_snapshot_report(visible or snapshot)
+                return 1 if snapshot.status in _UNSUCCESSFUL else 0
 
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            _print_snapshot_report(visible or snapshot)
-            return 3
-        await asyncio.sleep(min(poll_interval, remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _print_snapshot_report(visible or snapshot)
+                return 3
+            await asyncio.sleep(min(poll_interval, remaining))
+    finally:
+        if latest_evidence is not None:
+            _cleanup_verified(latest_evidence.verified_claims)
 
 
 def _new_visible_report(

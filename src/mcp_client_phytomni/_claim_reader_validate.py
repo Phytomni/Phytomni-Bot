@@ -242,12 +242,18 @@ def _validate_occurrence(occ: Mapping[str, Any]) -> set[str]:
 
 
 def _validate_claim_item(
-    item: Mapping[str, Any], seen_claims: set[str], seen_occs: set[str]
+    item: Mapping[str, Any],
+    seen_claims: set[str],
+    seen_occs: set[str],
+    *,
+    record_kind: str | None = None,
 ) -> tuple[str, str, set[str]]:
     cid = req_id(item.get("claim_id"), "claim_id")
     if cid in seen_claims:
         raise ClaimIntegrityError("duplicate_claim_id")
     seen_claims.add(cid)
+    if record_kind == "initial" and item.get("parent_binding") is not None:
+        raise ClaimIntegrityError("invalid_parent_binding")
     text = req_non_blank(item.get("text"), "claim_text")
     in_scope = item.get("in_target_scope")
     scope = item.get("scope_status")
@@ -280,11 +286,31 @@ def _validate_claim_item(
     return cid, text, item_occs
 
 
+def _validate_associations(
+    row: Mapping[str, Any],
+    allowed_occs: set[str],
+    *,
+    record_kind: str | None = None,
+) -> None:
+    for assoc in req_list(row.get("associations"), "associations"):
+        entry = req_mapping(assoc, "invalid_association")
+        source_scope = entry.get("source_scope")
+        if source_scope not in _SOURCE_SCOPES or (
+            record_kind == "initial" and source_scope == "supplement"
+        ):
+            raise ClaimIntegrityError("invalid_source_scope")
+        occ_id = entry.get("occurrence_id")
+        if occ_id is not None and occ_id not in allowed_occs:
+            raise ClaimIntegrityError("orphan_occurrence_id")
+
+
 def _validate_evidence_row(
     row: Mapping[str, Any],
     claims: Mapping[str, tuple[str, str, set[str]]],
     seen_keys: set[tuple[Any, ...]],
     rels_by_claim: dict[str, set[str]],
+    *,
+    record_kind: str | None = None,
 ) -> None:
     cid = req_id(row.get("claim_id"), "claim_id")
     if cid not in claims:
@@ -292,6 +318,12 @@ def _validate_evidence_row(
     claim_text, check_status, allowed_occs = claims[cid]
     if row.get("text") != claim_text:
         raise ClaimIntegrityError("claim_text_mismatch")
+    if check_status in (
+        "no_checkable_material",
+        "not_requested",
+        "out_of_scope",
+    ):
+        raise ClaimIntegrityError("evidence_on_noncheckable_claim")
     relation = row.get("relation")
     if relation not in _RELATIONS:
         raise ClaimIntegrityError("invalid_relation")
@@ -306,13 +338,7 @@ def _validate_evidence_row(
     ):
         raise ClaimIntegrityError("unsupported_conflict")
     rels.add(relation)
-    for assoc in req_list(row.get("associations"), "associations"):
-        entry = req_mapping(assoc, "invalid_association")
-        if entry.get("source_scope") not in _SOURCE_SCOPES:
-            raise ClaimIntegrityError("invalid_source_scope")
-        occ_id = entry.get("occurrence_id")
-        if occ_id is not None and occ_id not in allowed_occs:
-            raise ClaimIntegrityError("orphan_occurrence_id")
+    _validate_associations(row, allowed_occs, record_kind=record_kind)
 
 
 def _check_relation_shape(
@@ -337,6 +363,8 @@ def _check_relation_shape(
 def validate_two_tables(
     inventory: Sequence[Mapping[str, Any]],
     evidence: Sequence[Mapping[str, Any]],
+    *,
+    record_kind: str | None = None,
 ) -> None:
     """Enforce uniqueness, foreign keys, and conflict invariants."""
     seen_claims: set[str] = set()
@@ -344,13 +372,15 @@ def validate_two_tables(
     claims: dict[str, tuple[str, str, set[str]]] = {}
     for item in inventory:
         cid, text, item_occs = _validate_claim_item(
-            item, seen_claims, seen_occs
+            item, seen_claims, seen_occs, record_kind=record_kind
         )
         claims[cid] = (text, str(item["check_status"]), item_occs)
     seen_keys: set[tuple[Any, ...]] = set()
     rels_by_claim: dict[str, set[str]] = {}
     for row in evidence:
-        _validate_evidence_row(row, claims, seen_keys, rels_by_claim)
+        _validate_evidence_row(
+            row, claims, seen_keys, rels_by_claim, record_kind=record_kind
+        )
     for item in inventory:
         if item["has_conflict"]:
             rels = rels_by_claim.get(str(item["claim_id"]), set())
@@ -378,8 +408,14 @@ def _validate_bundle_header(
     kind = data.get("record_kind")
     if kind not in _RECORD_KINDS:
         raise ClaimIntegrityError("invalid_record_kind")
-    if (kind == "initial") != (data.get("parent_verification_id") is None):
-        raise ClaimIntegrityError("invalid_parent_verification_id")
+    raw_parent = data.get("parent_verification_id")
+    if kind == "initial":
+        if raw_parent is not None:
+            raise ClaimIntegrityError("invalid_parent_verification_id")
+    else:
+        parent_id = req_id(raw_parent, "parent_verification_id")
+        if parent_id == ver_id:
+            raise ClaimIntegrityError("invalid_parent_verification_id")
     inv_status = data.get("inventory_status")
     ver_status = data.get("verification_status")
     if inv_status not in _INVENTORY_STATUSES:
@@ -416,7 +452,7 @@ def validate_bundle_dict(
         raise ClaimIntegrityError("claim_count_mismatch")
     if row_count != len(ev) or row_count != expected.row_count:
         raise ClaimIntegrityError("row_count_mismatch")
-    validate_two_tables(inv, ev)
+    validate_two_tables(inv, ev, record_kind=str(data["record_kind"]))
     summary = summarize_bundle(data, delivery_state=expected.delivery_state)
     return dict(data), summary
 
