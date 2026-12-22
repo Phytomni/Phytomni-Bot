@@ -9,19 +9,26 @@ models, `PhytomniMcpClient` for stdio MCP sessions, and
 `PhytomniToolRouter` for OpenAI-assisted tool selection.
 """
 
+from __future__ import annotations
+
+import base64
+import inspect
 import json
 import os
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import AsyncExitStack
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, cast
+from typing import Any, Literal, cast
+from urllib.parse import urlencode
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import get_default_environment, stdio_client
 from mcp.types import ElicitResult, Tool
 from openai import AsyncOpenAI
+from pydantic import AnyUrl
 
 from mcp_server_phytomni.config.required_env import (
     REQUIRED_DEPLOYMENT_FIELDS,
@@ -29,6 +36,25 @@ from mcp_server_phytomni.config.required_env import (
     REQUIRED_OUTBOUND_FIELDS,
 )
 
+from .claim_reader import (
+    DEFAULT_STREAM_CHUNK_BYTES,
+    ClaimReaderError,
+    ClaimTransportError,
+    DraftVerificationContext,
+    EvidenceRef,
+    ReadOptions,
+    VerifiedContent,
+    ViewRenewalResult,
+    build_page_query_params,
+    extract_delivery_from_formatted,
+    extract_draft_verification_info,
+    extract_reference_from_delivery,
+    parse_json_object_bytes,
+    read_verified,
+    validate_mcp_resource_uri,
+    validate_verification_request_mapping,
+    verify_inline_delivery,
+)
 from .tool_result_formatters import (
     FormattedToolResult,
     parse_formatted_result,
@@ -63,34 +89,52 @@ _FORWARDED_ENV_VARS = (
 )
 
 
+_UNSET: Any = object()
+_DRAFT_VERIFICATION_VAR: ContextVar[DraftVerificationContext | None] = (
+    ContextVar("phytomni_draft_verification", default=None)
+)
+
+
+def current_draft_verification() -> DraftVerificationContext | None:
+    """Return the active draft verification context inside elicitation."""
+    return _DRAFT_VERIFICATION_VAR.get()
+
+
 def _resolve_call_options(
     args: tuple[Any, ...], kwargs: Mapping[str, Any]
-) -> tuple[int, Any, Any]:
-    """Normalize the historical optional MCP call arguments."""
+) -> dict[str, Any]:
+    """Normalize optional MCP call arguments."""
     names = (
         "read_timeout_seconds",
         "progress_callback",
         "approval_decider",
     )
+    extra_names = (
+        "verification",
+        "claim_temp_dir",
+        "claim_timeout_seconds",
+        "auto_verify_claims",
+    )
+    allowed = set(names).union(extra_names)
     options: dict[str, Any] = {
         "read_timeout_seconds": DEFAULT_TOOL_TIMEOUT_SECONDS,
         "progress_callback": None,
         "approval_decider": None,
+        "verification": None,
+        "claim_temp_dir": None,
+        "claim_timeout_seconds": None,
+        "auto_verify_claims": True,
     }
     if len(args) > len(names):
         raise TypeError("too many MCP call options")
     options.update(zip(names, args, strict=False))
-    unknown = set(kwargs).difference(names)
+    unknown = set(kwargs).difference(allowed)
     if unknown:
         raise TypeError(
             "unexpected MCP call options: " + ", ".join(sorted(unknown))
         )
     options.update(kwargs)
-    return (
-        options["read_timeout_seconds"],
-        options["progress_callback"],
-        options["approval_decider"],
-    )
+    return options
 
 
 class ToolCallError(RuntimeError):
@@ -122,6 +166,8 @@ class McpToolResponse:
         raw_text: Text content returned by the MCP server.
         raw_payload: JSON-decoded payload when decoding succeeds.
         formatted: Client-facing normalized response.
+        verified_claims: Verified C3 v2 evidence bundle when present.
+        claim_delivery_error: Controlled gap/error code if delivery failed.
     """
 
     tool_name: str
@@ -129,6 +175,89 @@ class McpToolResponse:
     raw_text: str
     raw_payload: Any
     formatted: FormattedToolResult
+    verified_claims: VerifiedContent | None = None
+    claim_delivery_error: str | None = None
+
+
+class McpClaimEvidenceReader:
+    """Live-session reader bound exclusively to one active MCP session."""
+
+    def __init__(
+        self, client: PhytomniMcpClient, session: ClientSession
+    ) -> None:
+        self._client = client
+        self._session = session
+        self._session_id = getattr(session, "session_id", None)
+
+    def _require_live_same_session(self) -> ClientSession:
+        active = self._client.session
+        if active is None:
+            raise ClaimTransportError("session_closed")
+        if active is not self._session:
+            raise ClaimTransportError("session_mismatch")
+        active_sid = getattr(active, "session_id", None)
+        if active_sid != self._session_id:
+            raise ClaimTransportError("session_mismatch")
+        return active
+
+    async def _read_resource_bytes(self, uri: str, artifact_id: str) -> bytes:
+        session = self._require_live_same_session()
+        validate_mcp_resource_uri(uri, expected_artifact_id=artifact_id)
+        try:
+            result = await session.read_resource(AnyUrl(uri))
+        except ClaimReaderError:
+            raise
+        except TimeoutError:
+            raise ClaimTransportError("read_timeout") from None
+        except Exception:
+            raise ClaimTransportError("mcp_resource_unavailable") from None
+        contents = getattr(result, "contents", None) or ()
+        if not contents:
+            raise ClaimTransportError("mcp_resource_empty")
+        item = contents[0]
+        returned_uri = str(getattr(item, "uri", uri))
+        validate_mcp_resource_uri(
+            returned_uri, expected_artifact_id=artifact_id
+        )
+        text = getattr(item, "text", None)
+        if isinstance(text, str):
+            return text.encode("utf-8", "strict")
+        blob = getattr(item, "blob", None)
+        if isinstance(blob, str):
+            try:
+                return base64.b64decode(blob, validate=True)
+            except ValueError:
+                raise ClaimTransportError("invalid_resource_blob") from None
+        raise ClaimTransportError("invalid_resource_content")
+
+    async def open_content(self, ref: EvidenceRef) -> AsyncIterator[bytes]:
+        """Stream bytes for ``ref`` from its bound live MCP session."""
+        uri = f"phytomni://claim-evidence/{ref.id}"
+        data = await self._read_resource_bytes(uri, ref.id)
+        for start in range(0, len(data), DEFAULT_STREAM_CHUNK_BYTES):
+            end = start + DEFAULT_STREAM_CHUNK_BYTES
+            yield data[start:end]
+
+    async def read_page(
+        self,
+        ref: EvidenceRef,
+        *,
+        view: Literal["inventory", "detail"],
+        claim_id: str | None = None,
+        cursor: str | None = None,
+        page_size: int | None = None,
+    ) -> Mapping[str, Any]:
+        """Read one paginated C3 v2 resource page on the live session."""
+        params = build_page_query_params(view, claim_id, cursor, page_size)
+        uri = f"phytomni://claim-evidence/{ref.id}?{urlencode(params)}"
+        raw = await self._read_resource_bytes(uri, ref.id)
+        return parse_json_object_bytes(raw)
+
+    async def renew_view(self, ref: EvidenceRef) -> ViewRenewalResult:
+        """Renew an authorized view reference on the same live session."""
+        uri = f"phytomni://claim-evidence/{ref.id}?view=renew"
+        raw = await self._read_resource_bytes(uri, ref.id)
+        return ViewRenewalResult.from_mapping(parse_json_object_bytes(raw))
 
 
 @dataclass(frozen=True)
@@ -210,6 +339,15 @@ def parse_tool_payload(text: str) -> Any:
         return text
 
 
+@dataclass
+class _ApprovalScope:
+    """Per-call approval callback isolation state for one MCP client."""
+
+    decider_var: ContextVar[Any]
+    base_decider: Any = None
+    active_calls: int = 0
+
+
 class PhytomniMcpClient:
     """Manage a stdio MCP session with the Phytomni server.
 
@@ -234,9 +372,14 @@ class PhytomniMcpClient:
         self.reference_resolver = reference_resolver
         self._exit_stack = AsyncExitStack()
         self._approval_decider: Any = None
+        self._approval = _ApprovalScope(
+            decider_var=ContextVar(
+                f"phytomni_decider_{id(self)}", default=_UNSET
+            )
+        )
         self.session: ClientSession | None = None
 
-    async def __aenter__(self) -> "PhytomniMcpClient":
+    async def __aenter__(self) -> PhytomniMcpClient:
         """Connect the MCP session for context-manager use.
 
         Returns:
@@ -314,18 +457,101 @@ class PhytomniMcpClient:
         response = await session.list_tools()
         return tuple(response.tools)
 
+    def claim_reader(self) -> McpClaimEvidenceReader:
+        """Return a reader bound strictly to the current live session."""
+        return McpClaimEvidenceReader(self, self._require_session())
+
+    async def read_claim_evidence(
+        self,
+        ref: EvidenceRef,
+        *,
+        mode: Literal["stream", "page"] = "stream",
+        options: ReadOptions | None = None,
+    ) -> VerifiedContent:
+        """Read and verify a C3 v2 resource before closing the session."""
+        return await read_verified(
+            ref, self.claim_reader(), mode=mode, options=options
+        )
+
+    async def renew_claim_view(self, ref: EvidenceRef) -> ViewRenewalResult:
+        """Renew one claim-evidence view on the current live session."""
+        return await self.claim_reader().renew_view(ref)
+
+    async def _build_draft_verification(
+        self, params: Any
+    ) -> DraftVerificationContext | None:
+        info = extract_draft_verification_info(params)
+        if info is None:
+            return None
+        binding = info.get("verification_binding")
+        if not isinstance(binding, Mapping):
+            binding = info
+        delivery_state = binding.get("delivery_state")
+        ver_status = info.get("verification_status") or binding.get(
+            "verification_status"
+        )
+        inc_reason = info.get("incomplete_reason") or binding.get(
+            "incomplete_reason"
+        )
+        ver_gap = info.get("verification_gap") or inc_reason
+        unavail = binding.get("unavailable_reason")
+        verified: VerifiedContent | None = None
+        raw_ref = binding.get("claim_evidence_ref")
+        if delivery_state == "reference" and raw_ref is not None:
+            try:
+                ref = EvidenceRef.from_mapping(raw_ref)
+                verified = await self.read_claim_evidence(ref)
+            except ClaimReaderError as exc:
+                unavail = exc.reason_code
+                if ver_gap is None:
+                    ver_gap = exc.reason_code
+        elif delivery_state == "inline":
+            try:
+                verified = verify_inline_delivery(binding)
+            except ClaimReaderError as exc:
+                unavail = exc.reason_code
+                if ver_gap is None:
+                    ver_gap = exc.reason_code
+        return DraftVerificationContext(
+            draft_revision=info.get("draft_revision"),
+            verification_id=binding.get("verification_id"),
+            answer_sha256=binding.get("answer_sha256"),
+            delivery_state=delivery_state,
+            verification_status=ver_status,
+            incomplete_reason=inc_reason,
+            verification_gap=ver_gap,
+            required_verification=bool(info.get("required_verification")),
+            verified_content=verified,
+            unavailable_reason=unavail,
+        )
+
+    def _resolve_active_decider(self) -> Any:
+        scoped = self._approval.decider_var.get()
+        if scoped is not _UNSET:
+            return scoped
+        if self._approval.active_calls > 1:
+            return None
+        return self._approval_decider
+
     async def _elicitation_callback(
         self,
         context: Any,
         params: Any,
     ) -> ElicitResult:
         """Return a client approval decision for server elicitation."""
-        decider = self._approval_decider
-        decision = (
-            {"approved": True, "edits": None}
-            if decider is None
-            else decider(context, params)
-        )
+        decider = self._resolve_active_decider()
+        if decider is None:
+            return ElicitResult(
+                action="accept", content={"approved": True, "edits": None}
+            )
+        draft_ctx = await self._build_draft_verification(params)
+        token = _DRAFT_VERIFICATION_VAR.set(draft_ctx)
+        try:
+            decision = _invoke_decider(decider, context, params, draft_ctx)
+            if inspect.isawaitable(decision):
+                decision = await decision
+        finally:
+            _DRAFT_VERIFICATION_VAR.reset(token)
         return ElicitResult(action="accept", content=decision)
 
     async def openai_tools(self) -> list[dict[str, Any]]:
@@ -372,34 +598,113 @@ class PhytomniMcpClient:
         Raises:
             ToolCallError: If the MCP tool returns an error result.
         """
-        read_timeout_seconds, progress_callback, approval_decider = (
-            _resolve_call_options(args, kwargs)
-        )
-        session = self._require_session()
-        previous_decider = self._approval_decider
-        self._approval_decider = approval_decider
-        try:
-            result = await session.call_tool(
-                tool_name,
-                dict(arguments),
-                read_timeout_seconds=timedelta(seconds=read_timeout_seconds),
-                progress_callback=progress_callback,
+        options = _resolve_call_options(args, kwargs)
+        call_args = dict(arguments)
+        verification = options["verification"]
+        if verification is not None:
+            call_args["verification"] = validate_verification_request_mapping(
+                verification
             )
-        finally:
-            self._approval_decider = previous_decider
+        result = await self._invoke_scoped_tool(tool_name, call_args, options)
         raw_text = _result_text(result)
         if result.isError:
             raise ToolCallError(raw_text)
-
         raw_payload = parse_tool_payload(raw_text)
-        formatted = parse_formatted_result(raw_payload)
+        verified_claims, delivery_error = await self._verify_response_claims(
+            raw_payload,
+            auto_verify=bool(options["auto_verify_claims"]),
+            read_options=ReadOptions(
+                temp_dir=options["claim_temp_dir"],
+                timeout_seconds=options["claim_timeout_seconds"],
+            ),
+        )
         return McpToolResponse(
             tool_name=tool_name,
-            arguments=dict(arguments),
+            arguments=call_args,
             raw_text=raw_text,
             raw_payload=raw_payload,
-            formatted=formatted,
+            formatted=parse_formatted_result(raw_payload),
+            verified_claims=verified_claims,
+            claim_delivery_error=delivery_error,
         )
+
+    async def _invoke_scoped_tool(
+        self,
+        tool_name: str,
+        call_args: dict[str, Any],
+        options: Mapping[str, Any],
+    ) -> Any:
+        decider = options["approval_decider"]
+        session = self._require_session()
+        scope = self._approval
+        token = scope.decider_var.set(decider)
+        if scope.active_calls == 0:
+            scope.base_decider = self._approval_decider
+            self._approval_decider = decider
+        scope.active_calls += 1
+        try:
+            return await session.call_tool(
+                tool_name,
+                call_args,
+                read_timeout_seconds=timedelta(
+                    seconds=options["read_timeout_seconds"]
+                ),
+                progress_callback=options["progress_callback"],
+            )
+        finally:
+            scope.decider_var.reset(token)
+            scope.active_calls -= 1
+            if scope.active_calls == 0:
+                self._approval_decider = scope.base_decider
+
+    async def _verify_response_claims(
+        self,
+        raw_payload: Any,
+        *,
+        auto_verify: bool,
+        read_options: ReadOptions,
+    ) -> tuple[VerifiedContent | None, str | None]:
+        """Verify public formatted claim_delivery before session closes."""
+        delivery = _extract_public_claim_delivery(raw_payload)
+        if delivery is None:
+            return None, None
+        state = delivery.get("delivery_state")
+        if state == "unavailable":
+            reason = delivery.get("unavailable_reason")
+            clean = (
+                reason
+                if isinstance(reason, str) and reason.strip()
+                else "unavailable"
+            )
+            return None, clean
+        if state == "inline":
+            try:
+                return verify_inline_delivery(delivery), None
+            except ClaimReaderError as exc:
+                return None, exc.reason_code
+        if state == "reference":
+            return await self._verify_reference_claims(
+                delivery, auto_verify=auto_verify, read_options=read_options
+            )
+        return None, "invalid_delivery_state"
+
+    async def _verify_reference_claims(
+        self,
+        delivery: Mapping[str, Any],
+        *,
+        auto_verify: bool,
+        read_options: ReadOptions,
+    ) -> tuple[VerifiedContent | None, str | None]:
+        if not auto_verify:
+            return None, "pending_fetch"
+        try:
+            ref = extract_reference_from_delivery(delivery)
+            return (
+                await self.read_claim_evidence(ref, options=read_options),
+                None,
+            )
+        except ClaimReaderError as exc:
+            return None, exc.reason_code
 
     async def close(self) -> None:
         """Close all transports owned by the client.
@@ -445,7 +750,7 @@ class PhytomniToolRouter:
         api_key_var: str = "OPENAI_API_KEY_CLIENT",
         base_url_var: str = "BASE_URL_CLIENT",
         model_var: str = "MODEL_CLIENT",
-    ) -> "PhytomniToolRouter":
+    ) -> PhytomniToolRouter:
         """Create a router from client-specific environment variables.
 
         Args:
@@ -532,6 +837,35 @@ class PhytomniToolRouter:
             tool_response=tool_response,
             follow_up_questions=tool_response.formatted.follow_up_questions,
         )
+
+
+def _extract_public_claim_delivery(
+    payload: Any,
+) -> Mapping[str, Any] | None:
+    """Read claim_delivery strictly from public formatted output, not raw."""
+    if not isinstance(payload, Mapping):
+        return None
+    formatted = payload.get("formatted")
+    target = formatted if isinstance(formatted, Mapping) else payload
+    return extract_delivery_from_formatted(target)
+
+
+def _invoke_decider(
+    decider: Any,
+    context: Any,
+    params: Any,
+    draft_ctx: DraftVerificationContext | None,
+) -> Any:
+    """Pass draft verification when accepted without breaking 2-arg hooks."""
+    if draft_ctx is None:
+        return decider(context, params)
+    try:
+        sig = inspect.signature(decider)
+    except (TypeError, ValueError):
+        return decider(context, params)
+    if "draft_verification" in sig.parameters:
+        return decider(context, params, draft_verification=draft_ctx)
+    return decider(context, params)
 
 
 def _tool_name(tool: Tool) -> str:

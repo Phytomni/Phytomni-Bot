@@ -18,11 +18,17 @@ import sys
 import time
 from collections.abc import Sequence
 from dataclasses import replace
-from typing import Any, NoReturn
+from typing import Any, NoReturn, cast
 
-from .call_output import render_call_output
+from .call_output import render_call_output, render_verification_summary
+from .claim_reader import validate_verification_request_mapping
 from .client import PhytomniMcpClient, server_command_from_target
-from .http_client import HttpClientError, PhytomniHttpClient, RunSnapshot
+from .http_client import (
+    HttpClientError,
+    PhytomniHttpClient,
+    RunSnapshot,
+    VerifiedRunEvidence,
+)
 
 _UNSUCCESSFUL = frozenset({"failed", "cancelled"})
 
@@ -67,11 +73,25 @@ async def _main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "call":
+            parsed_args = _json_object(args.arguments)
+            verification = _build_verification_request(args, parsed_args)
+            call_kwargs: dict[str, Any] = {}
+            if verification is not None:
+                call_kwargs["verification"] = verification
             result = await client.call_tool(
                 args.tool_name,
-                _json_object(args.arguments),
+                parsed_args,
+                **call_kwargs,
             )
-            print(render_call_output(result.formatted))
+            print(
+                render_call_output(
+                    result.formatted,
+                    verified_claims=getattr(result, "verified_claims", None),
+                    claim_delivery_error=getattr(
+                        result, "claim_delivery_error", None
+                    ),
+                )
+            )
             return 0
 
     parser.error(f"Unsupported command: {args.command}")
@@ -101,6 +121,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "arguments",
         help="JSON object containing tool arguments.",
     )
+    _add_verification_args(call_parser)
 
     submit_parser = subparsers.add_parser(
         "submit", help="Submit an asynchronous HTTP agent run."
@@ -110,16 +131,27 @@ def _build_parser() -> argparse.ArgumentParser:
         "arguments",
         help="JSON object containing agent arguments.",
     )
+    _add_verification_args(submit_parser)
 
     status_parser = subparsers.add_parser(
         "status", help="Read one asynchronous HTTP run snapshot."
     )
     status_parser.add_argument("run_id", help="Owner-scoped HTTP run id.")
+    status_parser.add_argument(
+        "--execution-id",
+        default=None,
+        help="Optional V2 execution id for target-content evidence reads.",
+    )
 
     follow_parser = subparsers.add_parser(
         "follow", help="Follow one asynchronous HTTP run to completion."
     )
     follow_parser.add_argument("run_id", help="Owner-scoped HTTP run id.")
+    follow_parser.add_argument(
+        "--execution-id",
+        default=None,
+        help="Optional V2 execution id for target-content evidence reads.",
+    )
     follow_parser.add_argument(
         "--poll-interval",
         type=float,
@@ -133,6 +165,91 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Maximum local wait in seconds (default: 3600.0).",
     )
     return parser
+
+
+def _add_verification_args(parser: argparse.ArgumentParser) -> None:
+    """Attach explicit C3 verification CLI options without touching query."""
+    parser.add_argument(
+        "--verification-mode",
+        choices=("auto", "all", "selected"),
+        default=None,
+        help="Explicit C3 verification mode.",
+    )
+    parser.add_argument(
+        "--verification-section",
+        action="append",
+        default=None,
+        help="Target section id for --verification-mode selected.",
+    )
+    parser.add_argument(
+        "--verification-quote",
+        action="append",
+        default=None,
+        help="Target quote text for --verification-mode selected.",
+    )
+    parser.add_argument(
+        "--verification-claim-id",
+        action="append",
+        default=None,
+        help="Target claim id for --verification-mode selected.",
+    )
+    parser.add_argument(
+        "--verification-supplement",
+        action="store_true",
+        default=False,
+        help="Request authorized independent supplemental retrieval.",
+    )
+    parser.add_argument(
+        "--verification-recheck-of",
+        default=None,
+        help="Verification id to recheck as a new immutable record.",
+    )
+
+
+def _build_verification_request(
+    args: argparse.Namespace, arguments: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Build and validate an explicit verification request mapping."""
+    mode = getattr(args, "verification_mode", None)
+    sections = getattr(args, "verification_section", None)
+    quotes = getattr(args, "verification_quote", None)
+    claim_ids = getattr(args, "verification_claim_id", None)
+    supplement = bool(getattr(args, "verification_supplement", False))
+    recheck_of = getattr(args, "verification_recheck_of", None)
+    has_targets = bool(sections or quotes or claim_ids)
+    has_cli = any(
+        (mode is not None, has_targets, supplement, recheck_of is not None)
+    )
+    embedded = arguments.get("verification")
+    if not has_cli:
+        return None
+    cli_req: dict[str, Any]
+    if recheck_of is not None:
+        cli_req = {"request_kind": "recheck", "recheck_of": recheck_of}
+        if mode is not None or has_targets or supplement:
+            raise ValueError(
+                "recheck cannot combine with mode, targets, or supplement"
+            )
+    else:
+        if mode is None:
+            raise ValueError("--verification-mode is required")
+        cli_req = {"request_kind": "initial", "mode": mode}
+        if has_targets:
+            cli_req["targets"] = {
+                key: values
+                for key, values in (
+                    ("section_ids", sections),
+                    ("quotes", quotes),
+                    ("claim_ids", claim_ids),
+                )
+                if values
+            }
+        if supplement:
+            cli_req["supplement"] = True
+    validated = validate_verification_request_mapping(cli_req)
+    if embedded is not None and embedded != validated:
+        raise ValueError("conflicting verification options")
+    return validated
 
 
 def _json_object(raw_value: str) -> dict[str, Any]:
@@ -154,28 +271,54 @@ async def _run_http_command(args: argparse.Namespace) -> int:
             raise ValueError("poll interval and wait timeout must be positive")
         async with PhytomniHttpClient(api_url, api_key) as client:
             if args.command == "submit":
+                parsed_args = _json_object(args.arguments)
+                verification = _build_verification_request(args, parsed_args)
+                submit_kwargs: dict[str, Any] = {}
+                if verification is not None:
+                    submit_kwargs["verification"] = verification
                 submitted = await client.submit(
                     args.agent,
-                    _json_object(args.arguments),
+                    parsed_args,
+                    **submit_kwargs,
                 )
                 print(submitted.run_id)
                 _print_submit_metadata(submitted.task_ids, submitted.status)
                 return 0
 
+            execution_id = getattr(args, "execution_id", None)
             if args.command == "status":
-                snapshot = await client.get_run(args.run_id)
-                _print_snapshot(snapshot)
-                return 1 if snapshot.status in _UNSUCCESSFUL else 0
+                evidence = await _fetch_run_or_evidence(
+                    client, args.run_id, execution_id=execution_id
+                )
+                _print_snapshot(evidence.snapshot, evidence=evidence)
+                return 1 if evidence.snapshot.status in _UNSUCCESSFUL else 0
 
             return await _follow_http_run(
                 client,
                 args.run_id,
                 poll_interval=args.poll_interval,
                 wait_timeout=args.wait_timeout,
+                execution_id=execution_id,
             )
     except (HttpClientError, TypeError, ValueError) as exc:
         print(f"error: {_safe_cli_line(str(exc))}", file=sys.stderr)
         return 2
+
+
+async def _fetch_run_or_evidence(
+    client: Any,
+    run_id: str,
+    *,
+    execution_id: str | None = None,
+) -> VerifiedRunEvidence:
+    """Fetch snapshot plus verified claim evidence when supported by client."""
+    fetcher = getattr(client, "fetch_run_claim_evidence", None)
+    if callable(fetcher):
+        return cast(
+            VerifiedRunEvidence,
+            await cast(Any, fetcher)(run_id, execution_id=execution_id),
+        )
+    return VerifiedRunEvidence(snapshot=await client.get_run(run_id))
 
 
 async def _follow_http_run(
@@ -184,17 +327,23 @@ async def _follow_http_run(
     *,
     poll_interval: float,
     wait_timeout: float,
+    execution_id: str | None = None,
 ) -> int:
     """Poll one run until terminal or the local monotonic deadline."""
     deadline = time.monotonic() + wait_timeout
     latest: RunSnapshot | None = None
+    latest_evidence: VerifiedRunEvidence | None = None
     visible: RunSnapshot | None = None
     while True:
-        snapshot = await client.get_run(run_id)
+        evidence = await _fetch_run_or_evidence(
+            client, run_id, execution_id=execution_id
+        )
+        snapshot = evidence.snapshot
         # Run status can settle independently of the report revision.
         if latest and snapshot.report_revision < latest.report_revision:
             if snapshot.status == "running":
                 snapshot = latest
+                evidence = latest_evidence or evidence
             else:
                 snapshot = replace(
                     latest,
@@ -206,13 +355,19 @@ async def _follow_http_run(
                         else latest.failure_count
                     ),
                 )
+                evidence = (
+                    replace(latest_evidence, snapshot=snapshot)
+                    if latest_evidence is not None
+                    else VerifiedRunEvidence(snapshot=snapshot)
+                )
         if (
             latest is None
             or snapshot.status != latest.status
             or snapshot.report_revision > latest.report_revision
         ):
-            _print_snapshot_metadata(snapshot)
+            _print_snapshot_metadata(snapshot, evidence=evidence)
         latest = snapshot
+        latest_evidence = evidence
         if _new_visible_report(snapshot, visible):
             visible = snapshot
         if snapshot.status != "running":
@@ -264,10 +419,14 @@ def _print_submit_metadata(
     print(" ".join(fields), file=sys.stderr)
 
 
-def _print_snapshot(snapshot: RunSnapshot) -> None:
+def _print_snapshot(
+    snapshot: RunSnapshot,
+    *,
+    evidence: VerifiedRunEvidence | None = None,
+) -> None:
     """Print the best report to stdout and one progress line to stderr."""
     _print_snapshot_report(snapshot)
-    _print_snapshot_metadata(snapshot)
+    _print_snapshot_metadata(snapshot, evidence=evidence)
 
 
 def _snapshot_text(snapshot: RunSnapshot) -> str | None:
@@ -293,7 +452,11 @@ def _print_snapshot_report(snapshot: RunSnapshot) -> None:
         print(f"status={snapshot.status}")
 
 
-def _print_snapshot_metadata(snapshot: RunSnapshot) -> None:
+def _print_snapshot_metadata(
+    snapshot: RunSnapshot,
+    *,
+    evidence: VerifiedRunEvidence | None = None,
+) -> None:
     """Print one status/progress/degradation line to stderr."""
     fields = [
         f"status={_safe_cli_line(snapshot.status)}",
@@ -313,6 +476,27 @@ def _print_snapshot_metadata(snapshot: RunSnapshot) -> None:
         fields.append(
             f"degraded_reason={_safe_cli_line(snapshot.degraded_reason)}"
         )
+    if evidence is not None and evidence.delivery_state is not None:
+        pending_ref = (
+            evidence.delivery_state == "reference"
+            and evidence.verified_claims is None
+            and evidence.unavailable_reason is None
+        )
+        ver_line = render_verification_summary(
+            verified_claims=(
+                None
+                if snapshot.status == "running"
+                else evidence.verified_claims
+            ),
+            claim_delivery_error=evidence.unavailable_reason,
+            verification_in_progress=(
+                snapshot.status == "running"
+                and evidence.unavailable_reason is None
+            ),
+            pending_reference=pending_ref and snapshot.status != "running",
+        )
+        if ver_line is not None:
+            fields.append(_safe_cli_line(ver_line))
     print(" ".join(fields), file=sys.stderr)
 
 

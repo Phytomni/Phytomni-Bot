@@ -218,6 +218,26 @@ _EXPECTED_NETWORK_OPERATIONS: Counter[_CallSite] = Counter(
             "client.request",
         ): 1,
         (
+            "mcp_client_phytomni/http_client.py",
+            "PhytomniHttpClient.request_claim_json",
+            "client.stream",
+        ): 1,
+        (
+            "mcp_client_phytomni/http_client.py",
+            "PhytomniHttpClient.request_claim_json",
+            "response.aiter_bytes",
+        ): 1,
+        (
+            "mcp_client_phytomni/http_client.py",
+            "PhytomniHttpClient.stream_claim_bytes",
+            "client.stream",
+        ): 1,
+        (
+            "mcp_client_phytomni/http_client.py",
+            "PhytomniHttpClient.stream_claim_bytes",
+            "response.aiter_bytes",
+        ): 1,
+        (
             "mcp_client_phytomni/client.py",
             "PhytomniMcpClient.connect",
             "self.session.initialize",
@@ -229,7 +249,7 @@ _EXPECTED_NETWORK_OPERATIONS: Counter[_CallSite] = Counter(
         ): 1,
         (
             "mcp_client_phytomni/client.py",
-            "PhytomniMcpClient.call_tool",
+            "PhytomniMcpClient._invoke_scoped_tool",
             "session.call_tool",
         ): 1,
         (
