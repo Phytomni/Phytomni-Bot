@@ -92,7 +92,7 @@ from . import factory as _factory
 from . import ratelimit as _ratelimit
 from . import relay as _relay
 from . import resolvers as _resolvers
-from ._c3_channel_hooks import expert_c3_scope
+from ._c3_channel_hooks import expert_c3_scope, resolve_http_access_context
 from .a2a import card as _a2a_card
 from .a2a import runtime as a2a_runtime
 from .a2a.executor import (
@@ -400,7 +400,15 @@ async def _route_expert_query(
         db_path=resolve_tasks_db_path(),
     )
     try:
-        with expert_c3_scope(selection.tool_name, slug, payload, arguments):
+        with expert_c3_scope(
+            selection.tool_name,
+            slug,
+            payload,
+            arguments,
+            access=resolve_http_access_context(
+                owner, _a2ui_runtime_dependencies().persistence
+            ),
+        ):
             body, status_code = await _invoke_agent_run(
                 agent=slug,
                 arguments=arguments,

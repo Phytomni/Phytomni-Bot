@@ -70,7 +70,7 @@ from ._claim_resources import register_claim_resource_handlers
 from ._claim_stream import (
     StreamClaimState,
     apply_stream_claim_evidence,
-    attach_mcp_delivery,
+    attach_merged_mcp_delivery,
     build_claim_evidence_event_value,
     chunk_content_delta,
     clarification_result,
@@ -649,16 +649,11 @@ async def _terminal_graph_events(
     """Project a final graph state into terminal AG-UI frames."""
     if final_state is None:
         return
-    state_copy = dict(final_state)
-    if (
-        not state_copy.get("final_response")
-        and isinstance(state_copy.get("main_response"), Mapping)
-        and state_copy["main_response"]
-    ):
-        state_copy["final_response"] = state_copy["main_response"]
-    merged = merge_intermediate_state(state_copy)
-    merged = attach_mcp_delivery(
-        merged, run_id=None, request_ctx_var=request_ctx
+    merged = attach_merged_mcp_delivery(
+        final_state,
+        merge_intermediate_state,
+        run_id=None,
+        request_ctx_var=request_ctx,
     )
     await _maybe_enrich_cited(tool_name, merged)
     envelope = build_tool_result_envelope(tool_name, merged)
@@ -815,7 +810,11 @@ def _envelope_payload(envelope: ToolResultEnvelope) -> dict[str, Any]:
 
 
 async def _stdio_terminal_payload(
-    tool_name: str, final_state: Mapping[str, Any] | None
+    tool_name: str,
+    final_state: Mapping[str, Any] | None,
+    *,
+    run_id: str | None = None,
+    session: Any = None,
 ) -> list[TextContent]:
     """Format a captured graph state into the stdio response."""
     if final_state is None:
@@ -825,7 +824,13 @@ async def _stdio_terminal_payload(
                 "execution": asdict(ExecutionProjection()),
             }
         )
-    merged = merge_intermediate_state(dict(final_state))
+    merged = attach_merged_mcp_delivery(
+        final_state,
+        merge_intermediate_state,
+        run_id=run_id,
+        request_ctx_var=request_ctx,
+        session=session,
+    )
     await _maybe_enrich_cited(tool_name, merged)
     envelope = build_tool_result_envelope(tool_name, merged)
     return _text_response(_envelope_payload(envelope))
@@ -886,10 +891,9 @@ async def _drive_stdio_progress(
                 session, interrupt["draft"]
             )
             final_state = await aresume_graph(target[0], run_id, decision)
-        final_state = attach_mcp_delivery(
-            final_state, run_id=run_id, request_ctx_var=request_ctx
+        return await _stdio_terminal_payload(
+            tool_name, final_state, run_id=run_id, session=session
         )
-        return await _stdio_terminal_payload(tool_name, final_state)
 
 
 async def _stream_chat_agent(

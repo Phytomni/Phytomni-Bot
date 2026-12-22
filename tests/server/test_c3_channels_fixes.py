@@ -40,6 +40,9 @@ from mcp_server_phytomni.agents.shared.claim_verification.types import (
     AccessContext,
 )
 from mcp_server_phytomni.api import a2ui_resume as a2ui_resume_mod
+from mcp_server_phytomni.api import a2ui_runtime as a2ui_runtime_mod
+from mcp_server_phytomni.api import agent_runs as agent_runs_mod
+from mcp_server_phytomni.api import app as api_app_mod
 from mcp_server_phytomni.api._c3_channel_hooks import (
     HttpC3ScopeConfig,
     attach_http_recorded_delivery,
@@ -48,6 +51,7 @@ from mcp_server_phytomni.api._c3_channel_hooks import (
     resolve_http_access_context,
     review_c3_runtime_scope,
 )
+from mcp_server_phytomni.api.agent_run_pipeline import AgentRunPreparation
 from mcp_server_phytomni.contracts.claim_evidence import (
     ClaimEvidenceContractError,
     EvidenceRef,
@@ -55,6 +59,7 @@ from mcp_server_phytomni.contracts.claim_evidence import (
 )
 from mcp_server_phytomni.mcp import app as mcp_app_mod
 from mcp_server_phytomni.mcp._claim_resources import (
+    DEFAULT_CLAIM_RESOURCE_REGISTRY,
     ClaimResourceRegistry,
     register_claim_resource_handlers,
 )
@@ -87,6 +92,10 @@ from mcp_server_phytomni.runtime.claim_store import (
     PublishBinding,
 )
 from mcp_server_phytomni.runtime.decision_events import latest_decision_event
+from mcp_server_phytomni.runtime.run_registry import (
+    RunRegistry,
+    RunRequestInfo,
+)
 
 pytestmark = pytest.mark.server
 
@@ -276,18 +285,33 @@ async def _assert_live_revocation(
     reg: ClaimResourceRegistry, sess: Any, uri: str, ver_id: str
 ) -> None:
     current_perms = {"perms": frozenset({_DOC_ID_CON})}
+    resolver_calls: list[Any] = []
     handlers: dict[str, Any] = {}
     ctx_var: ContextVar[Any] = ContextVar("live_mcp_ctx")
+
+    def _resolve(session: Any, base: AccessContext) -> AccessContext:
+        resolver_calls.append(session)
+        return AccessContext(
+            owner_id=base.owner_id,
+            tenant_id=base.tenant_id,
+            material_permissions=current_perms["perms"],
+        )
+
     register_claim_resource_handlers(
         make_capturing_resource_server(handlers),
         ctx_var,
         registry=reg,
-        access_resolver=lambda _s, base: AccessContext(
-            owner_id=base.owner_id,
-            tenant_id=base.tenant_id,
-            material_permissions=current_perms["perms"],
-        ),
+        access_resolver=_resolve,
     )
+    foreign_token = ctx_var.set(
+        SimpleNamespace(session=SimpleNamespace(session_id="foreign-sess"))
+    )
+    try:
+        with pytest.raises(McpError):
+            await handlers["read"](AnyUrl(uri))
+        assert not resolver_calls
+    finally:
+        ctx_var.reset(foreign_token)
     token = ctx_var.set(SimpleNamespace(session=sess))
     try:
         assert (
@@ -452,3 +476,221 @@ async def _assert_brief_gene_stdio_and_http_scopes(
 
 async def _noop_async() -> None:
     return None
+
+
+async def test_stdio_progress_attaches_merged_delivery_and_registers_ref(
+    monkeypatch: pytest.MonkeyPatch,
+    tasks_db_path: str,
+) -> None:
+    """Stdio terminal payload merges first and registers ref resources."""
+    large_run = make_non_v2_run(
+        SyntheticRunSpec(
+            answer_id="ans-stdio-ref",
+            verification_id="ver-stdio-ref",
+            mode="normal",
+            pad_bytes=70_000,
+        )
+    )
+    small_run = make_non_v2_run(
+        SyntheticRunSpec(
+            answer_id="ans-stdio-inl",
+            verification_id="ver-stdio-inl",
+            mode="normal",
+            pad_bytes=0,
+        )
+    )
+    payload_msg = {"choices": [{"message": {"content": "ok", "doc_list": []}}]}
+    stdio_sess = SimpleNamespace(session_id="stdio-ref-sess")
+    inline_sess = SimpleNamespace(session_id="stdio-inl-sess")
+    run_box: dict[str, Any] = {"run": large_run, "key": "final_response"}
+
+    async def _fake_ticks(
+        _app: Any, _state: Any, _run_id: str, sink: list[Any]
+    ) -> AsyncIterator[dict[str, Any]]:
+        ctx = _ph.current_primary_verification()
+        assert ctx is not None
+        ctx.recorded_runs.append(run_box["run"])
+        sink.append({run_box["key"]: payload_msg})
+        empty_ticks: tuple[dict[str, Any], ...] = ()
+        for item in empty_ticks:
+            yield item
+
+    monkeypatch.setattr(
+        mcp_app_mod, "review_stream_target", lambda *_a, **_k: (object(), {})
+    )
+    monkeypatch.setattr(mcp_app_mod, "_astream_progress_ticks", _fake_ticks)
+    monkeypatch.setattr(mcp_app_mod, "detect_interrupt", lambda *_a: None)
+    monkeypatch.setattr(
+        mcp_app_mod, "_maybe_enrich_cited", lambda *_a: _noop_async()
+    )
+    monkeypatch.setattr(
+        mcp_app_mod, "resolve_tasks_db_path", lambda: tasks_db_path
+    )
+    ref_resp = await getattr(mcp_app_mod, "_drive_stdio_progress")(
+        "ReviewAgent",
+        {"user_query": "请核验", "obs_file_list": []},
+        progress_token="tok-ref",
+        session=stdio_sess,
+        run_id="run-stdio-ref",
+    )
+    ref_body = json.loads(ref_resp[0].text)
+    assert ref_body["formatted"]["schema_version"] == 2
+    assert ref_body["formatted"]["delivery_state"] == "reference"
+    assert "claim_evidence_ref" in ref_body["formatted"]
+    assert (
+        len(DEFAULT_CLAIM_RESOURCE_REGISTRY.list_for_session(stdio_sess)) == 1
+    )
+    run_box["run"] = small_run
+    run_box["key"] = "main_response"
+    inl_resp = await getattr(mcp_app_mod, "_drive_stdio_progress")(
+        "ReviewAgent",
+        {"user_query": "请核验", "obs_file_list": []},
+        progress_token="tok-inl",
+        session=inline_sess,
+        run_id="run-stdio-inl",
+    )
+    inl_body = json.loads(inl_resp[0].text)
+    assert inl_body["formatted"]["schema_version"] == 2
+    assert inl_body["formatted"]["delivery_state"] == "inline"
+
+
+def _build_mt_review_deps(
+    tasks_db_path: str, mt_access: AccessContext
+) -> SimpleNamespace:
+    async def _fake_fmt(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {"formatted": {"answer": "ok"}, "execution": {}}
+
+    persistence = SimpleNamespace(
+        registry_factory=RunRegistry,
+        current_user=lambda: "u1",
+        tasks_db_path=lambda: tasks_db_path,
+        format_review_result=_fake_fmt,
+        current_access_context=lambda _o: mt_access,
+    )
+    graphs = SimpleNamespace(
+        validate_review=lambda raw: SimpleNamespace(
+            user_query=raw["user_query"], verification=None
+        ),
+        review_graph=object,
+        review_initial_state=lambda _args: {},
+    )
+    return SimpleNamespace(graphs=graphs, persistence=persistence)
+
+
+async def test_native_http_review_preserves_tenant_and_permissions(
+    monkeypatch: pytest.MonkeyPatch,
+    tasks_db_path: str,
+) -> None:
+    """Native HTTP Review interrupt keeps persistence tenant and perms."""
+    mt_access = AccessContext(
+        owner_id="u1",
+        tenant_id="tenant-mt",
+        material_permissions=frozenset({_DOC_ID_CON}),
+    )
+    run = make_non_v2_run(
+        SyntheticRunSpec(
+            answer_id="ans-http-mt",
+            verification_id="ver-http-mt",
+            mode="restricted",
+        )
+    )
+    captured: dict[str, Any] = {}
+
+    async def _fake_invoke_graph(
+        _graph: Any, _state: Any, **_kwargs: Any
+    ) -> dict[str, Any]:
+        pub = current_review_publisher()
+        assert isinstance(pub, StoreBackedReviewPublisher)
+        snap = pub.publish(run, draft_revision=1)
+        captured["handle_id"] = snap.handle_id
+        ctx = _ph.current_primary_verification()
+        captured["access"] = (
+            ctx.verify_kwargs.get("access_context") if ctx else None
+        )
+        return {"choices": [{"message": {"content": "ok", "doc_list": []}}]}
+
+    deps = _build_mt_review_deps(tasks_db_path, mt_access)
+    monkeypatch.setattr(api_app_mod, "current_request_user", lambda: "u1")
+    monkeypatch.setattr(
+        api_app_mod, "_a2ui_runtime_dependencies", lambda: deps
+    )
+    monkeypatch.setattr(
+        api_app_mod, "resolve_tasks_db_path", lambda: tasks_db_path
+    )
+    monkeypatch.setattr(a2ui_runtime_mod, "invoke_graph", _fake_invoke_graph)
+    monkeypatch.setattr(a2ui_runtime_mod, "detect_interrupt", lambda *_a: None)
+    prepared = AgentRunPreparation(
+        tool_name="ReviewAgent",
+        owner="u1",
+        request_info=RunRequestInfo(
+            dialogue_id="dlg-mt",
+            query="请核验",
+            tool_name="ReviewAgent",
+            request_json="{}",
+        ),
+        resolve_meta={},
+    )
+    body, status = await getattr(agent_runs_mod, "_invoke_prepared_agent_run")(
+        {
+            "agent": "review",
+            "arguments": {"user_query": "请核验", "obs_file_list": []},
+            "debug": False,
+        },
+        prepared,
+    )
+    assert status == 200 and body["status"] == "succeeded"
+    assert captured["access"] == mt_access
+    store = ClaimEvidenceStore(tasks_db_path, Path(tasks_db_path).parent)
+    same_tenant = StoreBackedReviewPublisher(store, mt_access)
+    wrong_tenant = StoreBackedReviewPublisher(
+        store, AccessContext(owner_id="u1", tenant_id="other")
+    )
+    assert same_tenant.get(captured["handle_id"]) is not None
+    assert wrong_tenant.get(captured["handle_id"]) is None
+
+
+def test_expert_scope_locks_with_access_and_http_scope_restores_kwargs(
+    tasks_db_path: str,
+) -> None:
+    """expert_c3_scope binds access and http scope restores verify_kwargs."""
+    scoped_access = AccessContext(
+        owner_id="u1",
+        tenant_id="tenant-e",
+        supplement_authorized=True,
+    )
+    req = VerificationRequest(
+        request_kind="initial", mode="all", supplement=True
+    )
+    with expert_c3_scope(
+        "KnowledgeAgent",
+        "knowledge",
+        SimpleNamespace(user_query="请核验", verification=req),
+        {"user_query": "请核验"},
+        access=scoped_access,
+    ) as plan:
+        assert plan is not None and plan.locked_at_routing is True
+        assert plan.scope.supplement_authorized is True
+        active = _ph.current_primary_verification()
+        assert active is not None
+        assert active.verify_kwargs.get("access_context") == scoped_access
+        cfg = HttpC3ScopeConfig(
+            db_path=tasks_db_path,
+            owner="u1",
+            run_id="run-restore",
+            tenant_id="tenant-e",
+        )
+        outer_ctx = _ph.PrimaryVerificationContext(
+            plan=plan, verify_kwargs={"verification_id": "keep-id"}
+        )
+        with _ph.primary_verification_scope(outer_ctx):
+            with http_c3_verification_scope("knowledge", "请核验", None, cfg):
+                assert outer_ctx.verify_kwargs.get("access_context") == (
+                    cfg.to_access()
+                )
+            assert outer_ctx.verify_kwargs == {"verification_id": "keep-id"}
+            with (
+                pytest.raises(RuntimeError),
+                http_c3_verification_scope("knowledge", "请核验", None, cfg),
+            ):
+                raise RuntimeError("boom")
+            assert outer_ctx.verify_kwargs == {"verification_id": "keep-id"}

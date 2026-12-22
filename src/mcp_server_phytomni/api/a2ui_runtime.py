@@ -29,6 +29,9 @@ from ..agents.chat.a2ui_builder import build_chat_a2ui_graph
 from ..agents.review.agent import review_stream_target
 from ..agents.review.claim_review_publisher import current_review_publisher
 from ..agents.shared.a2ui import A2UI_CUSTOM_NAME
+from ..agents.shared.claim_verification._primary_hooks import (
+    current_primary_verification,
+)
 from ..config.defaults import ChatConfig
 from ..mcp.handler_support import chat_kwargs, load_handler_runtime
 from ..mcp.result_formatting import (
@@ -325,6 +328,15 @@ async def execute_review_with_run_id(
     return ReviewExecution(run_id=run_id, status="succeeded", result=result)
 
 
+def _active_review_plan(args: ReviewAgentArgs, access: Any) -> Any:
+    active_primary = current_primary_verification()
+    if active_primary is not None and active_primary.plan is not None:
+        return active_primary.plan
+    return resolve_http_verification_plan(
+        "review", args.user_query, args.verification, access=access
+    )
+
+
 async def run_review_with_interrupt(
     *,
     arguments: dict[str, Any],
@@ -371,9 +383,7 @@ async def run_review_with_interrupt(
         )
     else:
         access = resolve_http_access_context(owner, dependencies.persistence)
-        plan = resolve_http_verification_plan(
-            "review", args.user_query, args.verification, access=access
-        )
+        plan = _active_review_plan(args, access)
         with review_c3_runtime_scope(
             dependencies.persistence.tasks_db_path(),
             owner,

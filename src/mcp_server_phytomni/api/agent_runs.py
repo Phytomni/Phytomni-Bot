@@ -60,10 +60,9 @@ from ..runtime.submission_outcome import (
 )
 from . import research_capabilities, run_lifecycle
 from ._c3_channel_hooks import (
-    HttpC3ScopeConfig,
     attach_http_recorded_delivery,
+    build_http_c3_scope_config,
     http_c3_verification_scope,
-    resolve_http_access_context,
 )
 from .agent_run_pipeline import (
     AgentRunPreflight as _AgentRunPreflight,
@@ -844,13 +843,14 @@ async def _invoke_prepared_agent_run(
     raw_ver = request["arguments"].get("verification")
     q = str(request["arguments"].get("user_query") or "")
     reserved_run_id = _attach_prepared_execution(request, prepared)
-    access = resolve_http_access_context(prepared.owner, request=request)
-    scope_cfg = HttpC3ScopeConfig(
-        db_path=_app_attr("resolve_tasks_db_path")(),
-        owner=prepared.owner,
+    scope_cfg = build_http_c3_scope_config(
+        _app_module(),
+        prepared.owner,
         run_id=reserved_run_id,
-        tenant_id=access.tenant_id,
-        material_permissions=access.material_permissions,
+        request=request,
+        bind_review_publisher=not (
+            agent == "review" and not _has_review_adapter(request)
+        ),
     )
     with http_c3_verification_scope(agent, q, raw_ver, scope_cfg) as c3_ctx:
         if agent == "review" and not _has_review_adapter(request):

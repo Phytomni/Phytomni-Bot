@@ -158,7 +158,9 @@ async def test_review_stdio_interrupt_elicits_and_resumes(
     assert resumes == [
         ("run-review", {"approved": True, "edits": None}),
     ]
-    terminal_payload.assert_awaited_once_with("ReviewAgent", resumed_state)
+    terminal_payload.assert_awaited_once_with(
+        "ReviewAgent", resumed_state, run_id="run-review", session=session
+    )
 
 
 @pytest.mark.asyncio
@@ -230,4 +232,6 @@ async def test_review_dispatch_without_progress_token_elicits_and_resumes(
         ("run-review", {"approved": True, "edits": None}),
     ]
     session.send_progress_notification.assert_not_awaited()
-    terminal_payload.assert_awaited_once_with("ReviewAgent", resumed_state)
+    terminal_payload.assert_awaited_once_with(
+        "ReviewAgent", resumed_state, run_id="run-review", session=session
+    )

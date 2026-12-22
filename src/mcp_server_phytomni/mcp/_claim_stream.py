@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -354,18 +354,44 @@ def attach_recorded_delivery(
     return updated_payload
 
 
+def attach_merged_mcp_delivery(
+    state: Mapping[str, Any],
+    merge_fn: Callable[[dict[str, Any]], dict[str, Any]],
+    *,
+    run_id: str | None = None,
+    request_ctx_var: Any = None,
+    session: Any = None,
+) -> dict[str, Any]:
+    """Promote ``main_response``, merge intermediate state, attach delivery."""
+    copy = dict(state)
+    main = copy.get("main_response")
+    if not copy.get("final_response") and isinstance(main, Mapping) and main:
+        copy["final_response"] = main
+    return attach_mcp_delivery(
+        merge_fn(copy),
+        run_id=run_id,
+        request_ctx_var=request_ctx_var,
+        session=session,
+    )
+
+
 def attach_mcp_delivery(
     result: Any,
     *,
     run_id: str | None,
     request_ctx_var: Any = None,
     access: AccessContext | None = None,
+    session: Any = None,
 ) -> Any:
     """Encode recorded MCP run and register session resource when present."""
     ctx = current_primary_verification()
     if ctx is None or not ctx.recorded_runs:
         return result
-    session = _active_mcp_session(request_ctx_var)
+    active_session = (
+        session
+        if session is not None
+        else _active_mcp_session(request_ctx_var)
+    )
     active_access = (
         access
         if access is not None
@@ -375,7 +401,7 @@ def attach_mcp_delivery(
         result,
         ctx=ctx,
         config=DeliveryAttachmentConfig(
-            access=active_access, run_id=run_id, session=session
+            access=active_access, run_id=run_id, session=active_session
         ),
     )
 
@@ -474,6 +500,7 @@ __all__ = [
     "StreamClaimState",
     "apply_stream_claim_evidence",
     "attach_mcp_delivery",
+    "attach_merged_mcp_delivery",
     "attach_recorded_delivery",
     "build_claim_evidence_event_value",
     "chunk_content_delta",

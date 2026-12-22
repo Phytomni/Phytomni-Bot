@@ -181,6 +181,9 @@ class ClaimResourceRegistry:
         *,
         session: Any,
         access: AccessContext | None = None,
+        access_resolver: (
+            Callable[[Any, AccessContext], AccessContext] | None
+        ) = None,
     ) -> bytes:
         """Read authorized canonical bytes, page, or renewed view."""
         artifact_id, query = _parse_claim_uri(uri)
@@ -189,7 +192,12 @@ class ClaimResourceRegistry:
             raise ClaimNotFoundError("resource_not_found")
         if session is None or _session_key_for(session) != entry.session_key:
             raise ClaimAccessDeniedError("session_mismatch")
-        active_access = entry.access if access is None else access
+        if access is not None:
+            active_access = access
+        elif access_resolver is not None:
+            active_access = access_resolver(session, entry.access)
+        else:
+            active_access = entry.access
         if active_access.owner_id != entry.access.owner_id:
             raise ClaimAccessDeniedError("owner_mismatch")
         view = query["view"]
@@ -303,15 +311,8 @@ def register_claim_resource_handlers(
                 )
             ) from None
         try:
-            artifact_id, _ = _parse_claim_uri(uri)
-            entry = registry.entry_for(artifact_id)
-            live_access = (
-                access_resolver(session, entry.access)
-                if access_resolver is not None and entry is not None
-                else None
-            )
             return registry.read_resource(
-                uri, session=session, access=live_access
+                uri, session=session, access_resolver=access_resolver
             )
         except ClaimStoreError as exc:
             raise _to_mcp_error(exc) from None

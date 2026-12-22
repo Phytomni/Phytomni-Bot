@@ -31,6 +31,7 @@ from ..agents.shared.claim_verification.request import (
     resolve_request,
     sanitize_brief_gene_identifier,
 )
+from ..agents.shared.claim_verification.service import VerifyAnswerKwargs
 from ..agents.shared.claim_verification.types import (
     AccessContext,
     AdmissionOptions,
@@ -73,6 +74,7 @@ class HttpC3ScopeConfig:
     run_id: str | None = None
     tenant_id: str | None = None
     material_permissions: frozenset[str] = frozenset()
+    bind_review_publisher: bool = True
 
     def to_access(self) -> AccessContext:
         """Build the immutable ``AccessContext`` for this HTTP request."""
@@ -246,6 +248,50 @@ def resolve_http_access_context(
     return AccessContext(owner_id=owner)
 
 
+def build_http_c3_scope_config(
+    app_module: Any,
+    owner: str,
+    *,
+    run_id: str | None = None,
+    request: Mapping[str, Any] | None = None,
+    bind_review_publisher: bool = True,
+) -> HttpC3ScopeConfig:
+    """Build an ``HttpC3ScopeConfig`` resolving app persistence access."""
+    deps_factory = getattr(app_module, "_a2ui_runtime_dependencies", None)
+    persistence = (
+        getattr(deps_factory(), "persistence", None)
+        if callable(deps_factory)
+        else None
+    )
+    access = resolve_http_access_context(
+        owner, persistence=persistence, request=request
+    )
+    return HttpC3ScopeConfig(
+        db_path=app_module.resolve_tasks_db_path(),
+        owner=owner,
+        run_id=run_id,
+        tenant_id=access.tenant_id,
+        material_permissions=access.material_permissions,
+        bind_review_publisher=bind_review_publisher,
+    )
+
+
+@contextmanager
+def _temporary_access_context(
+    kwargs: VerifyAnswerKwargs, access: AccessContext
+) -> Iterator[None]:
+    had_key = "access_context" in kwargs
+    previous = kwargs.get("access_context")
+    kwargs["access_context"] = access
+    try:
+        yield
+    finally:
+        if had_key:
+            kwargs["access_context"] = previous
+        else:
+            kwargs.pop("access_context", None)
+
+
 def attach_and_lock_expert_verification(
     tool_name: str,
     slug: str,
@@ -269,19 +315,33 @@ def expert_c3_scope(
     slug: str,
     payload: Any,
     arguments: dict[str, Any],
+    *,
+    access: AccessContext | None = None,
 ) -> Iterator[VerificationPlan | None]:
     """Validate, lock, and bind C3 verification around routed Expert calls."""
-    plan = attach_and_lock_expert_verification(
-        tool_name,
+    if payload.verification is not None:
+        attach_verification_argument(
+            tool_name, arguments, payload.verification
+        )
+    if slug.strip().lower() not in _COVERED_AGENTS:
+        yield None
+        return
+    plan = resolve_http_verification_plan(
         slug,
         payload.user_query,
-        arguments,
         payload.verification,
+        access=access,
+        locked_at_routing=True,
     )
     if plan is None:
         yield None
         return
-    with primary_verification_scope(PrimaryVerificationContext(plan=plan)):
+    verify_kwargs: VerifyAnswerKwargs = (
+        {"access_context": access} if access is not None else {}
+    )
+    with primary_verification_scope(
+        PrimaryVerificationContext(plan=plan, verify_kwargs=verify_kwargs)
+    ):
         yield plan
 
 
@@ -316,8 +376,14 @@ def http_c3_verification_scope(
                 )
             )
         elif "access_context" not in active_ctx.verify_kwargs:
-            active_ctx.verify_kwargs["access_context"] = access
-        if agent == "review" and current_review_publisher() is None:
+            stack.enter_context(
+                _temporary_access_context(active_ctx.verify_kwargs, access)
+            )
+        if (
+            config.bind_review_publisher
+            and agent == "review"
+            and current_review_publisher() is None
+        ):
             publisher = build_review_store_publisher(
                 config.db_path,
                 config.owner,
@@ -364,6 +430,7 @@ __all__ = [
     "attach_and_lock_expert_verification",
     "attach_http_recorded_delivery",
     "attach_verification_argument",
+    "build_http_c3_scope_config",
     "build_review_store_publisher",
     "expert_c3_scope",
     "http_c3_verification_scope",
