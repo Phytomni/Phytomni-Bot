@@ -185,12 +185,13 @@ def test_resume_request_declares_optional_target_fields() -> None:
 
 
 async def _assert_pause_then_approve(
-    graph: Any,
+    runtime: tuple[Any, InMemoryReviewPublisher],
     seed: dict[str, Any],
     tid: str,
     draft_v1: str,
     calls: list[str],
 ) -> None:
+    graph, pub = runtime
     calls.clear()
     paused = await ainvoke_graph(graph, seed, thread_id=tid)
     draft = cast(dict[str, Any], detect_interrupt(paused, tid))["draft"]
@@ -211,6 +212,15 @@ async def _assert_pause_then_approve(
     assert detect_interrupt(resumed, tid) is None
     assert calls == ["verify"]
     assert resumed["c3_pending_draft"]["verification_id"] == ver_id
+    expected = extract_review_raw_citation_bindings(draft_v1, _lit_docs())
+    assert expected == (("[document 001]", "paper-alpha"),)
+    assert [tuple(p) for p in resumed["c3_raw_citation_bindings"]] == list(
+        expected
+    )
+    snap = pub.get(resumed["c3_pending_draft"]["handle_id"])
+    assert snap is not None and snap.run is not None
+    assert snap.run.answer is not None
+    assert snap.run.answer.raw_citation_map == expected
 
 
 async def test_missing_or_mismatched_pending_draft_verifies_outside_approval(
@@ -237,6 +247,7 @@ async def test_missing_or_mismatched_pending_draft_verifies_outside_approval(
             "verification_id": "ver-old",
             "draft_revision": 1,
         },
+        "c3_raw_citation_bindings": [("[document 002]", "paper-beta")],
     }
     try:
         with (
@@ -244,10 +255,10 @@ async def test_missing_or_mismatched_pending_draft_verifies_outside_approval(
             review_publisher_scope(pub),
         ):
             await _assert_pause_then_approve(
-                graph, seed_miss, "c3-fix-missing", draft_v1, calls
+                (graph, pub), seed_miss, "c3-fix-missing", draft_v1, calls
             )
             await _assert_pause_then_approve(
-                graph, seed_stale, "c3-fix-mismatch", draft_v1, calls
+                (graph, pub), seed_stale, "c3-fix-mismatch", draft_v1, calls
             )
     finally:
         await _close_saver(saver)
@@ -347,8 +358,8 @@ def _assert_rebound_preserves_gap(
         raw_citation_map=(("[document:1]", "paper-alpha"),),
     )
     rebound = rebind_verification_run(snap.run, ans_renum, human_approved=True)
-    if rebound is not None and rebound.delivery is not None:
-        assert rebound.delivery.verification_gap == orig_gap
+    assert rebound is not None and rebound.delivery is not None
+    assert rebound.delivery.verification_gap == orig_gap
 
 
 async def test_e2_approval_and_rebind_preserve_exact_gap_code(

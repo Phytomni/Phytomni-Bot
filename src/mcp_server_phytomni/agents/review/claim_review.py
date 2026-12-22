@@ -602,7 +602,11 @@ async def prepare_approval_interrupt(
         pending, Mapping
     ):
         return {"draft": summary_text}, {}
-    return {}, {"c3_needs_reapproval": True, "approval_pending": True}
+    return {}, {
+        "c3_needs_reapproval": True,
+        "approval_pending": True,
+        "c3_raw_citation_bindings": None,
+    }
 
 
 def rebind_follow_up_draft(

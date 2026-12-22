@@ -152,7 +152,7 @@ class DeepResearchState(ParallelDispatchState):
     # Internal C3 draft verification state (excluded from public IO).
     c3_draft_revision: int
     c3_pre_renumber_docs: list[dict[str, Any]]
-    c3_raw_citation_bindings: list[tuple[str, str]]
+    c3_raw_citation_bindings: list[tuple[str, str]] | None
     c3_pending_draft: dict[str, Any] | None
     c3_review_outcome: dict[str, Any] | None
     c3_needs_reapproval: bool
@@ -222,7 +222,7 @@ def build_initial_review_state(
         "report_revision": 0,
         "c3_draft_revision": 0,
         "c3_pre_renumber_docs": [],
-        "c3_raw_citation_bindings": [],
+        "c3_raw_citation_bindings": None,
         "c3_pending_draft": None,
         "c3_review_outcome": None,
         "c3_needs_reapproval": False,
