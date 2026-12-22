@@ -138,6 +138,8 @@ def _check_binding_target(
         and supplied.get("answer_identity") != expected_ident
     ):
         raise StaleApprovalError("stale approval target: answer_identity")
+    if "draft_revision" in supplied:
+        _check_revision_target(supplied, pending.get("draft_revision"))
 
 
 def _pending_from_mapping(
@@ -167,13 +169,14 @@ def validate_pending_draft_target(
     resume_payload: Any,
     *,
     summary_content: str | None = None,
+    require_target: bool = False,
 ) -> None:
     """Reject stale or mismatched approval targets before resuming."""
     payload = resume_payload if isinstance(resume_payload, Mapping) else {}
     has_target = any(key in payload for key in _TARGET_FIELD_KEYS)
     pending = _pending_from_mapping(pending_draft)
     if pending is None:
-        if has_target:
+        if has_target or require_target:
             raise StaleApprovalError(
                 "stale approval target: no pending verified draft"
             )
@@ -185,6 +188,10 @@ def validate_pending_draft_target(
         ):
             raise StaleApprovalError("stale approval target: draft modified")
     if not has_target:
+        if require_target:
+            raise StaleApprovalError(
+                "stale approval target: missing required target"
+            )
         return
     expected_sha = pending.get("answer_sha256")
     expected_ver = pending.get("verification_id")
@@ -210,33 +217,51 @@ def validate_pending_draft_target(
     _check_binding_target(payload, pending)
 
 
+def _extract_http_resume_map(
+    payload: Mapping[str, Any] | Any,
+) -> Mapping[str, Any]:
+    if isinstance(payload, Mapping):
+        return payload
+    dumped = (
+        payload.model_dump(mode="json")
+        if hasattr(payload, "model_dump")
+        else {}
+    )
+    fields_set = getattr(payload, "model_fields_set", None)
+    merged: dict[str, Any] = {}
+    if isinstance(dumped, Mapping):
+        for key, value in dumped.items():
+            if (
+                key in _TARGET_FIELD_KEYS
+                and isinstance(fields_set, (set, frozenset))
+                and key not in fields_set
+            ):
+                continue
+            merged[key] = value
+    raw_dict = getattr(payload, "__dict__", None)
+    if isinstance(raw_dict, Mapping):
+        for key in _TARGET_FIELD_KEYS:
+            if key in raw_dict and (
+                not isinstance(fields_set, (set, frozenset))
+                or key in fields_set
+            ):
+                merged[key] = raw_dict[key]
+    extra = getattr(payload, "model_extra", None)
+    if isinstance(extra, Mapping):
+        for key in _TARGET_FIELD_KEYS:
+            if key in extra:
+                merged[key] = extra[key]
+    return merged
+
+
 def validate_http_resume_target(
     stored_result: Mapping[str, Any] | None,
     payload: Mapping[str, Any] | Any,
+    *,
+    require_target: bool = False,
 ) -> None:
     """Validate an HTTP resume request against a stored Review pause."""
-    if isinstance(payload, Mapping):
-        resume_map: Mapping[str, Any] = payload
-    else:
-        raw_dict = getattr(payload, "__dict__", None)
-        dumped = (
-            payload.model_dump(mode="json")
-            if hasattr(payload, "model_dump")
-            else {}
-        )
-        merged: dict[str, Any] = (
-            dict(dumped) if isinstance(dumped, Mapping) else {}
-        )
-        if isinstance(raw_dict, Mapping):
-            for key in _TARGET_FIELD_KEYS:
-                if key in raw_dict:
-                    merged[key] = raw_dict[key]
-        extra = getattr(payload, "model_extra", None)
-        if isinstance(extra, Mapping):
-            for key in _TARGET_FIELD_KEYS:
-                if key in extra:
-                    merged[key] = extra[key]
-        resume_map = merged
+    resume_map = _extract_http_resume_map(payload)
     draft: Mapping[str, Any] | None = None
     if isinstance(stored_result, Mapping):
         interrupt = stored_result.get("interrupt")
@@ -244,7 +269,9 @@ def validate_http_resume_target(
             cand = interrupt.get("draft")
             if isinstance(cand, Mapping):
                 draft = cand
-    validate_pending_draft_target(draft, resume_map)
+    validate_pending_draft_target(
+        draft, resume_map, require_target=require_target
+    )
 
 
 async def ahas_checkpoint(app: Any, thread_id: str) -> bool:

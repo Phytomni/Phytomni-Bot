@@ -52,6 +52,7 @@ from .claim_review_publisher import (
     ReviewDraftSnapshot,
     ReviewVerificationPublisher,
     get_review_publisher,
+    is_delivery_retrievable,
     resolve_delivery_fields,
     resolve_verification_status,
     review_publisher_scope,
@@ -393,11 +394,7 @@ def _reassess_with_approval(
     run = snapshot.run
     if run is None:
         return None
-    retrievable = (
-        run.delivery.delivery_state != "unavailable"
-        if run.delivery is not None
-        else True
-    )
+    retrievable = is_delivery_retrievable(run)
     return assess_delivery(
         run.plan, run, retrievable, human_approved=human_approved
     )
@@ -528,30 +525,68 @@ async def handle_review_resume(
     )
     if rebound_delta is not None:
         return rebound_delta
-    reverified = await _verify_review_draft_bound(
-        agent,
-        (
-            str(state.get("original_user_query") or ""),
-            edited_text,
-            docs,
-            new_rev,
-        ),
-        raw_citation_bindings=edited_map,
-    )
     return {
-        **reverified,
         "summary_content": edited_text,
+        "c3_pre_renumber_docs": [dict(doc) for doc in docs],
+        "c3_raw_citation_bindings": list(edited_map),
+        "c3_pending_draft": None,
         "approval_decision": {},
         "approval_pending": True,
         "c3_needs_reapproval": True,
     }
 
 
+async def verify_draft_node(
+    agent: Any,
+    state: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Commit draft verification into checkpoint state before pausing."""
+    pending = state.get("c3_pending_draft")
+    summary_text = str(state.get("summary_content") or "")
+    if isinstance(pending, Mapping):
+        expected_sha = pending.get("answer_sha256")
+        if (
+            isinstance(pending.get("pause_payload"), Mapping)
+            and isinstance(expected_sha, str)
+            and _sha256_text(summary_text) == expected_sha
+        ):
+            return {"c3_needs_reapproval": False}
+    docs = state.get("c3_pre_renumber_docs") or [
+        *(state.get("all_raw_doc_list") or ()),
+        *(state.get("add_doc_list") or ()),
+    ]
+    raw_bindings: tuple[tuple[str, str], ...] | None = None
+    if state.get("c3_needs_reapproval") is True:
+        saved = state.get("c3_raw_citation_bindings")
+        if isinstance(saved, Sequence) and not isinstance(saved, (str, bytes)):
+            raw_bindings = tuple(
+                (pair[0], pair[1])
+                for pair in saved
+                if isinstance(pair, Sequence)
+                and not isinstance(pair, (str, bytes))
+                and len(pair) == 2
+                and isinstance(pair[0], str)
+                and isinstance(pair[1], str)
+            )
+    next_rev = int(state.get("c3_draft_revision") or 0) + 1
+    return await _verify_review_draft_bound(
+        agent,
+        (
+            str(state.get("original_user_query") or ""),
+            summary_text,
+            docs,
+            next_rev,
+        ),
+        raw_citation_bindings=raw_bindings,
+    )
+
+
 async def prepare_approval_interrupt(
     agent: Any,
     state: Mapping[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Return ``(interrupt_payload, state_delta)`` without duplicate runs."""
+    """Return ``(interrupt_payload, state_delta)`` without verifying here."""
+    del agent
     pending = state.get("c3_pending_draft")
     summary_text = str(state.get("summary_content") or "")
     if isinstance(pending, Mapping):
@@ -567,19 +602,7 @@ async def prepare_approval_interrupt(
         pending, Mapping
     ):
         return {"draft": summary_text}, {}
-    docs = state.get("c3_pre_renumber_docs") or [
-        *(state.get("all_raw_doc_list") or ()),
-        *(state.get("add_doc_list") or ()),
-    ]
-    next_rev = int(state.get("c3_draft_revision") or 0) + 1
-    delta = await verify_review_draft(
-        agent,
-        user_query=str(state.get("original_user_query") or ""),
-        draft_text=summary_text,
-        docs=docs,
-        draft_revision=next_rev,
-    )
-    return dict(delta["c3_pending_draft"]["pause_payload"]), delta
+    return {}, {"c3_needs_reapproval": True, "approval_pending": True}
 
 
 def rebind_follow_up_draft(
@@ -657,5 +680,6 @@ __all__ = [
     "rebind_verification_run",
     "review_publisher_scope",
     "validate_pending_draft_target",
+    "verify_draft_node",
     "verify_review_draft",
 ]

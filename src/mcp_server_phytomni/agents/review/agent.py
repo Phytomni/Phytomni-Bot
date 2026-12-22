@@ -81,6 +81,9 @@ from .claim_review import (
     handle_review_resume,
     prepare_approval_interrupt,
 )
+from .claim_review import (
+    verify_draft_node as run_verify_draft_node,
+)
 from .conversation import (
     ReviewClarificationError,
     ReviewConversationAdapter,
@@ -92,6 +95,7 @@ from .helpers import build_review_chat_kwargs
 from .planning import ReviewPlanningMixin
 from .report import ReviewReportMixin
 from .state import (
+    C3_INTERNAL_STATE_KEYS,
     DeepResearchInput,
     DeepResearchOutput,
     DeepResearchState,
@@ -233,16 +237,24 @@ class DeepResearchAgent(
         """Call the configured LLM through the public review seam."""
         return await self._chat(prompt, response_format_override)
 
+    async def verify_draft_node(
+        self, state: DeepResearchState
+    ) -> dict[str, Any]:
+        """Verify and checkpoint pending draft identity before pausing."""
+        return await run_verify_draft_node(self, state)
+
     async def approval_node(self, state: DeepResearchState) -> dict[str, Any]:
         """Pause for human approval of the synthesized summary."""
+        pause_payload, pause_delta = await prepare_approval_interrupt(
+            self, state
+        )
+        if pause_delta.get("c3_needs_reapproval") is True:
+            return pause_delta
         emit_progress("awaiting_approval", 0, detail="awaiting human review")
         scope, digest, prop = _decision_events.begin_review_approval(
             state, current_execution_boundary()
         )
         observe_approval_pause(state)
-        pause_payload, pause_delta = await prepare_approval_interrupt(
-            self, state
-        )
         paused_state = (
             cast(DeepResearchState, {**dict(state), **pause_delta})
             if pause_delta
@@ -253,9 +265,14 @@ class DeepResearchAgent(
         c3_delta = await handle_review_resume(
             self, paused_state, decision, next_round
         )
-        _decision_events.finish_review_approval(
-            scope, decision, draft_digest=digest, proposal=prop, state=state
-        )
+        if c3_delta.get("c3_needs_reapproval") is not True:
+            _decision_events.finish_review_approval(
+                scope,
+                decision,
+                draft_digest=digest,
+                proposal=prop,
+                state=state,
+            )
         next_delta: dict[str, Any] = {
             **pause_delta,
             "approval_decision": decision,
@@ -288,7 +305,7 @@ class DeepResearchAgent(
             ``"follow_up_prep_node"`` or ``"summary_prep_node"``.
         """
         if state.get("c3_needs_reapproval") is True:
-            return "approval_node"
+            return "verify_draft_node"
         decision = state.get("approval_decision") or {}
         round_ = state.get("a2ui_round") or 0
         if decision.get("cancelled") is True:
@@ -758,12 +775,7 @@ class DeepResearchAgent(
                 "review_operation",
                 "report_artifact_id",
                 "report_revision",
-                "c3_draft_revision",
-                "c3_pre_renumber_docs",
-                "c3_raw_citation_bindings",
-                "c3_pending_draft",
-                "c3_review_outcome",
-                "c3_needs_reapproval",
+                *C3_INTERNAL_STATE_KEYS,
             },
         )
 

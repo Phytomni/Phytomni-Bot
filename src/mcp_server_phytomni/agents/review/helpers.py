@@ -182,6 +182,23 @@ def _is_database_doc(doc: Mapping[str, Any]) -> bool:
     return mat_type == "database_annotation"
 
 
+def _index_review_docs(
+    doc_list: Sequence[Mapping[str, Any]],
+) -> tuple[
+    dict[str, tuple[int, Mapping[str, Any]]],
+    dict[int, tuple[int, Mapping[str, Any]]],
+]:
+    by_id: dict[str, tuple[int, Mapping[str, Any]]] = {}
+    by_num: dict[int, tuple[int, Mapping[str, Any]]] = {}
+    for idx, doc in enumerate(doc_list, start=1):
+        raw_id = doc.get("doc_id")
+        if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+            by_num.setdefault(raw_id, (idx, doc))
+        elif isinstance(raw_id, str) and raw_id.strip():
+            by_id.setdefault(raw_id.strip(), (idx, doc))
+    return by_id, by_num
+
+
 def extract_review_raw_citation_bindings(
     summary_text: str,
     doc_list: Sequence[Mapping[str, Any]],
@@ -193,37 +210,31 @@ def extract_review_raw_citation_bindings(
     """
     if not summary_text or not doc_list:
         return ()
-    by_id: dict[str, tuple[int, Mapping[str, Any]]] = {}
-    by_num: dict[int, tuple[int, Mapping[str, Any]]] = {}
-    for idx, doc in enumerate(doc_list, start=1):
-        raw_id = doc.get("doc_id")
-        if isinstance(raw_id, int) and not isinstance(raw_id, bool):
-            by_num.setdefault(raw_id, (idx, doc))
-        elif isinstance(raw_id, str) and raw_id.strip():
-            by_id.setdefault(raw_id.strip(), (idx, doc))
+    by_id, by_num = _index_review_docs(doc_list)
     bindings: list[tuple[str, str]] = []
     seen: set[str] = set()
     for tag in re.findall(CITATION_PATTERN, summary_text):
         if tag in seen:
             continue
-        norm_id = _normalize_citation_id(tag.strip("[]"))
-        hit = by_id.get(norm_id)
-        if hit is None or _is_database_doc(hit[1]):
-            continue
-        stable_id = _resolve_doc_id(hit[1], hit[0])
-        bindings.append((tag, stable_id))
         seen.add(tag)
+        raw_inner = tag.strip("[]")
+        hit = by_id.get(_normalize_citation_id(raw_inner)) or by_id.get(
+            raw_inner
+        )
+        if hit is not None and not _is_database_doc(hit[1]):
+            bindings.append((tag, _resolve_doc_id(hit[1], hit[0])))
     for match in _NUMBERED_TAG_PATTERN.finditer(summary_text):
         tag = match.group(0)
-        if tag in seen:
+        raw_num = match.group(1) or match.group(2) or match.group(3)
+        if tag in seen or (
+            match.group(3) is not None and raw_num.startswith("0")
+        ):
             continue
-        num = int(match.group(1) or match.group(2) or match.group(3))
-        hit = by_num.get(num)
-        if hit is None and 1 <= num <= len(doc_list):
-            hit = (num, doc_list[num - 1])
-        if hit is None or _is_database_doc(hit[1]):
-            continue
-        stable_id = _resolve_doc_id(hit[1], hit[0])
-        bindings.append((tag, stable_id))
-        seen.add(tag)
+        num = int(raw_num)
+        hit = by_num.get(num) or (
+            (num, doc_list[num - 1]) if 1 <= num <= len(doc_list) else None
+        )
+        if hit is not None and not _is_database_doc(hit[1]):
+            bindings.append((tag, _resolve_doc_id(hit[1], hit[0])))
+            seen.add(tag)
     return tuple(bindings)

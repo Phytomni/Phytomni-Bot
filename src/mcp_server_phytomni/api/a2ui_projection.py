@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from dataclasses import asdict
 from typing import Any
 
+from ..agents.review.state import C3_INTERNAL_STATE_KEYS
 from ..agents.shared.a2ui import (
     A2uiSurfaceValidationError,
     build_review_a2ui_interrupt,
@@ -118,7 +119,10 @@ async def format_review_result(
     any A2UI pause/resume, so the stored result matches the blocking
     cited-tool envelope.
     """
-    raw_payload = merge_intermediate_state(final_state)
+    raw_payload = merge_intermediate_state(
+        final_state,
+        extra_excluded_keys=C3_INTERNAL_STATE_KEYS,
+    )
     await _maybe_enrich_cited("ReviewAgent", raw_payload)
     envelope = build_tool_result_envelope(
         "ReviewAgent",

@@ -920,9 +920,13 @@ async def _assert_http_stale_409(
     monkeypatch.setattr(
         api_app_mod, "SQLiteExecutionReservationRepository", _fake_repo
     )
-    stale_req = ResumeRequest.model_validate({"approved": True, "edits": None})
-    req_dict: Any = vars(stale_req)
-    req_dict["expected_answer_sha256"] = "a" * 64
+    stale_req = ResumeRequest.model_validate(
+        {
+            "approved": True,
+            "edits": None,
+            "expected_answer_sha256": "a" * 64,
+        }
+    )
     resume_fn = getattr(api_app_mod, "_resume_review_run")
     with pytest.raises(HTTPException) as exc_info:
         await resume_fn(thread_id="thr-stale-http", payload=stale_req)

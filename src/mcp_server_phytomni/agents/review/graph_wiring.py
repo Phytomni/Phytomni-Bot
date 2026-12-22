@@ -36,6 +36,7 @@ def wire_review_graph(
     workflow.add_node("plan_query_post_node", agent.plan_query_post_node)
     workflow.add_node("summary_prep_node", agent.summary_prep_node)
     workflow.add_node("summary_post_node", agent.summary_post_node)
+    workflow.add_node("verify_draft_node", agent.verify_draft_node)
     workflow.add_node("follow_up_prep_node", agent.follow_up_prep_node)
     workflow.add_node("follow_up_post_node", agent.follow_up_post_node)
     workflow.add_node("approval_node", agent.approval_node)
@@ -122,14 +123,15 @@ def wire_review_graph(
     workflow.add_edge("draft_reduce_node", "review_results_dispatch")
     workflow.add_edge("review_results_reduce_node", "revised_dispatch")
     workflow.add_edge("revised_reduce_node", "summary_prep_node")
-    workflow.add_edge("summary_post_node", "approval_node")
+    workflow.add_edge("summary_post_node", "verify_draft_node")
+    workflow.add_edge("verify_draft_node", "approval_node")
     workflow.add_conditional_edges(
         "approval_node",
         make_async_router(agent.route_after_approval),
         {
             "follow_up_prep_node": "follow_up_prep_node",
             "summary_prep_node": "summary_prep_node",
-            "approval_node": "approval_node",
+            "verify_draft_node": "verify_draft_node",
         },
     )
     workflow.add_edge("follow_up_post_node", END)

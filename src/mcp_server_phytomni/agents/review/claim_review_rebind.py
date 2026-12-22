@@ -28,6 +28,7 @@ from ..shared.claim_verification.types import (
     VerificationRecordMeta,
     VerificationRun,
 )
+from .claim_review_publisher import is_delivery_retrievable
 from .helpers import _normalize_citation_id
 
 _CITATION_TOKEN_RE = re.compile(
@@ -409,11 +410,7 @@ def _assemble_rebound_run(
         if human_approved is None and run.delivery is not None
         else bool(human_approved)
     )
-    retrievable = (
-        run.delivery.delivery_state != "unavailable"
-        if run.delivery is not None
-        else True
-    )
+    retrievable = is_delivery_retrievable(run)
     delivery = assess_delivery(
         run.plan, draft, retrievable, human_approved=approved_flag
     )

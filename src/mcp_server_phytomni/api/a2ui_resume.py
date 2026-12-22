@@ -706,6 +706,25 @@ def _prepare_review_resume_context(
     )
 
 
+def _build_review_resume_payload(payload: ResumeRequest) -> dict[str, Any]:
+    """Translate a validated ``ResumeRequest`` into the graph payload."""
+    resume_payload: dict[str, Any] = {
+        "approved": payload.approved,
+        "edits": payload.edits,
+    }
+    provided = payload.model_dump(mode="json", exclude_unset=True)
+    for key in (
+        "expected_answer_sha256",
+        "expected_verification_id",
+        "expected_draft_revision",
+        "expected_answer_id",
+        "verification_binding",
+    ):
+        if key in provided:
+            resume_payload[key] = provided[key]
+    return resume_payload
+
+
 async def resume_review_run(
     *,
     thread_id: str,
@@ -725,7 +744,7 @@ async def resume_review_run(
     prior_surface = context.prior_surface
     assert prior_surface is not None
     validate_a2ui_surface(prior_surface)
-    resume_payload = {"approved": payload.approved, "edits": payload.edits}
+    resume_payload = _build_review_resume_payload(payload)
     op_id = current_decision_operation_id() or (
         f"review-resume:{content_digest(resume_payload)}"
     )

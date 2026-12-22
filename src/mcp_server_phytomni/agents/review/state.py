@@ -21,6 +21,7 @@ import operator
 from typing import (
     Annotated,
     Any,
+    Final,
     Required,
     TypedDict,
 )
@@ -28,6 +29,17 @@ from typing import (
 from ...runtime.locale import SupportedLocale
 from ..shared.options import resolve_agent_locale
 from ..shared.parallel_dispatch import ParallelDispatchState
+
+C3_INTERNAL_STATE_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "c3_draft_revision",
+        "c3_pre_renumber_docs",
+        "c3_raw_citation_bindings",
+        "c3_pending_draft",
+        "c3_review_outcome",
+        "c3_needs_reapproval",
+    }
+)
 
 
 class DeepResearchInput(TypedDict, total=False):

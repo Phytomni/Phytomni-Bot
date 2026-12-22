@@ -239,6 +239,14 @@ def resolve_verification_status(
     return status, reason
 
 
+def is_delivery_retrievable(run: VerificationRun) -> bool:
+    """Return False only when delivery already recorded non-retrievable."""
+    delivery = run.delivery
+    if delivery is None or delivery.assessment is None:
+        return True
+    return delivery.assessment.verification_gap != "result_not_retrievable"
+
+
 def resolve_delivery_fields(
     run: VerificationRun,
     claim_evidence_ref: EvidenceRef | None,
@@ -412,6 +420,7 @@ __all__ = [
     "SnapshotStatus",
     "answer_id_from_identity",
     "get_review_publisher",
+    "is_delivery_retrievable",
     "resolve_delivery_fields",
     "resolve_verification_status",
     "review_publisher_scope",

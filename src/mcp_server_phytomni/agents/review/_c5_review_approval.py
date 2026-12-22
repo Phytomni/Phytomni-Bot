@@ -396,14 +396,18 @@ def observe_approval_resume(
         or dec_map.get("approval_origin")
         in ("auto_approve", "product_auto_approve")
     )
-    outcome, classified_route = _classify_approval_branch(
-        dec_map, next_round, auto_approve=is_auto
-    )
-    next_route = (
-        resolved_route
-        if resolved_route in ("follow_up_prep_node", "summary_prep_node")
-        else classified_route
-    )
+    if resolved_route in ("approval_node", "verify_draft_node"):
+        outcome = "edited_reverify_repause"
+        next_route = resolved_route
+    else:
+        outcome, classified_route = _classify_approval_branch(
+            dec_map, next_round, auto_approve=is_auto
+        )
+        next_route = (
+            resolved_route
+            if resolved_route in ("follow_up_prep_node", "summary_prep_node")
+            else classified_route
+        )
     stage_info = _allocate_approval_stage(pair[0], pair[1], outcome, dec_map)
     stage_payload = _build_approval_stage_payload(
         pair,

@@ -366,12 +366,13 @@ REVIEW_CHAT_MOUNT_TOPOLOGY = ChatMountTopology(
         "revised_worker_node",
         "summary_post_node",
         "summary_prep_node",
+        "verify_draft_node",
     },
     expected_edges={
         ("__start__", "plan_query_prep_node", False),
-        ("approval_node", "approval_node", True),
         ("approval_node", "follow_up_prep_node", True),
         ("approval_node", "summary_prep_node", True),
+        ("approval_node", "verify_draft_node", True),
         ("chat", "follow_up_post_node", True),
         ("chat", "plan_query_post_node", True),
         ("chat", "summary_post_node", True),
@@ -391,8 +392,9 @@ REVIEW_CHAT_MOUNT_TOPOLOGY = ChatMountTopology(
         ("revised_dispatch", "revised_worker_node", True),
         ("revised_reduce_node", "summary_prep_node", False),
         ("revised_worker_node", "revised_reduce_node", False),
-        ("summary_post_node", "approval_node", False),
+        ("summary_post_node", "verify_draft_node", False),
         ("summary_prep_node", "chat", False),
+        ("verify_draft_node", "approval_node", False),
     },
 )
 

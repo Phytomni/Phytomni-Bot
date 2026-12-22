@@ -478,10 +478,20 @@ class ResumeRequest(BaseModel):
     Attributes:
         approved: Human approval decision returned to the paused graph.
         edits: Optional free-form revision instructions.
+        expected_answer_sha256: Optional SHA-256 of the draft being decided.
+        expected_verification_id: Optional verification ID being decided.
+        expected_draft_revision: Optional draft revision being decided.
+        expected_answer_id: Optional answer identifier being decided.
+        verification_binding: Optional binding payload echoed by caller.
     """
 
     approved: bool
     edits: str | None = None
+    expected_answer_sha256: str | None = None
+    expected_verification_id: str | None = None
+    expected_draft_revision: int | None = None
+    expected_answer_id: str | None = None
+    verification_binding: dict[str, Any] | None = None
 
 
 class A2uiActionRequest(BaseModel):

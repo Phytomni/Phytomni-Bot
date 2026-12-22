@@ -427,3 +427,85 @@ async def test_review_chat_completion_interrupt_body(
     assert body["status"] == "input_required"
     assert body["id"] == body["interrupt"]["thread_id"]
     assert body["run_id"] == body["interrupt"]["thread_id"]
+
+
+async def test_resume_http_rejects_stale_target_and_forwards_valid(
+    api_client: httpx.AsyncClient,
+    issued_api_key: str,
+    tasks_db_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real resume route returns 409 on stale target and forwards valid."""
+    sha = "a" * 64
+    run_id = "run-c3-target-http"
+    stored_result = {
+        "interrupt": {
+            "thread_id": run_id,
+            "draft": {
+                "a2ui": confirm_surface(
+                    f"{run_id}-surface",
+                    title="Review approval",
+                    body="Review approval required.",
+                ),
+                "answer_sha256": sha,
+                "verification_id": "ver-live-1",
+                "draft_revision": 2,
+                "answer_id": "ans-live-1",
+            },
+        },
+        "status": "input_required",
+    }
+    seed_waiting_execution(
+        tasks_db_path,
+        run_id=run_id,
+        owner="u1",
+        agent="review",
+        result=stored_result,
+    )
+    stale_resp = await api_client.post(
+        f"/v1/runs/{run_id}/resume",
+        headers={"Authorization": f"Bearer {issued_api_key}"},
+        json={
+            "approved": True,
+            "expected_answer_sha256": "b" * 64,
+            "expected_verification_id": "ver-live-1",
+        },
+    )
+    assert stale_resp.status_code == 409
+
+    forwarded: list[dict[str, Any]] = []
+
+    async def _has_checkpoint(_app: Any, _thread_id: str) -> bool:
+        return True
+
+    async def _resume_graph(
+        _app: Any, _thread_id: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        forwarded.append(dict(payload))
+        return {
+            "final_response": {"choices": [{"message": {"content": "ok"}}]}
+        }
+
+    monkeypatch.setattr(
+        api_app_module, "_has_graph_checkpoint", _has_checkpoint
+    )
+    monkeypatch.setattr(api_app_module, "_review_stream_app", object)
+    monkeypatch.setattr(api_app_module, "_resume_paused_run", _resume_graph)
+
+    ok_resp = await api_client.post(
+        f"/v1/runs/{run_id}/resume",
+        headers={"Authorization": f"Bearer {issued_api_key}"},
+        json={
+            "approved": True,
+            "expected_answer_sha256": sha,
+            "expected_verification_id": "ver-live-1",
+            "expected_draft_revision": 2,
+            "expected_answer_id": "ans-live-1",
+        },
+    )
+    assert ok_resp.status_code == 200, ok_resp.text
+    assert len(forwarded) == 1
+    assert forwarded[0]["expected_answer_sha256"] == sha
+    assert forwarded[0]["expected_verification_id"] == "ver-live-1"
+    assert forwarded[0]["expected_draft_revision"] == 2
+    assert forwarded[0]["expected_answer_id"] == "ans-live-1"
