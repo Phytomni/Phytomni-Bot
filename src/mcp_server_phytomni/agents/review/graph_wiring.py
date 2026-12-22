@@ -129,6 +129,7 @@ def wire_review_graph(
         {
             "follow_up_prep_node": "follow_up_prep_node",
             "summary_prep_node": "summary_prep_node",
+            "approval_node": "approval_node",
         },
     )
     workflow.add_edge("follow_up_post_node", END)

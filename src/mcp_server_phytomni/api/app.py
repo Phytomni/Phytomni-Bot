@@ -68,6 +68,10 @@ from ..runtime.execution_reservation_v2 import (
     SQLiteExecutionReservationRepository,
 )
 from ..runtime.locale import current_effective_locale
+from ..runtime.resume import (
+    StaleApprovalError,
+    validate_http_resume_target,
+)
 from ..runtime.resume import ahas_checkpoint as _runtime_has_checkpoint
 from ..runtime.run_registry import (
     RunRecord,
@@ -611,6 +615,10 @@ async def _resume_review_run(
             status_code=409,
             detail="execution runtime agent mismatch",
         )
+    try:
+        validate_http_resume_target(record.result, payload)
+    except StaleApprovalError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     encoded = payload.model_dump_json().encode("utf-8")
     action_hash = hashlib.sha256(encoded).hexdigest()[:16]
     try:

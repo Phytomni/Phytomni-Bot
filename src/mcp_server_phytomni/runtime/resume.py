@@ -13,6 +13,7 @@ protocol inputs into a :data:`ResumePayload`, mirroring the
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Mapping
 from typing import Any, TypedDict
@@ -28,6 +29,18 @@ logger = logging.getLogger(__name__)
 ResumePayload = dict[str, Any]
 
 _INTERRUPT_KEY = "__interrupt__"
+_PENDING_DRAFT_KEY = "c3_pending_draft"
+_TARGET_FIELD_KEYS: tuple[str, ...] = (
+    "expected_answer_sha256",
+    "answer_sha256",
+    "expected_verification_id",
+    "verification_id",
+    "expected_draft_revision",
+    "draft_revision",
+    "expected_answer_id",
+    "answer_id",
+    "verification_binding",
+)
 
 
 class InterruptInfo(TypedDict):
@@ -45,6 +58,193 @@ class InterruptInfo(TypedDict):
 
 class NoCheckpointError(RuntimeError):
     """Raised when resuming a thread that has no stored pause point."""
+
+
+class StaleApprovalError(ValueError):
+    """Raised when a resume decision targets an outdated or altered draft."""
+
+
+def _sha256_utf8(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "strict")).hexdigest()
+
+
+def _extract_answer_id(pending: Mapping[str, Any]) -> str | None:
+    raw = pending.get("answer_id")
+    if isinstance(raw, str) and raw:
+        return raw
+    ident = pending.get("answer_identity")
+    if isinstance(ident, Mapping):
+        if ident.get("kind") == "non_v2" and isinstance(
+            ident.get("answer_id"), str
+        ):
+            return ident["answer_id"]
+        if ident.get("kind") == "v2":
+            return (
+                f"{ident.get('execution_id')}:"
+                f"{ident.get('message_id')}:"
+                f"{ident.get('output_revision')}"
+            )
+    return None
+
+
+def _check_str_target(
+    payload: Mapping[str, Any],
+    keys: tuple[str, ...],
+    expected: str | None,
+    label: str,
+) -> None:
+    for key in keys:
+        if key not in payload:
+            continue
+        supplied = payload.get(key)
+        if not isinstance(supplied, str) or supplied != expected:
+            raise StaleApprovalError(f"stale approval target: {label}")
+
+
+def _check_revision_target(
+    payload: Mapping[str, Any],
+    expected: Any,
+) -> None:
+    for key in ("expected_draft_revision", "draft_revision"):
+        if key not in payload:
+            continue
+        supplied = payload.get(key)
+        if (
+            isinstance(supplied, bool)
+            or not isinstance(supplied, int)
+            or isinstance(expected, bool)
+            or not isinstance(expected, int)
+            or supplied != expected
+        ):
+            raise StaleApprovalError("stale approval target: draft_revision")
+
+
+def _check_binding_target(
+    payload: Mapping[str, Any],
+    pending: Mapping[str, Any],
+) -> None:
+    if "verification_binding" not in payload:
+        return
+    supplied = payload.get("verification_binding")
+    if not isinstance(supplied, Mapping):
+        raise StaleApprovalError("invalid approval verification_binding")
+    if supplied.get("answer_sha256") != pending.get("answer_sha256"):
+        raise StaleApprovalError("stale approval target: answer_sha256")
+    if supplied.get("verification_id") != pending.get("verification_id"):
+        raise StaleApprovalError("stale approval target: verification_id")
+    expected_ident = pending.get("answer_identity")
+    if (
+        isinstance(expected_ident, Mapping)
+        and supplied.get("answer_identity") != expected_ident
+    ):
+        raise StaleApprovalError("stale approval target: answer_identity")
+
+
+def _pending_from_mapping(
+    raw: Mapping[str, Any] | None,
+) -> Mapping[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    if isinstance(raw.get("verification_binding"), Mapping):
+        binding = raw["verification_binding"]
+        return {
+            "answer_sha256": raw.get("answer_sha256")
+            or binding.get("answer_sha256"),
+            "verification_id": raw.get("verification_id")
+            or binding.get("verification_id"),
+            "draft_revision": raw.get("draft_revision"),
+            "answer_id": raw.get("answer_id"),
+            "answer_identity": raw.get("answer_identity")
+            or binding.get("answer_identity"),
+        }
+    if "answer_sha256" in raw and "verification_id" in raw:
+        return raw
+    return None
+
+
+def validate_pending_draft_target(
+    pending_draft: Mapping[str, Any] | None,
+    resume_payload: Any,
+    *,
+    summary_content: str | None = None,
+) -> None:
+    """Reject stale or mismatched approval targets before resuming."""
+    payload = resume_payload if isinstance(resume_payload, Mapping) else {}
+    has_target = any(key in payload for key in _TARGET_FIELD_KEYS)
+    pending = _pending_from_mapping(pending_draft)
+    if pending is None:
+        if has_target:
+            raise StaleApprovalError(
+                "stale approval target: no pending verified draft"
+            )
+        return
+    if isinstance(summary_content, str):
+        expected_sha = pending.get("answer_sha256")
+        if isinstance(expected_sha, str) and (
+            _sha256_utf8(summary_content) != expected_sha
+        ):
+            raise StaleApprovalError("stale approval target: draft modified")
+    if not has_target:
+        return
+    expected_sha = pending.get("answer_sha256")
+    expected_ver = pending.get("verification_id")
+    _check_str_target(
+        payload,
+        ("expected_answer_sha256", "answer_sha256"),
+        expected_sha if isinstance(expected_sha, str) else None,
+        "answer_sha256",
+    )
+    _check_str_target(
+        payload,
+        ("expected_verification_id", "verification_id"),
+        expected_ver if isinstance(expected_ver, str) else None,
+        "verification_id",
+    )
+    _check_revision_target(payload, pending.get("draft_revision"))
+    _check_str_target(
+        payload,
+        ("expected_answer_id", "answer_id"),
+        _extract_answer_id(pending),
+        "answer_id",
+    )
+    _check_binding_target(payload, pending)
+
+
+def validate_http_resume_target(
+    stored_result: Mapping[str, Any] | None,
+    payload: Mapping[str, Any] | Any,
+) -> None:
+    """Validate an HTTP resume request against a stored Review pause."""
+    if isinstance(payload, Mapping):
+        resume_map: Mapping[str, Any] = payload
+    else:
+        raw_dict = getattr(payload, "__dict__", None)
+        dumped = (
+            payload.model_dump(mode="json")
+            if hasattr(payload, "model_dump")
+            else {}
+        )
+        merged: dict[str, Any] = (
+            dict(dumped) if isinstance(dumped, Mapping) else {}
+        )
+        if isinstance(raw_dict, Mapping):
+            for key in _TARGET_FIELD_KEYS:
+                if key in raw_dict:
+                    merged[key] = raw_dict[key]
+        extra = getattr(payload, "model_extra", None)
+        if isinstance(extra, Mapping):
+            for key in _TARGET_FIELD_KEYS:
+                if key in extra:
+                    merged[key] = extra[key]
+        resume_map = merged
+    draft: Mapping[str, Any] | None = None
+    if isinstance(stored_result, Mapping):
+        interrupt = stored_result.get("interrupt")
+        if isinstance(interrupt, Mapping):
+            cand = interrupt.get("draft")
+            if isinstance(cand, Mapping):
+                draft = cand
+    validate_pending_draft_target(draft, resume_map)
 
 
 async def ahas_checkpoint(app: Any, thread_id: str) -> bool:
@@ -133,13 +333,31 @@ async def aresume_graph(
 
     Raises:
         NoCheckpointError: When the thread has no stored pause point.
+        StaleApprovalError: When ``resume_payload`` targets an outdated
+            or mismatched pending draft.
     """
     config = build_runnable_config(thread_id)
     checkpointer = getattr(app, "checkpointer", None)
-    if checkpointer is not None and not await ahas_checkpoint(app, thread_id):
-        raise NoCheckpointError(
-            f"No checkpoint found for thread " f"{thread_id!r}"
+    if checkpointer is not None:
+        checkpoint = await checkpointer.aget(config)
+        if checkpoint is None:
+            raise NoCheckpointError(
+                f"No checkpoint found for thread " f"{thread_id!r}"
+            )
+        channel_values = (
+            checkpoint.get("channel_values")
+            if isinstance(checkpoint, Mapping)
+            else None
         )
+        if isinstance(channel_values, Mapping):
+            raw_summary = channel_values.get("summary_content")
+            validate_pending_draft_target(
+                channel_values.get(_PENDING_DRAFT_KEY),
+                resume_payload,
+                summary_content=(
+                    raw_summary if isinstance(raw_summary, str) else None
+                ),
+            )
     return await invoke_graph(
         app,
         Command(resume=resume_payload),

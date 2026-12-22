@@ -369,6 +369,7 @@ REVIEW_CHAT_MOUNT_TOPOLOGY = ChatMountTopology(
     },
     expected_edges={
         ("__start__", "plan_query_prep_node", False),
+        ("approval_node", "approval_node", True),
         ("approval_node", "follow_up_prep_node", True),
         ("approval_node", "summary_prep_node", True),
         ("chat", "follow_up_post_node", True),

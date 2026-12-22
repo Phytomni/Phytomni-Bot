@@ -472,7 +472,8 @@ async def test_opt_in_post_hoc_verifier_toggle_review() -> None:
             },
         )
     )
-    assert sum_off == {"summary_content": "Review [document 001]."}
+    assert sum_off["summary_content"] == "Review [document 001]."
+    assert "final_response" not in sum_off
     assert not probe_off.chat_calls
 
     probe_on = _ReviewProbe(verify_enabled=True)

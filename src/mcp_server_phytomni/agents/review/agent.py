@@ -76,6 +76,11 @@ from ._c5_review import (
     review_unit_scope,
 )
 from .arun_options import resolve_arun_options
+from .claim_review import (
+    InMemoryReviewPublisher,
+    handle_review_resume,
+    prepare_approval_interrupt,
+)
 from .conversation import (
     ReviewClarificationError,
     ReviewConversationAdapter,
@@ -175,6 +180,7 @@ class DeepResearchAgent(
             knowledge_config=self.review_config,
             sensitive_config=self.sensitive_config,
         )
+        self._c3_publisher = InMemoryReviewPublisher()
         self.app = self._build_graph()
 
     def _build_graph(self):
@@ -234,15 +240,28 @@ class DeepResearchAgent(
             state, current_execution_boundary()
         )
         observe_approval_pause(state)
-        decision = interrupt({"draft": state["summary_content"]})
+        pause_payload, pause_delta = await prepare_approval_interrupt(
+            self, state
+        )
+        paused_state = (
+            cast(DeepResearchState, {**dict(state), **pause_delta})
+            if pause_delta
+            else state
+        )
+        decision = interrupt(pause_payload)
+        next_round = next_a2ui_round(paused_state.get("a2ui_round"))
+        c3_delta = await handle_review_resume(
+            self, paused_state, decision, next_round
+        )
         _decision_events.finish_review_approval(
             scope, decision, draft_digest=digest, proposal=prop, state=state
         )
-        next_round = next_a2ui_round(state.get("a2ui_round"))
         next_delta: dict[str, Any] = {
+            **pause_delta,
             "approval_decision": decision,
             "approval_pending": False,
             "a2ui_round": next_round,
+            **c3_delta,
         }
         next_state = cast(DeepResearchState, {**dict(state), **next_delta})
         observe_approval_resume(
@@ -268,6 +287,8 @@ class DeepResearchAgent(
         Returns:
             ``"follow_up_prep_node"`` or ``"summary_prep_node"``.
         """
+        if state.get("c3_needs_reapproval") is True:
+            return "approval_node"
         decision = state.get("approval_decision") or {}
         round_ = state.get("a2ui_round") or 0
         if decision.get("cancelled") is True:
@@ -737,6 +758,12 @@ class DeepResearchAgent(
                 "review_operation",
                 "report_artifact_id",
                 "report_revision",
+                "c3_draft_revision",
+                "c3_pre_renumber_docs",
+                "c3_raw_citation_bindings",
+                "c3_pending_draft",
+                "c3_review_outcome",
+                "c3_needs_reapproval",
             },
         )
 

@@ -261,7 +261,7 @@ async def test_summary_post_node_strips_backticks() -> None:
 
     result = await agent.summary_post_node(state)
 
-    assert result == {"summary_content": "Final report text"}
+    assert result["summary_content"] == "Final report text"
 
 
 async def test_summary_post_node_scrubs_overclaim_and_scope_paste() -> None:
@@ -311,7 +311,7 @@ async def test_summary_post_node_preserves_content_contract(
         cast(DeepResearchState, {"chat_response": _chat_response(content)})
     )
 
-    assert result == {"summary_content": expected}
+    assert result["summary_content"] == expected
 
 
 async def test_summary_post_node_falls_back_on_empty() -> None:
@@ -321,7 +321,7 @@ async def test_summary_post_node_falls_back_on_empty() -> None:
 
     result = await agent.summary_post_node(state)
 
-    assert result == {"summary_content": "No summary generated"}
+    assert result["summary_content"] == "No summary generated"
 
 
 @pytest.mark.parametrize(
@@ -344,7 +344,7 @@ async def test_summary_post_node_handles_malformed_response_shapes(
         cast(DeepResearchState, {"chat_response": response})
     )
 
-    assert result == {"summary_content": "No summary generated"}
+    assert result["summary_content"] == "No summary generated"
 
 
 async def test_summary_post_node_uses_common_message_content(
@@ -358,7 +358,7 @@ async def test_summary_post_node_uses_common_message_content(
         cast(DeepResearchState, {"chat_response": response})
     )
 
-    assert result == {"summary_content": "A"}
+    assert result["summary_content"] == "A"
 
 
 async def test_follow_up_renumbers_and_attaches_follow_ups() -> None:

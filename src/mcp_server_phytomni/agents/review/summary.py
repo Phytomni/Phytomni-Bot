@@ -36,6 +36,10 @@ from ._c5_review import (
     observe_summary_post,
     review_subcall_role_scope,
 )
+from .claim_review import (
+    rebind_follow_up_draft,
+    verify_review_draft,
+)
 from .helpers import build_review_chat_kwargs, renumber_citations_with_evidence
 from .manuscript import scrub_review_manuscript
 from .planning import MIN_REVIEW_DIMENSIONS
@@ -160,13 +164,21 @@ class ReviewSummaryMixin:
         verify_enabled = bool(
             getattr(self.review_config, "CLAIM_EVIDENCE_VERIFY_ENABLED", False)
         )
-        if not verify_enabled:
-            observe_summary_post(state, scrubbed)
-            return {"summary_content": scrubbed}
         docs = [
             *(state.get("all_raw_doc_list") or ()),
             *(state.get("add_doc_list") or ()),
         ]
+        next_rev = int(state.get("c3_draft_revision") or 0) + 1
+        c3_delta = await verify_review_draft(
+            self,
+            user_query=str(state.get("original_user_query") or ""),
+            draft_text=scrubbed,
+            docs=docs,
+            draft_revision=next_rev,
+        )
+        if not verify_enabled:
+            observe_summary_post(state, scrubbed)
+            return {"summary_content": scrubbed, **c3_delta}
         max_claims = int(
             getattr(self.review_config, "CLAIM_EVIDENCE_MAX_CLAIMS", 16)
         )
@@ -189,10 +201,11 @@ class ReviewSummaryMixin:
         )
         observe_summary_post(state, scrubbed)
         if not claims:
-            return {"summary_content": scrubbed}
+            return {"summary_content": scrubbed, **c3_delta}
         return {
             "summary_content": scrubbed,
             "final_response": {"claim_evidence": list(claims)},
+            **c3_delta,
         }
 
     async def follow_up_prep_node(
@@ -257,6 +270,11 @@ class ReviewSummaryMixin:
             "chat_payload": chat_payload,
             "pending_post": "follow_up_post_node",
         }
+        delta.update(
+            rebind_follow_up_draft(
+                self, state, formatted_text, ordered_doc_list
+            )
+        )
         if rebound_claims:
             delta["final_response"] = {"claim_evidence": list(rebound_claims)}
         return delta

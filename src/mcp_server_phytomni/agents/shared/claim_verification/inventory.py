@@ -346,7 +346,7 @@ def _extract_clause_proposal(
         quote=quote,
         span=TextSpan(trimmed[0], trimmed[1], section_id),
         context=raw_text[slice(sent.start, sent.end)],
-        qualifiers=extract_qualifiers(quote),
+        qualifiers=extract_qualifiers(quote, known_refs),
     )
 
 
@@ -467,7 +467,7 @@ def _validate_proposal(
         qualifiers=quals,
         citation_refs=raw_item.citation_refs,
     )
-    check_semantic_preservation(normalized)
+    check_semantic_preservation(normalized, known_refs=frozenset(lookup))
     containing = next(
         (s for s in sentences if s.start <= span.start and span.end <= s.end),
         None,

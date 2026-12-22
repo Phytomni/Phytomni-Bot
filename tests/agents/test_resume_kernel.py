@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
 
@@ -13,9 +15,12 @@ from mcp_server_phytomni.runtime.langgraph_runner import (
 )
 from mcp_server_phytomni.runtime.resume import (
     NoCheckpointError,
+    StaleApprovalError,
     ahas_checkpoint,
     aresume_graph,
     detect_interrupt,
+    validate_http_resume_target,
+    validate_pending_draft_target,
 )
 from tests.support.resume_graph import build_resume_app
 
@@ -64,3 +69,105 @@ async def test_aresume_graph_unknown_thread_raises() -> None:
     app = build_resume_app(MemorySaver())
     with pytest.raises(NoCheckpointError):
         await aresume_graph(app, "never-started", {"approved": True})
+
+
+def test_validate_pending_draft_target_edge_cases() -> None:
+    """Pending-draft validation enforces identity, binding, and digest."""
+    sha = "a" * 64
+    non_v2_pending = {
+        "answer_sha256": sha,
+        "verification_id": "ver-1",
+        "draft_revision": 2,
+        "answer_identity": {
+            "kind": "non_v2",
+            "answer_id": "ans-1",
+            "answer_sha256": sha,
+        },
+    }
+    validate_pending_draft_target(
+        non_v2_pending, {"expected_answer_id": "ans-1"}
+    )
+    with pytest.raises(StaleApprovalError):
+        validate_pending_draft_target(None, {"expected_answer_sha256": sha})
+    with pytest.raises(StaleApprovalError):
+        validate_pending_draft_target(
+            non_v2_pending,
+            {"expected_answer_sha256": sha},
+            summary_content="modified",
+        )
+    with pytest.raises(StaleApprovalError):
+        validate_pending_draft_target(
+            non_v2_pending, {"verification_binding": "not-a-mapping"}
+        )
+    with pytest.raises(StaleApprovalError):
+        validate_pending_draft_target(
+            non_v2_pending,
+            {
+                "verification_binding": {
+                    "answer_sha256": "b" * 64,
+                    "verification_id": "ver-1",
+                }
+            },
+        )
+    with pytest.raises(StaleApprovalError):
+        validate_pending_draft_target(
+            non_v2_pending,
+            {
+                "verification_binding": {
+                    "answer_sha256": sha,
+                    "verification_id": "ver-old",
+                }
+            },
+        )
+    with pytest.raises(StaleApprovalError):
+        validate_pending_draft_target(
+            non_v2_pending,
+            {
+                "verification_binding": {
+                    "answer_sha256": sha,
+                    "verification_id": "ver-1",
+                    "answer_identity": {"kind": "non_v2", "answer_id": "x"},
+                }
+            },
+        )
+    v2_pending = {
+        "answer_sha256": sha,
+        "verification_id": "ver-2",
+        "answer_identity": {
+            "kind": "v2",
+            "execution_id": "ex-1",
+            "message_id": "m-1",
+            "output_revision": 3,
+            "answer_sha256": sha,
+        },
+    }
+    validate_pending_draft_target(
+        v2_pending, {"expected_answer_id": "ex-1:m-1:3"}
+    )
+    with pytest.raises(StaleApprovalError):
+        validate_pending_draft_target(
+            v2_pending, {"expected_answer_id": "ex-1:m-1:9"}
+        )
+
+
+def test_validate_http_resume_target_reads_model_extra() -> None:
+    """HTTP validation inspects ``model_extra`` and tolerates no draft."""
+    sha = "c" * 64
+    stored = {
+        "interrupt": {
+            "draft": {"answer_sha256": sha, "verification_id": "ver-9"}
+        }
+    }
+    payload = SimpleNamespace(
+        model_dump=lambda mode="json": {"approved": True},
+        model_extra={"expected_answer_sha256": "d" * 64},
+    )
+    with pytest.raises(StaleApprovalError):
+        validate_http_resume_target(stored, payload)
+    validate_http_resume_target(
+        None,
+        SimpleNamespace(
+            model_dump=lambda mode="json": {"approved": True},
+            model_extra={},
+        ),
+    )

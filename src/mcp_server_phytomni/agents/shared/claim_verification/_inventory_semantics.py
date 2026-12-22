@@ -307,9 +307,10 @@ def split_clauses(
 
 def polarity_direction_hedge(
     text: str,
+    known_refs: frozenset[str] = frozenset(),
 ) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
     """Extract normalized negation, direction, and hedge markers."""
-    clean = clean_claim_text(text)
+    clean = clean_claim_text(text, known_refs)
     neg = {m.group(0).casefold() for m in _EN_NEG_RE.finditer(clean)}
     neg.update(m.group(0) for m in _CN_NEG_RE.finditer(clean))
     hedge = {m.group(0).casefold() for m in _EN_HEDGE_RE.finditer(clean)}
@@ -322,9 +323,12 @@ def polarity_direction_hedge(
     return frozenset(neg), frozenset(dirs), frozenset(hedge)
 
 
-def numeric_tokens(text: str) -> frozenset[str]:
+def numeric_tokens(
+    text: str,
+    known_refs: frozenset[str] = frozenset(),
+) -> frozenset[str]:
     """Extract signed numeric/unit literals with ASCII right boundaries."""
-    clean = clean_claim_text(text)
+    clean = clean_claim_text(text, known_refs)
     hits: set[str] = set()
     for match in _NUMERIC_RE.finditer(clean):
         norm = re.sub(r"\s+", "", match.group(0).casefold()).replace("−", "-")
@@ -333,9 +337,12 @@ def numeric_tokens(text: str) -> frozenset[str]:
     return frozenset(hits)
 
 
-def extract_qualifiers(text: str) -> tuple[str, ...]:
+def extract_qualifiers(
+    text: str,
+    known_refs: frozenset[str] = frozenset(),
+) -> tuple[str, ...]:
     """Extract condition, temporal, baseline, and p-value qualifier spans."""
-    clean = clean_claim_text(text)
+    clean = clean_claim_text(text, known_refs)
     found = [
         m.group(0).strip().rstrip(".,;")
         for m in _QUALIFIER_EN_RE.finditer(clean)
@@ -394,16 +401,21 @@ def qualifier_is_covered(qual: str, targets: Sequence[str]) -> bool:
 
 
 def extract_features(
-    text: str, qualifiers: tuple[str, ...] = ()
+    text: str,
+    qualifiers: tuple[str, ...] = (),
+    *,
+    known_refs: frozenset[str] = frozenset(),
 ) -> SemanticFeatures:
     """Extract semantic comparison sets from ``text`` and ``qualifiers``."""
     combined = " ; ".join((text, *qualifiers)) if qualifiers else text
-    neg, dirs, hedge = polarity_direction_hedge(combined)
+    neg, dirs, hedge = polarity_direction_hedge(combined, known_refs)
     quals = frozenset(
         canonical_qualifier(q)
-        for q in (*extract_qualifiers(text), *qualifiers)
+        for q in (*extract_qualifiers(text, known_refs), *qualifiers)
     )
-    return SemanticFeatures(neg, dirs, hedge, numeric_tokens(combined), quals)
+    return SemanticFeatures(
+        neg, dirs, hedge, numeric_tokens(combined, known_refs), quals
+    )
 
 
 def is_key_claim(
@@ -426,8 +438,11 @@ def is_key_claim(
     )
 
 
-def _content_tokens(text: str) -> set[str]:
-    clean = clean_claim_text(text).casefold()
+def _content_tokens(
+    text: str,
+    known_refs: frozenset[str] = frozenset(),
+) -> set[str]:
+    clean = clean_claim_text(text, known_refs).casefold()
     return {
         tok
         for tok in _TOKEN_RE.findall(clean)
@@ -435,17 +450,20 @@ def _content_tokens(text: str) -> set[str]:
     }
 
 
-def _select_source_clause(proposal: ClaimProposal) -> str:
+def _select_source_clause(
+    proposal: ClaimProposal,
+    known_refs: frozenset[str] = frozenset(),
+) -> str:
     clauses = split_clauses(proposal.quote, 0, len(proposal.quote))
     if len(clauses) <= 1:
         return proposal.quote
     claim_tokens = _content_tokens(
-        " ".join((proposal.text, *proposal.qualifiers))
+        " ".join((proposal.text, *proposal.qualifiers)), known_refs
     )
     scored: list[tuple[int, str]] = []
     for c_start, c_end in clauses:
         clause_text = proposal.quote[slice(c_start, c_end)]
-        overlap = len(claim_tokens & _content_tokens(clause_text))
+        overlap = len(claim_tokens & _content_tokens(clause_text, known_refs))
         scored.append((overlap, clause_text))
     scored.sort(key=lambda item: item[0], reverse=True)
     if scored[0][0] == 0 or (len(scored) > 1 and scored[0][0] == scored[1][0]):
@@ -453,7 +471,11 @@ def _select_source_clause(proposal: ClaimProposal) -> str:
     return scored[0][1]
 
 
-def check_semantic_preservation(proposal: ClaimProposal) -> None:
+def check_semantic_preservation(
+    proposal: ClaimProposal,
+    *,
+    known_refs: frozenset[str] = frozenset(),
+) -> None:
     """Validate polarity, direction, hedges, numbers, and qualifiers.
 
     Prevents hiding negation or direction inside ``qualifiers``, inventing
@@ -461,15 +483,17 @@ def check_semantic_preservation(proposal: ClaimProposal) -> None:
     ``quote``. Truthful longer model qualifiers grounded in the source clause
     or validated outside context are accepted.
     """
-    source_clause = _select_source_clause(proposal)
+    source_clause = _select_source_clause(proposal, known_refs)
     outside_ctx = (
         proposal.context.replace(proposal.quote, " ", 1)
         if proposal.context is not None and proposal.quote in proposal.context
         else ""
     )
-    s_feat = extract_features(source_clause)
-    t_feat = extract_features(proposal.text)
-    c_feat = extract_features(proposal.text, proposal.qualifiers)
+    s_feat = extract_features(source_clause, known_refs=known_refs)
+    t_feat = extract_features(proposal.text, known_refs=known_refs)
+    c_feat = extract_features(
+        proposal.text, proposal.qualifiers, known_refs=known_refs
+    )
 
     polarity_mismatch = (
         t_feat.neg != s_feat.neg
@@ -486,11 +510,11 @@ def check_semantic_preservation(proposal: ClaimProposal) -> None:
         raise ProposalValidationError("qualifier_or_polarity_dropped")
 
     claim_targets = (proposal.text, *proposal.qualifiers)
-    for source_qual in extract_qualifiers(source_clause):
+    for source_qual in extract_qualifiers(source_clause, known_refs):
         if not qualifier_is_covered(source_qual, claim_targets):
             raise ProposalValidationError("qualifier_or_polarity_dropped")
 
-    for text_qual in extract_qualifiers(proposal.text):
+    for text_qual in extract_qualifiers(proposal.text, known_refs):
         if not qualifier_is_covered(text_qual, (source_clause,)):
             raise ProposalValidationError("qualifier_or_polarity_dropped")
 

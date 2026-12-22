@@ -389,7 +389,13 @@ def observe_approval_resume(
     dec_map: Mapping[str, Any] = (
         decision if isinstance(decision, Mapping) else {}
     )
-    is_auto = auto_approve_active()
+    is_auto = (
+        auto_approve_active()
+        or dec_map.get("auto_approve") is True
+        or dec_map.get("approval_source") == "product_auto_approve"
+        or dec_map.get("approval_origin")
+        in ("auto_approve", "product_auto_approve")
+    )
     outcome, classified_route = _classify_approval_branch(
         dec_map, next_round, auto_approve=is_auto
     )

@@ -19,9 +19,17 @@ from typing import Any
 from ...graphs.chat_adapters import build_chat_kwargs_for
 from ...mcp.formatting.cited import validate_claim_evidence_bindings
 from ...runtime.locale import SupportedLocale
+from ..shared.claim_verification.materials import (
+    _resolve_doc_id,
+    classify_doc_identity,
+)
 
 CITATION_PATTERN = (
     r"\[(?:add )?document [^\]]+\]|\[[Ss]?\d+-\d{3}\]|\[[sS]?\d{3}\]"
+)
+_NUMBERED_TAG_PATTERN = re.compile(
+    r"\[document:(\d+)\]|<sup>\[?(\d+)\]?</sup>|\[(\d+)\]",
+    re.ASCII,
 )
 
 
@@ -167,3 +175,55 @@ def renumber_citations_with_evidence(
         claim_evidence, ordered_doc_list
     )
     return formatted_text, ordered_doc_list, rebound
+
+
+def _is_database_doc(doc: Mapping[str, Any]) -> bool:
+    mat_type, _ = classify_doc_identity(doc)
+    return mat_type == "database_annotation"
+
+
+def extract_review_raw_citation_bindings(
+    summary_text: str,
+    doc_list: Sequence[Mapping[str, Any]],
+) -> tuple[tuple[str, str], ...]:
+    """Capture pre- or post-renumbering Review citation bindings.
+
+    Excludes ``database_annotation`` records so database notes are never
+    promoted into checkable literature citations.
+    """
+    if not summary_text or not doc_list:
+        return ()
+    by_id: dict[str, tuple[int, Mapping[str, Any]]] = {}
+    by_num: dict[int, tuple[int, Mapping[str, Any]]] = {}
+    for idx, doc in enumerate(doc_list, start=1):
+        raw_id = doc.get("doc_id")
+        if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+            by_num.setdefault(raw_id, (idx, doc))
+        elif isinstance(raw_id, str) and raw_id.strip():
+            by_id.setdefault(raw_id.strip(), (idx, doc))
+    bindings: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for tag in re.findall(CITATION_PATTERN, summary_text):
+        if tag in seen:
+            continue
+        norm_id = _normalize_citation_id(tag.strip("[]"))
+        hit = by_id.get(norm_id)
+        if hit is None or _is_database_doc(hit[1]):
+            continue
+        stable_id = _resolve_doc_id(hit[1], hit[0])
+        bindings.append((tag, stable_id))
+        seen.add(tag)
+    for match in _NUMBERED_TAG_PATTERN.finditer(summary_text):
+        tag = match.group(0)
+        if tag in seen:
+            continue
+        num = int(match.group(1) or match.group(2) or match.group(3))
+        hit = by_num.get(num)
+        if hit is None and 1 <= num <= len(doc_list):
+            hit = (num, doc_list[num - 1])
+        if hit is None or _is_database_doc(hit[1]):
+            continue
+        stable_id = _resolve_doc_id(hit[1], hit[0])
+        bindings.append((tag, stable_id))
+        seen.add(tag)
+    return tuple(bindings)
