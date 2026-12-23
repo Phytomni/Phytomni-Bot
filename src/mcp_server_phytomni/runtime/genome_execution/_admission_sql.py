@@ -7,10 +7,12 @@
 from __future__ import annotations
 
 import sqlite3
-from typing import Final, NamedTuple
+from collections.abc import Mapping
+from typing import Any, Final, NamedTuple
 
 from ...contracts.canonical_json import (
     canonical_json_bytes,
+    canonical_sha256,
     load_strict_json_bytes,
 )
 from ._ledger_sql import read_write_mode
@@ -69,11 +71,11 @@ _CREATE_PARENTS_DDL: Final[str] = (
     "UNIQUE (owner_id, request_key))"
 )
 _PARENT_INDEXES: Final[tuple[str, ...]] = (
-    "CREATE INDEX IF NOT EXISTS idx_ge_parents_submission "
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_ge_parents_submission "
     "ON ge_parents(owner_id, submission_id, attempt_index)",
-    "CREATE INDEX IF NOT EXISTS idx_ge_parents_execution "
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_ge_parents_execution "
     "ON ge_parents(owner_id, execution_id)",
-    "CREATE INDEX IF NOT EXISTS idx_ge_parents_run "
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_ge_parents_run "
     "ON ge_parents(owner_id, run_id)",
 )
 
@@ -91,6 +93,50 @@ def decode_tuple(raw: object) -> tuple[str, ...]:
     ):
         raise LedgerError("corrupt_manifest", "stored manifest is not list")
     return tuple(parsed)
+
+
+def manifest_digest_for_parts(
+    required_deliverables: tuple[str, ...],
+    optional_deliverables: tuple[str, ...],
+    input_versions: tuple[str, ...],
+    method_constraints: tuple[str, ...],
+) -> str:
+    """Compute canonical SHA-256 over the four manifest tuples."""
+    return canonical_sha256(
+        {
+            "required_deliverables": list(required_deliverables),
+            "optional_deliverables": list(optional_deliverables),
+            "input_versions": list(input_versions),
+            "method_constraints": list(method_constraints),
+        }
+    )
+
+
+def verify_stored_manifest_digest(
+    manifest_locked: bool,
+    stored_digest: object,
+    parts: tuple[
+        tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]
+    ],
+) -> None:
+    """Verify persisted ``manifest_digest`` matches stored lock state."""
+    if not manifest_locked:
+        if stored_digest is not None:
+            raise LedgerError(
+                "corrupt_manifest",
+                "unlocked parent must not carry manifest_digest",
+            )
+        return
+    if stored_digest is None or not parts[0]:
+        raise LedgerError(
+            "corrupt_manifest",
+            "locked parent missing manifest_digest or required deliverables",
+        )
+    expected = manifest_digest_for_parts(*parts)
+    if str(stored_digest) != expected:
+        raise LedgerError(
+            "corrupt_manifest", "stored manifest_digest mismatch"
+        )
 
 
 def parents_table_exists(conn: sqlite3.Connection) -> bool:
@@ -128,10 +174,50 @@ def fetch_parent_row(
 
 
 def insert_parent_row(
-    conn: sqlite3.Connection, values: tuple[object, ...]
+    conn: sqlite3.Connection,
+    fields: Mapping[str, Any],
+    semantic_digest: str,
 ) -> None:
-    """Insert one validated ``ge_parents`` row."""
-    conn.execute(_INSERT_PARENT_SQL, values)
+    """Insert one validated ``ge_parents`` row from a parent field map."""
+    req_json = encode_tuple(fields["required_deliverables"])
+    opt_json = encode_tuple(fields["optional_deliverables"])
+    inp_json = encode_tuple(fields["input_versions"])
+    meth_json = encode_tuple(fields["method_constraints"])
+    conn.execute(
+        _INSERT_PARENT_SQL,
+        (
+            fields["id"],
+            fields["owner_id"],
+            fields["request_key"],
+            fields["submission_id"],
+            fields["attempt_index"],
+            fields["execution_id"],
+            fields["run_id"],
+            fields["request_kind"],
+            fields["intent_summary"],
+            fields["intent_rule_version"],
+            fields["environment_baseline_digest"],
+            fields["content_fingerprint"],
+            semantic_digest,
+            fields["policy_version"],
+            fields["policy_digest"],
+            int(fields["quota_enabled"]),
+            fields["quota_policy_version"],
+            fields["late_delivery_window_seconds"],
+            fields["late_delivery_max_attempts"],
+            fields["accepted_at"],
+            fields["deadline"],
+            int(fields["force_recompute"]),
+            0,
+            req_json,
+            opt_json,
+            inp_json,
+            meth_json,
+            None,
+            1,
+            0,
+        ),
+    )
 
 
 def update_manifest_lock_row(

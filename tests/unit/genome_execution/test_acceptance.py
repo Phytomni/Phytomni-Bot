@@ -40,6 +40,7 @@ from mcp_server_phytomni.runtime.genome_execution import (
     WRITE_MODE_DRAINED,
     GenomeLedger,
     LedgerError,
+    LedgerOptions,
     LedgerValidationError,
     LedgerWriteBlockedError,
 )
@@ -158,10 +159,13 @@ def _count_parents(db_path: Path) -> int:
         conn.close()
 
 
-def test_acceptance_boundary(tmp_path: Path) -> None:
+def test_acceptance_boundary(tmp_path: Path, fake_clock: FakeClock) -> None:
     """Replay returns original; independent stays distinct; retry pins."""
     db_path = tmp_path / "registry.db"
-    ledger = GenomeLedger(db_path)
+    t0 = fake_clock.now_epoch()
+    ledger = GenomeLedger(
+        db_path, options=LedgerOptions(clock=fake_clock.now_epoch)
+    )
     policy_v1 = _make_policy(
         policy_version="policy-v1",
         parent_deadline_seconds=3600,
@@ -178,12 +182,10 @@ def test_acceptance_boundary(tmp_path: Path) -> None:
         late_delivery_window_seconds=900,
         late_delivery_max_attempts=5,
     )
-    base_req = _make_request()
+    base_req = _make_request(requested_at=t0)
     with ledger.transaction() as tx:
         original = accept(tx, base_req, policy_v1)
-        replay = accept(
-            tx, base_req._replace(requested_at=1_766_534_450), policy_v2
-        )
+        replay = accept(tx, base_req._replace(requested_at=t0 + 50), policy_v2)
         same_key_changed = accept(
             tx,
             base_req._replace(intent_summary="Different scientific goal"),
@@ -196,6 +198,7 @@ def test_acceptance_boundary(tmp_path: Path) -> None:
                 submission_id="sub-002",
                 execution_id="exec-002",
                 run_id="run-002",
+                requested_at=t0,
                 content_fingerprint=base_req.content_fingerprint,
             ),
             policy_v2,
@@ -205,13 +208,14 @@ def test_acceptance_boundary(tmp_path: Path) -> None:
             _make_request(
                 request_key="req-retry-001",
                 request_kind=REQUEST_KIND_INTERNAL_RETRY,
-                requested_at=1_766_534_900,
+                requested_at=t0 + 500,
             ),
             policy_v2,
         )
 
     assert original.accepted is True
     assert original.replayed is False
+    assert original.accepted_at == t0
     assert replay.replayed is True
     assert replay.id == original.id != independent.id
     assert not same_key_changed.accepted
@@ -228,7 +232,7 @@ def test_acceptance_boundary(tmp_path: Path) -> None:
     assert independent.policy_version == "policy-v2"
     assert independent.quota_enabled is True
     assert independent.quota_policy_version == "quota-v2"
-    assert independent.deadline == base_req.requested_at + 7200
+    assert independent.deadline == t0 + 7200
     assert _count_parents(db_path) == 2
 
 
@@ -297,11 +301,14 @@ def test_concurrent_conflict_quarantines_without_poisoning_original(
 
 
 def test_policy_mutation_and_invalid_policy_fail_closed(
-    tmp_path: Path,
+    tmp_path: Path, fake_clock: FakeClock
 ) -> None:
     """Bad policies fail closed; later policy edits leave stored rows."""
     db_path = tmp_path / "policy.db"
-    ledger = GenomeLedger(db_path)
+    t0 = fake_clock.now_epoch()
+    ledger = GenomeLedger(
+        db_path, options=LedgerOptions(clock=fake_clock.now_epoch)
+    )
     policy_v1 = _make_policy(
         policy_version="policy-v1",
         parent_deadline_seconds=1800,
@@ -309,7 +316,7 @@ def test_policy_mutation_and_invalid_policy_fail_closed(
     )
     bad_policy = policy_v1.model_copy(update={"policy_version": "latest"})
     bad_policy = bad_policy.with_digest()
-    req = _make_request()
+    req = _make_request(requested_at=t0)
 
     with ledger.transaction() as tx:
         rejected = accept(tx, req, bad_policy)
@@ -332,7 +339,7 @@ def test_policy_mutation_and_invalid_policy_fail_closed(
         stored = get_parent(tx, accepted.id, accepted.owner_id)
     assert stored is not None
     assert stored.policy_version == "policy-v1"
-    assert stored.deadline == req.requested_at + 1800
+    assert stored.deadline == t0 + 1800
     assert stored.quota_enabled is False
     assert stored.late_delivery_window_seconds == 300
     assert stored.late_delivery_max_attempts == 3
@@ -343,10 +350,11 @@ def test_policy_mutation_and_invalid_policy_fail_closed(
             submission_id="sub-009",
             execution_id="exec-009",
             run_id="run-009",
+            requested_at=t0,
         )
         new_parent = accept(tx, new_req, later_policy)
     assert new_parent.policy_version == "policy-v9"
-    assert new_parent.deadline == new_req.requested_at + 5400
+    assert new_parent.deadline == t0 + 5400
     assert new_parent.quota_enabled is True
 
 
@@ -654,12 +662,17 @@ def test_force_recompute_cues_and_conflict(tmp_path: Path) -> None:
     assert detect_force_recompute("Run a full recompute and do not reuse")
     assert detect_force_recompute("请完整重算，不要复用历史结果")
     assert detect_force_recompute("强制重算本任务")
+    assert detect_force_recompute("可以强制重算")
+    assert detect_force_recompute("如果不行，强制重算")
 
     assert not detect_force_recompute("Analyze rice heat stress epigenetics")
     assert not detect_force_recompute("Do not force recompute; reuse cache")
     assert not detect_force_recompute("Should we recompute from scratch?")
     assert not detect_force_recompute("不要重算，请复用")
     assert not detect_force_recompute("是否需要完整重算？")
+    assert not detect_force_recompute("可以完整重算吗")
+    assert not detect_force_recompute("可以完整重算？")
+    assert not detect_force_recompute("能否重新计算")
     assert not detect_force_recompute("无需重新计算")
 
     db_path = tmp_path / "recompute.db"

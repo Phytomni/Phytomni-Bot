@@ -29,10 +29,12 @@ from ._admission_sql import (
     ensure_admission_schema,
     fetch_parent_row,
     insert_parent_row,
+    manifest_digest_for_parts,
     parents_table_exists,
     require_active_mode,
     update_manifest_lock_row,
     validate_new_identity_rows,
+    verify_stored_manifest_digest,
 )
 from ._ledger_sql import read_write_mode
 from .ledger import get_aggregate_version, record
@@ -106,7 +108,9 @@ _ZH_RECOMPUTE_NEG_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:不要|不用|无需|不必|不|勿|避免)(?:强制|完整|全量)?(?:重算|重新计算)"
 )
 _ZH_RECOMPUTE_QUESTION_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:是否|要不要|需不需要|能否|可以)[^。？！?]*?(?:重算|重新计算|复用)"
+    r"(?:(?:是否|要不要|需不需要|能否|可否)[^。？！?]*?"
+    r"(?:重算|重新计算|复用)|"
+    r"可以[^。？！?]*?(?:重算|重新计算|复用)[^。？！?]*?(?:吗|么|呢|[？?]))"
 )
 _ZH_RECOMPUTE_POS_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:完整重算|全量重算|强制重算|从头重算|重新计算|"
@@ -190,6 +194,7 @@ class Manifest(NamedTuple):
 class _ParentFlags(NamedTuple):
     parent_id: str
     accepted: bool
+    accepted_at: int
     conflict: bool = False
     reasons: tuple[str, ...] = ()
 
@@ -366,13 +371,11 @@ def _semantic_digest(req: Request) -> str:
 
 
 def _manifest_digest(manifest: Manifest) -> str:
-    return canonical_sha256(
-        {
-            "required_deliverables": list(manifest.required_deliverables),
-            "optional_deliverables": list(manifest.optional_deliverables),
-            "input_versions": list(manifest.input_versions),
-            "method_constraints": list(manifest.method_constraints),
-        }
+    return manifest_digest_for_parts(
+        manifest.required_deliverables,
+        manifest.optional_deliverables,
+        manifest.input_versions,
+        manifest.method_constraints,
     )
 
 
@@ -380,7 +383,7 @@ def _build_parent(
     req: Request, policy: Policy | None, flags: _ParentFlags
 ) -> Parent:
     deadline = (
-        req.requested_at + policy.parent_deadline_seconds
+        flags.accepted_at + policy.parent_deadline_seconds
         if flags.accepted and policy is not None
         else 0
     )
@@ -404,7 +407,7 @@ def _build_parent(
         policy.quota_policy_version if policy is not None else None,
         policy.late_delivery_window_seconds if policy is not None else 0,
         policy.late_delivery_max_attempts if policy is not None else 0,
-        req.requested_at,
+        flags.accepted_at,
         deadline,
         req.force_recompute,
         False,
@@ -421,6 +424,14 @@ def _build_parent(
 
 
 def _row_to_stored_parent(row: tuple[object, ...]) -> _StoredParent:
+    locked = bool(row[22])
+    parts = (
+        decode_tuple(row[23]),
+        decode_tuple(row[24]),
+        decode_tuple(row[25]),
+        decode_tuple(row[26]),
+    )
+    verify_stored_manifest_digest(locked, row[27], parts)
     parent = Parent(
         str(row[0]),
         True,
@@ -444,11 +455,11 @@ def _row_to_stored_parent(row: tuple[object, ...]) -> _StoredParent:
         int(str(row[19])),
         int(str(row[20])),
         bool(row[21]),
-        bool(row[22]),
-        decode_tuple(row[23]),
-        decode_tuple(row[24]),
-        decode_tuple(row[25]),
-        decode_tuple(row[26]),
+        locked,
+        parts[0],
+        parts[1],
+        parts[2],
+        parts[3],
         int(str(row[28])),
         (),
         str(row[8]),
@@ -472,6 +483,12 @@ def _record_conflict_audit(
         return
     scope = f"{existing.id}:conflicts"
     ver = get_aggregate_version(tx.conn, existing.owner_id, scope)
+    conflict_key = canonical_sha256(
+        {
+            "request_key": incoming.request_key,
+            "semantic_digest": incoming_digest,
+        }
+    )[:32]
     payload: dict[str, Any] = {
         "existing_parent_id": existing.id,
         "request_key": incoming.request_key,
@@ -486,15 +503,20 @@ def _record_conflict_audit(
         Event(
             existing.owner_id,
             scope,
-            f"conflict:{incoming_digest[:32]}",
+            f"conflict:{conflict_key}",
             "request_key_conflict_quarantined",
             payload,
-            incoming.requested_at,
+            tx.now,
             incoming.attempt_index,
             contract_generation=CONTRACT_GENERATION,
         )
     )
-    record(tx, event, ver)
+    receipt = record(tx, event, ver)
+    if not (receipt.applied or receipt.duplicate):
+        raise LedgerError(
+            receipt.reason or "conflict_audit_rejected",
+            f"failed to record conflict audit for {existing.id}",
+        )
 
 
 def _core_target(item: Parent | Request) -> tuple[object, ...]:
@@ -554,11 +576,13 @@ def _handle_existing_key(
             return existing.parent._replace(replayed=True)
         _record_conflict_audit(tx, existing.parent, req, incoming_digest)
         return _build_parent(
-            req, policy, _ParentFlags("", False, True, (mismatch,))
+            req, policy, _ParentFlags("", False, tx.now, True, (mismatch,))
         )
     _record_conflict_audit(tx, existing.parent, req, incoming_digest)
     return _build_parent(
-        req, policy, _ParentFlags("", False, True, ("request_key_conflict",))
+        req,
+        policy,
+        _ParentFlags("", False, tx.now, True, ("request_key_conflict",)),
     )
 
 
@@ -584,13 +608,13 @@ def _handle_lookup_only_request(
             else "reconnect_parent_not_found"
         )
         return _build_parent(
-            req, policy, _ParentFlags("", False, False, (code,))
+            req, policy, _ParentFlags("", False, tx.now, False, (code,))
         )
     mismatch = _check_existing_target_match(existing.parent, req)
     if mismatch is not None:
         _record_conflict_audit(tx, existing.parent, req, incoming_digest)
         return _build_parent(
-            req, policy, _ParentFlags("", False, True, (mismatch,))
+            req, policy, _ParentFlags("", False, tx.now, True, (mismatch,))
         )
     return existing.parent._replace(replayed=True)
 
@@ -602,7 +626,7 @@ def _insert_new_parent(
     parent_id = deterministic_id(
         "gep", {"owner_id": req.owner_id, "request_key": req.request_key}
     )
-    parent = _build_parent(req, policy, _ParentFlags(parent_id, True))
+    parent = _build_parent(req, policy, _ParentFlags(parent_id, True, tx.now))
     payload: dict[str, Any] = {
         "parent_id": parent.id,
         "request_key": parent.request_key,
@@ -620,6 +644,7 @@ def _insert_new_parent(
         "quota_policy_version": parent.quota_policy_version,
         "late_delivery_window_seconds": parent.late_delivery_window_seconds,
         "late_delivery_max_attempts": parent.late_delivery_max_attempts,
+        "requested_at": req.requested_at,
         "accepted_at": parent.accepted_at,
         "deadline": parent.deadline,
         "force_recompute": parent.force_recompute,
@@ -631,7 +656,7 @@ def _insert_new_parent(
             f"accept:{parent.id}",
             "parent_accepted",
             payload,
-            parent.accepted_at,
+            tx.now,
             parent.attempt_index,
             contract_generation=CONTRACT_GENERATION,
         )
@@ -642,41 +667,7 @@ def _insert_new_parent(
             receipt.reason or "parent_accept_rejected",
             f"failed to record parent acceptance event for {parent.id}",
         )
-    insert_parent_row(
-        conn,
-        (
-            parent.id,
-            parent.owner_id,
-            parent.request_key,
-            parent.submission_id,
-            parent.attempt_index,
-            parent.execution_id,
-            parent.run_id,
-            parent.request_kind,
-            parent.intent_summary,
-            parent.intent_rule_version,
-            parent.environment_baseline_digest,
-            parent.content_fingerprint,
-            semantic_digest,
-            parent.policy_version,
-            parent.policy_digest,
-            int(parent.quota_enabled),
-            parent.quota_policy_version,
-            parent.late_delivery_window_seconds,
-            parent.late_delivery_max_attempts,
-            parent.accepted_at,
-            parent.deadline,
-            int(parent.force_recompute),
-            0,
-            encode_tuple(parent.required_deliverables),
-            encode_tuple(parent.optional_deliverables),
-            encode_tuple(parent.input_versions),
-            encode_tuple(parent.method_constraints),
-            None,
-            1,
-            0,
-        ),
-    )
+    insert_parent_row(conn, parent._asdict(), semantic_digest)
     return parent
 
 
@@ -688,7 +679,7 @@ def accept(tx: Tx, request: Request, policy: Policy) -> Parent:
     policy_reasons = validate_policy(policy)
     if policy_reasons:
         return _build_parent(
-            req, policy, _ParentFlags("", False, False, policy_reasons)
+            req, policy, _ParentFlags("", False, tx.now, False, policy_reasons)
         )
     digest = _semantic_digest(req)
     conn = tx.conn
@@ -698,7 +689,7 @@ def accept(tx: Tx, request: Request, policy: Policy) -> Parent:
                 req,
                 policy,
                 _ParentFlags(
-                    "", False, False, ("reconnect_parent_not_found",)
+                    "", False, tx.now, False, ("reconnect_parent_not_found",)
                 ),
             )
         conn = tx.require_writable()
@@ -733,7 +724,9 @@ def accept(tx: Tx, request: Request, policy: Policy) -> Parent:
     )
     if identity_reasons:
         return _build_parent(
-            req, policy, _ParentFlags("", False, False, identity_reasons)
+            req,
+            policy,
+            _ParentFlags("", False, tx.now, False, identity_reasons),
         )
     return _insert_new_parent(tx, req, digest, policy)
 
