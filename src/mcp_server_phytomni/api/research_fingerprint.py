@@ -1,7 +1,13 @@
 # Copyright (c) Biotechnology Research Institute,
 # Chinese Academy of Agricultural Sciences. 2024-2026. All rights reserved.
 # Author: xieshang (xieshang0608@gmail.com)
-"""Request-value adapter for the typed Research idempotency fingerprint."""
+"""Request-value adapter for Research idempotency and replay identities.
+
+Client content fingerprints remain scoped to legacy idempotency validation;
+isolated GenomeAgent execution additionally binds explicit owner scope and
+business identity through :class:`RequestReplayIdentity` so identical content
+never merges independent logical requests into shared in-flight work.
+"""
 
 from __future__ import annotations
 
@@ -20,12 +26,16 @@ if TYPE_CHECKING:
     )
 
 __all__ = [
+    "RequestReplayIdentity",
     "ResearchClientFingerprintInput",
+    "compute_request_replay_digest",
     "compute_research_client_fingerprint",
     "research_client_fingerprint_for_http_input",
+    "shares_request_replay_identity",
 ]
 
 _FINGERPRINT_VERSION = "research-client-fingerprint/v1"
+_REPLAY_IDENTITY_VERSION = "research-request-replay/v1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,4 +108,47 @@ def research_client_fingerprint_for_http_input(
         ResearchClientFingerprintInput.from_request(
             request, conversation_identity_digest
         )
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _ReplayScope:
+    """Owner scope and content fingerprint fields for replay identity."""
+
+    owner_id: str
+    request_key: str
+    content_fingerprint: str
+    force_recompute: bool = False
+    intent_rule_version: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class RequestReplayIdentity(_ReplayScope):
+    """Owner-scoped replay identity distinct from content fingerprinting."""
+
+    submission_id: str = ""
+    attempt_index: int = 0
+    execution_id: str = ""
+    run_id: str = ""
+
+
+def compute_request_replay_digest(identity: RequestReplayIdentity) -> str:
+    """Hash owner-scoped replay identity without conflating content."""
+    fields = asdict(identity)
+    fields["version"] = _REPLAY_IDENTITY_VERSION
+    encoded = json.dumps(
+        fields, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def shares_request_replay_identity(
+    left: RequestReplayIdentity, right: RequestReplayIdentity
+) -> bool:
+    """Return True only when owner, request key, and full identity match."""
+    return (
+        left.owner_id == right.owner_id
+        and left.request_key == right.request_key
+        and compute_request_replay_digest(left)
+        == compute_request_replay_digest(right)
     )

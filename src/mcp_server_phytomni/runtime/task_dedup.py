@@ -25,6 +25,7 @@ from typing import Any, Literal
 from ..storage.path_policy import IdFactory
 from .fingerprint_jobs import (
     FingerprintClaim,
+    FingerprintSharingForbiddenError,
     RegisterResult,
     mark_job_terminal,
     register_submitted_job,
@@ -35,6 +36,8 @@ from .task_manager import Submission, TaskManager, resolve_tasks_db_path
 
 __all__ = [
     "ExperimentContext",
+    "FingerprintSharingForbiddenError",
+    "allow_inflight_fingerprint_reuse",
     "analyst_task_fingerprint",
     "coerce_experiment_context",
     "persist_submitted_fingerprint",
@@ -239,7 +242,14 @@ def analyst_task_fingerprint(
     return hashlib.sha256(encoded).hexdigest()
 
 
-def should_reuse_prior_task(prior_status: str) -> bool:
+def allow_inflight_fingerprint_reuse(*, isolated_chain: bool) -> bool:
+    """Return False for isolated executions that forbid in-flight sharing."""
+    return not isolated_chain
+
+
+def should_reuse_prior_task(
+    prior_status: str, *, isolated_chain: bool = False
+) -> bool:
     """Cheap column gate: in-flight / succeeded reuse, else resubmit.
 
     ``TaskManager.get_task_by_fingerprint`` already filters terminal-
@@ -248,10 +258,14 @@ def should_reuse_prior_task(prior_status: str) -> bool:
 
     Args:
         prior_status: Status string from the tasks registry row.
+        isolated_chain: When True, never coalesce isolated executions onto
+            a prior in-flight or legacy fingerprint row.
 
     Returns:
         True to keep the prior row a reuse candidate; False to resubmit.
     """
+    if isolated_chain:
+        return False
     return prior_status.lower() in _REUSE_STATUSES
 
 
@@ -384,6 +398,7 @@ def persist_submitted_fingerprint(
     *,
     force_new: bool = False,
     rejected_ei_task_id: str | None = None,
+    isolated_chain: bool = False,
 ) -> str | None:
     """Bind the caller's result and row to its claim, returning any orphan."""
     task_id = result.get("task_id")
@@ -403,6 +418,7 @@ def persist_submitted_fingerprint(
             ),
             force_new=force_new,
             rejected_ei_task_id=rejected_ei_task_id,
+            allow_inflight_sharing=not isolated_chain,
         )
         _apply_registered_submission(result, registered)
     except (sqlite3.Error, OSError):

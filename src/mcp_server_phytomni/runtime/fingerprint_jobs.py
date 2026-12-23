@@ -23,17 +23,21 @@ from .sqlite import sqlite_connection, sqlite_transaction
 __all__ = [
     "ACTIVE_CLAIM",
     "DEAD_JOB_STATUSES",
+    "ClaimRecord",
     "FingerprintClaim",
     "FingerprintJob",
     "FingerprintJobDeadError",
+    "FingerprintSharingForbiddenError",
     "RegisterResult",
     "RunCancelResult",
     "attach_reuse_claim",
     "cancel_run_claims",
     "ensure_schema",
     "get_latest_job",
+    "list_job_claims",
     "mark_job_terminal",
     "register_submitted_job",
+    "reject_inflight_fingerprint_claim",
     "reusable_job_status",
     "try_attach_reuse_claim",
 ]
@@ -90,6 +94,30 @@ _CREATE_INDEXES = (
 
 class FingerprintJobDeadError(RuntimeError):
     """Raised when a claim cannot attach to a dead generation."""
+
+
+class FingerprintSharingForbiddenError(RuntimeError):
+    """Raised when isolated execution tries to share a fingerprint job."""
+
+
+@dataclass(frozen=True, slots=True)
+class _ClaimTarget:
+    """Ownership and fingerprint target fields for one claim row."""
+
+    claimant_task_id: str
+    run_id: str
+    user_id: str
+    fingerprint: str
+    generation: int
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimRecord(_ClaimTarget):
+    """Read-only view of one persisted ``fingerprint_job_claims`` row."""
+
+    claim_state: str
+    created_at: str
+    updated_at: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +267,83 @@ def get_latest_job(db_path: str, fingerprint: str) -> FingerprintJob | None:
         return _select_latest(connection, fingerprint)
 
 
+def _has_table(connection: object, table_name: str) -> bool:
+    with closing(
+        getattr(connection, "execute")(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table_name,),
+        )
+    ) as cursor:
+        return cursor.fetchone() is not None
+
+
+def list_job_claims(
+    db_path: str,
+    *,
+    fingerprint: str | None = None,
+    run_id: str | None = None,
+    user_id: str | None = None,
+) -> tuple[ClaimRecord, ...]:
+    """Query legacy or active fingerprint claims without mutating rows."""
+    clauses: list[str] = []
+    params: list[object] = []
+    if fingerprint is not None:
+        clauses.append("fingerprint = ?")
+        params.append(fingerprint)
+    if run_id is not None:
+        clauses.append("run_id = ?")
+        params.append(run_id)
+    if user_id is not None:
+        clauses.append("user_id = ?")
+        params.append(user_id)
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    with sqlite_connection(db_path) as connection:
+        if not _has_table(connection, "fingerprint_job_claims"):
+            return ()
+        with closing(
+            connection.execute(
+                "SELECT claimant_task_id, run_id, user_id, fingerprint, "
+                "generation, claim_state, created_at, updated_at "
+                f"FROM fingerprint_job_claims {where_sql} "
+                "ORDER BY created_at ASC, claimant_task_id ASC",
+                tuple(params),
+            )
+        ) as cursor:
+            rows = cursor.fetchall()
+    return tuple(
+        ClaimRecord(
+            claimant_task_id=str(row[0]),
+            run_id=str(row[1]),
+            user_id=str(row[2]),
+            fingerprint=str(row[3]),
+            generation=int(row[4]),
+            claim_state=str(row[5]),
+            created_at=str(row[6]),
+            updated_at=str(row[7]),
+        )
+        for row in rows
+    )
+
+
+def reject_inflight_fingerprint_claim(
+    db_path: str,
+    fingerprint: str,
+    *,
+    claimant_task_id: str | None = None,
+) -> None:
+    """Raise when an active fingerprint job would be shared in flight."""
+    with sqlite_connection(db_path) as connection:
+        if not _has_table(connection, "fingerprint_jobs"):
+            return
+        latest = _select_latest(connection, fingerprint)
+    if latest is None or latest.status != _JOB_RUNNING:
+        return
+    suffix = f" for claimant {claimant_task_id}" if claimant_task_id else ""
+    raise FingerprintSharingForbiddenError(
+        f"cannot share active fingerprint job {latest.ei_task_id}{suffix}"
+    )
+
+
 def _insert_claim(
     connection: object,
     claim: FingerprintClaim,
@@ -275,6 +380,8 @@ def attach_reuse_claim(
     db_path: str,
     claim: FingerprintClaim,
     job_status: Literal["running", "succeeded"] = "running",
+    *,
+    allow_inflight_sharing: bool = True,
 ) -> FingerprintJob:
     """Attach a caller-owned task to a live generation, promoting if needed.
 
@@ -282,6 +389,10 @@ def attach_reuse_claim(
     reuse rows become first-class jobs. A dead or cancelling latest
     generation raises ``FingerprintJobDeadError`` so the caller relaunches.
     """
+    if not allow_inflight_sharing:
+        raise FingerprintSharingForbiddenError(
+            "isolated execution cannot attach fingerprint reuse claims"
+        )
     if job_status not in _REUSABLE_JOB_STATUSES:
         raise ValueError("job_status must be running or succeeded")
     now = _now_iso()
@@ -356,6 +467,7 @@ def register_submitted_job(
     *,
     force_new: bool = False,
     rejected_ei_task_id: str | None = None,
+    allow_inflight_sharing: bool = True,
 ) -> RegisterResult:
     """Record a newly submitted EI job or attach after a lost race.
 
@@ -384,6 +496,11 @@ def register_submitted_job(
                 or latest.ei_task_id == rejected_ei_task_id
             )
             if not open_new and latest is not None:
+                if not allow_inflight_sharing:
+                    raise FingerprintSharingForbiddenError(
+                        "isolated execution cannot share active fingerprint "
+                        f"job {latest.ei_task_id}"
+                    )
                 _insert_claim(connection, claim, latest.generation, now)
                 orphan = (
                     claim.ei_task_id
