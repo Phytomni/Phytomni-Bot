@@ -1,0 +1,3972 @@
+{
+  "schema_version": 1,
+  "baseline_git_sha": "c13b7c72804965387de013eec2c2c1f118c2e92c",
+  "design_sha256": "732f41b0c9af2b31700871bc9fb4e498ebe1e4d4683fe791ddea32f43fb56a49",
+  "final_submission_point": {
+    "symbol": "AnalystGraphMixin.submit_node",
+    "path": "src/mcp_server_phytomni/agents/analyst/graph.py",
+    "line": 158,
+    "job_builder": "_submit_job_data",
+    "direct_post": "_post_submit_job -> self.analyst_config.ANALYSIS_URL",
+    "relay_post": "_post_submit_job -> analysis/tasks",
+    "automatic_recreate_flag": true,
+    "working_dir": "/obs",
+    "obs_mount_default": "phytomni:/agent_data/"
+  },
+  "axes": {
+    "field_specs": [
+      "field_spec_a",
+      "field_spec_b"
+    ],
+    "transports": [
+      "direct",
+      "relay"
+    ],
+    "routing_modes": [
+      "manual",
+      "auto_route"
+    ],
+    "submission_origins": [
+      "initial",
+      "relaunch"
+    ]
+  },
+  "field_specs": {
+    "field_spec_a": {
+      "version": "2.0.1",
+      "app_fingerprint": "9e498c2af148",
+      "observed_role": "Research incident sample jobs (001/002/003)",
+      "logical_tier_mapping": "Needs Verification",
+      "isolation_status": "insufficient_evidence"
+    },
+    "field_spec_b": {
+      "version": "2.0.1",
+      "app_fingerprint": "7d91ab278294",
+      "observed_role": "Alternate compute spec in the same project",
+      "logical_tier_mapping": "Needs Verification",
+      "isolation_status": "insufficient_evidence"
+    }
+  },
+  "relay_mappings": [
+    {
+      "id": "relay.analysis_tasks",
+      "route": "POST /v1/relay/analysis/tasks",
+      "source": "src/mcp_server_phytomni/api/relay/routes.py",
+      "spec_symbol": "_PLATFORM_RELAYS[analysis/tasks]",
+      "handler": "_research_analysis_relay_handler",
+      "sidecar_unwrapper": "_unwrap_research_analysis_body",
+      "app_binder": "_bind_operator_analysis_app",
+      "app_id_source": "DeepGenomeConfig().APP_ID[compute_resource]",
+      "upstream_url_attr": "ANALYSIS_URL",
+      "forwarder": "_forward_platform_body",
+      "lifecycle_routes_non_creating": [
+        "GET /v1/relay/analysis/{task_id}",
+        "GET /v1/relay/analysis/{task_id}/logs",
+        "POST /v1/relay/analysis/{task_id}/terminate"
+      ]
+    }
+  ],
+  "relaunch_paths": [
+    {
+      "id": "http_submit_retry",
+      "scope": "all_entrypoints",
+      "source": "src/mcp_server_phytomni/agents/analyst/graph.py:_post_submit_job",
+      "mechanism": "request_response_with_retries (MAX_RETRIES, RETRIABLE_CODES)"
+    },
+    {
+      "id": "platform_automatic_recreate",
+      "scope": "all_entrypoints",
+      "source": "src/mcp_server_phytomni/agents/analyst/graph.py:_submit_job_data",
+      "mechanism": "payload['automatic'] = True (native Pod recreate)"
+    },
+    {
+      "id": "research_memory_relaunch",
+      "scope": "research.dispatch_outbox",
+      "source": "src/mcp_server_phytomni/runtime/task_reconcile.py:_hide_memory_class_failure -> src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:relaunch_memory_exhausted",
+      "mechanism": "Escalates compute_resource small->medium->large while compute_resource_generation < 2."
+    },
+    {
+      "id": "research_outbox_recovery",
+      "scope": "research.dispatch_outbox",
+      "source": "src/mcp_server_phytomni/agents/research/recovery.py:878 -> src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:recover_dispatch_outbox",
+      "mechanism": "Re-drives pending or expired-lease outbox rows."
+    }
+  ],
+  "entrypoints": [
+    {
+      "id": "analyst.retrieve_plan_submit",
+      "domain": "analyst",
+      "symbol": "retrieve_plan_submit",
+      "source_path": "src/mcp_server_phytomni/agents/analyst/planning.py",
+      "line": 86,
+      "final_submission_point": "AnalystGraphMixin.submit_node",
+      "submission_chain": [
+        "retrieve_plan_submit",
+        "AnalystAgent.arun",
+        "AnalystGraphMixin.submit_node"
+      ],
+      "configured_compute_tier_default": "small",
+      "configured_compute_tier_overrides": {},
+      "external_triggers": [
+        "MCP AnalystAgent",
+        "HTTP POST /v1/agents/analyst/runs",
+        "HTTP POST /v2/executions (agent_slug=analyst)",
+        "HTTP POST /v1/query/route (expert_router)"
+      ],
+      "retry_sources": [
+        "http_submit_retry",
+        "platform_automatic_recreate"
+      ],
+      "relay_mapping_id": "relay.analysis_tasks",
+      "evidence": [
+        "src/mcp_server_phytomni/agents/analyst/planning.py:86-175",
+        "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+        "src/mcp_server_phytomni/runtime/task_reconcile.py:443-452"
+      ],
+      "owner": "bot_analyst",
+      "notes": "Memory-class GetRun handling hides FAILED for analyst but explicitly skips retrieve_plan_submit resubmission.",
+      "matrix": [
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/planning.py:86-175",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:443-452"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/planning.py:86-175",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:443-452"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/planning.py:86-175",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:443-452"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/planning.py:86-175",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:443-452"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/planning.py:86-175",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:443-452"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/planning.py:86-175",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:443-452"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/planning.py:86-175",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:443-452"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/planning.py:86-175",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:443-452"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/planning.py:86-175",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:443-452"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/planning.py:86-175",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:443-452"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/planning.py:86-175",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:443-452"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/planning.py:86-175",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:443-452"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/planning.py:86-175",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:443-452"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/planning.py:86-175",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:443-452"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/planning.py:86-175",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:443-452"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/planning.py:86-175",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:443-452"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "analyst.submit",
+      "domain": "analyst",
+      "symbol": "submit",
+      "source_path": "src/mcp_server_phytomni/agents/analyst/submission.py",
+      "line": 133,
+      "final_submission_point": "AnalystGraphMixin.submit_node",
+      "submission_chain": [
+        "submit",
+        "AnalystAgent.arun",
+        "AnalystGraphMixin.submit_node"
+      ],
+      "configured_compute_tier_default": "small",
+      "configured_compute_tier_overrides": {},
+      "external_triggers": [
+        "Python API mcp_server_phytomni.agents.analyst.agent.submit"
+      ],
+      "retry_sources": [
+        "http_submit_retry",
+        "platform_automatic_recreate"
+      ],
+      "relay_mapping_id": "relay.analysis_tasks",
+      "evidence": [
+        "src/mcp_server_phytomni/agents/analyst/submission.py:133-170",
+        "src/mcp_server_phytomni/agents/analyst/agent.py:33-57"
+      ],
+      "owner": "bot_analyst",
+      "notes": "Standalone compatibility wrapper; imported by environment and evolution modules for patch compatibility, while their graphs submit through submit_analyst_via_subgraph.",
+      "matrix": [
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/submission.py:133-170",
+            "src/mcp_server_phytomni/agents/analyst/agent.py:33-57"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/submission.py:133-170",
+            "src/mcp_server_phytomni/agents/analyst/agent.py:33-57"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/public_agent_catalog.py:197-228",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/api/execution_dispatch.py:382-450"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/public_agent_catalog.py:197-228",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/api/execution_dispatch.py:382-450"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/submission.py:133-170",
+            "src/mcp_server_phytomni/agents/analyst/agent.py:33-57"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/submission.py:133-170",
+            "src/mcp_server_phytomni/agents/analyst/agent.py:33-57"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/public_agent_catalog.py:197-228",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/api/execution_dispatch.py:382-450"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/public_agent_catalog.py:197-228",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/api/execution_dispatch.py:382-450"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/submission.py:133-170",
+            "src/mcp_server_phytomni/agents/analyst/agent.py:33-57"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/submission.py:133-170",
+            "src/mcp_server_phytomni/agents/analyst/agent.py:33-57"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/public_agent_catalog.py:197-228",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/api/execution_dispatch.py:382-450"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/public_agent_catalog.py:197-228",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/api/execution_dispatch.py:382-450"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/submission.py:133-170",
+            "src/mcp_server_phytomni/agents/analyst/agent.py:33-57"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/submission.py:133-170",
+            "src/mcp_server_phytomni/agents/analyst/agent.py:33-57"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/public_agent_catalog.py:197-228",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/api/execution_dispatch.py:382-450"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/public_agent_catalog.py:197-228",
+            "src/mcp_server_phytomni/mcp/handlers.py:321-350",
+            "src/mcp_server_phytomni/api/execution_dispatch.py:382-450"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        }
+      ]
+    },
+    {
+      "id": "research.in_silico_research",
+      "domain": "research",
+      "symbol": "in_silico_research / _submit_research_task",
+      "source_path": "src/mcp_server_phytomni/agents/research/agent.py",
+      "line": 396,
+      "final_submission_point": "AnalystGraphMixin.submit_node",
+      "submission_chain": [
+        "in_silico_research",
+        "_submit_research_task",
+        "submit_remote_analysis",
+        "submit_analyst_via_subgraph",
+        "AnalystGraphMixin.submit_node"
+      ],
+      "configured_compute_tier_default": "small",
+      "configured_compute_tier_overrides": {},
+      "external_triggers": [
+        "MCP InSilicoResearchAgent",
+        "HTTP POST /v1/agents/research/runs (in-process path)",
+        "HTTP POST /v2/executions (agent_slug=research)",
+        "HTTP POST /v1/query/route (expert_router)"
+      ],
+      "retry_sources": [
+        "http_submit_retry",
+        "platform_automatic_recreate"
+      ],
+      "relay_mapping_id": "relay.analysis_tasks",
+      "evidence": [
+        "src/mcp_server_phytomni/agents/research/agent.py:396-481",
+        "src/mcp_server_phytomni/agents/research/agent.py:941",
+        "src/mcp_server_phytomni/mcp/handlers.py:492-520"
+      ],
+      "owner": "bot_research",
+      "notes": "Direct MCP/agent path submitting Research children via submit_remote_analysis without passing through the outbox.",
+      "matrix": [
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/agent.py:396-481",
+            "src/mcp_server_phytomni/agents/research/agent.py:941",
+            "src/mcp_server_phytomni/mcp/handlers.py:492-520"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/research/agent.py:396-481",
+            "src/mcp_server_phytomni/agents/research/agent.py:941",
+            "src/mcp_server_phytomni/mcp/handlers.py:492-520"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/agent.py:396-481",
+            "src/mcp_server_phytomni/agents/research/agent.py:941",
+            "src/mcp_server_phytomni/mcp/handlers.py:492-520"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/research/agent.py:396-481",
+            "src/mcp_server_phytomni/agents/research/agent.py:941",
+            "src/mcp_server_phytomni/mcp/handlers.py:492-520"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/agent.py:396-481",
+            "src/mcp_server_phytomni/agents/research/agent.py:941",
+            "src/mcp_server_phytomni/mcp/handlers.py:492-520"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/research/agent.py:396-481",
+            "src/mcp_server_phytomni/agents/research/agent.py:941",
+            "src/mcp_server_phytomni/mcp/handlers.py:492-520"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/agent.py:396-481",
+            "src/mcp_server_phytomni/agents/research/agent.py:941",
+            "src/mcp_server_phytomni/mcp/handlers.py:492-520"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/research/agent.py:396-481",
+            "src/mcp_server_phytomni/agents/research/agent.py:941",
+            "src/mcp_server_phytomni/mcp/handlers.py:492-520"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/agent.py:396-481",
+            "src/mcp_server_phytomni/agents/research/agent.py:941",
+            "src/mcp_server_phytomni/mcp/handlers.py:492-520"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/agent.py:396-481",
+            "src/mcp_server_phytomni/agents/research/agent.py:941",
+            "src/mcp_server_phytomni/mcp/handlers.py:492-520"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/agent.py:396-481",
+            "src/mcp_server_phytomni/agents/research/agent.py:941",
+            "src/mcp_server_phytomni/mcp/handlers.py:492-520"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/agent.py:396-481",
+            "src/mcp_server_phytomni/agents/research/agent.py:941",
+            "src/mcp_server_phytomni/mcp/handlers.py:492-520"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/agent.py:396-481",
+            "src/mcp_server_phytomni/agents/research/agent.py:941",
+            "src/mcp_server_phytomni/mcp/handlers.py:492-520"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/agent.py:396-481",
+            "src/mcp_server_phytomni/agents/research/agent.py:941",
+            "src/mcp_server_phytomni/mcp/handlers.py:492-520"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/agent.py:396-481",
+            "src/mcp_server_phytomni/agents/research/agent.py:941",
+            "src/mcp_server_phytomni/mcp/handlers.py:492-520"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/agent.py:396-481",
+            "src/mcp_server_phytomni/agents/research/agent.py:941",
+            "src/mcp_server_phytomni/mcp/handlers.py:492-520"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "research.dispatch_outbox",
+      "domain": "research",
+      "symbol": "_RuntimeBindings.submit",
+      "source_path": "src/mcp_server_phytomni/agents/research/dispatch_runtime.py",
+      "line": 75,
+      "final_submission_point": "AnalystGraphMixin.submit_node",
+      "submission_chain": [
+        "ResearchDispatchOutbox.dispatch_once / relaunch_memory_exhausted",
+        "_RuntimeBindings.submit",
+        "submit_remote_analysis",
+        "submit_analyst_via_subgraph",
+        "AnalystGraphMixin.submit_node"
+      ],
+      "configured_compute_tier_default": "small",
+      "configured_compute_tier_overrides": {
+        "memory_relaunch_ladder": [
+          "small",
+          "medium",
+          "large"
+        ]
+      },
+      "external_triggers": [
+        "HTTP POST /v1/agents/research/runs (execute_native_research_http)",
+        "HTTP POST /v2/executions (agent_slug=research)",
+        "HTTP POST /v1/query/route (build_expert_research_admission)",
+        "GetTaskStatus / RunRegistry.reconcile / execution_supervisor_service_v2",
+        "ResearchRecoveryService (recover_dispatch_outbox)"
+      ],
+      "retry_sources": [
+        "http_submit_retry",
+        "platform_automatic_recreate",
+        "research_memory_relaunch",
+        "research_outbox_recovery"
+      ],
+      "relay_mapping_id": "relay.analysis_tasks",
+      "evidence": [
+        "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
+        "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
+        "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
+        "src/mcp_server_phytomni/agents/research/recovery.py:876-889",
+        "src/mcp_server_phytomni/runtime/task_reconcile.py:376-459",
+        "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
+      ],
+      "owner": "bot_research",
+      "notes": "Carries research_input_grants sidecar in relay mode and owns both memory-class escalation relaunch and restart recovery.",
+      "matrix": [
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
+            "src/mcp_server_phytomni/agents/research/recovery.py:876-889",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:376-459",
+            "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate",
+            "research_memory_relaunch",
+            "research_outbox_recovery"
+          ],
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
+            "src/mcp_server_phytomni/agents/research/recovery.py:876-889",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:376-459",
+            "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
+            "src/mcp_server_phytomni/agents/research/recovery.py:876-889",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:376-459",
+            "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate",
+            "research_memory_relaunch",
+            "research_outbox_recovery"
+          ],
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
+            "src/mcp_server_phytomni/agents/research/recovery.py:876-889",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:376-459",
+            "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
+            "src/mcp_server_phytomni/agents/research/recovery.py:876-889",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:376-459",
+            "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate",
+            "research_memory_relaunch",
+            "research_outbox_recovery"
+          ],
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
+            "src/mcp_server_phytomni/agents/research/recovery.py:876-889",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:376-459",
+            "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
+            "src/mcp_server_phytomni/agents/research/recovery.py:876-889",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:376-459",
+            "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate",
+            "research_memory_relaunch",
+            "research_outbox_recovery"
+          ],
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
+            "src/mcp_server_phytomni/agents/research/recovery.py:876-889",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:376-459",
+            "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
+            "src/mcp_server_phytomni/agents/research/recovery.py:876-889",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:376-459",
+            "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate",
+            "research_memory_relaunch",
+            "research_outbox_recovery"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
+            "src/mcp_server_phytomni/agents/research/recovery.py:876-889",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:376-459",
+            "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
+            "src/mcp_server_phytomni/agents/research/recovery.py:876-889",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:376-459",
+            "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate",
+            "research_memory_relaunch",
+            "research_outbox_recovery"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
+            "src/mcp_server_phytomni/agents/research/recovery.py:876-889",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:376-459",
+            "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
+            "src/mcp_server_phytomni/agents/research/recovery.py:876-889",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:376-459",
+            "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate",
+            "research_memory_relaunch",
+            "research_outbox_recovery"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
+            "src/mcp_server_phytomni/agents/research/recovery.py:876-889",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:376-459",
+            "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
+            "src/mcp_server_phytomni/agents/research/recovery.py:876-889",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:376-459",
+            "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate",
+            "research_memory_relaunch",
+            "research_outbox_recovery"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
+            "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
+            "src/mcp_server_phytomni/agents/research/recovery.py:876-889",
+            "src/mcp_server_phytomni/runtime/task_reconcile.py:376-459",
+            "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "deep_genome.gene_function",
+      "domain": "deep_genome",
+      "symbol": "gene_function / RemoteIO.submit_analysis",
+      "source_path": "src/mcp_server_phytomni/agents/deep_genome/remote_io.py",
+      "line": 272,
+      "final_submission_point": "AnalystGraphMixin.submit_node",
+      "submission_chain": [
+        "gene_function",
+        "DeepGenomeAgents (dispatch / remote_io)",
+        "submit_analyst_via_subgraph",
+        "AnalystGraphMixin.submit_node"
+      ],
+      "configured_compute_tier_default": "small",
+      "configured_compute_tier_overrides": {
+        "evolution_analysis": "medium",
+        "protein_structure_analysis": "medium",
+        "protein_design_analysis": "medium"
+      },
+      "external_triggers": [
+        "MCP DeepGenomeAgent",
+        "HTTP POST /v1/agents/deep_genome/runs",
+        "HTTP POST /v2/executions (agent_slug=deep_genome)",
+        "HTTP POST /v1/query/route (expert_router)",
+        "Python network_to_deep_genome_chain"
+      ],
+      "retry_sources": [
+        "http_submit_retry",
+        "platform_automatic_recreate"
+      ],
+      "relay_mapping_id": "relay.analysis_tasks",
+      "evidence": [
+        "src/mcp_server_phytomni/agents/deep_genome/agent.py:442-457",
+        "src/mcp_server_phytomni/agents/deep_genome/agent.py:845",
+        "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:250-288",
+        "src/mcp_server_phytomni/agents/deep_genome/dispatch.py:139-143",
+        "src/mcp_server_phytomni/mcp/handlers.py:448-488"
+      ],
+      "owner": "bot_deep_genome",
+      "notes": "Generic branches submit via submit_analyst_via_subgraph; special branches delegate to design wrappers and mounted evolution/design subgraphs.",
+      "matrix": [
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:442-457",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:845",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:250-288",
+            "src/mcp_server_phytomni/agents/deep_genome/dispatch.py:139-143",
+            "src/mcp_server_phytomni/mcp/handlers.py:448-488"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:442-457",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:845",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:250-288",
+            "src/mcp_server_phytomni/agents/deep_genome/dispatch.py:139-143",
+            "src/mcp_server_phytomni/mcp/handlers.py:448-488"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:442-457",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:845",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:250-288",
+            "src/mcp_server_phytomni/agents/deep_genome/dispatch.py:139-143",
+            "src/mcp_server_phytomni/mcp/handlers.py:448-488"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:442-457",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:845",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:250-288",
+            "src/mcp_server_phytomni/agents/deep_genome/dispatch.py:139-143",
+            "src/mcp_server_phytomni/mcp/handlers.py:448-488"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:442-457",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:845",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:250-288",
+            "src/mcp_server_phytomni/agents/deep_genome/dispatch.py:139-143",
+            "src/mcp_server_phytomni/mcp/handlers.py:448-488"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:442-457",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:845",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:250-288",
+            "src/mcp_server_phytomni/agents/deep_genome/dispatch.py:139-143",
+            "src/mcp_server_phytomni/mcp/handlers.py:448-488"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:442-457",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:845",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:250-288",
+            "src/mcp_server_phytomni/agents/deep_genome/dispatch.py:139-143",
+            "src/mcp_server_phytomni/mcp/handlers.py:448-488"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:442-457",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:845",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:250-288",
+            "src/mcp_server_phytomni/agents/deep_genome/dispatch.py:139-143",
+            "src/mcp_server_phytomni/mcp/handlers.py:448-488"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:442-457",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:845",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:250-288",
+            "src/mcp_server_phytomni/agents/deep_genome/dispatch.py:139-143",
+            "src/mcp_server_phytomni/mcp/handlers.py:448-488"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:442-457",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:845",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:250-288",
+            "src/mcp_server_phytomni/agents/deep_genome/dispatch.py:139-143",
+            "src/mcp_server_phytomni/mcp/handlers.py:448-488"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:442-457",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:845",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:250-288",
+            "src/mcp_server_phytomni/agents/deep_genome/dispatch.py:139-143",
+            "src/mcp_server_phytomni/mcp/handlers.py:448-488"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:442-457",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:845",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:250-288",
+            "src/mcp_server_phytomni/agents/deep_genome/dispatch.py:139-143",
+            "src/mcp_server_phytomni/mcp/handlers.py:448-488"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:442-457",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:845",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:250-288",
+            "src/mcp_server_phytomni/agents/deep_genome/dispatch.py:139-143",
+            "src/mcp_server_phytomni/mcp/handlers.py:448-488"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:442-457",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:845",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:250-288",
+            "src/mcp_server_phytomni/agents/deep_genome/dispatch.py:139-143",
+            "src/mcp_server_phytomni/mcp/handlers.py:448-488"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:442-457",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:845",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:250-288",
+            "src/mcp_server_phytomni/agents/deep_genome/dispatch.py:139-143",
+            "src/mcp_server_phytomni/mcp/handlers.py:448-488"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:442-457",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:845",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:250-288",
+            "src/mcp_server_phytomni/agents/deep_genome/dispatch.py:139-143",
+            "src/mcp_server_phytomni/mcp/handlers.py:448-488"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "design.design_module",
+      "domain": "design",
+      "symbol": "design_module / _dispatch_and_wait_analysis",
+      "source_path": "src/mcp_server_phytomni/agents/design/agent.py",
+      "line": 366,
+      "final_submission_point": "AnalystGraphMixin.submit_node",
+      "submission_chain": [
+        "design_module",
+        "_dispatch_and_wait_analysis",
+        "submit_remote_analysis",
+        "submit_analyst_via_subgraph",
+        "AnalystGraphMixin.submit_node"
+      ],
+      "configured_compute_tier_default": "small",
+      "configured_compute_tier_overrides": {
+        "protein_design_analysis": "medium",
+        "protein_structure_analysis": "medium"
+      },
+      "external_triggers": [
+        "MCP DigitalDesignAgent",
+        "HTTP POST /v1/agents/design/runs",
+        "HTTP POST /v2/executions (agent_slug=design)",
+        "HTTP POST /v1/query/route (expert_router)",
+        "DeepGenomeAgents design_node mount"
+      ],
+      "retry_sources": [
+        "http_submit_retry",
+        "platform_automatic_recreate"
+      ],
+      "relay_mapping_id": "relay.analysis_tasks",
+      "evidence": [
+        "src/mcp_server_phytomni/agents/design/agent.py:366-414",
+        "src/mcp_server_phytomni/agents/design/agent.py:863",
+        "src/mcp_server_phytomni/mcp/handlers.py:524-561"
+      ],
+      "owner": "bot_design",
+      "notes": "Fans out protein/promoter/terminator design analyses.",
+      "matrix": [
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:366-414",
+            "src/mcp_server_phytomni/agents/design/agent.py:863",
+            "src/mcp_server_phytomni/mcp/handlers.py:524-561"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/design/agent.py:366-414",
+            "src/mcp_server_phytomni/agents/design/agent.py:863",
+            "src/mcp_server_phytomni/mcp/handlers.py:524-561"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:366-414",
+            "src/mcp_server_phytomni/agents/design/agent.py:863",
+            "src/mcp_server_phytomni/mcp/handlers.py:524-561"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/design/agent.py:366-414",
+            "src/mcp_server_phytomni/agents/design/agent.py:863",
+            "src/mcp_server_phytomni/mcp/handlers.py:524-561"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:366-414",
+            "src/mcp_server_phytomni/agents/design/agent.py:863",
+            "src/mcp_server_phytomni/mcp/handlers.py:524-561"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/design/agent.py:366-414",
+            "src/mcp_server_phytomni/agents/design/agent.py:863",
+            "src/mcp_server_phytomni/mcp/handlers.py:524-561"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:366-414",
+            "src/mcp_server_phytomni/agents/design/agent.py:863",
+            "src/mcp_server_phytomni/mcp/handlers.py:524-561"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/design/agent.py:366-414",
+            "src/mcp_server_phytomni/agents/design/agent.py:863",
+            "src/mcp_server_phytomni/mcp/handlers.py:524-561"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:366-414",
+            "src/mcp_server_phytomni/agents/design/agent.py:863",
+            "src/mcp_server_phytomni/mcp/handlers.py:524-561"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:366-414",
+            "src/mcp_server_phytomni/agents/design/agent.py:863",
+            "src/mcp_server_phytomni/mcp/handlers.py:524-561"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:366-414",
+            "src/mcp_server_phytomni/agents/design/agent.py:863",
+            "src/mcp_server_phytomni/mcp/handlers.py:524-561"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:366-414",
+            "src/mcp_server_phytomni/agents/design/agent.py:863",
+            "src/mcp_server_phytomni/mcp/handlers.py:524-561"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:366-414",
+            "src/mcp_server_phytomni/agents/design/agent.py:863",
+            "src/mcp_server_phytomni/mcp/handlers.py:524-561"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:366-414",
+            "src/mcp_server_phytomni/agents/design/agent.py:863",
+            "src/mcp_server_phytomni/mcp/handlers.py:524-561"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:366-414",
+            "src/mcp_server_phytomni/agents/design/agent.py:863",
+            "src/mcp_server_phytomni/mcp/handlers.py:524-561"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:366-414",
+            "src/mcp_server_phytomni/agents/design/agent.py:863",
+            "src/mcp_server_phytomni/mcp/handlers.py:524-561"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "design.protein_structure_for_gene",
+      "domain": "design",
+      "symbol": "protein_structure_for_gene",
+      "source_path": "src/mcp_server_phytomni/agents/design/agent.py",
+      "line": 925,
+      "final_submission_point": "AnalystGraphMixin.submit_node",
+      "submission_chain": [
+        "protein_structure_for_gene",
+        "submit_design_analysis",
+        "submit_remote_analysis",
+        "submit_analyst_via_subgraph",
+        "AnalystGraphMixin.submit_node"
+      ],
+      "configured_compute_tier_default": "small",
+      "configured_compute_tier_overrides": {
+        "protein_structure_analysis": "medium"
+      },
+      "external_triggers": [
+        "DeepGenomeAgents remote_io (_producer_for)",
+        "DigitalDesignAgent / design_node",
+        "Python API protein_structure_for_gene"
+      ],
+      "retry_sources": [
+        "http_submit_retry",
+        "platform_automatic_recreate"
+      ],
+      "relay_mapping_id": "relay.analysis_tasks",
+      "evidence": [
+        "src/mcp_server_phytomni/agents/design/agent.py:925",
+        "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+        "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:284-285"
+      ],
+      "owner": "bot_design",
+      "notes": "Reachable via auto_route indirectly through deep_genome and design.",
+      "matrix": [
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:925",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:284-285"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/design/agent.py:925",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:284-285"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:925",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:284-285"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/design/agent.py:925",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:284-285"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:925",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:284-285"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/design/agent.py:925",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:284-285"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:925",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:284-285"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/design/agent.py:925",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:284-285"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:925",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:284-285"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:925",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:284-285"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:925",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:284-285"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:925",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:284-285"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:925",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:284-285"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:925",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:284-285"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:925",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:284-285"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:925",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:284-285"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "design.promoter_design_for_gene",
+      "domain": "design",
+      "symbol": "promoter_design_for_gene",
+      "source_path": "src/mcp_server_phytomni/agents/design/agent.py",
+      "line": 949,
+      "final_submission_point": "AnalystGraphMixin.submit_node",
+      "submission_chain": [
+        "promoter_design_for_gene",
+        "submit_design_analysis",
+        "submit_remote_analysis",
+        "submit_analyst_via_subgraph",
+        "AnalystGraphMixin.submit_node"
+      ],
+      "configured_compute_tier_default": "small",
+      "configured_compute_tier_overrides": {},
+      "external_triggers": [
+        "DeepGenomeAgents remote_io (_producer_for)",
+        "DigitalDesignAgent / design_node",
+        "Python API promoter_design_for_gene"
+      ],
+      "retry_sources": [
+        "http_submit_retry",
+        "platform_automatic_recreate"
+      ],
+      "relay_mapping_id": "relay.analysis_tasks",
+      "evidence": [
+        "src/mcp_server_phytomni/agents/design/agent.py:949",
+        "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+        "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:286-287"
+      ],
+      "owner": "bot_design",
+      "notes": "Reachable via auto_route indirectly through deep_genome and design.",
+      "matrix": [
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:949",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:286-287"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/design/agent.py:949",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:286-287"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:949",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:286-287"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/design/agent.py:949",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:286-287"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:949",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:286-287"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/design/agent.py:949",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:286-287"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:949",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:286-287"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/design/agent.py:949",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:286-287"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:949",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:286-287"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:949",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:286-287"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:949",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:286-287"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:949",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:286-287"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:949",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:286-287"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:949",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:286-287"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:949",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:286-287"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/design/agent.py:949",
+            "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
+            "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:286-287"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "network.network_analysis",
+      "domain": "network",
+      "symbol": "network_analysis / _dispatch",
+      "source_path": "src/mcp_server_phytomni/agents/network/agent.py",
+      "line": 897,
+      "final_submission_point": "AnalystGraphMixin.submit_node",
+      "submission_chain": [
+        "network_analysis",
+        "GeneNetworkAgents._dispatch",
+        "submit_analyst_via_subgraph",
+        "AnalystGraphMixin.submit_node"
+      ],
+      "configured_compute_tier_default": "small",
+      "configured_compute_tier_overrides": {},
+      "external_triggers": [
+        "MCP GeneNetworkAgent",
+        "HTTP POST /v1/agents/network/runs",
+        "HTTP POST /v2/executions (agent_slug=network)",
+        "HTTP POST /v1/query/route (expert_router)",
+        "Python network_to_deep_genome_chain"
+      ],
+      "retry_sources": [
+        "http_submit_retry",
+        "platform_automatic_recreate"
+      ],
+      "relay_mapping_id": "relay.analysis_tasks",
+      "evidence": [
+        "src/mcp_server_phytomni/agents/network/agent.py:699-721",
+        "src/mcp_server_phytomni/agents/network/agent.py:897",
+        "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+      ],
+      "owner": "bot_network",
+      "notes": "Uses GeneNetworkConfig inheriting default compute tier small.",
+      "matrix": [
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/agent.py:699-721",
+            "src/mcp_server_phytomni/agents/network/agent.py:897",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/network/agent.py:699-721",
+            "src/mcp_server_phytomni/agents/network/agent.py:897",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/agent.py:699-721",
+            "src/mcp_server_phytomni/agents/network/agent.py:897",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/network/agent.py:699-721",
+            "src/mcp_server_phytomni/agents/network/agent.py:897",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/agent.py:699-721",
+            "src/mcp_server_phytomni/agents/network/agent.py:897",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/network/agent.py:699-721",
+            "src/mcp_server_phytomni/agents/network/agent.py:897",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/agent.py:699-721",
+            "src/mcp_server_phytomni/agents/network/agent.py:897",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/network/agent.py:699-721",
+            "src/mcp_server_phytomni/agents/network/agent.py:897",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/agent.py:699-721",
+            "src/mcp_server_phytomni/agents/network/agent.py:897",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/agent.py:699-721",
+            "src/mcp_server_phytomni/agents/network/agent.py:897",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/agent.py:699-721",
+            "src/mcp_server_phytomni/agents/network/agent.py:897",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/agent.py:699-721",
+            "src/mcp_server_phytomni/agents/network/agent.py:897",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/agent.py:699-721",
+            "src/mcp_server_phytomni/agents/network/agent.py:897",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/agent.py:699-721",
+            "src/mcp_server_phytomni/agents/network/agent.py:897",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/agent.py:699-721",
+            "src/mcp_server_phytomni/agents/network/agent.py:897",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/agent.py:699-721",
+            "src/mcp_server_phytomni/agents/network/agent.py:897",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "network.network_to_deep_genome_chain",
+      "domain": "network",
+      "symbol": "network_to_deep_genome_chain",
+      "source_path": "src/mcp_server_phytomni/agents/network/chain.py",
+      "line": 813,
+      "final_submission_point": "AnalystGraphMixin.submit_node",
+      "submission_chain": [
+        "network_to_deep_genome_chain",
+        "network_analysis + parallel gene_function (up to 20)",
+        "submit_analyst_via_subgraph",
+        "AnalystGraphMixin.submit_node"
+      ],
+      "configured_compute_tier_default": "small",
+      "configured_compute_tier_overrides": {
+        "delegated_deep_genome_evolution_analysis": "medium",
+        "delegated_deep_genome_protein_structure_analysis": "medium",
+        "delegated_deep_genome_protein_design_analysis": "medium"
+      },
+      "external_triggers": [
+        "Python API mcp_server_phytomni.agents.network.network_to_deep_genome_chain"
+      ],
+      "retry_sources": [
+        "http_submit_retry",
+        "platform_automatic_recreate"
+      ],
+      "relay_mapping_id": "relay.analysis_tasks",
+      "evidence": [
+        "src/mcp_server_phytomni/agents/network/chain.py:813-937",
+        "src/mcp_server_phytomni/agents/network/chain.py:883",
+        "src/mcp_server_phytomni/agents/network/chain.py:913"
+      ],
+      "owner": "bot_network",
+      "notes": "Python-only orchestrator fanning out up to 20 gene_function calls after network_analysis completes.",
+      "matrix": [
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/chain.py:813-937",
+            "src/mcp_server_phytomni/agents/network/chain.py:883",
+            "src/mcp_server_phytomni/agents/network/chain.py:913"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/network/chain.py:813-937",
+            "src/mcp_server_phytomni/agents/network/chain.py:883",
+            "src/mcp_server_phytomni/agents/network/chain.py:913"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/chain.py:848-852",
+            "src/mcp_server_phytomni/public_agent_catalog.py:399-431",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/chain.py:848-852",
+            "src/mcp_server_phytomni/public_agent_catalog.py:399-431",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/chain.py:813-937",
+            "src/mcp_server_phytomni/agents/network/chain.py:883",
+            "src/mcp_server_phytomni/agents/network/chain.py:913"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/network/chain.py:813-937",
+            "src/mcp_server_phytomni/agents/network/chain.py:883",
+            "src/mcp_server_phytomni/agents/network/chain.py:913"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/chain.py:848-852",
+            "src/mcp_server_phytomni/public_agent_catalog.py:399-431",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/chain.py:848-852",
+            "src/mcp_server_phytomni/public_agent_catalog.py:399-431",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/chain.py:813-937",
+            "src/mcp_server_phytomni/agents/network/chain.py:883",
+            "src/mcp_server_phytomni/agents/network/chain.py:913"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/chain.py:813-937",
+            "src/mcp_server_phytomni/agents/network/chain.py:883",
+            "src/mcp_server_phytomni/agents/network/chain.py:913"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/chain.py:848-852",
+            "src/mcp_server_phytomni/public_agent_catalog.py:399-431",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/chain.py:848-852",
+            "src/mcp_server_phytomni/public_agent_catalog.py:399-431",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/chain.py:813-937",
+            "src/mcp_server_phytomni/agents/network/chain.py:883",
+            "src/mcp_server_phytomni/agents/network/chain.py:913"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/chain.py:813-937",
+            "src/mcp_server_phytomni/agents/network/chain.py:883",
+            "src/mcp_server_phytomni/agents/network/chain.py:913"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/chain.py:848-852",
+            "src/mcp_server_phytomni/public_agent_catalog.py:399-431",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/network/chain.py:848-852",
+            "src/mcp_server_phytomni/public_agent_catalog.py:399-431",
+            "src/mcp_server_phytomni/mcp/handlers.py:565-598"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        }
+      ]
+    },
+    {
+      "id": "environment.region_vci_analysis",
+      "domain": "environment",
+      "symbol": "region_vci_analysis / _submit_vci_via_subgraph",
+      "source_path": "src/mcp_server_phytomni/agents/environment/graph.py",
+      "line": 133,
+      "final_submission_point": "AnalystGraphMixin.submit_node",
+      "submission_chain": [
+        "region_vci_analysis",
+        "submit_vci_task_node",
+        "_submit_vci_via_subgraph",
+        "submit_analyst_via_subgraph",
+        "AnalystGraphMixin.submit_node"
+      ],
+      "configured_compute_tier_default": "large",
+      "configured_compute_tier_overrides": {},
+      "external_triggers": [
+        "Python subgraph build_environment_graph / region_vci_analysis"
+      ],
+      "retry_sources": [
+        "http_submit_retry",
+        "platform_automatic_recreate"
+      ],
+      "relay_mapping_id": "relay.analysis_tasks",
+      "evidence": [
+        "src/mcp_server_phytomni/agents/environment/agent.py:138-160",
+        "src/mcp_server_phytomni/agents/environment/graph.py:133-188",
+        "src/mcp_server_phytomni/config/models/agents.py:267-276"
+      ],
+      "owner": "bot_environment",
+      "notes": "Standalone Analyst-backed subgraph; not an MCP tool.",
+      "matrix": [
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/environment/agent.py:138-160",
+            "src/mcp_server_phytomni/agents/environment/graph.py:133-188",
+            "src/mcp_server_phytomni/config/models/agents.py:267-276"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/environment/agent.py:138-160",
+            "src/mcp_server_phytomni/agents/environment/graph.py:133-188",
+            "src/mcp_server_phytomni/config/models/agents.py:267-276"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/config/models/agents.py:267-276",
+            "src/mcp_server_phytomni/public_agent_catalog.py:138-432",
+            "src/mcp_server_phytomni/mcp/handlers.py:320-619"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/config/models/agents.py:267-276",
+            "src/mcp_server_phytomni/public_agent_catalog.py:138-432",
+            "src/mcp_server_phytomni/mcp/handlers.py:320-619"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/environment/agent.py:138-160",
+            "src/mcp_server_phytomni/agents/environment/graph.py:133-188",
+            "src/mcp_server_phytomni/config/models/agents.py:267-276"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/environment/agent.py:138-160",
+            "src/mcp_server_phytomni/agents/environment/graph.py:133-188",
+            "src/mcp_server_phytomni/config/models/agents.py:267-276"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/config/models/agents.py:267-276",
+            "src/mcp_server_phytomni/public_agent_catalog.py:138-432",
+            "src/mcp_server_phytomni/mcp/handlers.py:320-619"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/config/models/agents.py:267-276",
+            "src/mcp_server_phytomni/public_agent_catalog.py:138-432",
+            "src/mcp_server_phytomni/mcp/handlers.py:320-619"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/environment/agent.py:138-160",
+            "src/mcp_server_phytomni/agents/environment/graph.py:133-188",
+            "src/mcp_server_phytomni/config/models/agents.py:267-276"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/environment/agent.py:138-160",
+            "src/mcp_server_phytomni/agents/environment/graph.py:133-188",
+            "src/mcp_server_phytomni/config/models/agents.py:267-276"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/config/models/agents.py:267-276",
+            "src/mcp_server_phytomni/public_agent_catalog.py:138-432",
+            "src/mcp_server_phytomni/mcp/handlers.py:320-619"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/config/models/agents.py:267-276",
+            "src/mcp_server_phytomni/public_agent_catalog.py:138-432",
+            "src/mcp_server_phytomni/mcp/handlers.py:320-619"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/environment/agent.py:138-160",
+            "src/mcp_server_phytomni/agents/environment/graph.py:133-188",
+            "src/mcp_server_phytomni/config/models/agents.py:267-276"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/environment/agent.py:138-160",
+            "src/mcp_server_phytomni/agents/environment/graph.py:133-188",
+            "src/mcp_server_phytomni/config/models/agents.py:267-276"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/config/models/agents.py:267-276",
+            "src/mcp_server_phytomni/public_agent_catalog.py:138-432",
+            "src/mcp_server_phytomni/mcp/handlers.py:320-619"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "proven_unreachable",
+          "evidence": [
+            "src/mcp_server_phytomni/config/models/agents.py:267-276",
+            "src/mcp_server_phytomni/public_agent_catalog.py:138-432",
+            "src/mcp_server_phytomni/mcp/handlers.py:320-619"
+          ],
+          "reason": "Not exposed in PUBLIC_AGENT_CATALOG, MCP handlers, or expert_router dispatch."
+        }
+      ]
+    },
+    {
+      "id": "evolution.evo_test_analysis",
+      "domain": "evolution",
+      "symbol": "evo_test_analysis / _submit_evolution_via_subgraph",
+      "source_path": "src/mcp_server_phytomni/agents/evolution/graph.py",
+      "line": 134,
+      "final_submission_point": "AnalystGraphMixin.submit_node",
+      "submission_chain": [
+        "evo_test_analysis / deep_genome evolution_node",
+        "submit_evolution_task_node",
+        "_submit_evolution_via_subgraph",
+        "submit_analyst_via_subgraph",
+        "AnalystGraphMixin.submit_node"
+      ],
+      "configured_compute_tier_default": "small",
+      "configured_compute_tier_overrides": {
+        "note": "graph.py:182-184 reads DEEP_GENOME_CONFIG.COMPUTE_RESOURCE directly instead of resolve_compute_resource for evolution_analysis (medium)."
+      },
+      "external_triggers": [
+        "Python subgraph build_evolution_graph / evo_test_analysis",
+        "DeepGenomeAgents evolution_node mount"
+      ],
+      "retry_sources": [
+        "http_submit_retry",
+        "platform_automatic_recreate"
+      ],
+      "relay_mapping_id": "relay.analysis_tasks",
+      "evidence": [
+        "src/mcp_server_phytomni/agents/evolution/agent.py:117-160",
+        "src/mcp_server_phytomni/agents/evolution/graph.py:134-197",
+        "src/mcp_server_phytomni/agents/deep_genome/agent.py:450-457",
+        "src/mcp_server_phytomni/agents/deep_genome/evolution_mount.py:46-116"
+      ],
+      "owner": "bot_evolution",
+      "notes": "Reachable via auto_route indirectly through DeepGenomeAgent evolution_node mount.",
+      "matrix": [
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/evolution/agent.py:117-160",
+            "src/mcp_server_phytomni/agents/evolution/graph.py:134-197",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:450-457",
+            "src/mcp_server_phytomni/agents/deep_genome/evolution_mount.py:46-116"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/evolution/agent.py:117-160",
+            "src/mcp_server_phytomni/agents/evolution/graph.py:134-197",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:450-457",
+            "src/mcp_server_phytomni/agents/deep_genome/evolution_mount.py:46-116"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/evolution/agent.py:117-160",
+            "src/mcp_server_phytomni/agents/evolution/graph.py:134-197",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:450-457",
+            "src/mcp_server_phytomni/agents/deep_genome/evolution_mount.py:46-116"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/evolution/agent.py:117-160",
+            "src/mcp_server_phytomni/agents/evolution/graph.py:134-197",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:450-457",
+            "src/mcp_server_phytomni/agents/deep_genome/evolution_mount.py:46-116"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/evolution/agent.py:117-160",
+            "src/mcp_server_phytomni/agents/evolution/graph.py:134-197",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:450-457",
+            "src/mcp_server_phytomni/agents/deep_genome/evolution_mount.py:46-116"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/evolution/agent.py:117-160",
+            "src/mcp_server_phytomni/agents/evolution/graph.py:134-197",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:450-457",
+            "src/mcp_server_phytomni/agents/deep_genome/evolution_mount.py:46-116"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "covered",
+          "live_status": "Needs Verification",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/evolution/agent.py:117-160",
+            "src/mcp_server_phytomni/agents/evolution/graph.py:134-197",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:450-457",
+            "src/mcp_server_phytomni/agents/deep_genome/evolution_mount.py:46-116"
+          ]
+        },
+        {
+          "field_spec": "field_spec_a",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/evolution/agent.py:117-160",
+            "src/mcp_server_phytomni/agents/evolution/graph.py:134-197",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:450-457",
+            "src/mcp_server_phytomni/agents/deep_genome/evolution_mount.py:46-116"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/evolution/agent.py:117-160",
+            "src/mcp_server_phytomni/agents/evolution/graph.py:134-197",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:450-457",
+            "src/mcp_server_phytomni/agents/deep_genome/evolution_mount.py:46-116"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/evolution/agent.py:117-160",
+            "src/mcp_server_phytomni/agents/evolution/graph.py:134-197",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:450-457",
+            "src/mcp_server_phytomni/agents/deep_genome/evolution_mount.py:46-116"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/evolution/agent.py:117-160",
+            "src/mcp_server_phytomni/agents/evolution/graph.py:134-197",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:450-457",
+            "src/mcp_server_phytomni/agents/deep_genome/evolution_mount.py:46-116"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "direct",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/evolution/agent.py:117-160",
+            "src/mcp_server_phytomni/agents/evolution/graph.py:134-197",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:450-457",
+            "src/mcp_server_phytomni/agents/deep_genome/evolution_mount.py:46-116"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/evolution/agent.py:117-160",
+            "src/mcp_server_phytomni/agents/evolution/graph.py:134-197",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:450-457",
+            "src/mcp_server_phytomni/agents/deep_genome/evolution_mount.py:46-116"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "manual",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/evolution/agent.py:117-160",
+            "src/mcp_server_phytomni/agents/evolution/graph.py:134-197",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:450-457",
+            "src/mcp_server_phytomni/agents/deep_genome/evolution_mount.py:46-116"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "initial",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/evolution/agent.py:117-160",
+            "src/mcp_server_phytomni/agents/evolution/graph.py:134-197",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:450-457",
+            "src/mcp_server_phytomni/agents/deep_genome/evolution_mount.py:46-116"
+          ]
+        },
+        {
+          "field_spec": "field_spec_b",
+          "transport": "relay",
+          "routing_mode": "auto_route",
+          "origin": "relaunch",
+          "relay_mapping_id": "relay.analysis_tasks",
+          "retry_sources": [
+            "http_submit_retry",
+            "platform_automatic_recreate"
+          ],
+          "status": "insufficient_evidence",
+          "needs_verification": true,
+          "live_status": "Needs Verification",
+          "reason": "Bot code path is mapped, but live tier-to-spec binding and Pod/mount topology for alternate field spec 7d91ab278294 have no runtime evidence.",
+          "evidence": [
+            "src/mcp_server_phytomni/agents/evolution/agent.py:117-160",
+            "src/mcp_server_phytomni/agents/evolution/graph.py:134-197",
+            "src/mcp_server_phytomni/agents/deep_genome/agent.py:450-457",
+            "src/mcp_server_phytomni/agents/deep_genome/evolution_mount.py:46-116"
+          ]
+        }
+      ]
+    }
+  ],
+  "non_submitting_or_dormant": [
+    {
+      "id": "shared.submit_analyst_analysis",
+      "classification": "dormant_unreachable",
+      "evidence": [
+        "src/mcp_server_phytomni/agents/shared/analysis.py:341"
+      ],
+      "notes": "Exported helper with zero production callers in src/."
+    },
+    {
+      "id": "non_analysis_catalog_agents",
+      "classification": "non_submitting",
+      "members": [
+        "ChatAgent",
+        "KnowledgeAgent",
+        "DataAgent",
+        "ReviewAgent",
+        "BriefGeneAgent"
+      ],
+      "evidence": [
+        "src/mcp_server_phytomni/public_agent_catalog.py:139-287"
+      ],
+      "notes": "Do not declare analysis_task_platform in remote_providers."
+    },
+    {
+      "id": "get_task_status_reconcile",
+      "classification": "read_except_research_memory_relaunch",
+      "evidence": [
+        "src/mcp_server_phytomni/mcp/handlers.py:601-619",
+        "src/mcp_server_phytomni/runtime/task_reconcile.py:376-462"
+      ],
+      "notes": "Status polling is read-only except Research memory-class relaunch captured in relaunch_paths; Analyst skips resubmit."
+    },
+    {
+      "id": "relay_analysis_lifecycle_routes",
+      "classification": "non_creating",
+      "evidence": [
+        "src/mcp_server_phytomni/api/relay/routes.py:594-616"
+      ],
+      "notes": "GET status/logs and POST terminate only."
+    },
+    {
+      "id": "mcp_client_phytomni",
+      "classification": "transport_client_only",
+      "evidence": [
+        "src/mcp_client_phytomni/client.py",
+        "src/mcp_client_phytomni/http_client.py"
+      ],
+      "notes": "Does not post directly to ANALYSIS_URL or relay tasks."
+    }
+  ],
+  "controlled_operation": {
+    "new_unprotected_writes": "block_and_escalate",
+    "historical_reads": "preserve",
+    "temporary_parallel_system": "forbidden",
+    "operator_verification_status": "Needs Verification"
+  }
+}

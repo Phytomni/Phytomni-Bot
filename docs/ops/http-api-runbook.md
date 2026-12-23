@@ -41,6 +41,30 @@ same Bot SHA. Keep feature flags dark while those paired checks are
 absent. DataAgent root-cause replay and Analyst historical repair remain
 separately authorized operations.
 
+## GenomeAgent Controlled Operation
+
+While execution isolation controls for GenomeAgent are under remediation,
+operators must treat the submission inventory in
+[entrypoints.json](../contracts/genome-execution/entrypoints.json) as the
+authoritative list of Bot paths reaching `AnalystGraphMixin.submit_node`,
+direct platform submission, `POST /v1/relay/analysis/tasks`, and Research
+outbox relaunch or recovery:
+
+- Block and escalate any new write execution on paths not yet verified as
+  protected against shared-root mutation or unverified alternate app specs.
+- Preserve read access to historical tasks, logs, and already-delivered
+  artifacts; do not delete or bulk-rerun historical outputs during triage.
+- Do not stand up a temporary parallel scheduler or duplicate analysis stack
+  to bypass controlled operation checks.
+- Keep live field facts marked `Needs Verification` (including alternate
+  application spec mount topology, logical-tier-to-app bindings, and native
+  platform automatic-recreate behavior) until redacted runtime evidence is
+  verified by operations.
+- Re-check `GET /v1/relay/analysis/{task_id}` and
+  `GET /v1/relay/analysis/{task_id}/logs` as read-only lifecycle routes;
+  note that `GetTaskStatus` reconciliation can trigger Research memory-class
+  relaunch through `relaunch_memory_exhausted` when an outbox row is bound.
+
 ## Service Model
 
 `phytomni-api` and the stdio MCP server are separate processes. They share
