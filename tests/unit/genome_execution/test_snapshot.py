@@ -218,6 +218,7 @@ def _verify(
         "current_private_files": _priv(env.r2),
         "current_inputs": (_fv(env.ro_p, RO_BYTES, "I"),),
         "index_status": _idx(env.r2),
+        "now": BASE_NOW,
     }
     base.update(kw)
     ctx = snapshot_evidence.RestoreContext(**base)
@@ -306,6 +307,7 @@ def test_replacement_instance_new_workspace_rejected() -> None:
             _priv(env.r2),
             (_fv(env.ro_p, RO_BYTES, "I"),),
             index_status=_idx(env.r2),
+            now=BASE_NOW,
         ),
     )
     assert not res.allowed and "start_digest_mismatch" in res.rejection_reasons
@@ -516,17 +518,12 @@ def test_native_probe_prefix_continuation_and_proof_guards() -> None:
     bad_view = env.view._replace(digest=_dig(b"tampered"))
     assert "view_digest_mismatch" in (
         _verify(
-            (
-                env._replace(view=bad_view)
-                if hasattr(env, "_replace")
-                else SimpleNamespace(**{**env.__dict__, "view": bad_view})
-            ),
-            pt,
+            SimpleNamespace(**{**env.__dict__, "view": bad_view}), pt
         ).rejection_reasons
     )
     auth = get_default_authority()
     assert "missing_verification_timestamp" in (
-        _verify(env, pt, authority=auth).rejection_reasons
+        _verify(env, pt, authority=auth, now=None).rejection_reasons
     )
     assert _verify(env, pt, authority=auth, now=BASE_NOW).allowed
 
@@ -638,7 +635,7 @@ def test_d08_index_corrupt_delivery_vs_isolation_escalation() -> None:
     )
     assert (
         snapshot_evidence.assess_snapshot_delivery(
-            (), snapshot_evidence.DeliveryEvidence()
+            (), snapshot_evidence.DeliveryEvidence(True, True, False)
         ).non_snapshot_delivery_allowed
         is True
     )
@@ -686,6 +683,7 @@ def test_neutral_json_round_trip_and_stdlib_only() -> None:
             index_status=snapshot_evidence.IndexStatus.from_dict(
                 payload["index"]
             ),
+            now=BASE_NOW,
         ),
     )
     assert res.allowed and res.loaded == 2 and res.next_round == 3
@@ -708,3 +706,132 @@ def test_neutral_json_round_trip_and_stdlib_only() -> None:
                 "size_bytes": 1,
             }
         )
+
+
+def test_preserved_round_and_metadata_drift_guards() -> None:
+    """Protect preserved rounds from corruption and metadata-drift retries."""
+    env = _env()
+    part_old = rt_snapshot.save_round(
+        env.arch, _save_req(env, 2, round_write_complete=False)
+    )
+    assert not part_old.saved
+    assert "round_overwrite_forbidden" in part_old.rejection_reasons
+    assert 2 not in part_old.archive.corrupted_rounds
+    with pytest.raises(rt_snapshot.SnapshotError):
+        rt_snapshot.record_abnormal_exit(env.arch, partial_round=2)
+
+    drift_name = rt_snapshot.save_round(
+        env.arch,
+        _save_req(
+            env,
+            2,
+            round_payload=b'{"round":2}',
+            round_filename="alt_0002.json",
+            file_manifest=env.r2.file_manifest,
+        ),
+    )
+    assert not drift_name.saved
+    assert "round_overwrite_forbidden" in drift_name.rejection_reasons
+    drift_man = rt_snapshot.save_round(
+        env.arch, _save_req(env, 2, round_payload=b'{"round":2}')
+    )
+    assert not drift_man.saved
+    assert "round_overwrite_forbidden" in drift_man.rejection_reasons
+    assert (
+        "saver_root_mismatch"
+        in rt_snapshot.save_round(
+            env.arch, _save_req(env, 3, saver_history_root="")
+        ).rejection_reasons
+    )
+    assert (
+        "invalid_round_filename"
+        in rt_snapshot.save_round(
+            env.arch, _save_req(env, 3, round_filename="")
+        ).rejection_reasons
+    )
+    assert not rt_snapshot.save_round(
+        env.arch, _save_req(env, 3, history_root=f"{env.w}/out/sub")
+    ).saved
+    idem = rt_snapshot.save_round(
+        env.arch,
+        _save_req(
+            env,
+            2,
+            round_payload=b'{"round":2}',
+            file_manifest=env.r2.file_manifest,
+            saved_at=BASE_NOW + 99,
+        ),
+    )
+    assert idem.saved and idem.round_snapshot == env.r2
+    assert idem.archive.index is not None
+    assert idem.archive.index.updated_at == BASE_NOW + 99
+
+
+def test_index_path_default_proof_d08_and_partial_inputs() -> None:
+    """Enforce index_path, default MAC/expiry, fail-closed D08, all inputs."""
+    env = _env()
+    bad_idx = snapshot_evidence.IndexStatus.from_dict(
+        {
+            "latest_round": 2,
+            "round_file_path": env.r2.round_file_path,
+            "round_file_digest": env.r2.round_file_digest,
+            "index_root": env.h,
+            "updated_at": BASE_NOW + 20,
+            "valid": True,
+            "index_path": "/exec/p/outside.json",
+        }
+    )
+    esc = _verify(env, _pt(env), index_status=bad_idx)
+    assert not esc.allowed and esc.escalate_isolation_incident
+    assert "index_path_outside_history" in esc.rejection_reasons
+
+    assert "missing_verification_timestamp" in (
+        _verify(env, _pt(env), now=None).rejection_reasons
+    )
+    forged_env = SimpleNamespace(
+        **{
+            **env.__dict__,
+            "proof": env.proof._replace(
+                prebind=env.proof.prebind._replace(attestation_mac="0" * 64)
+            ),
+        }
+    )
+    assert (
+        "proof_attestation_invalid"
+        in _verify(forged_env, _pt(env)).rejection_reasons
+    )
+    assert (
+        "proof_expired"
+        in _verify(env, _pt(env), now=BASE_NOW + 301).rejection_reasons
+    )
+    rej_env = SimpleNamespace(
+        **{
+            **env.__dict__,
+            "proof": env.proof._replace(rejection_reasons=("barrier_failed",)),
+        }
+    )
+    assert "barrier_failed" in _verify(rej_env, _pt(env)).rejection_reasons
+
+    corrupt_unparsed = snapshot_evidence.IndexStatus(
+        True, False, None, None, None, None
+    )
+    no_deliv = _verify(env, _pt(env), index_status=corrupt_unparsed)
+    assert not no_deliv.allowed and not no_deliv.non_snapshot_delivery_allowed
+    assert not no_deliv.escalate_isolation_incident
+    ok_d08 = _verify(
+        env,
+        _pt(env),
+        index_status=corrupt_unparsed,
+        delivery=snapshot_evidence.DeliveryEvidence(True, True, False),
+    )
+    assert not ok_d08.allowed and ok_d08.non_snapshot_delivery_allowed
+    assert not ok_d08.escalate_isolation_incident
+
+    two_env = _env(input_paths=("reads.tsv", "meta.tsv"))
+    partial_in = _verify(
+        two_env,
+        _pt(two_env, deps=(two_env.mid_p,)),
+        current_inputs=(_fv(two_env.ro_p, RO_BYTES, "I"),),
+    )
+    assert not partial_in.allowed
+    assert "read_only_input_missing" in partial_in.rejection_reasons

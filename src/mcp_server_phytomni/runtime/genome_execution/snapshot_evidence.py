@@ -24,7 +24,12 @@ from ._policy import (
     is_within,
     norm_abs_path,
 )
-from .platform import Proof, TrustedAuthority, verify_prebind_proof
+from .platform import (
+    Proof,
+    TrustedAuthority,
+    get_default_authority,
+    verify_prebind_proof,
+)
 from .supervision import start_key_digest
 from .workspace import View
 
@@ -290,15 +295,14 @@ class IndexStatus(NamedTuple):
     round_file_path: str | None
     round_file_digest: str | None
     index_root: str | None
+    index_path: str | None = None
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any] | None) -> IndexStatus:
         """Decode neutral index JSON emitted by runtime snapshot helpers."""
         if raw is None:
-            return cls(False, False, None, None, None, None)
-        keys = frozenset(
-            (set(cls._fields) - {"present"}) | {"updated_at", "index_path"}
-        )
+            return cls(False, False, None, None, None, None, None)
+        keys = frozenset((set(cls._fields) - {"present"}) | {"updated_at"})
         data = _exact_map(raw, keys, "index")
         return cls(
             True,
@@ -307,6 +311,7 @@ class IndexStatus(NamedTuple):
             _req_str(data, "round_file_path", "index"),
             _req_str(data, "round_file_digest", "index"),
             _req_str(data, "index_root", "index"),
+            _req_str(data, "index_path", "index"),
         )
 
 
@@ -314,7 +319,7 @@ class DeliveryEvidence(NamedTuple):
     """Independent isolation and deliverable evidence used for D08."""
 
     isolation_verified: bool = True
-    required_deliverables_intact: bool = True
+    required_deliverables_intact: bool = False
     snapshot_promised: bool = False
     unexplained_writes: tuple[str, ...] = ()
     cross_domain_paths: tuple[str, ...] = ()
@@ -404,12 +409,19 @@ def _check_view_and_proof(
         state.reject("view_digest_mismatch")
     if (
         view.history == view.work_root
-        or view.history == view.output
+        or is_within(view.history, view.output)
         or not is_within(view.history, view.work_root)
     ):
         state.reject("history_root_mismatch", escape=True)
-    if not isinstance(proof, Proof) or proof.ok is not True:
+    if (
+        not isinstance(proof, Proof)
+        or proof.ok is not True
+        or proof.rejection_reasons
+    ):
         state.reject("proof_not_ok")
+        if isinstance(proof, Proof):
+            for reason in proof.rejection_reasons:
+                state.reject(reason)
         return
     pre = proof.prebind
     if pre is None:
@@ -430,14 +442,14 @@ def _check_view_and_proof(
     ):
         if failed:
             state.reject(code)
-    if ctx.authority is not None:
-        if not is_strict_int(ctx.now) or ctx.now is None:
-            state.reject("missing_verification_timestamp")
-        else:
-            for code in verify_prebind_proof(
-                pre, authority=ctx.authority, now=ctx.now
-            ):
-                state.reject(code)
+    authority = ctx.authority or get_default_authority()
+    if not is_strict_int(ctx.now) or ctx.now is None:
+        state.reject("missing_verification_timestamp")
+    else:
+        for code in verify_prebind_proof(
+            pre, authority=authority, now=ctx.now
+        ):
+            state.reject(code)
 
 
 def _check_root_match(
@@ -607,9 +619,15 @@ def _check_file_consistency(
     cur_ro = _index_files(
         ctx.current_inputs, view.input_root, "I", state, "input"
     )
-    if view.input_paths and not exp_ro:
-        state.reject("read_only_input_missing")
-    if any(cur_ro.get(k) != v for k, v in exp_ro.items()):
+    for rel in view.input_paths:
+        decl = _safe_norm(f"{view.input_root.as_posix()}/{rel}")
+        if decl is None or not is_within(decl, view.input_root):
+            state.reject("read_only_input_missing", escape=True)
+        elif decl.as_posix() not in exp_ro:
+            state.reject("read_only_input_missing")
+    if set(cur_ro.keys()) != set(exp_ro.keys()) or any(
+        cur_ro[k] != v for k, v in exp_ro.items()
+    ):
         state.reject("read_only_input_digest_mismatch")
     cur_priv = _index_files(
         ctx.current_private_files, view.work_root, "W", state, "private_file"
@@ -679,7 +697,16 @@ def _check_index_status(
         return
     if not idx.valid:
         state.reject("index_corrupt")
-    _check_root_match(idx.index_root, view, "index_root_mismatch", state)
+    if idx.valid or idx.index_root is not None:
+        _check_root_match(idx.index_root, view, "index_root_mismatch", state)
+    if idx.index_path:
+        _check_root_match(
+            idx.index_path,
+            view,
+            "index_path_outside_history",
+            state,
+            mode="strict_child",
+        )
     for failed, code in (
         (idx.latest_round != point.round_number, "index_stale"),
         (idx.round_file_path != point.round_file_path, "index_path_mismatch"),

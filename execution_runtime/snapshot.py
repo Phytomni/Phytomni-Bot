@@ -173,21 +173,16 @@ class RoundSnapshot(NamedTuple):
     def to_dict(self) -> dict[str, Any]:
         """Return neutral JSON mapping for this round snapshot."""
         return {
-            "file_manifest": [item.to_dict() for item in self.file_manifest],
-            "history_root": self.history_root,
-            "instance_id": self.instance_id,
-            "prefix_hash": self.prefix_hash,
-            "prefix_rounds": list(self.prefix_rounds),
-            "round_file_digest": self.round_file_digest,
-            "round_file_path": self.round_file_path,
-            "round_number": self.round_number,
-            "round_write_complete": self.round_write_complete,
-            "saved_at": self.saved_at,
-            "saver_history_root": self.saver_history_root,
-            "schema_version": self.schema_version,
-            "start_digest": self.start_digest,
-            "work_root": self.work_root,
-            "write_order_verified": self.write_order_verified,
+            k: (
+                [item.to_dict() for item in getattr(self, k)]
+                if k == "file_manifest"
+                else (
+                    list(getattr(self, k))
+                    if k == "prefix_rounds"
+                    else getattr(self, k)
+                )
+            )
+            for k in sorted(self._fields)
         }
 
 
@@ -204,30 +199,20 @@ class IndexRecord(NamedTuple):
 
     def to_dict(self) -> dict[str, Any]:
         """Return neutral JSON mapping for this index record."""
-        return {
-            "index_path": self.index_path,
-            "index_root": self.index_root,
-            "latest_round": self.latest_round,
-            "round_file_digest": self.round_file_digest,
-            "round_file_path": self.round_file_path,
-            "updated_at": self.updated_at,
-            "valid": self.valid,
-        }
+        return {k: getattr(self, k) for k in sorted(self._fields)}
 
     @classmethod
     def from_dict(cls, raw: object) -> IndexRecord:
         """Decode neutral JSON mapping into an IndexRecord."""
-        data = _exact_map(raw, _nt_keys(cls), "index")
+        d = _exact_map(raw, _nt_keys(cls), "index")
         return cls(
-            latest_round=_req_int(
-                data["latest_round"], "index.latest_round", min_val=1
-            ),
-            round_file_path=_req_str(data, "round_file_path", "index"),
-            round_file_digest=_req_str(data, "round_file_digest", "index"),
-            index_root=_req_str(data, "index_root", "index"),
-            updated_at=_req_int(data["updated_at"], "index.updated_at"),
-            valid=_req_bool(data, "valid", "index"),
-            index_path=_req_str(data, "index_path", "index"),
+            _req_int(d["latest_round"], "index.latest_round", min_val=1),
+            _req_str(d, "round_file_path", "index"),
+            _req_str(d, "round_file_digest", "index"),
+            _req_str(d, "index_root", "index"),
+            _req_int(d["updated_at"], "index.updated_at"),
+            _req_bool(d, "valid", "index"),
+            _req_str(d, "index_path", "index"),
         )
 
 
@@ -248,16 +233,12 @@ class NativeRestoreProbe(NamedTuple):
     def to_dict(self) -> dict[str, Any]:
         """Return neutral JSON mapping for this restore probe."""
         return {
-            "context_history_root": self.context_history_root,
-            "loaded_prefix": list(self.loaded_prefix),
-            "loaded_round": self.loaded_round,
-            "native_entry_supported": self.native_entry_supported,
-            "next_index_root": self.next_index_root,
-            "next_round": self.next_round,
-            "next_script_root": self.next_script_root,
-            "next_snapshot_root": self.next_snapshot_root,
-            "saver_history_root": self.saver_history_root,
-            "true_load_observed": self.true_load_observed,
+            k: (
+                list(getattr(self, k))
+                if k == "loaded_prefix"
+                else getattr(self, k)
+            )
+            for k in sorted(self._fields)
         }
 
 
@@ -357,7 +338,7 @@ def _valid_history_root(work_root: str, history_root: str) -> bool:
         w_p, h_p = abs_path(work_root, "w"), abs_path(history_root, "h")
     except LayoutError:
         return False
-    return h_p != w_p and h_p != w_p / "out" and within(h_p, w_p)
+    return h_p != w_p and not within(h_p, w_p / "out") and within(h_p, w_p)
 
 
 def _strictly_inside(child: str, parent: str) -> bool:
@@ -454,9 +435,24 @@ def _check_prior_prefix(
             reasons.add("prefix_round_missing")
 
 
+def _bad_filename(fname: str) -> bool:
+    return (
+        not fname
+        or "/" in fname
+        or "\\" in fname
+        or bad_text(fname)
+        or ".." in fname
+    )
+
+
 def _precheck_save(
     archive: SnapshotArchive, request: SaveRequest
 ) -> tuple[str, tuple[FileDigest, ...], tuple[str, ...], bool]:
+    saver = (
+        archive.history_root
+        if request.saver_history_root is None
+        else request.saver_history_root
+    )
     checks = (
         (
             request.start_digest != archive.start_digest,
@@ -472,11 +468,7 @@ def _precheck_save(
             request.history_root != archive.history_root,
             "history_root_mismatch",
         ),
-        (
-            (request.saver_history_root or request.history_root)
-            != archive.history_root,
-            "saver_root_mismatch",
-        ),
+        (saver != archive.history_root, "saver_root_mismatch"),
         (
             not strict_int(request.saved_at) or request.saved_at < 0,
             "invalid_timestamp",
@@ -489,21 +481,29 @@ def _precheck_save(
         if request.prefix_rounds != tuple(range(1, request.round_number + 1)):
             reasons.add("prefix_non_contiguous")
         _check_prior_prefix(archive, request.round_number, reasons)
-    fname = request.round_filename or f"round_{request.round_number:04d}.json"
-    if "/" in fname or "\\" in fname or bad_text(fname) or ".." in fname:
+    fname = (
+        f"round_{request.round_number:04d}.json"
+        if request.round_filename is None
+        else request.round_filename
+    )
+    if _bad_filename(fname):
         reasons.add("invalid_round_filename")
         return "", (), tuple(sorted(reasons)), False
     rpath = f"{archive.history_root}/{fname}"
     if not _strictly_inside(rpath, archive.history_root):
         reasons.add("round_path_outside_history")
+    if not reasons and not request.round_written_before_index:
+        reasons.add("index_before_round_forbidden")
+    elif not reasons and not isinstance(request.round_payload, bytes):
+        reasons.add("invalid_round_payload")
+    elif not reasons and not request.round_write_complete:
+        exists = _find_round(archive, request.round_number) is not None
+        code = (
+            "round_overwrite_forbidden" if exists else "round_write_incomplete"
+        )
+        return rpath, (), (code,), not exists
     if reasons:
         return rpath, (), tuple(sorted(reasons)), False
-    if not request.round_written_before_index:
-        return rpath, (), ("index_before_round_forbidden",), False
-    if not isinstance(request.round_payload, bytes):
-        return rpath, (), ("invalid_round_payload",), False
-    if not request.round_write_complete:
-        return rpath, (), ("round_write_incomplete",), True
     manifest, man_reasons = _validate_manifest(
         request.file_manifest, archive.work_root
     )
@@ -577,7 +577,11 @@ def _finish_index(
             index=default_idx,
             round_written_first=True,
         )
-    idx = request.index_override or default_idx
+    idx = (
+        default_idx
+        if request.index_override is None
+        else request.index_override
+    )
     updated = replace(archive, index=idx)
     bad = _check_index_record(idx, snap, archive.history_root)
     if bad:
@@ -597,6 +601,11 @@ def save_round(archive: SnapshotArchive, request: SaveRequest) -> SaveOutcome:
             else archive
         )
         return _fail_save(target, bad)
+    s_root = (
+        archive.history_root
+        if request.saver_history_root is None
+        else request.saver_history_root
+    )
     snap = RoundSnapshot(
         SNAPSHOT_SCHEMA_VERSION,
         request.round_number,
@@ -618,17 +627,21 @@ def save_round(archive: SnapshotArchive, request: SaveRequest) -> SaveOutcome:
         request.saved_at,
         True,
         True,
-        request.saver_history_root or archive.history_root,
+        s_root,
     )
     existing = _find_round(archive, request.round_number)
     if existing is not None:
-        if existing.round_file_digest != snap.round_file_digest:
+        if (
+            existing.round_file_digest != snap.round_file_digest
+            or existing.round_file_path != snap.round_file_path
+            or existing.file_manifest != snap.file_manifest
+            or existing.saver_history_root != snap.saver_history_root
+        ):
             return _fail_save(archive, ("round_overwrite_forbidden",))
-        rounds = archive.rounds
-    else:
-        rounds = tuple(
-            sorted((*archive.rounds, snap), key=lambda r: r.round_number)
-        )
+        return _finish_index(archive, request, existing)
+    rounds = tuple(
+        sorted((*archive.rounds, snap), key=lambda r: r.round_number)
+    )
     return _finish_index(replace(archive, rounds=rounds), request, snap)
 
 
@@ -642,6 +655,11 @@ def record_abnormal_exit(
     faults = archive.faults._replace(abnormal_exit_recorded=True)
     updated = replace(archive, faults=faults)
     if partial_round is not None:
+        if _find_round(updated, partial_round) is not None:
+            raise SnapshotError(
+                "round_overwrite_forbidden",
+                f"round {partial_round} already preserved",
+            )
         updated = _append_corrupt(updated, partial_round)
     if corrupt_index and updated.index is not None:
         updated = replace(updated, index=updated.index._replace(valid=False))
@@ -820,27 +838,18 @@ def parse_native_probe(raw: Mapping[str, Any]) -> NativeRestoreProbe:
         nxt is not None and not strict_int(nxt)
     ):
         raise SnapshotError("invalid_type", "native_probe.round")
+    lbl = "native_probe"
     return NativeRestoreProbe(
-        loaded_round=int(loaded) if loaded is not None else None,
-        loaded_prefix=_req_ints(data, "loaded_prefix", "native_probe"),
-        native_entry_supported=_req_bool(
-            data, "native_entry_supported", "native_probe"
-        ),
-        true_load_observed=_req_bool(
-            data, "true_load_observed", "native_probe"
-        ),
-        context_history_root=_opt_str(
-            data, "context_history_root", "native_probe"
-        ),
-        saver_history_root=_opt_str(
-            data, "saver_history_root", "native_probe"
-        ),
-        next_round=int(nxt) if nxt is not None else None,
-        next_script_root=_opt_str(data, "next_script_root", "native_probe"),
-        next_snapshot_root=_opt_str(
-            data, "next_snapshot_root", "native_probe"
-        ),
-        next_index_root=_opt_str(data, "next_index_root", "native_probe"),
+        int(loaded) if loaded is not None else None,
+        _req_ints(data, "loaded_prefix", lbl),
+        _req_bool(data, "native_entry_supported", lbl),
+        _req_bool(data, "true_load_observed", lbl),
+        _opt_str(data, "context_history_root", lbl),
+        _opt_str(data, "saver_history_root", lbl),
+        int(nxt) if nxt is not None else None,
+        _opt_str(data, "next_script_root", lbl),
+        _opt_str(data, "next_snapshot_root", lbl),
+        _opt_str(data, "next_index_root", lbl),
     )
 
 
@@ -859,7 +868,7 @@ def load_archive_bytes(raw: bytes) -> SnapshotArchive:
     except ManifestError as exc:
         raise SnapshotError(exc.code, exc.detail) from exc
     arch_keys = frozenset(
-        {
+        (
             "abnormal_exit_recorded",
             "corrupted_rounds",
             "history_root",
@@ -868,7 +877,7 @@ def load_archive_bytes(raw: bytes) -> SnapshotArchive:
             "rounds",
             "start_digest",
             "work_root",
-        }
+        )
     )
     data = _exact_map(parsed, arch_keys, "archive")
     rounds_raw = data["rounds"]
