@@ -11,7 +11,7 @@ and extracts sanitized executed copies without publishing raw history H.
 
 from __future__ import annotations
 
-import posixpath
+import hashlib
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from pathlib import PurePosixPath
@@ -20,7 +20,6 @@ from typing import Any, Final, NamedTuple
 from ._bootstrap_scope import (
     BOOTSTRAP_SCHEMA_VERSION,
     REPRO_ALL,
-    SECRET_PATTERNS,
     BootstrapError,
     RuntimeCredentialGrant,
     RuntimeDestinationEntry,
@@ -30,12 +29,15 @@ from ._bootstrap_scope import (
     decode_raw_obj,
     parse_input_scope,
     pinned_id,
+    redact_text,
+    script_path_allowed,
+    scrub_params,
+    scrub_sources,
 )
 from ._layout_policy import (
     LayoutError,
     bad_text,
     overlap,
-    sensitive_key,
     within,
 )
 from .layout import (
@@ -47,6 +49,7 @@ from .layout import (
 from .manifest import (
     Manifest,
     ManifestError,
+    canonical_json_bytes,
     is_forbidden_token,
     verify_manifest,
 )
@@ -85,29 +88,6 @@ __all__ = [
 LAYER_BASE_READONLY: Final[str] = "base_readonly"
 LAYER_PLATFORM_REPO_READONLY: Final[str] = "platform_repo_readonly"
 LAYER_PRIVATE_WRITABLE: Final[str] = "private_writable"
-_FORBIDDEN_NAMES: Final[frozenset[str]] = frozenset(
-    {
-        ".aws",
-        ".env",
-        ".envrc",
-        ".kube",
-        ".license_key",
-        ".netrc",
-        ".ssh",
-        "model.yaml",
-        "model.yml",
-    }
-)
-_FORBIDDEN_EXTS: Final[tuple[str, ...]] = (
-    ".db",
-    ".sqlite",
-    ".sqlite3",
-    ".pem",
-    ".key",
-    ".pfx",
-    ".p12",
-    ".kdbx",
-)
 
 
 class ReproItemKind(StrEnum):
@@ -326,21 +306,32 @@ def _verify_optional_manifest(
     return manifest.digest, True
 
 
+def _abs_clean_posix(path: PurePosixPath) -> bool:
+    raw = path.as_posix()
+    return (
+        path.is_absolute()
+        and not bad_text(raw)
+        and "//" not in raw
+        and not any(seg in {".", ".."} for seg in path.parts)
+    )
+
+
 def _build_layers(
     layout: RuntimeLayout, opts: PrepareOptions
 ) -> tuple[DependencyLayerSpec, ...]:
-    repo_root = (
+    repo = (
         opts.platform_repo_root
         if opts.platform_repo_root is not None
         else layout.program_root / "platform-deps"
     )
     if (
-        not within(repo_root, layout.program_root)
-        or repo_root == layout.program_root
-        or overlap(repo_root, layout.work_root)
+        not _abs_clean_posix(repo)
+        or not within(repo, layout.program_root)
+        or repo == layout.program_root
+        or overlap(repo, layout.work_root)
     ):
-        raise BootstrapError("invalid_platform_repo", repo_root.as_posix())
-    repo_ver = pinned_id(
+        raise BootstrapError("invalid_platform_repo", repo.as_posix())
+    ver = pinned_id(
         opts.platform_repo_version or layout.runtime_version,
         "platform_repo_version",
     )
@@ -351,9 +342,7 @@ def _build_layers(
             True,
             layout.runtime_version,
         ),
-        DependencyLayerSpec(
-            LAYER_PLATFORM_REPO_READONLY, repo_root, True, repo_ver
-        ),
+        DependencyLayerSpec(LAYER_PLATFORM_REPO_READONLY, repo, True, ver),
         DependencyLayerSpec(
             LAYER_PRIVATE_WRITABLE,
             layout.deps_dir,
@@ -363,6 +352,54 @@ def _build_layers(
     )
 
 
+def _install_rejection(
+    req: DependencyRequest,
+    target: PurePosixPath,
+    layout: RuntimeLayout,
+    scope: RuntimeInputScope,
+    platform_repo: PurePosixPath,
+) -> str | None:
+    ext = req.source != "platform_repo"
+    checks = (
+        (
+            req.overrides_launcher or overlap(target, layout.trusted_launcher),
+            "launcher_override_forbidden",
+        ),
+        (not _abs_clean_posix(target), "invalid_target_path"),
+        (overlap(target, platform_repo), "platform_repo_readonly"),
+        (overlap(target, layout.program_root), "base_layer_readonly"),
+        (overlap(target, layout.input_root), "input_layer_readonly"),
+        (
+            not (
+                within(target, layout.deps_dir)
+                or within(target, layout.cache_dir)
+            ),
+            "target_outside_private_deps",
+        ),
+        (
+            not scope.allows_private_dynamic_install,
+            "private_dynamic_install_disabled",
+        ),
+        (ext and not req.public_resource, "private_resource_not_authorized"),
+        (
+            ext and not scope.allows_public_scientific_access,
+            "public_scientific_access_disabled",
+        ),
+        (
+            is_forbidden_token(req.requested_version),
+            "floating_version_forbidden",
+        ),
+        (
+            scope.per_package_approval_required,
+            "per_package_approval_required",
+        ),
+    )
+    for failed, code in checks:
+        if failed:
+            return code
+    return None
+
+
 def _check_install_request(
     req: DependencyRequest,
     layout: RuntimeLayout,
@@ -370,31 +407,7 @@ def _check_install_request(
     platform_repo: PurePosixPath,
 ) -> InstallRecord:
     target = req.target_path or (layout.deps_dir / req.package)
-    t_str = target.as_posix()
-    reason: str | None = None
-    if req.overrides_launcher or overlap(target, layout.trusted_launcher):
-        reason = "launcher_override_forbidden"
-    elif not target.is_absolute() or bad_text(t_str) or ".." in target.parts:
-        reason = "invalid_target_path"
-    elif overlap(target, platform_repo):
-        reason = "platform_repo_readonly"
-    elif overlap(target, layout.program_root):
-        reason = "base_layer_readonly"
-    elif overlap(target, layout.input_root):
-        reason = "input_layer_readonly"
-    elif not (
-        within(target, layout.deps_dir) or within(target, layout.cache_dir)
-    ):
-        reason = "target_outside_private_deps"
-    elif not scope.allows_private_dynamic_install:
-        reason = "private_dynamic_install_disabled"
-    elif (
-        req.source == "public_index"
-        and not scope.allows_public_scientific_access
-    ):
-        reason = "public_scientific_access_disabled"
-    elif is_forbidden_token(req.requested_version):
-        reason = "floating_version_forbidden"
+    reason = _install_rejection(req, target, layout, scope, platform_repo)
     layer = LAYER_PRIVATE_WRITABLE if reason is None else "rejected_boundary"
     return InstallRecord(
         req.package,
@@ -403,7 +416,7 @@ def _check_install_request(
         target,
         req.source,
         reason is None,
-        False,
+        scope.per_package_approval_required,
         reason,
     )
 
@@ -423,6 +436,7 @@ def evaluate_substitution(
     reasons: set[str] = set()
     for req in requests:
         pkg = req.replaces_package or req.package
+        is_swap = req.replaces_package is not None and req.package != pkg
         prev = base.get(pkg)
         if req.method_name is not None and req.method_name in methods:
             reasons.add(f"fixed_method_override:{req.method_name}")
@@ -436,8 +450,7 @@ def evaluate_substitution(
                     f"method {req.method_name} is pinned",
                 )
             )
-            continue
-        if pkg in pins and req.requested_version != pins[pkg]:
+        elif pkg in pins and (is_swap or req.requested_version != pins[pkg]):
             reasons.add(f"fixed_package_override:{pkg}")
             diffs.append(
                 DependencyDiffEntry(
@@ -449,8 +462,12 @@ def evaluate_substitution(
                     f"package {pkg} pinned to {pins[pkg]}",
                 )
             )
-            continue
-        if prev is not None and prev != req.requested_version:
+        elif is_swap or (prev is not None and prev != req.requested_version):
+            detail = (
+                f"replaced {pkg} -> {req.package}=={req.requested_version}"
+                if is_swap
+                else f"substituted {prev} -> {req.requested_version}"
+            )
             diffs.append(
                 DependencyDiffEntry(
                     pkg,
@@ -458,7 +475,7 @@ def evaluate_substitution(
                     req.requested_version,
                     req.source,
                     "compatible_substitution",
-                    f"substituted {prev} -> {req.requested_version}",
+                    detail,
                 )
             )
     return SubstitutionDecision(
@@ -477,14 +494,15 @@ def _build_ledger(
     seen = {entry.package for entry in entries}
     for rec in install_records:
         if rec.package not in seen:
+            seen.add(rec.package)
             entries.append(
                 LoadedDependency(
                     rec.package,
-                    rec.version,
+                    None,
                     rec.version,
                     rec.source,
                     rec.layer,
-                    DependencyStatus.DYNAMIC_INSTALLED.value,
+                    DependencyStatus.UNKNOWN.value,
                 )
             )
     diffs = list(sub_decision.diff)
@@ -517,13 +535,12 @@ def _build_ledger(
                     item.loaded_version,
                     item.source,
                     item.status,
-                    (
-                        f"loaded {item.loaded_version} vs "
-                        f"{item.requested_version}"
-                    ),
+                    f"loaded {item.loaded_version} vs "
+                    f"{item.requested_version}",
                 )
             )
     complete = not unknowns
+    ok = complete and bool(entries) and sub_decision.allowed
     return DependencyLedger(
         baseline_digest,
         platform_repo_version,
@@ -531,49 +548,9 @@ def _build_ledger(
         tuple(diffs),
         tuple(sorted(unknowns)),
         complete,
-        complete and bool(entries),
-        complete and not diffs,
+        ok,
+        ok and not diffs,
         True,
-    )
-
-
-def _redact_text(text: str, markers: Sequence[str]) -> tuple[str, int]:
-    cleaned, count = text, 0
-    for marker in markers:
-        if marker and marker in cleaned:
-            count += cleaned.count(marker)
-            cleaned = cleaned.replace(marker, "[REDACTED]")
-    for pattern in SECRET_PATTERNS:
-        cleaned, hits = pattern.subn("[REDACTED]", cleaned)
-        count += hits
-    return cleaned, count
-
-
-def _script_path_allowed(rel: str) -> bool:
-    if (
-        not rel
-        or bad_text(rel)
-        or rel.startswith("/")
-        or rel.endswith("/")
-        or "//" in rel
-    ):
-        return False
-    parts = rel.split("/")
-    if any(seg in {"", ".", ".."} for seg in parts):
-        return False
-    if posixpath.normpath(rel) != rel:
-        return False
-    low = [seg.lower() for seg in parts]
-    leaf = low[-1]
-    return not (
-        any(seg in _FORBIDDEN_NAMES for seg in low)
-        or any(
-            seg.startswith(("supervision", "credential", "secret"))
-            for seg in low
-        )
-        or leaf.startswith((".env.", "id_rsa", "id_ed25519"))
-        or leaf.endswith(_FORBIDDEN_EXTS)
-        or sensitive_key(rel)
     )
 
 
@@ -582,7 +559,7 @@ def _scrub_opt(
 ) -> tuple[str | None, int]:
     if val is None:
         return None, 0
-    return _redact_text(val, markers)
+    return redact_text(val, markers)
 
 
 def _scrub_scripts(
@@ -591,39 +568,10 @@ def _scrub_scripts(
     out: list[tuple[str, str]] = []
     hits_total = 0
     for rec in scripts:
-        if rec.actually_executed and _script_path_allowed(rec.relative_path):
-            clean, hits = _redact_text(rec.content, markers)
+        if rec.actually_executed and script_path_allowed(rec.relative_path):
+            clean, hits = redact_text(rec.content, markers)
             hits_total += hits
             out.append((rec.relative_path, clean))
-    return tuple(out), hits_total
-
-
-def _scrub_params(
-    params: Mapping[str, Any] | None, markers: Sequence[str]
-) -> tuple[tuple[tuple[str, str], ...], int]:
-    if not params:
-        return (), 0
-    out: list[tuple[str, str]] = []
-    hits_total = 0
-    for key in sorted(params):
-        if sensitive_key(key):
-            hits_total += 1
-            continue
-        clean_val, hits = _redact_text(str(params[key]), markers)
-        hits_total += hits
-        out.append((key, clean_val))
-    return tuple(out), hits_total
-
-
-def _scrub_sources(
-    sources: Sequence[str], markers: Sequence[str]
-) -> tuple[tuple[str, ...], int]:
-    out: list[str] = []
-    hits_total = 0
-    for src in sources:
-        clean_src, hits = _redact_text(src, markers)
-        hits_total += hits
-        out.append(clean_src)
     return tuple(out), hits_total
 
 
@@ -663,8 +611,8 @@ def _scrub_all(
     scripts_out, c1 = _scrub_scripts(
         req.executed_scripts, req.redaction_markers
     )
-    params_out, c2 = _scrub_params(req.parameters, req.redaction_markers)
-    sources_out, c3 = _scrub_sources(req.data_sources, req.redaction_markers)
+    params_out, c2 = scrub_params(req.parameters, req.redaction_markers)
+    sources_out, c3 = scrub_sources(req.data_sources, req.redaction_markers)
     deps_out, c4 = _scrub_deps(entries, req.redaction_markers)
     return _ScrubbedRepro(
         scripts_out, params_out, sources_out, deps_out, c1 + c2 + c3 + c4
@@ -746,6 +694,19 @@ def _collect_installs(
     return tuple(allowed), tuple(rejected), frozenset(changed)
 
 
+def _verify_scope_grants(
+    resolved: RuntimeLayout, scope: RuntimeInputScope
+) -> None:
+    expected_start = hashlib.sha256(
+        canonical_json_bytes(resolved.start.to_dict())
+    ).hexdigest()
+    for grant in scope.invocation_grants:
+        if grant.start_digest != expected_start:
+            raise BootstrapError("grant_start_mismatch", grant.grant_id)
+        if grant.binding_digest != resolved.binding_digest:
+            raise BootstrapError("grant_binding_mismatch", grant.grant_id)
+
+
 def _eval_pins_and_ledger(
     scope: RuntimeInputScope,
     opts: PrepareOptions,
@@ -759,7 +720,12 @@ def _eval_pins_and_ledger(
         if p.package is not None and p.version is not None
     }
     if opts.expected_fixed_packages:
-        pinned_pkgs.update(opts.expected_fixed_packages)
+        for pkg, ver in opts.expected_fixed_packages.items():
+            if pkg in pinned_pkgs and pinned_pkgs[pkg] != ver:
+                raise BootstrapError(
+                    "pin_conflict", f"{pkg}:{pinned_pkgs[pkg]}!={ver}"
+                )
+            pinned_pkgs[pkg] = ver
     pinned_methods = set(opts.expected_fixed_methods) | {
         p.method_name
         for p in scope.pinned_constraints
@@ -825,6 +791,7 @@ def prepare(
         raise BootstrapError(
             "input_scope_not_allowed", ",".join(scope.rejection_reasons)
         )
+    _verify_scope_grants(resolved, scope)
     opts = options if options is not None else PrepareOptions()
     baseline_digest, baseline_verified = _verify_optional_manifest(
         resolved, opts.manifest

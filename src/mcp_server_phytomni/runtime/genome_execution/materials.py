@@ -178,10 +178,16 @@ class InvocationResult(NamedTuple):
 def _check_licensed_demo(
     mat: InputMaterial, dest_ids: tuple[str, ...], blocked: set[str]
 ) -> None:
-    if not mat.license_ref:
+    if not mat.license_ref or not mat.license_ref.strip():
         blocked.add(f"licensed_demo_missing_ref:{mat.material_id}")
         return
     allowed_set = set(mat.allowed_destinations)
+    if "*" in allowed_set:
+        blocked.add(f"wildcard_license_forbidden:{mat.material_id}")
+        return
+    if not dest_ids:
+        blocked.add(f"destinations_required_for_non_public:{mat.material_id}")
+        return
     for dest_id in dest_ids:
         if dest_id not in allowed_set:
             blocked.add(
@@ -199,6 +205,9 @@ def _check_restricted_material(
     allowed_set = set(mat.allowed_destinations)
     if "*" in allowed_set:
         blocked.add(f"wildcard_license_forbidden:{mat.material_id}")
+        return
+    if not dest_ids:
+        blocked.add(f"destinations_required_for_non_public:{mat.material_id}")
         return
     restricted = EnvironmentNetworkMode.EGRESS_RESTRICTED_TRUSTED.value
     if env.network_mode != restricted:
@@ -265,13 +274,15 @@ def evaluate_material_egress(
             "unknown_network_mode", environment.network_mode
         )
     blocked: set[str] = set()
-    dest_ids: list[str] = []
+    seen_dests: set[str] = set()
     for dest in destinations:
+        if dest.destination_id in seen_dests:
+            blocked.add(f"duplicate_destination_id:{dest.destination_id}")
+        seen_dests.add(dest.destination_id)
         if dest.kind not in KNOWN_DEST_KINDS:
             blocked.add(f"unknown_destination_kind:{dest.destination_id}")
         validate_text(dest.target, "destination.target", allow_empty=False)
-        dest_ids.append(dest.destination_id)
-    dest_tuple = tuple(sorted(set(dest_ids)))
+    dest_tuple = tuple(sorted(seen_dests))
     for mat in materials:
         _evaluate_one_material(mat, dest_tuple, environment, blocked)
     allowed = not blocked
@@ -292,20 +303,21 @@ def evaluate_material_egress(
 def _check_permit_for_scope(
     permit: Permit,
     grants: Sequence[CredentialGrant],
+    destinations: Sequence[DataDestination],
     now: int | None,
     reasons: set[str],
 ) -> None:
+    if isinstance(now, bool) or not isinstance(now, int):
+        reasons.add("evaluation_time_required")
+        return
     if not permit.allowed or permit.start is None or permit.digest is None:
         reasons.add("permit_not_allowed")
         return
-    if (
-        now is not None
-        and permit.expires_at is not None
-        and now >= permit.expires_at
-    ):
+    if permit.expires_at is not None and now >= permit.expires_at:
         reasons.add("permit_expired")
         return
     expected_start = start_key_digest(permit.start)
+    approved_targets = {dest.target for dest in destinations}
     for g in grants:
         checks = (
             (g.start_digest != expected_start, "grant_start_mismatch"),
@@ -314,7 +326,11 @@ def _check_permit_for_scope(
                 g.binding_digest != permit.binding_digest,
                 "grant_binding_mismatch",
             ),
-            (now is not None and now >= g.expires_at, "grant_expired"),
+            (now >= g.expires_at, "grant_expired"),
+            (
+                g.endpoint_id not in approved_targets,
+                "grant_endpoint_unapproved",
+            ),
         )
         for bad, code in checks:
             if bad:
@@ -405,7 +421,7 @@ def approve_inputs(
     decision = evaluate_material_egress(materials, destinations, environment)
     reasons = set(decision.blocked_reasons)
     _check_permit_for_scope(
-        permit, options.credential_grants, options.now, reasons
+        permit, options.credential_grants, destinations, options.now, reasons
     )
     return _build_approved_scope(
         materials, destinations, environment, options, reasons

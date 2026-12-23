@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import json
+from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import Any, cast
@@ -20,6 +21,7 @@ from execution_runtime.manifest import (
     ComponentOrigin,
     LicenseStatus,
     build_manifest,
+    canonical_json_bytes,
     sha256_prefixed,
 )
 from tests.unit.genome_execution._admission_helpers import (
@@ -713,10 +715,18 @@ def test_bootstrap_is_stdlib_only_no_bot_imports() -> None:
         "re",
         "typing",
     }
-    siblings = {"_bootstrap_scope", "_layout_policy", "layout", "manifest"}
+    siblings = {
+        "_bootstrap_scope",
+        "_layout_policy",
+        "bootstrap",
+        "build",
+        "layout",
+        "manifest",
+    }
     for mod_path in (
         BOOTSTRAP_MODULE,
         BOOTSTRAP_MODULE.with_name("_bootstrap_scope.py"),
+        BOOTSTRAP_MODULE.with_name("__init__.py"),
     ):
         tree = ast.parse(mod_path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
@@ -729,3 +739,167 @@ def test_bootstrap_is_stdlib_only_no_bot_imports() -> None:
                     assert node.module.split(".")[0] in allowed_stdlib
                 else:
                     assert node.module in siblings
+
+
+def test_pin_scope_grant_and_repo_fixes() -> None:
+    """Reject pin swaps, tampered scopes, grant drift, and repo traversal."""
+    view, permit = _ready_permit()
+    dests = _public_dests()
+    broker = materials.TrustedCredentialBroker({"coder": SYNTH_MARKER})
+    grant, _ = broker.issue_handle(
+        permit,
+        materials.HandleSpec("coder", "broker://coder/chat"),
+        now=BASE_NOW,
+    )
+    scope = _public_scope(
+        permit,
+        grants=(grant,),
+        pins=(materials.PinnedConstraint("numpy", "1.26.4", None, "pin"),),
+    )
+    pin_swap = rt_bootstrap.evaluate_substitution(
+        (
+            rt_bootstrap.DependencyRequest(
+                "numpy-alt", "1.26.4", replaces_package="numpy"
+            ),
+        ),
+        pinned_packages={"numpy": "1.26.4"},
+        baseline_versions={"numpy": "1.26.4"},
+    )
+    non_pin_swap = rt_bootstrap.evaluate_substitution(
+        (
+            rt_bootstrap.DependencyRequest(
+                "scipy-alt", "1.13.0", replaces_package="scipy"
+            ),
+        ),
+        pinned_packages={"numpy": "1.26.4"},
+        baseline_versions={"scipy": "1.13.0"},
+    )
+    assert not pin_swap.allowed and non_pin_swap.allowed and non_pin_swap.diff
+
+    rt_scope = rt_bootstrap.parse_input_scope(scope.to_dict())
+    with pytest.raises(rt_bootstrap.BootstrapError):
+        rt_bootstrap.parse_input_scope(rt_scope._replace(allowed=False))
+    with pytest.raises(rt_bootstrap.BootstrapError):
+        rt_bootstrap.prepare(view._replace(binding_digest="9" * 64), scope)
+    bad_ep = materials.approve_inputs(
+        permit,
+        (),
+        dests,
+        _open_env(),
+        options=materials.ApproveOptions(
+            scope_id="bad-grant-ep",
+            credential_grants=(grant._replace(endpoint_id="broker://evil/x"),),
+            now=BASE_NOW,
+        ),
+    )
+    assert not bad_ep.allowed
+    for bad_opts in (
+        rt_bootstrap.PrepareOptions(expected_fixed_packages={"numpy": "2.0"}),
+        rt_bootstrap.PrepareOptions(
+            platform_repo_root=view.program_root / ".." / "escape"
+        ),
+    ):
+        with pytest.raises(rt_bootstrap.BootstrapError):
+            rt_bootstrap.prepare(view, scope, options=bad_opts)
+
+
+def test_egress_non_empty_wildcard_and_now_fixes() -> None:
+    """Enforce non-empty dests, no wildcards/dups, and explicit now."""
+    _view, permit = _ready_permit()
+    dests = _public_dests()
+    ids = tuple(d.destination_id for d in dests)
+    lic = materials.InputMaterial("lic", "v1", "licensed_demo", ids, "lic-1")
+    for mats, d_seq, env in (
+        ((lic,), (), _open_env()),
+        (
+            (materials.InputMaterial("int", "v1", "internal_demo_only"),),
+            (),
+            _restricted_env(allowed=ids),
+        ),
+        ((lic._replace(allowed_destinations=("*",)),), dests, _open_env()),
+        ((lic._replace(license_ref="   "),), dests, _open_env()),
+        (
+            (materials.InputMaterial("pub", "v1", "public"),),
+            (dests[0], dests[0]._replace(target="https://dup.example")),
+            _open_env(),
+        ),
+    ):
+        assert not materials.evaluate_material_egress(mats, d_seq, env).allowed
+    assert not materials.approve_inputs(
+        permit,
+        (),
+        dests,
+        _open_env(),
+        options=materials.ApproveOptions(scope_id="no-now", now=None),
+    ).allowed
+
+
+def test_honest_ledger_nested_scrub_and_install_fixes() -> None:
+    """Record unobserved installs unknown, scrub nested params, gate deps."""
+    view, permit = _ready_permit()
+    dests = _public_dests()
+    scope = _public_scope(permit)
+    env_obs = rt_bootstrap.prepare(
+        view,
+        scope,
+        options=rt_bootstrap.PrepareOptions(
+            dependency_requests=(
+                rt_bootstrap.DependencyRequest("unseen", "1.0.0"),
+                rt_bootstrap.DependencyRequest("unseen", "1.0.0"),
+            ),
+            parameters={
+                "nested": {"api_key": "CUSTOM_SEC", "lr": 0.01},
+                "items": ["api_token=TOK123", "relay_key: RELAY999"],
+            },
+        ),
+    )
+    assert not env_obs.ledger.complete
+    assert env_obs.ledger.unknown_items == ("unseen",)
+    assert len(env_obs.ledger.entries) == 1
+    assert not env_obs.ledger.full_reproducibility_claimed
+    assert not env_obs.ledger.reliable_equivalence_claimed
+    assert env_obs.reproducibility is not None
+    joined = json.dumps(env_obs.reproducibility.parameters)
+    assert all(
+        tok not in joined for tok in ("CUSTOM_SEC", "TOK123", "RELAY999")
+    )
+    empty_env = rt_bootstrap.prepare(view, scope)
+    assert not empty_env.ledger.full_reproducibility_claimed
+    assert not empty_env.ledger.reliable_equivalence_claimed
+
+    no_pub = materials.approve_inputs(
+        permit,
+        (materials.InputMaterial("pub", "v1", "public"),),
+        dests,
+        materials.EnvironmentProfile(allows_public_scientific_access=False),
+        options=materials.ApproveOptions(scope_id="no-pub", now=BASE_NOW),
+    )
+    env_no_pub = rt_bootstrap.prepare(
+        view,
+        no_pub,
+        options=rt_bootstrap.PrepareOptions(
+            dependency_requests=(
+                rt_bootstrap.DependencyRequest(
+                    "priv", "1.0.0", public_resource=False, source="other"
+                ),
+                rt_bootstrap.DependencyRequest(
+                    "ext", "1.0.0", public_resource=True, source="pypi"
+                ),
+            ),
+        ),
+    )
+    assert len(env_no_pub.rejected_installs) == 2
+
+    appr = dict(scope.to_dict())
+    appr["per_package_approval_required"] = True
+    body = {k: v for k, v in appr.items() if k != "digest"}
+    appr["digest"] = sha256(canonical_json_bytes(body)).hexdigest()
+    env_appr = rt_bootstrap.prepare(
+        view,
+        appr,
+        options=rt_bootstrap.PrepareOptions(
+            dependency_requests=(rt_bootstrap.DependencyRequest("p", "1.0.0"),)
+        ),
+    )
+    assert env_appr.rejected_installs[0].approval_required is True
+    assert not env_appr.rejected_installs[0].allowed

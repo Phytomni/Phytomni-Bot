@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
+import posixpath
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Final, NamedTuple
 
 from ._layout_policy import bad_text, sensitive_key, strict_int
@@ -30,6 +32,10 @@ __all__ = [
     "decode_raw_obj",
     "parse_input_scope",
     "pinned_id",
+    "redact_text",
+    "script_path_allowed",
+    "scrub_params",
+    "scrub_sources",
     "RuntimeInputScope",
     "RuntimeCredentialGrant",
     "RuntimePinnedConstraint",
@@ -116,8 +122,8 @@ SECRET_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
     re.compile(r"\bbearer\s+\S+", re.IGNORECASE),
     re.compile(
-        r"\b(?:api[_-]?key|secret[_-]?key|access[_-]?key|"
-        r"auth[_-]?token|password)\s*[:=]\s*\S+",
+        r"\b(?:api[_-]?key|api[_-]?token|relay[_-]?key|secret[_-]?key|"
+        r"access[_-]?key|auth[_-]?token|password)\s*[:=]\s*\S+",
         re.IGNORECASE,
     ),
 )
@@ -413,9 +419,12 @@ def decode_raw_obj(raw: object, label: str) -> object:
 
 def parse_input_scope(raw: object) -> RuntimeInputScope:
     """Strictly parse and digest-verify a neutral ``InputScope`` payload."""
-    if isinstance(raw, RuntimeInputScope):
-        return raw
-    decoded = decode_raw_obj(raw, "input_scope")
+    source: object = (
+        {**raw.to_canonical_body(), "digest": raw.digest}
+        if isinstance(raw, RuntimeInputScope)
+        else raw
+    )
+    decoded = decode_raw_obj(source, "input_scope")
     _check_secret_tree(decoded, "input_scope")
     d = _exact_map(decoded, _SCOPE_KEYS, "input_scope")
     ver = d["schema_version"]
@@ -460,3 +469,138 @@ def parse_input_scope(raw: object) -> RuntimeInputScope:
     if not hmac.compare_digest(digest, computed):
         raise BootstrapError("input_scope_digest_mismatch", digest)
     return scope
+
+
+_FORBIDDEN_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        ".aws",
+        ".env",
+        ".envrc",
+        ".kube",
+        ".license_key",
+        ".netrc",
+        ".ssh",
+        "model.yaml",
+        "model.yml",
+    }
+)
+_FORBIDDEN_EXTS: Final[tuple[str, ...]] = (
+    ".db",
+    ".sqlite",
+    ".sqlite3",
+    ".pem",
+    ".key",
+    ".pfx",
+    ".p12",
+    ".kdbx",
+)
+
+
+def redact_text(text: str, markers: Sequence[str]) -> tuple[str, int]:
+    """Redact literal markers and secret patterns from ``text``."""
+    cleaned, count = text, 0
+    for marker in markers:
+        if marker and marker in cleaned:
+            count += cleaned.count(marker)
+            cleaned = cleaned.replace(marker, "[REDACTED]")
+    for pattern in SECRET_PATTERNS:
+        cleaned, hits = pattern.subn("[REDACTED]", cleaned)
+        count += hits
+    return cleaned, count
+
+
+def script_path_allowed(rel: str) -> bool:
+    """Reject traversal, secret, and supervision paths from repro copies."""
+    if (
+        not rel
+        or bad_text(rel)
+        or rel.startswith("/")
+        or rel.endswith("/")
+        or "//" in rel
+    ):
+        return False
+    parts = rel.split("/")
+    if any(seg in {"", ".", ".."} for seg in parts):
+        return False
+    if posixpath.normpath(rel) != rel:
+        return False
+    low = [seg.lower() for seg in parts]
+    leaf = low[-1]
+    return not (
+        any(seg in _FORBIDDEN_NAMES for seg in low)
+        or any(
+            seg.startswith(("supervision", "credential", "secret"))
+            for seg in low
+        )
+        or leaf.startswith((".env.", "id_rsa", "id_ed25519"))
+        or leaf.endswith(_FORBIDDEN_EXTS)
+        or sensitive_key(rel)
+    )
+
+
+def _scrub_value(val: Any, markers: Sequence[str]) -> tuple[Any, int]:
+    if isinstance(val, Mapping):
+        clean_map: dict[str, Any] = {}
+        hits = 0
+        for key in sorted(val, key=str):
+            k_str = str(key)
+            if sensitive_key(k_str):
+                hits += 1
+                continue
+            sub_val, sub_hits = _scrub_value(val[key], markers)
+            clean_map[k_str] = sub_val
+            hits += sub_hits
+        return clean_map, hits
+    if isinstance(val, (list, tuple)):
+        clean_seq: list[Any] = []
+        hits = 0
+        for item in val:
+            sub_item, sub_hits = _scrub_value(item, markers)
+            clean_seq.append(sub_item)
+            hits += sub_hits
+        return clean_seq, hits
+    if isinstance(val, str):
+        return redact_text(val, markers)
+    if val is None or isinstance(val, (bool, int, float)):
+        return val, 0
+    return redact_text(str(val), markers)
+
+
+def scrub_params(
+    params: Mapping[str, Any] | None, markers: Sequence[str]
+) -> tuple[tuple[tuple[str, str], ...], int]:
+    """Recursively drop sensitive keys and redact nested parameter values."""
+    if not params:
+        return (), 0
+    out: list[tuple[str, str]] = []
+    hits_total = 0
+    for key in sorted(params):
+        if sensitive_key(key):
+            hits_total += 1
+            continue
+        clean_val, hits = _scrub_value(params[key], markers)
+        hits_total += hits
+        encoded = (
+            clean_val
+            if isinstance(clean_val, str)
+            else (
+                json.dumps(clean_val, sort_keys=True, separators=(",", ":"))
+                if isinstance(clean_val, (dict, list))
+                else str(clean_val)
+            )
+        )
+        out.append((key, encoded))
+    return tuple(out), hits_total
+
+
+def scrub_sources(
+    sources: Sequence[str], markers: Sequence[str]
+) -> tuple[tuple[str, ...], int]:
+    """Redact markers and secret patterns from data-source descriptors."""
+    out: list[str] = []
+    hits_total = 0
+    for src in sources:
+        clean_src, hits = redact_text(src, markers)
+        hits_total += hits
+        out.append(clean_src)
+    return tuple(out), hits_total
