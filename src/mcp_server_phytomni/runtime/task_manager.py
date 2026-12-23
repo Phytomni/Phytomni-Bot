@@ -9,6 +9,7 @@ Functions: resolve_tasks_db_path.
 """
 
 import json
+import os
 import sqlite3
 import uuid
 from contextlib import closing
@@ -659,6 +660,40 @@ class TaskManager:
         if row is None or row[0] is None:
             return None
         return row[0]
+
+    def shares_database_with(
+        self, other_db_path: str | os.PathLike[str]
+    ) -> bool:
+        """Return whether ``other_db_path`` resolves to this SQLite file."""
+        return os.path.realpath(self.db_path) == os.path.realpath(
+            other_db_path
+        )
+
+    def coordination_snapshot(
+        self, task_id: str
+    ) -> dict[str, str | None] | None:
+        """Read bounded task coordination fields without cross-DB locking."""
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                """
+                SELECT task_id, run_id, user_id, agent, status, source_task_id
+                FROM tasks WHERE task_id = ?
+                """,
+                (task_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        return {
+            "task_id": row[0],
+            "run_id": row[1],
+            "user_id": row[2],
+            "agent": row[3],
+            "status": row[4],
+            "source_task_id": row[5],
+        }
 
 
 def resolve_tasks_db_path() -> str:
