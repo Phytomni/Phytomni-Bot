@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+import time
 from collections.abc import Mapping
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast
@@ -36,7 +37,11 @@ from ...config.relay_mode import relay_mode_enabled
 from ...runtime.artifact_roles import append_artifact_manifest_contract
 from ...runtime.genome_execution.time_budget import (
     TIMEOUT_PROJECTION_FIELD,
+    TimeBudgetError,
     TimeoutProjection,
+    ValidationOptions,
+    resolve_platform_timeout_policy,
+    validate_projected_timeout,
     validate_projection_integrity,
 )
 from ...runtime.outbound import (
@@ -484,6 +489,9 @@ class AnalystGraphMixin:
         timeout = self.analyst_config.TIMEOUT
         max_retries = self.analyst_config.MAX_RETRIES
         analysis_url = self.analyst_config.ANALYSIS_URL
+        outbound_body = _prepare_direct_analysis_body(
+            job_data, self.analyst_config
+        )
 
         client = current_outbound_http_client(
             OutboundPoolName.ANALYSIS_CONTROL
@@ -493,7 +501,7 @@ class AnalystGraphMixin:
             JsonPostRequest(
                 url=analysis_url,
                 headers=job_headers,
-                json_body=job_data,
+                json_body=outbound_body,
             ),
             JsonPostRetry(
                 timeout=timeout,
@@ -523,6 +531,36 @@ class AnalystGraphMixin:
                 code=INTERNAL_ERROR, message="Submission failed after retries"
             )
         )
+
+
+def _direct_now_epoch() -> int:
+    """Return current integer UTC epoch seconds for direct submit checks."""
+    return int(time.time())
+
+
+def _prepare_direct_analysis_body(
+    job_data: dict[str, Any], config: Any
+) -> dict[str, Any]:
+    """Validate and strip an optional timeout projection before direct send."""
+    if TIMEOUT_PROJECTION_FIELD not in job_data:
+        return job_data
+    outbound = dict(job_data)
+    raw_projection = outbound.pop(TIMEOUT_PROJECTION_FIELD)
+    if "timeout" not in outbound or outbound["timeout"] is None:
+        raise TimeBudgetError(
+            "missing_timeout_value", "explicit payload timeout required"
+        )
+    expected_unit, max_cap = resolve_platform_timeout_policy(config)
+    validate_projected_timeout(
+        raw_projection,
+        ValidationOptions(
+            now=_direct_now_epoch(),
+            expected_unit=expected_unit,
+            max_cap_value=max_cap,
+            payload_timeout=outbound["timeout"],
+        ),
+    )
+    return outbound
 
 
 def _relay_analysis_body(

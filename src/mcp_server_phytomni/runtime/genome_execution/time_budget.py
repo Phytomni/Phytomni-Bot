@@ -59,6 +59,7 @@ __all__ = [
     "validate_projection_integrity",
     "validate_projected_timeout",
     "encode_timeout_projection_header",
+    "resolve_platform_timeout_policy",
     "validate_relay_timeout_body",
     "DeadlineCheck",
     "DeadlineDecision",
@@ -128,8 +129,11 @@ class BudgetClock:
         return effective_now(self._wall_fn(), self._mono_fn(), self.anchor)
 
     def reanchor(self) -> ClockAnchor:
-        """Refresh the anchor to the current effective UTC and monotonic."""
-        updated = ClockAnchor(self.now(), self._mono_fn())
+        """Refresh the anchor using a single monotonic clock sample."""
+        mono = self._mono_fn()
+        updated = ClockAnchor(
+            effective_now(self._wall_fn(), mono, self.anchor), mono
+        )
         self.anchor = updated
         return updated
 
@@ -615,6 +619,8 @@ def project_remote_timeout(
         ctx.parent.deadline, now, stop_res, deliv_res
     )
     net_s = min(authorized, rem)
+    if net_s < ctx.policy.min_remote_dispatch_seconds:
+        return None
     if ctx.downstream_time_unit == TimeUnit.MINUTES.value:
         if ctx.cap_min is None:
             _fail("missing_platform_cap", "cap_min required for minutes")
@@ -689,6 +695,15 @@ def validate_projected_timeout(
     min_needed = 60 if proj.unit == TimeUnit.MINUTES.value else 1
     if rem < min_needed:
         _fail("parent_budget_exhausted", "below dispatch minimum", 409)
+    required_seconds = (
+        proj.value * 60 if proj.unit == TimeUnit.MINUTES.value else proj.value
+    )
+    if required_seconds > rem:
+        _fail(
+            "timeout_exceeds_remaining_budget",
+            "projected timeout exceeds current remaining net budget",
+            409,
+        )
     if options.payload_timeout is not None:
         payload_val = _require_strict_int(
             options.payload_timeout, "payload_timeout"
@@ -712,43 +727,50 @@ def _parse_header_projection(raw_header: str) -> TimeoutProjection:
     return TimeoutProjection.from_dict(parsed)
 
 
-def _resolve_platform_timeout_policy(
+def resolve_platform_timeout_policy(
     platform_config: object,
-) -> tuple[str, int | None]:
+) -> tuple[str, int]:
+    """Return explicitly confirmed ``(unit, cap)`` or fail closed (409)."""
     raw_unit = (
         getattr(platform_config, "ANALYSIS_TIME_UNIT", None)
         if platform_config is not None
         else None
     )
     if raw_unit is None:
-        expected_unit = TimeUnit.MINUTES.value
-    elif isinstance(raw_unit, str) and raw_unit in KNOWN_TIME_UNITS:
-        expected_unit = raw_unit
-    else:
+        _fail(
+            "unconfirmed_platform_time_unit",
+            "ANALYSIS_TIME_UNIT must be explicitly confirmed",
+            409,
+        )
+    if not isinstance(raw_unit, str) or raw_unit not in KNOWN_TIME_UNITS:
         _fail("unknown_time_unit", f"invalid platform unit: {raw_unit!r}")
-    if expected_unit == TimeUnit.MINUTES.value:
-        raw_cap = (
-            getattr(platform_config, "ANALYSIS_TIMEOUT_CAP_MINUTES", None)
-            if platform_config is not None
-            else None
-        )
-        max_cap = (
-            EIHEALTH_MAX_MINUTES
-            if raw_cap is None
-            else _require_positive_int(raw_cap, "ANALYSIS_TIMEOUT_CAP_MINUTES")
-        )
-        return expected_unit, max_cap
-    raw_sec_cap = (
-        getattr(platform_config, "ANALYSIS_TIMEOUT_CAP_SECONDS", None)
+    cap_attr = (
+        "ANALYSIS_TIMEOUT_CAP_MINUTES"
+        if raw_unit == TimeUnit.MINUTES.value
+        else "ANALYSIS_TIMEOUT_CAP_SECONDS"
+    )
+    raw_cap = (
+        getattr(platform_config, cap_attr, None)
         if platform_config is not None
         else None
     )
-    max_sec_cap = (
-        None
-        if raw_sec_cap is None
-        else _require_positive_int(raw_sec_cap, "ANALYSIS_TIMEOUT_CAP_SECONDS")
-    )
-    return expected_unit, max_sec_cap
+    if raw_cap is None:
+        _fail(
+            "unconfirmed_platform_timeout_cap",
+            f"{cap_attr} must be explicitly configured",
+            409,
+        )
+    return raw_unit, _require_positive_int(raw_cap, cap_attr)
+
+
+def _load_strict_analysis_object(body: bytes) -> dict[str, Any]:
+    try:
+        strict = load_strict_json_bytes(body)
+    except (UnicodeDecodeError, CanonicalJsonError) as exc:
+        raise TimeBudgetError("invalid_request", str(exc)) from None
+    if not isinstance(strict, dict):
+        _fail("invalid_request", "expected JSON object")
+    return strict
 
 
 def validate_relay_timeout_body(
@@ -760,18 +782,19 @@ def validate_relay_timeout_body(
 ) -> bytes:
     """Validate and strip an optional Relay timeout projection envelope."""
     try:
-        payload = json.loads(body)
+        probe = json.loads(body)
     except (UnicodeDecodeError, ValueError):
         if header_value is not None:
             _fail("invalid_request", "invalid analysis payload")
         return body
-    if not isinstance(payload, dict):
+    if not isinstance(probe, dict):
         if header_value is not None:
             _fail("invalid_request", "expected JSON object")
         return body
-    has_body = TIMEOUT_PROJECTION_FIELD in payload
+    has_body = TIMEOUT_PROJECTION_FIELD in probe
     if header_value is None and not has_body:
         return body
+    payload = _load_strict_analysis_object(body)
     header_proj = (
         _parse_header_projection(header_value)
         if header_value is not None
@@ -791,7 +814,7 @@ def validate_relay_timeout_body(
     chosen = header_proj if header_proj is not None else body_proj
     if "timeout" not in payload or payload["timeout"] is None:
         _fail("missing_timeout_value", "explicit payload timeout required")
-    expected_unit, max_cap = _resolve_platform_timeout_policy(platform_config)
+    expected_unit, max_cap = resolve_platform_timeout_policy(platform_config)
     validate_projected_timeout(
         chosen,
         ValidationOptions(

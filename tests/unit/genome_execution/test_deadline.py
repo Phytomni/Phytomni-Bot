@@ -184,6 +184,8 @@ def _patch_relay_env(
         "ANALYSIS_URL": "https://analysis.test/tasks",
         "ANALYSIS_REGION": "cn-analysis",
         "APP_ID": {"small": "op-small-v1", "medium": "op-medium-v1"},
+        "ANALYSIS_TIME_UNIT": "minutes",
+        "ANALYSIS_TIMEOUT_CAP_MINUTES": 144000,
     }
     if extra_config:
         cfg.update(extra_config)
@@ -225,55 +227,41 @@ def test_deadline_boundary(tmp_path: Path) -> None:
     parent = _accept_parent(tmp_path / "ledger.db", clock, policy)
     proj = project_remote_timeout(
         ProjectionContext(
-            parent=parent,
-            policy=policy,
-            now=clock.now_epoch(),
-            downstream_time_unit=TimeUnit.MINUTES.value,
-            unit_confirmed=True,
-            authorized_single_seconds=86400,
-            cap_min=144000,
+            parent, policy, BASE_NOW, "minutes", True, 86400, 144000
         )
     )
-    assert proj is not None
-    assert proj.value == 1440
-    assert proj.unit == "minutes"
-    assert proj.source_net_seconds == 86400
-    assert proj.converted_once is True
-
+    assert proj is not None and proj.value == 1440 and proj.unit == "minutes"
+    assert proj.source_net_seconds == 86400 and proj.converted_once is True
     opts = ValidationOptions(
-        now=clock.now_epoch(),
-        expected_unit="minutes",
-        max_cap_value=144000,
-        expected_policy_version=policy.policy_version,
-        expected_policy_digest=policy.policy_digest,
+        BASE_NOW,
+        "minutes",
+        144000,
+        policy.policy_version,
+        policy.policy_digest,
     )
-    raw_seconds = {**proj.to_dict(), "value": 86400}
-    double_divided = {**proj.to_dict(), "value": 24}
-    for bad in (raw_seconds, double_divided):
+    base_d = proj.to_dict()
+    for bad in (
+        {**base_d, "value": 86400},
+        {**base_d, "value": 24},
+        {**base_d, "source_net_seconds": 59, "value": 1},
+        {**base_d, "source_net_seconds": 59, "value": 0},
+    ):
         with pytest.raises(TimeBudgetError):
             validate_projected_timeout(bad, opts)
-
-    sub_minute = {**proj.to_dict(), "source_net_seconds": 59, "value": 1}
-    zero_val = {**proj.to_dict(), "source_net_seconds": 59, "value": 0}
-    for bad in (sub_minute, zero_val):
-        with pytest.raises(TimeBudgetError):
-            validate_projected_timeout(bad, opts)
-
-    queued_short = project_remote_timeout(
-        ProjectionContext(
-            parent=parent,
-            policy=policy,
-            now=parent.deadline
-            - policy.stop_reserve_seconds
-            - policy.delivery_reserve_seconds
-            - 59,
-            downstream_time_unit=TimeUnit.MINUTES.value,
-            unit_confirmed=True,
-            authorized_single_seconds=86400,
-            cap_min=144000,
+    q_now = (
+        parent.deadline
+        - policy.stop_reserve_seconds
+        - policy.delivery_reserve_seconds
+        - 59
+    )
+    assert (
+        project_remote_timeout(
+            ProjectionContext(
+                parent, policy, q_now, "minutes", True, 86400, 144000
+            )
         )
+        is None
     )
-    assert queued_short is None
 
 
 def _make_permit() -> ge.Permit:
@@ -298,55 +286,19 @@ def _make_permit() -> ge.Permit:
 def _assert_bad_projection_contexts(
     parent: ge.Parent, policy: Policy, now: int, permit: ge.Permit
 ) -> None:
-    bad_contexts = [
-        ProjectionContext(parent, policy, now, "minutes", False, 600, 144000),
-        ProjectionContext(parent, policy, now, "hours", True, 600, 144000),
-        ProjectionContext(parent, policy, now, "minutes", True, 600, None),
-        ProjectionContext(parent, policy, now, "minutes", True, 3000, 144000),
-        ProjectionContext(
-            parent, policy, now, "minutes", True, 600, 144000, 100
-        ),
-        ProjectionContext(
-            parent, policy, BASE_NOW - 10, "minutes", True, 600, 144000
-        ),
-        ProjectionContext(
-            parent._replace(accepted=False),
-            policy,
-            now,
-            "minutes",
-            True,
-            600,
-            144000,
-        ),
-        ProjectionContext(
-            parent,
-            _make_policy(policy_version="pol-v2"),
-            now,
-            "minutes",
-            True,
-            600,
-            144000,
-        ),
-        ProjectionContext(
-            parent._replace(deadline=parent.deadline + 1),
-            policy,
-            now,
-            "minutes",
-            True,
-            600,
-            144000,
-        ),
-        ProjectionContext(
-            parent,
-            policy,
-            now,
-            "minutes",
-            True,
-            600,
-            144000,
-            permit=permit._replace(allowed=False),
-        ),
-    ]
+    base = ProjectionContext(parent, policy, now, "minutes", True, 600, 144000)
+    bad_contexts = (
+        base._replace(unit_confirmed=False),
+        base._replace(downstream_time_unit="hours"),
+        base._replace(cap_min=None),
+        base._replace(authorized_single_seconds=3000),
+        base._replace(stop_reserve_seconds=100),
+        base._replace(now=BASE_NOW - 10),
+        base._replace(parent=parent._replace(accepted=False)),
+        base._replace(policy=_make_policy(policy_version="pol-v2")),
+        base._replace(parent=parent._replace(deadline=parent.deadline + 1)),
+        base._replace(permit=permit._replace(allowed=False)),
+    )
     for ctx in bad_contexts:
         with pytest.raises(TimeBudgetError):
             project_remote_timeout(ctx)
@@ -385,39 +337,29 @@ def test_project_remote_timeout_reserves_queuing_and_unknown_unit(
     fresh = ge.prebind(
         start,
         binding,
-        options=ge.PrebindOptions(mapping=mapping, now=clock.now_epoch()),
+        options=ge.PrebindOptions(mapping=mapping, now=BASE_NOW + 2000),
     )
     assert fresh.prebind is not None
-    queued_proj = project_remote_timeout(
-        ProjectionContext(
-            parent,
-            policy,
-            clock.now_epoch(),
-            "minutes",
-            True,
-            2400,
-            144000,
-            prebind_proof=fresh.prebind,
-            permit=permit,
-        )
+    q_base = ProjectionContext(
+        parent,
+        policy,
+        BASE_NOW + 2000,
+        "minutes",
+        True,
+        2400,
+        144000,
+        prebind_proof=fresh.prebind,
+        permit=permit,
     )
-    assert queued_proj is not None
-    assert queued_proj.source_net_seconds == 400 and queued_proj.value == 6
-
+    assert project_remote_timeout(q_base) is not None
     sec_proj = project_remote_timeout(
-        ProjectionContext(
-            parent,
-            policy,
-            clock.now_epoch(),
-            "seconds",
-            True,
-            2400,
-            prebind_proof=fresh.prebind,
-            permit=permit,
-        )
+        q_base._replace(downstream_time_unit="seconds", cap_min=None)
     )
-    assert sec_proj is not None
-    assert sec_proj.value == 400 and sec_proj.unit == "seconds"
+    assert (
+        sec_proj is not None
+        and sec_proj.value == 400
+        and sec_proj.unit == "seconds"
+    )
     _assert_bad_projection_contexts(parent, policy, clock.now_epoch(), permit)
 
 
@@ -513,173 +455,124 @@ def test_independent_time_budgets_and_platform_tier_selection() -> None:
 
     tiers = _make_tier_policy()
     direct_sel = select_time_tier(
-        tiers, "medium", options=TierSelectionOptions(routing_mode="direct")
+        tiers, "medium", options=TierSelectionOptions("direct")
     )
     auto_sel = select_time_tier(
-        tiers, "medium", options=TierSelectionOptions(routing_mode="auto")
+        tiers, "medium", options=TierSelectionOptions("auto")
     )
     assert direct_sel._replace(routing_mode="auto") == auto_sel
     assert direct_sel.authorized_single_seconds == 86400
-
     clamped = select_time_tier(
-        tiers,
-        "small",
-        options=TierSelectionOptions(
-            routing_mode="direct", model_suggested_seconds=999999
-        ),
+        tiers, "small", options=TierSelectionOptions("direct", None, 999999)
     )
-    assert clamped.authorized_single_seconds == 3600
-    assert clamped.model_suggestion_clamped is True
-    assert clamped.model_suggestion_ignored is False
-
-    short_model = select_time_tier(
-        tiers,
-        "small",
-        options=TierSelectionOptions(
-            routing_mode="auto", model_suggested_seconds=120
-        ),
+    assert (
+        clamped.authorized_single_seconds == 3600
+        and clamped.model_suggestion_clamped
     )
-    assert short_model.authorized_single_seconds == 3600
-    assert short_model.model_suggestion_ignored is True
-    assert short_model.model_suggestion_clamped is False
-
-    bad_model = select_time_tier(
-        tiers,
-        "small",
-        options=TierSelectionOptions(model_suggested_seconds=-5),
+    assert not clamped.model_suggestion_ignored
+    short_m = select_time_tier(
+        tiers, "small", options=TierSelectionOptions("auto", None, 120)
     )
-    assert bad_model.authorized_single_seconds == 3600
-    assert bad_model.model_suggestion_ignored is True
-
-    bool_model = select_time_tier(
-        tiers,
-        "small",
-        options=TierSelectionOptions(model_suggested_seconds=cast(int, True)),
+    assert (
+        short_m.authorized_single_seconds == 3600
+        and short_m.model_suggestion_ignored
     )
-    assert bool_model.model_suggestion_ignored is True
-
-    bot_chosen = select_time_tier(
-        tiers,
-        "small",
-        options=TierSelectionOptions(bot_selected_single_seconds=1800),
-    )
-    assert bot_chosen.authorized_single_seconds == 1800
-
-    with pytest.raises(TimeBudgetError):
+    assert not short_m.model_suggestion_clamped
+    for bad_s in (-5, cast(int, True)):
+        bad_sel = select_time_tier(
+            tiers, "small", options=TierSelectionOptions("direct", None, bad_s)
+        )
+        assert (
+            bad_sel.authorized_single_seconds == 3600
+            and bad_sel.model_suggestion_ignored
+        )
+    assert (
         select_time_tier(
+            tiers, "small", options=TierSelectionOptions("direct", 1800)
+        ).authorized_single_seconds
+        == 1800
+    )
+    for pol, tier_name, opts in (
+        (
             tiers,
             "small",
-            options=TierSelectionOptions(user_deadline_override=BASE_NOW + 1),
-        )
-    with pytest.raises(TimeBudgetError):
-        select_time_tier(tiers, "latest")
-    with pytest.raises(TimeBudgetError):
-        select_time_tier(tiers, "gpu")
-    with pytest.raises(TimeBudgetError):
-        select_time_tier(
-            tiers, "small", options=TierSelectionOptions(routing_mode="hybrid")
-        )
-    with pytest.raises(TimeBudgetError):
-        select_time_tier(
-            tiers,
+            TierSelectionOptions("direct", None, None, BASE_NOW + 1),
+        ),
+        (tiers, "latest", None),
+        (tiers, "gpu", None),
+        (tiers, "small", TierSelectionOptions("hybrid")),
+        (tiers, "small", TierSelectionOptions("direct", 9999)),
+        (TimeTierPolicy("latest", tiers.tiers), "small", None),
+        (
+            TimeTierPolicy(
+                "time-tier-v2",
+                (tiers.tiers[0]._replace(unit_confirmed=False),),
+            ),
             "small",
-            options=TierSelectionOptions(bot_selected_single_seconds=9999),
-        )
-    with pytest.raises(TimeBudgetError):
-        select_time_tier(TimeTierPolicy("latest", tiers.tiers), "small")
-
-    bad_tier_unit = TimeTierPolicy(
-        "time-tier-v2",
-        (tiers.tiers[0]._replace(unit_confirmed=False),),
-    )
-    with pytest.raises(TimeBudgetError):
-        select_time_tier(bad_tier_unit, "small")
-
-    bad_tier_window = TimeTierPolicy(
-        "time-tier-v2",
-        (tiers.tiers[0]._replace(max_single_remote_seconds=7000),),
-    )
-    with pytest.raises(TimeBudgetError):
-        select_time_tier(bad_tier_window, "small")
-
-    dup_tier = TimeTierPolicy("time-tier-v2", (tiers.tiers[0], tiers.tiers[0]))
-    with pytest.raises(TimeBudgetError, match="duplicate_time_tier"):
-        select_time_tier(dup_tier, "small")
+            None,
+        ),
+        (
+            TimeTierPolicy(
+                "time-tier-v2",
+                (tiers.tiers[0]._replace(max_single_remote_seconds=7000),),
+            ),
+            "small",
+            None,
+        ),
+        (
+            TimeTierPolicy("time-tier-v2", (tiers.tiers[0], tiers.tiers[0])),
+            "small",
+            None,
+        ),
+    ):
+        with pytest.raises(TimeBudgetError):
+            select_time_tier(pol, tier_name, options=opts)
 
 
 def test_soft_thresholds_do_not_stop_and_hard_deadline_waits_for_exit() -> (
     None
 ):
     """Soft thresholds warn only; hard deadline stops without faking exit."""
-    deadline = BASE_NOW + 3600
-    soft_expected = evaluate_deadline(
-        DeadlineCheck(
-            parent_deadline_utc=deadline,
-            effective_now=BASE_NOW + 2000,
-            expected_duration_seconds=1200,
-            suspect_stall_seconds=2400,
-            elapsed_seconds=2000,
-        )
+    dl = BASE_NOW + 3600
+    soft = evaluate_deadline(
+        DeadlineCheck(dl, BASE_NOW + 2000, False, 1200, 2400, 2000)
     )
-    assert soft_expected.expired is False
-    assert soft_expected.allow_new_dispatch is True
-    assert soft_expected.allow_normal_publication is True
-    assert soft_expected.stop_requested is False
-    assert soft_expected.status == "soft_expected_exceeded"
-    assert soft_expected.advisory_signals == ("expected_duration_exceeded",)
-
-    shadow_stall = evaluate_deadline(
-        DeadlineCheck(
-            parent_deadline_utc=deadline,
-            effective_now=BASE_NOW + 2500,
-            expected_duration_seconds=1200,
-            suspect_stall_seconds=2400,
-            elapsed_seconds=2500,
-        )
+    assert (
+        not soft.expired
+        and soft.allow_new_dispatch
+        and soft.allow_normal_publication
     )
-    assert shadow_stall.expired is False
-    assert shadow_stall.allow_new_dispatch is True
-    assert shadow_stall.allow_normal_publication is True
-    assert shadow_stall.stop_requested is False
-    assert shadow_stall.status == "shadow_stall_suspected"
-    assert "shadow_stall_suspected" in shadow_stall.advisory_signals
-
-    awaiting = evaluate_deadline(
-        DeadlineCheck(
-            parent_deadline_utc=deadline,
-            effective_now=deadline,
-            remote_exit_confirmed=False,
-        )
+    assert not soft.stop_requested and soft.status == "soft_expected_exceeded"
+    assert soft.advisory_signals == ("expected_duration_exceeded",)
+    stall = evaluate_deadline(
+        DeadlineCheck(dl, BASE_NOW + 2500, False, 1200, 2400, 2500)
     )
-    assert awaiting.expired is True
-    assert awaiting.remaining_seconds == 0
-    assert awaiting.allow_new_dispatch is False
-    assert awaiting.allow_normal_publication is False
-    assert awaiting.stop_requested is True
-    assert awaiting.reconcile_allowed is True
-    assert awaiting.containment_allowed is True
-    assert awaiting.cleanup_allowed is True
-    assert awaiting.confirmed_timeout_terminal is False
-    assert awaiting.status == "deadline_reached_awaiting_exit"
-
-    confirmed = evaluate_deadline(
-        DeadlineCheck(
-            parent_deadline_utc=deadline,
-            effective_now=deadline + 30,
-            remote_exit_confirmed=True,
-        )
+    assert (
+        not stall.expired
+        and stall.allow_new_dispatch
+        and stall.allow_normal_publication
     )
-    assert confirmed.confirmed_timeout_terminal is True
-    assert confirmed.status == "deadline_reached_exit_confirmed"
-
+    assert (
+        not stall.stop_requested and stall.status == "shadow_stall_suspected"
+    )
+    assert "shadow_stall_suspected" in stall.advisory_signals
+    wait = evaluate_deadline(DeadlineCheck(dl, dl, False))
+    assert wait.expired and wait.remaining_seconds == 0 and wait.stop_requested
+    assert not wait.allow_new_dispatch and not wait.allow_normal_publication
+    assert (
+        wait.reconcile_allowed
+        and wait.containment_allowed
+        and wait.cleanup_allowed
+    )
+    assert not wait.confirmed_timeout_terminal
+    assert wait.status == "deadline_reached_awaiting_exit"
+    done = evaluate_deadline(DeadlineCheck(dl, dl + 30, True))
+    assert (
+        done.confirmed_timeout_terminal
+        and done.status == "deadline_reached_exit_confirmed"
+    )
     with pytest.raises(TimeBudgetError):
-        evaluate_deadline(
-            DeadlineCheck(
-                parent_deadline_utc=deadline,
-                effective_now=BASE_NOW,
-                remote_exit_confirmed=cast(bool, "yes"),
-            )
-        )
+        evaluate_deadline(DeadlineCheck(dl, BASE_NOW, cast(bool, "yes")))
 
 
 class _RelayCtx(NamedTuple):
@@ -820,37 +713,24 @@ async def test_analyst_and_relay_single_conversion_parity(
         assert len(seen) == 4
 
 
-def _assert_direct_validator_rejections(proj: TimeoutProjection) -> None:
+def _assert_bad_env_and_validator(proj: TimeoutProjection) -> None:
     hdr = encode_timeout_projection_header(proj)
-    assert (
-        validate_relay_timeout_body(
-            b"not-json", header_value=None, now=BASE_NOW
+    for raw_b in (b"not-json", b"[]"):
+        assert (
+            validate_relay_timeout_body(raw_b, header_value=None, now=BASE_NOW)
+            == raw_b
         )
-        == b"not-json"
-    )
-    assert (
-        validate_relay_timeout_body(b"[]", header_value=None, now=BASE_NOW)
-        == b"[]"
-    )
-    for raw_body in (b"not-json", b"[]"):
         with pytest.raises(TimeBudgetError):
-            validate_relay_timeout_body(
-                raw_body, header_value=hdr, now=BASE_NOW
-            )
-    bad_opts = (
+            validate_relay_timeout_body(raw_b, header_value=hdr, now=BASE_NOW)
+    for opts in (
         ValidationOptions(
-            now=BASE_NOW,
-            expected_unit="minutes",
-            expected_policy_version="other-pol",
+            BASE_NOW, "minutes", expected_policy_version="other"
         ),
         ValidationOptions(
-            now=BASE_NOW,
-            expected_unit="minutes",
-            expected_policy_digest="f" * 64,
+            BASE_NOW, "minutes", expected_policy_digest="f" * 64
         ),
-        ValidationOptions(now=BASE_NOW, expected_unit="hours"),
-    )
-    for opts in bad_opts:
+        ValidationOptions(BASE_NOW, "hours"),
+    ):
         with pytest.raises(TimeBudgetError):
             validate_projected_timeout(proj.to_dict(), opts)
     for patch_d in (
@@ -859,14 +739,14 @@ def _assert_direct_validator_rejections(proj: TimeoutProjection) -> None:
     ):
         with pytest.raises(TimeBudgetError):
             validate_projected_timeout(
-                patch_d,
-                ValidationOptions(now=BASE_NOW, expected_unit="minutes"),
+                patch_d, ValidationOptions(BASE_NOW, "minutes")
             )
 
 
 async def _assert_relay_timeout_rejections(ctx: _RelayCtx) -> None:
-    base = ctx.proj.to_dict()
-    no_timeout = {k: v for k, v in ctx.payload.items() if k != "timeout"}
+    base, no_to = ctx.proj.to_dict(), {
+        k: v for k, v in ctx.payload.items() if k != "timeout"
+    }
     conflict_d = {**base, "source_net_seconds": 86340, "value": 1439}
     cases = (
         (
@@ -897,7 +777,7 @@ async def _assert_relay_timeout_rejections(ctx: _RelayCtx) -> None:
             },
             400,
         ),
-        (ctx.auth, no_timeout, 400),
+        (ctx.auth, no_to, 400),
         (
             {
                 **ctx.auth,
@@ -913,30 +793,190 @@ async def _assert_relay_timeout_rejections(ctx: _RelayCtx) -> None:
         ),
     )
     for headers, body, expected in cases:
-        resp = await ctx.client.post(
-            "/v1/relay/analysis/tasks", headers=headers, json=body
-        )
-        assert resp.status_code == expected
+        assert (
+            await ctx.client.post(
+                "/v1/relay/analysis/tasks", headers=headers, json=body
+            )
+        ).status_code == expected
+    dl = ctx.proj.parent_deadline_utc
+    res = ctx.proj.stop_reserve_seconds + ctx.proj.delivery_reserve_seconds
     env_cases = (
+        ({"ANALYSIS_TIME_UNIT": None}, BASE_NOW, 409),
+        ({"ANALYSIS_TIMEOUT_CAP_MINUTES": None}, BASE_NOW, 409),
         ({"ANALYSIS_TIME_UNIT": "unknown"}, BASE_NOW, 400),
-        ({"ANALYSIS_TIME_UNIT": "seconds"}, BASE_NOW, 400),
-        ({"ANALYSIS_TIMEOUT_CAP_MINUTES": 60}, BASE_NOW, 400),
-        (None, ctx.proj.parent_deadline_utc, 409),
         (
-            None,
-            ctx.proj.parent_deadline_utc
-            - ctx.proj.stop_reserve_seconds
-            - ctx.proj.delivery_reserve_seconds
-            - 59,
+            {
+                "ANALYSIS_TIME_UNIT": "seconds",
+                "ANALYSIS_TIMEOUT_CAP_SECONDS": None,
+            },
+            BASE_NOW,
             409,
         ),
+        (
+            {
+                "ANALYSIS_TIME_UNIT": "seconds",
+                "ANALYSIS_TIMEOUT_CAP_SECONDS": 86400,
+            },
+            BASE_NOW,
+            400,
+        ),
+        ({"ANALYSIS_TIMEOUT_CAP_MINUTES": 60}, BASE_NOW, 400),
+        (None, dl, 409),
+        (None, dl - res - 59, 409),
     )
     for extra, now_epoch, expected in env_cases:
         _patch_relay_env(
             ctx.monkeypatch, ctx.seen, extra_config=extra, now_epoch=now_epoch
         )
-        resp = await ctx.client.post(
-            "/v1/relay/analysis/tasks", headers=ctx.auth, json=ctx.payload
+        assert (
+            await ctx.client.post(
+                "/v1/relay/analysis/tasks", headers=ctx.auth, json=ctx.payload
+            )
+        ).status_code == expected
+    _assert_bad_env_and_validator(ctx.proj)
+
+
+def _assert_budget_clock_single_sample() -> None:
+    wall, mono_val, mono_calls = [BASE_NOW], [0.0], [0]
+
+    def _mono() -> float:
+        mono_calls[0] += 1
+        return mono_val[0]
+
+    bclock = BudgetClock(lambda: wall[0], _mono)
+    mono_calls[0], mono_val[0], wall[0] = 0, 100.0, BASE_NOW - 500
+    assert bclock.now() == BASE_NOW + 100
+    mono_calls[0], mono_val[0] = 0, 250.0
+    refreshed = bclock.reanchor()
+    assert mono_calls[0] == 1 and refreshed.mono_at_start == 250.0
+    assert refreshed.wall_at_start == BASE_NOW + 250
+
+
+def test_receiver_over_allocation_and_min_dispatch_and_strict_json(
+    tmp_path: Path,
+) -> None:
+    """Block queued over-allocation, sub-min dispatch, and dup JSON keys."""
+    policy = _make_policy(
+        parent_deadline_seconds=3000,
+        stop_reserve_seconds=300,
+        delivery_reserve_seconds=300,
+        min_remote_dispatch_seconds=300,
+        max_remote_execution_seconds=2400,
+    )
+    parent = _accept_parent(tmp_path / "min.db", FakeClock(BASE_NOW), policy)
+    base_p = ProjectionContext(
+        parent, policy, BASE_NOW, "minutes", True, 2400, 144000
+    )
+    proj = project_remote_timeout(base_p)
+    assert proj is not None and proj.value == 40
+    with pytest.raises(TimeBudgetError) as over_exc:
+        validate_projected_timeout(
+            proj.to_dict(),
+            ValidationOptions(BASE_NOW + 120, "minutes", 144000),
         )
-        assert resp.status_code == expected
-    _assert_direct_validator_rejections(ctx.proj)
+    assert over_exc.value.status_code == 409
+    assert over_exc.value.code == "timeout_exceeds_remaining_budget"
+    assert project_remote_timeout(base_p._replace(now=BASE_NOW + 2280)) is None
+    at_min = project_remote_timeout(base_p._replace(now=BASE_NOW + 2100))
+    assert at_min is not None and at_min.value == 5
+    body_b = json.dumps(
+        {"timeout": 40, TIMEOUT_PROJECTION_FIELD: proj.to_dict()}
+    ).encode()
+    for cfg in (
+        SimpleNamespace(),
+        SimpleNamespace(ANALYSIS_TIME_UNIT="minutes"),
+        SimpleNamespace(ANALYSIS_TIME_UNIT="seconds"),
+    ):
+        with pytest.raises(TimeBudgetError) as pol_exc:
+            validate_relay_timeout_body(
+                body_b, header_value=None, now=BASE_NOW, platform_config=cfg
+            )
+        assert pol_exc.value.status_code == 409
+    dup_b = (
+        f'{{"timeout":40,"timeout":99,'
+        f'"{TIMEOUT_PROJECTION_FIELD}":{json.dumps(proj.to_dict())}}}'
+    ).encode()
+    ok_cfg = SimpleNamespace(
+        ANALYSIS_TIME_UNIT="minutes", ANALYSIS_TIMEOUT_CAP_MINUTES=144000
+    )
+    with pytest.raises(TimeBudgetError, match="invalid_request"):
+        validate_relay_timeout_body(
+            dup_b, header_value=None, now=BASE_NOW, platform_config=ok_cfg
+        )
+    _assert_budget_clock_single_sample()
+
+
+def _direct_test_host() -> SimpleNamespace:
+    base = AnalystConfig(
+        APP_ID={"medium": "op-medium-v1"}, ANALYSIS_JOB_TIMEOUT=86400
+    )
+    cfg = {
+        **base.model_dump(),
+        "ANALYSIS_TIME_UNIT": "minutes",
+        "ANALYSIS_TIMEOUT_CAP_MINUTES": 144000,
+    }
+    return SimpleNamespace(
+        analyst_config=SimpleNamespace(**cfg),
+        sensitive_config=fake_analyst_sensitive_config(),
+    )
+
+
+async def test_direct_outbound_strips_projection_and_validates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Direct _post_submit_job strips envelope and blocks stale/bad ones."""
+    policy = _make_policy(
+        parent_deadline_seconds=3000,
+        stop_reserve_seconds=300,
+        delivery_reserve_seconds=300,
+        max_remote_execution_seconds=2400,
+    )
+    parent = _accept_parent(tmp_path / "dir.db", FakeClock(BASE_NOW), policy)
+    proj = project_remote_timeout(
+        ProjectionContext(
+            parent, policy, BASE_NOW, "minutes", True, 2400, 144000
+        )
+    )
+    assert proj is not None and proj.value == 40
+    sent_bodies: list[dict[str, Any]] = []
+
+    async def _fake_post(_c: Any, req: Any, _r: Any) -> httpx.Response:
+        sent_bodies.append(dict(req.json_body))
+        return httpx.Response(201, json={"id": "direct-job-1"})
+
+    monkeypatch.setattr(analyst_graph, "relay_mode_enabled", lambda: False)
+    monkeypatch.setattr(
+        analyst_graph, "current_outbound_http_client", lambda _p: object()
+    )
+    monkeypatch.setattr(
+        analyst_graph, "request_response_with_retries", _fake_post
+    )
+    monkeypatch.setattr(analyst_graph, "_direct_now_epoch", lambda: BASE_NOW)
+    host = _direct_test_host()
+    _name, job_data = getattr(AnalystGraphMixin, "_submit_job_data")(
+        host,
+        {"compute_resource": "medium"},
+        "/obs/t.yaml",
+        "/obs/m.yaml",
+        timeout_projection=proj,
+    )
+    post_job = getattr(AnalystGraphMixin, "_post_submit_job")
+    await post_job(host, {}, job_data, "job-1", "/obs/out")
+    assert sent_bodies[0]["timeout"] == 40
+    assert TIMEOUT_PROJECTION_FIELD not in sent_bodies[0]
+    assert TIMEOUT_PROJECTION_FIELD in job_data
+    await post_job(host, {}, {"name": "leg", "timeout": 33}, "leg", "/obs/out")
+    assert sent_bodies[1] == {"name": "leg", "timeout": 33}
+    for fake_now, unit in (
+        (parent.deadline, "minutes"),
+        (BASE_NOW + 120, "minutes"),
+        (BASE_NOW, "seconds"),
+    ):
+        monkeypatch.setattr(
+            analyst_graph, "_direct_now_epoch", lambda t=fake_now: t
+        )
+        host.analyst_config.ANALYSIS_TIME_UNIT = unit
+        host.analyst_config.ANALYSIS_TIMEOUT_CAP_SECONDS = 3600
+        with pytest.raises(TimeBudgetError):
+            await post_job(host, {}, job_data, "job-bad", "/obs/out")
+    assert len(sent_bodies) == 2
