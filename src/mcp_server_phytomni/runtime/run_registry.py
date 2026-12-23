@@ -174,6 +174,7 @@ class RunRegistry(RunRegistryViewsMixin):
             )
         )
         initialize_run_registry(self.db_path)
+        self._genome_ledger: GenomeLedger | None = None
 
     if TYPE_CHECKING:
         # Runtime installation below keeps the historical explicit signature
@@ -969,8 +970,10 @@ class RunRegistry(RunRegistryViewsMixin):
         return settled
 
     def genome_ledger(self, *, writer_id: str | None = None) -> GenomeLedger:
-        """Return an authoritative ledger sharing this run SQLite file."""
-        return GenomeLedger(self.db_path, writer_id=writer_id)
+        """Return a cached authoritative ledger sharing this run DB file."""
+        if self._genome_ledger is None:
+            self._genome_ledger = GenomeLedger(self.db_path)
+        return self._genome_ledger.for_writer(writer_id)
 
     def genome_transaction(
         self, *, writer_id: str | None = None

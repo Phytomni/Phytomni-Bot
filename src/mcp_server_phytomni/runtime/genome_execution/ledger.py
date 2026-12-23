@@ -21,9 +21,35 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
 
+from ._ledger_sql import (
+    advance_aggregate,
+    check_reserve_guards,
+    check_schema_compatibility,
+    count_existing_tables,
+    ensure_ledger_schema,
+    event_envelope_digest,
+    event_side_effect_kind,
+    fetch_intent,
+    fetch_intent_by_keys,
+    get_aggregate_version,
+    get_event,
+    get_intent,
+    insert_event_row,
+    insert_quarantine_row,
+    intent_status,
+    list_quarantine_entries,
+    list_quarantined_intents,
+    list_unresolved_intents,
+    normalize_db_path,
+    open_local_db,
+    read_write_mode,
+    schema_snapshot,
+    verify_connection_db,
+    verify_writer_lease,
+    write_intent_row,
+)
 from .records import (
     INTENT_STATUS_CONFIRMED,
-    INTENT_STATUS_QUARANTINED,
     INTENT_STATUS_RELEASED,
     INTENT_STATUS_RESERVED,
     INTENT_STATUS_UNKNOWN,
@@ -40,24 +66,9 @@ from .records import (
     SideEffectIntent,
     Tx,
     WriterLease,
-    check_schema_compatibility,
-    count_existing_tables,
     deterministic_id,
-    ensure_ledger_schema,
-    fetch_intent,
-    get_aggregate_version,
-    get_event,
-    get_intent,
-    intent_status,
-    list_quarantine_entries,
-    list_quarantined_intents,
-    list_unresolved_intents,
-    normalize_db_path,
-    open_local_db,
-    read_write_mode,
     require_non_empty_text,
     require_strict_non_neg_int,
-    schema_snapshot,
     validate_event,
     validate_intent,
 )
@@ -66,6 +77,7 @@ __all__ = [
     "GenomeLedger",
     "check_schema_compatibility",
     "confirm_intent",
+    "ensure_ledger_schema",
     "get_aggregate_version",
     "get_event",
     "get_intent",
@@ -81,12 +93,6 @@ __all__ = [
 
 _WAL_INIT_LOCK = threading.Lock()
 _DEFAULT_LEASE_ID = "primary"
-_INSERT_INTENT_SQL = (
-    "INSERT INTO ge_intents (token, owner_id, scope_id, event_key, "
-    "intent_key, side_effect_kind, generation, payload_digest, status, "
-    "external_ref, reason, created_at, updated_at) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-)
 
 
 def _default_clock() -> int:
@@ -120,6 +126,17 @@ class _IntentTransition(NamedTuple):
     reason: str | None = None
 
 
+class _ExistingEvent(NamedTuple):
+    event_id: str
+    version: int
+    payload_digest: str
+    intent_token: str | None
+    event_type: str
+    generation: int
+    external_ref: str | None
+    contract_generation: int
+
+
 def _make_receipt(event: Event, meta: _ReceiptMeta) -> Receipt:
     applied, duplicate, conflict, quarantined = meta.flags
     return Receipt(
@@ -142,95 +159,57 @@ def _make_receipt(event: Event, meta: _ReceiptMeta) -> Receipt:
 
 def _quarantine_conflict(
     conn: sqlite3.Connection,
-    existing: tuple[str, int, str, str | None],
+    existing: _ExistingEvent,
     event: Event,
     payload_json: str,
+    reason: str,
 ) -> Receipt:
-    existing_id, existing_ver, existing_digest, existing_token = existing
+    conflict_digest = event_envelope_digest(event)
     quarantine_id = deterministic_id(
         "geq",
         {
             "owner_id": event.owner_id,
             "scope_id": event.scope_id,
             "event_key": event.event_key,
-            "conflicting_digest": event.payload_digest,
+            "conflicting_digest": conflict_digest,
         },
     )
-    conn.execute(
-        "INSERT OR IGNORE INTO ge_quarantine (quarantine_id, owner_id, "
-        "scope_id, event_key, existing_event_id, existing_digest, "
-        "conflicting_digest, conflicting_payload_json, generation, "
-        "recorded_at, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    status = insert_quarantine_row(
+        conn,
         (
             quarantine_id,
             event.owner_id,
             event.scope_id,
             event.event_key,
-            existing_id,
-            existing_digest,
-            event.payload_digest,
+            existing.event_id,
+            existing.payload_digest,
+            conflict_digest,
             payload_json,
             event.generation,
             event.recorded_at,
-            "payload_digest_conflict",
+            reason,
         ),
+        event,
+        existing.intent_token,
+        reason,
     )
-    conn.execute(
-        "UPDATE ge_aggregates SET quarantined = 1, "
-        "updated_at = MAX(updated_at, ?) WHERE owner_id = ? AND scope_id = ?",
-        (event.recorded_at, event.owner_id, event.scope_id),
-    )
-    status: str | None = None
-    if existing_token is not None:
-        conn.execute(
-            "UPDATE ge_intents SET status = ?, reason = ?, "
-            "updated_at = MAX(updated_at, ?) WHERE token = ?",
-            (
-                INTENT_STATUS_QUARANTINED,
-                "payload_digest_conflict",
-                event.recorded_at,
-                existing_token,
-            ),
-        )
-        status = INTENT_STATUS_QUARANTINED
     return _make_receipt(
         event,
         _ReceiptMeta(
             quarantine_id,
-            existing_id,
-            existing_ver,
+            existing.event_id,
+            existing.version,
             (False, False, False, True),
-            existing_token,
+            existing.intent_token,
             status,
-            "payload_digest_conflict",
+            reason,
         ),
     )
 
 
-def _write_intent_row(
-    conn: sqlite3.Connection, intent: SideEffectIntent
-) -> None:
-    conn.execute(
-        _INSERT_INTENT_SQL,
-        (
-            intent.token,
-            intent.owner_id,
-            intent.scope_id,
-            intent.event_key,
-            intent.intent_key,
-            intent.side_effect_kind,
-            intent.generation,
-            intent.payload_digest,
-            INTENT_STATUS_RESERVED,
-            intent.external_ref,
-            intent.reason,
-            intent.created_at,
-            intent.updated_at,
-        ),
-    )
-
-
-def _insert_intent_for_event(conn: sqlite3.Connection, event: Event) -> str:
+def _insert_intent_for_event(
+    conn: sqlite3.Connection, event: Event
+) -> tuple[str, str]:
     kind = event.side_effect_kind or "unspecified"
     token = event.intent_token or deterministic_id(
         "gei",
@@ -242,6 +221,14 @@ def _insert_intent_for_event(conn: sqlite3.Connection, event: Event) -> str:
         },
     )
     existing = fetch_intent(conn, token)
+    by_key = fetch_intent_by_keys(
+        conn, event.owner_id, event.scope_id, event.event_key, event.event_key
+    )
+    if by_key is not None and by_key.token != token:
+        raise LedgerError(
+            "intent_key_collision",
+            f"key already bound to intent token {by_key.token}",
+        )
     if existing is not None:
         if (existing.owner_id, existing.scope_id, existing.event_key) != (
             event.owner_id,
@@ -257,8 +244,18 @@ def _insert_intent_for_event(conn: sqlite3.Connection, event: Event) -> str:
                 "intent_digest_conflict",
                 f"token {token} digest disagrees with event",
             )
-        return token
-    _write_intent_row(
+        if existing.side_effect_kind != kind:
+            raise LedgerError(
+                "intent_kind_conflict",
+                f"token {token} kind disagrees with event",
+            )
+        if existing.status in {INTENT_STATUS_RELEASED, "quarantined"}:
+            raise LedgerError(
+                "intent_state_conflict",
+                f"cannot bind event to {existing.status} intent",
+            )
+        return token, existing.status
+    write_intent_row(
         conn,
         SideEffectIntent(
             token,
@@ -275,7 +272,42 @@ def _insert_intent_for_event(conn: sqlite3.Connection, event: Event) -> str:
             event.external_ref,
         ),
     )
-    return token
+    return token, INTENT_STATUS_RESERVED
+
+
+def _existing_event_matches(
+    conn: sqlite3.Connection, existing: _ExistingEvent, event: Event
+) -> str | None:
+    if existing.payload_digest != event.payload_digest:
+        return "payload_digest_conflict"
+    bound = (
+        fetch_intent(conn, existing.intent_token)
+        if existing.intent_token is not None
+        else None
+    )
+    bound_kind = bound.side_effect_kind if bound is not None else None
+    incoming_kind = event_side_effect_kind(event)
+    token_ok = (
+        event.intent_token is None
+        or event.intent_token == existing.intent_token
+    )
+    existing_meta = (
+        existing.event_type,
+        existing.generation,
+        existing.external_ref,
+        existing.contract_generation,
+        bound_kind,
+    )
+    incoming_meta = (
+        event.event_type,
+        event.generation,
+        event.external_ref,
+        event.contract_generation,
+        incoming_kind,
+    )
+    if existing_meta != incoming_meta or not token_ok:
+        return "event_metadata_conflict"
+    return None
 
 
 def _handle_existing_event(
@@ -284,27 +316,32 @@ def _handle_existing_event(
     event: Event,
     payload_json: str,
 ) -> Receipt:
-    existing_id, existing_ver = str(row[0]), int(str(row[1]))
-    existing_digest = str(row[2])
-    existing_token = str(row[3]) if row[3] is not None else None
-    if existing_digest == event.payload_digest:
+    existing = _ExistingEvent(
+        str(row[0]),
+        int(str(row[1])),
+        str(row[2]),
+        str(row[3]) if row[3] is not None else None,
+        str(row[4]),
+        int(str(row[5])),
+        str(row[6]) if row[6] is not None else None,
+        int(str(row[7])),
+    )
+    conflict_reason = _existing_event_matches(conn, existing, event)
+    if conflict_reason is None:
         return _make_receipt(
             event,
             _ReceiptMeta(
-                existing_id,
-                existing_id,
-                existing_ver,
+                existing.event_id,
+                existing.event_id,
+                existing.version,
                 (False, True, False, False),
-                existing_token,
-                intent_status(conn, existing_token),
+                existing.intent_token,
+                intent_status(conn, existing.intent_token),
                 "idempotent_replay",
             ),
         )
     return _quarantine_conflict(
-        conn,
-        (existing_id, existing_ver, existing_digest, existing_token),
-        event,
-        payload_json,
+        conn, existing, event, payload_json, conflict_reason
     )
 
 
@@ -316,7 +353,8 @@ def record(tx: Tx, event: Event, expected: int) -> Receipt:
     _require_writes_active(conn)
 
     row = conn.execute(
-        "SELECT event_id, version, payload_digest, intent_token "
+        "SELECT event_id, version, payload_digest, intent_token, "
+        "event_type, generation, external_ref, contract_generation "
         "FROM ge_events WHERE owner_id = ? AND scope_id = ? AND event_key = ?",
         (clean_event.owner_id, clean_event.scope_id, clean_event.event_key),
     ).fetchone()
@@ -367,60 +405,13 @@ def record(tx: Tx, event: Event, expected: int) -> Receipt:
         clean_event.side_effect_kind is not None
         or clean_event.intent_token is not None
     ):
-        token = _insert_intent_for_event(conn, clean_event)
-        status = INTENT_STATUS_RESERVED
+        token, status = _insert_intent_for_event(conn, clean_event)
 
-    if agg is None:
-        conn.execute(
-            "INSERT INTO ge_aggregates "
-            "(owner_id, scope_id, version, quarantined, updated_at) "
-            "VALUES (?, ?, ?, 0, ?)",
-            (
-                clean_event.owner_id,
-                clean_event.scope_id,
-                new_version,
-                clean_event.recorded_at,
-            ),
-        )
-    else:
-        cursor = conn.execute(
-            "UPDATE ge_aggregates SET version = ?, updated_at = ? "
-            "WHERE owner_id = ? AND scope_id = ? "
-            "AND version = ? AND quarantined = 0",
-            (
-                new_version,
-                clean_event.recorded_at,
-                clean_event.owner_id,
-                clean_event.scope_id,
-                expected_version,
-            ),
-        )
-        if cursor.rowcount != 1:
-            raise LedgerError(
-                "aggregate_cas_failed",
-                "aggregate changed unexpectedly during transaction",
-            )
-
-    conn.execute(
-        "INSERT INTO ge_events (event_id, owner_id, scope_id, event_key, "
-        "event_type, version, generation, payload_json, payload_digest, "
-        "recorded_at, contract_generation, intent_token, external_ref) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            event_id,
-            clean_event.owner_id,
-            clean_event.scope_id,
-            clean_event.event_key,
-            clean_event.event_type,
-            new_version,
-            clean_event.generation,
-            payload_json,
-            clean_event.payload_digest,
-            clean_event.recorded_at,
-            clean_event.contract_generation,
-            token,
-            clean_event.external_ref,
-        ),
+    advance_aggregate(
+        conn, clean_event, expected_version, new_version, agg is not None
+    )
+    insert_event_row(
+        conn, event_id, clean_event, (new_version, payload_json, token)
     )
     return _make_receipt(
         clean_event,
@@ -445,31 +436,45 @@ def reserve_intent(tx: Tx, intent: SideEffectIntent) -> SideEffectIntent:
             f"new intent must start reserved, got {clean_intent.status}",
         )
     _require_writes_active(conn)
+    check_reserve_guards(conn, clean_intent)
+
     existing = fetch_intent(conn, clean_intent.token)
     if existing is not None:
-        old = (existing.owner_id, existing.scope_id, existing.event_key)
-        new = (
-            clean_intent.owner_id,
-            clean_intent.scope_id,
-            clean_intent.event_key,
-        )
-        extra_old = (
+        old = (
+            existing.owner_id,
+            existing.scope_id,
+            existing.event_key,
             existing.intent_key,
             existing.payload_digest,
             existing.side_effect_kind,
         )
-        extra_new = (
+        new = (
+            clean_intent.owner_id,
+            clean_intent.scope_id,
+            clean_intent.event_key,
             clean_intent.intent_key,
             clean_intent.payload_digest,
             clean_intent.side_effect_kind,
         )
-        if old + extra_old != new + extra_new:
+        if old != new:
             raise LedgerError(
                 "intent_conflict",
                 f"token {clean_intent.token} bound with different fields",
             )
         return existing
-    _write_intent_row(conn, clean_intent)
+    by_key = fetch_intent_by_keys(
+        conn,
+        clean_intent.owner_id,
+        clean_intent.scope_id,
+        clean_intent.event_key,
+        clean_intent.intent_key,
+    )
+    if by_key is not None:
+        raise LedgerError(
+            "intent_key_collision",
+            f"key already bound to intent token {by_key.token}",
+        )
+    write_intent_row(conn, clean_intent)
     return clean_intent
 
 
@@ -581,25 +586,6 @@ def release_intent_unstarted(
     )
 
 
-def _verify_writer_lease(
-    conn: sqlite3.Connection,
-    *,
-    writer_id: str | None,
-    now: int,
-    lease_id: str = _DEFAULT_LEASE_ID,
-) -> None:
-    row = conn.execute(
-        "SELECT writer_id, expires_at FROM ge_writer_lease "
-        "WHERE lease_id = ?",
-        (lease_id,),
-    ).fetchone()
-    if row is not None and int(row[1]) > now and str(row[0]) != writer_id:
-        raise LedgerWriteBlockedError(
-            "writer_lease_contested",
-            f"active writer lease held by {row[0]} until {row[1]}",
-        )
-
-
 def upgrade_ledger_schema(
     db_path: str | Path,
     *,
@@ -625,7 +611,7 @@ def upgrade_ledger_schema(
         snapshot = schema_snapshot(conn, normalized, after, added)
         conn.execute("COMMIT")
         return snapshot
-    except Exception:
+    except BaseException:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
         raise
@@ -660,6 +646,19 @@ class GenomeLedger:
         if initialize:
             self.initialize()
 
+    def for_writer(self, writer_id: str | None) -> GenomeLedger:
+        """Return ``self`` or an uninitialized handle for ``writer_id``."""
+        if writer_id is None or writer_id == self.writer_id:
+            return self
+        return GenomeLedger(
+            self.db_path,
+            writer_id=writer_id,
+            initialize=False,
+            options=LedgerOptions(
+                self._timeout_seconds, self._busy_timeout_ms, True, self._clock
+            ),
+        )
+
     def _open_connection(self) -> sqlite3.Connection:
         return open_local_db(
             self.db_path, self._timeout_seconds, self._busy_timeout_ms
@@ -674,7 +673,7 @@ class GenomeLedger:
             conn.execute("BEGIN IMMEDIATE")
             ensure_ledger_schema(conn, now=0)
             conn.execute("COMMIT")
-        except Exception:
+        except BaseException:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             raise
@@ -697,6 +696,12 @@ class GenomeLedger:
         conn = self._open_connection() if owns_conn else connection
         assert conn is not None
         if not owns_conn:
+            if conn.in_transaction:
+                raise LedgerError(
+                    "nested_transaction_unsupported",
+                    "caller connection already has an active transaction",
+                )
+            verify_connection_db(conn, self.db_path)
             conn.execute(f"PRAGMA busy_timeout={self._busy_timeout_ms}")
         tx = Tx(
             conn,
@@ -708,12 +713,12 @@ class GenomeLedger:
         try:
             conn.execute("BEGIN" if readonly else "BEGIN IMMEDIATE")
             if not readonly and check_lease:
-                _verify_writer_lease(conn, writer_id=self.writer_id, now=ts)
+                verify_writer_lease(conn, writer_id=self.writer_id, now=ts)
             yield tx
             tx.close()
             if conn.in_transaction:
                 conn.execute("COMMIT")
-        except Exception:
+        except BaseException:
             tx.close()
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
@@ -763,7 +768,7 @@ class GenomeLedger:
             readonly=False, connection=None, now=ts, check_lease=False
         ) as tx:
             conn = tx.require_writable()
-            _verify_writer_lease(
+            verify_writer_lease(
                 conn, writer_id=writer_id, now=ts, lease_id=lease_id
             )
             conn.execute(

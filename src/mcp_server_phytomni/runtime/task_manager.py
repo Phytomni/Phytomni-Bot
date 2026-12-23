@@ -665,6 +665,10 @@ class TaskManager:
         self, other_db_path: str | os.PathLike[str]
     ) -> bool:
         """Return whether ``other_db_path`` resolves to this SQLite file."""
+        for candidate in (self.db_path, other_db_path):
+            lowered = str(candidate).strip().lower()
+            if lowered == ":memory:" or lowered.startswith("file::memory:"):
+                return False
         return os.path.realpath(self.db_path) == os.path.realpath(
             other_db_path
         )

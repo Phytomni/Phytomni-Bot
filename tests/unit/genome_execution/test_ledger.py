@@ -549,7 +549,12 @@ def test_multi_writer_guard_and_writer_lease_arbitration(
         )
     assert arb_exc.value.code == "multi_writer_unarbitrated"
 
-    for bad_path in (":memory:", "obs://bucket/ledger.db", "s3://b/l.db"):
+    for bad_path in (
+        ":memory:",
+        "file:///tmp/x.db",
+        "obs://bucket/ledger.db",
+        "s3://b/l.db",
+    ):
         with pytest.raises(LedgerWriteBlockedError):
             GenomeLedger(bad_path)
 
