@@ -121,46 +121,34 @@ def _allowed_binding() -> Binding:
         "same_instance_snapshot",
         "separated_publication",
     )
+    common: dict[str, Any] = {
+        "contract_name": CONTRACT_NAME,
+        "contract_generation": CONTRACT_GENERATION,
+        "bot_version": "bot-1.0.0",
+        "runtime_version": "rt-1.0.0",
+        "app_version": "app-1.0.0",
+        "app_spec": "spec-a",
+        "app_id": "app-a",
+        "app_spec_digest": DIGEST_B,
+        "runtime_manifest_digest": DIGEST_C,
+        "image_digest": f"sha256:{DIGEST_A}",
+        "mount_isolation_mode": "exclusive_volume_enforced",
+        "identity_isolation_mode": "scoped_execution_identity",
+        "snapshot_mode": "private_parent_same_instance",
+        "retry_controller": "bot_exclusive_native_off",
+        "time_unit": "minutes",
+        "publication_protocol": "separated_verified_v1",
+    }
     req = Requirement(
-        contract_name=CONTRACT_NAME,
-        contract_generation=CONTRACT_GENERATION,
-        bot_version="bot-1.0.0",
-        runtime_version="rt-1.0.0",
-        app_version="app-1.0.0",
+        **common,
         required_capabilities=caps,
-        app_spec="spec-a",
-        app_id="app-a",
-        app_spec_digest=DIGEST_B,
-        runtime_manifest_digest=DIGEST_C,
-        image_digest=f"sha256:{DIGEST_A}",
-        mount_isolation_mode="exclusive_volume_enforced",
-        identity_isolation_mode="scoped_execution_identity",
-        snapshot_mode="private_parent_same_instance",
-        retry_controller="bot_exclusive_native_off",
-        time_unit="minutes",
-        publication_protocol="separated_verified_v1",
         supervision_required=False,
         requested_tier="small",
         policy=policy,
     )
     seen = Capability(
-        contract_name=CONTRACT_NAME,
-        contract_generation=CONTRACT_GENERATION,
-        bot_version="bot-1.0.0",
-        runtime_version="rt-1.0.0",
-        app_version="app-1.0.0",
+        **common,
         proven_capabilities=caps,
-        app_spec="spec-a",
-        app_id="app-a",
-        app_spec_digest=DIGEST_B,
-        runtime_manifest_digest=DIGEST_C,
-        image_digest=f"sha256:{DIGEST_A}",
-        mount_isolation_mode="exclusive_volume_enforced",
-        identity_isolation_mode="scoped_execution_identity",
-        snapshot_mode="private_parent_same_instance",
-        retry_controller="bot_exclusive_native_off",
-        time_unit="minutes",
-        publication_protocol="separated_verified_v1",
         supervision_state="disabled",
         supported_tiers=("small", "medium"),
         quota_policy_version=None,
@@ -413,89 +401,62 @@ def test_disallowed_binding_and_manifest_validation() -> None:
 
 
 @pytest.mark.parametrize(
-    ("extra", "match"),
+    ("spec", "match"),
     [
         (
-            MountRequest(
-                name="broad_legacy",
-                domain="W",
-                source="phytomni:/agent_data/",
-                target=PurePosixPath("/exec/w/legacy"),
-                readonly=False,
+            (
+                "broad_legacy",
+                "W",
+                "phytomni:/agent_data/",
+                "/exec/w/leg",
+                False,
             ),
             "broad_parent_mount",
         ),
         (
-            MountRequest(
-                name="broad_exec",
-                domain="W",
-                source="/isolated_workspaces",
-                target=PurePosixPath("/exec/w/all"),
-                readonly=False,
-            ),
+            ("broad_exec", "W", "/isolated_workspaces", "/exec/w/all", False),
             "broad_parent_mount",
         ),
         (
-            MountRequest(
-                name="shared_fp",
-                domain="W",
-                source=f"obs://bucket/agent_data/shared/{CONTENT_FP}/output",
-                target=PurePosixPath("/exec/w/shared"),
-                readonly=False,
+            (
+                "fp",
+                "W",
+                f"obs://b/agent_data/shared/{CONTENT_FP}/output",
+                "/exec/w/s",
+                False,
             ),
             "fingerprint_shared",
         ),
         (
-            MountRequest(
-                name="out_extra",
-                domain="W",
-                source="/other/job/out/",
-                target=PurePosixPath("/exec/w/out"),
-                readonly=False,
-            ),
+            ("out_extra", "W", "/other/job/out/", "/exec/w/out", False),
             "out_only_mount",
         ),
         (
-            MountRequest(
-                name="delivery_rw",
-                domain="F",
-                source="/delivery-store/researcher-a/v1",
-                target=PurePosixPath("/exec/f/v1"),
-                readonly=False,
-            ),
+            ("deliv_rw", "F", "/delivery-store/a/v1", "/exec/f/v1", False),
             "delivery_domain_mount",
         ),
         (
-            MountRequest(
-                name="writable_program",
-                domain="P",
-                source="/runtime-bundles/v1",
-                target=PurePosixPath("/exec/p/other"),
-                readonly=False,
-            ),
+            ("rw_prog", "P", "/runtime-bundles/v1", "/exec/p/other", False),
             "readonly_domain_writable",
         ),
         (
-            MountRequest(
-                name="writable_input",
-                domain="I",
-                source="/input-bundles/v1",
-                target=PurePosixPath("/exec/i/other"),
-                readonly=False,
-            ),
+            ("rw_in", "I", "/input-bundles/v1", "/exec/i/other", False),
             "readonly_domain_writable",
         ),
     ],
 )
 def test_rejects_broad_shared_delivery_and_writable_ro_mounts(
-    extra: MountRequest, match: str
+    spec: tuple[str, str, str, str, bool], match: str
 ) -> None:
     """Reject broad parent, fingerprint-shared, delivery, and rw RO mounts."""
-    binding = _allowed_binding()
-    first_key, _, _ = _make_starts()
+    extra = MountRequest(
+        spec[0], spec[1], spec[2], PurePosixPath(spec[3]), spec[4]
+    )
     with pytest.raises(WorkspacePolicyError, match=match):
         layout(
-            binding, first_key, options=LayoutOptions(extra_mounts=(extra,))
+            _allowed_binding(),
+            _make_starts()[0],
+            options=LayoutOptions(extra_mounts=(extra,)),
         )
 
 
@@ -891,10 +852,7 @@ def test_edge_validation_error_paths() -> None:
         (
             LayoutOptions(
                 symlinks=(
-                    {
-                        "link_path": "/exec/w/work/s",
-                        "target_path": "a//b",
-                    },
+                    {"link_path": "/exec/w/work/s", "target_path": "a//b"},
                 )
             ),
             "invalid_symlink",
@@ -902,25 +860,75 @@ def test_edge_validation_error_paths() -> None:
         (
             LayoutOptions(
                 renames=(
-                    {
-                        "src_path": "/exec/w/work/a",
-                        "dst_path": "/exec/p/x",
-                    },
+                    {"src_path": "/exec/w/work/a", "dst_path": "/exec/p/x"},
                 )
             ),
             "cross_domain_rename",
+        ),
+        (
+            LayoutOptions(compat_scripts_path="/exec/w/out/scripts"),
+            "compat_scripts",
+        ),
+        (
+            LayoutOptions(
+                compat_scripts_path="/exec/w/out_20261224T010203Z/scripts"
+            ),
+            "compat_scripts",
+        ),
+        (
+            LayoutOptions(
+                symlinks=(
+                    SymlinkRequest(
+                        PurePosixPath("/exec/w/out"), "/exec/w/work/x"
+                    ),
+                )
+            ),
+            "workspace_root_symlink",
+        ),
+        (
+            LayoutOptions(
+                symlinks=(
+                    SymlinkRequest(PurePosixPath("/exec/w"), "/exec/w/work/x"),
+                )
+            ),
+            "workspace_root_symlink",
+        ),
+        (
+            LayoutOptions(symlinks=({"link_path": "/exec/w/work/s"},)),
+            "invalid_symlink",
+        ),
+        (
+            LayoutOptions(symlinks=({"link_path": None, "target_path": "a"},)),
+            "invalid_symlink",
+        ),
+        (
+            LayoutOptions(renames=({"src_path": "/exec/w/work/a"},)),
+            "invalid_rename",
+        ),
+        (
+            LayoutOptions(
+                renames=({"src_path": "/exec/w/work/a", "dst_path": None},)
+            ),
+            "invalid_rename",
         ),
     )
     for opts, match in bad_opts:
         with pytest.raises(WorkspacePolicyError, match=match):
             layout(binding, key, options=opts)
-
-    bdict = binding.to_dict()
-    sdict = key.to_dict()
+    with pytest.raises(WorkspacePolicyError, match="binding_rejected_mode"):
+        layout(
+            binding.model_copy(update={"compatibility_mode": "rejected"}), key
+        )
+    bdict, sdict = binding.to_dict(), key.to_dict()
     for bad_b, match in (
         ({**bdict, "contract_name": "other"}, "contract_name_mismatch"),
         ({**bdict, "contract_generation": True}, "contract_generation"),
         ({**bdict, "rejection_reasons": ("err",)}, "binding_has_rejections"),
+        (
+            {k: v for k, v in bdict.items() if k != "rejection_reasons"},
+            "missing_field",
+        ),
+        ({**bdict, "compatibility_mode": "rejected"}, "binding_rejected_mode"),
         ({**bdict, "digest": "short"}, "invalid_binding_digest"),
     ):
         with pytest.raises(LayoutError, match=match):
@@ -940,3 +948,47 @@ def test_edge_validation_error_paths() -> None:
     invalid_key: Any = "not-a-key"
     with pytest.raises(PathPolicyError):
         private_workspace_root_key(invalid_key)
+
+
+def test_resigned_mount_domain_and_container_tampers() -> None:
+    """Reject re-signed mounts, domain metadata, roots, and alias tampers."""
+    raw = layout(_allowed_binding(), _make_starts()[0]).to_dict()
+
+    def _mut_mnt(dom: str, **upd: Any) -> dict[str, Any]:
+        cp = copy.deepcopy(raw)
+        cp["mounts"] = [
+            m if m["domain"] != dom else {**m, **upd} for m in cp["mounts"]
+        ]
+        return _resign(cp)
+
+    def _mut_dom(dom: str, **upd: Any) -> dict[str, Any]:
+        cp = copy.deepcopy(raw)
+        cp["domains"] = [
+            d if d["domain"] != dom else {**d, **upd} for d in cp["domains"]
+        ]
+        return _resign(cp)
+
+    def _top(**upd: Any) -> dict[str, Any]:
+        return _resign({**copy.deepcopy(raw), **upd})
+
+    cases = (
+        (_mut_mnt("P", source="/"), "broad_parent_mount"),
+        (_mut_mnt("I", source=raw["delivery_root"]), "delivery_domain_mount"),
+        (_mut_mnt("P", source=raw["root"]), "readonly_domain_writable"),
+        (_mut_dom("P", backing_root="/wrong/p"), "readonly_domain_writable"),
+        (_mut_dom("P", version="other-ver"), "readonly_domain_writable"),
+        (_mut_dom("W", version="v1"), "workspace_root_mismatch"),
+        (_mut_dom("P", initial_empty=True), "readonly_domain_writable"),
+        (_mut_dom("I", publisher_only=True), "readonly_domain_writable"),
+        (_top(delivery_root="/delivery-store/x/v1"), "delivery_domain_mount"),
+        (_top(work_root="/exec/other"), "invalid_container_root"),
+        (_top(history_pattern="bad"), "invalid_history_pattern"),
+        (_top(output="/exec/w/wrong_out"), "invalid_subdir_name"),
+        (_top(trusted_launcher=raw["program_root"]), "invalid_launcher"),
+        (_top(private_alias="/exec/w/out/scripts"), "compat_scripts"),
+        (_top(private_alias=f"{raw['history']}/scripts"), "compat_scripts"),
+        (_top(private_alias="/exec/w"), "compat_scripts"),
+    )
+    for bad, match in cases:
+        with pytest.raises(LayoutError, match=match):
+            parse_layout_dict(bad)

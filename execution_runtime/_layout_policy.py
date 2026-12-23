@@ -16,6 +16,13 @@ from .manifest import is_forbidden_token, is_pinned_id
 
 __all__ = [
     "BROAD_ROOTS",
+    "DOMAIN_KEYS",
+    "LAYOUT_KEYS",
+    "MOUNT_KEYS",
+    "PATH_FIELDS",
+    "REQUIRED_SUBDIRS",
+    "START_KEYS",
+    "SUBDIR_NAMES",
     "LayoutError",
     "abs_path",
     "bad_text",
@@ -170,6 +177,105 @@ BROAD_ROOTS: Final[frozenset[str]] = frozenset(
         "/agent_data/user_data",
         "/agent_data/shared",
         "/agent_data",
+    }
+)
+START_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "run_id",
+        "owner_id",
+        "generation",
+        "dispatch_key",
+        "child_id",
+        "attempt_seq",
+    }
+)
+DOMAIN_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "version",
+        "readonly",
+        "publisher_only",
+        "mounted_in_execution",
+        "initial_empty",
+        "domain",
+        "container_path",
+        "backing_root",
+    }
+)
+MOUNT_KEYS: Final[frozenset[str]] = frozenset(
+    {"target", "source", "readonly", "name", "domain"}
+)
+LAYOUT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "work_root",
+        "work_dir",
+        "trusted_launcher",
+        "tmp_dir",
+        "start",
+        "schema_version",
+        "runtime_version",
+        "runtime_manifest_digest",
+        "root",
+        "program_root",
+        "private_alias",
+        "param_keys",
+        "output",
+        "native_cwd",
+        "mounts",
+        "logs_dir",
+        "input_version",
+        "input_root",
+        "input_paths",
+        "home_dir",
+        "history_pattern",
+        "history",
+        "env_keys",
+        "domains",
+        "digest",
+        "deps_dir",
+        "delivery_version",
+        "delivery_root",
+        "contract_name",
+        "contract_generation",
+        "cli_args",
+        "cache_dir",
+        "binding_digest",
+        "archive_entries",
+    }
+)
+SUBDIR_NAMES: Final[tuple[tuple[str, str], ...]] = (
+    ("work_dir", "work"),
+    ("output", "out"),
+    ("home_dir", "home"),
+    ("tmp_dir", "tmp"),
+    ("deps_dir", "deps"),
+    ("logs_dir", "logs"),
+    ("cache_dir", "cache"),
+)
+REQUIRED_SUBDIRS: Final[tuple[str, ...]] = (
+    "output",
+    "history",
+    "work_dir",
+    "home_dir",
+    "tmp_dir",
+    "deps_dir",
+    "logs_dir",
+    "cache_dir",
+)
+PATH_FIELDS: Final[frozenset[str]] = frozenset(
+    {
+        "native_cwd",
+        "cache_dir",
+        "logs_dir",
+        "deps_dir",
+        "tmp_dir",
+        "home_dir",
+        "history",
+        "output",
+        "work_dir",
+        "trusted_launcher",
+        "work_root",
+        "input_root",
+        "program_root",
     }
 )
 

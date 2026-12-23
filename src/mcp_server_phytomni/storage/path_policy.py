@@ -4,7 +4,7 @@
 #         guxiaofeng (guxiaofeng@caas.cn)
 """Shared runtime ID and path construction helpers.
 
-Classes: PathPolicyError, IdFactory, RunIdentity.
+Classes: PathPolicyError, IdFactory, RunIdentity, StartKey.
 Functions: resolve_user_id, safe_path_segment, run_root_key, task_root_key,
     task_output_key, shared_output_key, shared_job_output_key, task_tmp_key,
     task_downloads_key, create_start_key, private_workspace_root_key.

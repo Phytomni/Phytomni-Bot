@@ -18,6 +18,13 @@ from typing import Any, Final, NamedTuple
 
 from ._layout_policy import (
     BROAD_ROOTS,
+    DOMAIN_KEYS,
+    LAYOUT_KEYS,
+    MOUNT_KEYS,
+    PATH_FIELDS,
+    REQUIRED_SUBDIRS,
+    START_KEYS,
+    SUBDIR_NAMES,
     LayoutError,
     abs_path,
     check_cli,
@@ -79,97 +86,6 @@ _STAMP_RE: Final[re.Pattern[str]] = re.compile(
     r"^(?:\d{8}T\d{6}Z|\d{8}_\d{6}|\d{14})$"
 )
 _RUN_STAMP: Final[re.Pattern[str]] = re.compile(r"^(\d{8}T\d{6}Z)(?:-|$)")
-
-_START_KEYS: Final[frozenset[str]] = frozenset(
-    {
-        "run_id",
-        "owner_id",
-        "generation",
-        "dispatch_key",
-        "child_id",
-        "attempt_seq",
-    }
-)
-_DOMAIN_KEYS: Final[frozenset[str]] = frozenset(
-    {
-        "version",
-        "readonly",
-        "publisher_only",
-        "mounted_in_execution",
-        "initial_empty",
-        "domain",
-        "container_path",
-        "backing_root",
-    }
-)
-_MOUNT_KEYS: Final[frozenset[str]] = frozenset(
-    {"target", "source", "readonly", "name", "domain"}
-)
-_LAYOUT_KEYS: Final[frozenset[str]] = frozenset(
-    {
-        "work_root",
-        "work_dir",
-        "trusted_launcher",
-        "tmp_dir",
-        "start",
-        "schema_version",
-        "runtime_version",
-        "runtime_manifest_digest",
-        "root",
-        "program_root",
-        "private_alias",
-        "param_keys",
-        "output",
-        "native_cwd",
-        "mounts",
-        "logs_dir",
-        "input_version",
-        "input_root",
-        "input_paths",
-        "home_dir",
-        "history_pattern",
-        "history",
-        "env_keys",
-        "domains",
-        "digest",
-        "deps_dir",
-        "delivery_version",
-        "delivery_root",
-        "contract_name",
-        "contract_generation",
-        "cli_args",
-        "cache_dir",
-        "binding_digest",
-        "archive_entries",
-    }
-)
-_REQUIRED_SUBDIRS: Final[tuple[str, ...]] = (
-    "output",
-    "history",
-    "work_dir",
-    "home_dir",
-    "tmp_dir",
-    "deps_dir",
-    "logs_dir",
-    "cache_dir",
-)
-_PATH_FIELDS: Final[frozenset[str]] = frozenset(
-    {
-        "native_cwd",
-        "cache_dir",
-        "logs_dir",
-        "deps_dir",
-        "tmp_dir",
-        "home_dir",
-        "history",
-        "output",
-        "work_dir",
-        "trusted_launcher",
-        "work_root",
-        "input_root",
-        "program_root",
-    }
-)
 
 
 def _encode_member(val: Any) -> Any:
@@ -378,7 +294,7 @@ def _expected_root(start: LayoutStartKey) -> str:
 
 def parse_start_key(raw: object) -> LayoutStartKey:
     """Strictly parse a neutral ``StartKey`` JSON object."""
-    data = _exact_map(raw, _START_KEYS, "start")
+    data = _exact_map(raw, START_KEYS, "start")
     return LayoutStartKey(
         owner_id=check_segment(data["owner_id"], "start.owner_id"),
         run_id=check_segment(data["run_id"], "start.run_id"),
@@ -402,7 +318,9 @@ def parse_binding(raw: object) -> LayoutBinding:
     gen = raw.get("contract_generation")
     if not strict_int(gen) or gen != CONTRACT_GENERATION:
         raise LayoutError("unsupported_contract_generation", str(gen))
-    reasons_raw = raw.get("rejection_reasons", ())
+    if "rejection_reasons" not in raw:
+        raise LayoutError("missing_field", "binding.rejection_reasons")
+    reasons_raw = raw["rejection_reasons"]
     if not isinstance(reasons_raw, (list, tuple)) or not all(
         isinstance(r, str) for r in reasons_raw
     ):
@@ -412,6 +330,8 @@ def parse_binding(raw: object) -> LayoutBinding:
         raise LayoutError("binding_not_allowed", ",".join(reasons))
     if reasons:
         raise LayoutError("binding_has_rejections", ",".join(reasons))
+    if raw.get("compatibility_mode") == "rejected":
+        raise LayoutError("binding_rejected_mode", "rejected")
     digest = raw.get("digest")
     if not isinstance(digest, str) or not _HEX64.fullmatch(digest):
         raise LayoutError("invalid_binding_digest", str(digest))
@@ -424,6 +344,16 @@ def parse_binding(raw: object) -> LayoutBinding:
     )
 
 
+def _expected_backing(view: RuntimeLayout) -> dict[str, str]:
+    owner = view.start.owner_id
+    return {
+        "P": f"{_BACK_PROG}/{view.runtime_version}",
+        "I": f"{_BACK_INPUT}/{owner}/{view.input_version}",
+        "W": _expected_root(view.start),
+        "F": f"{_BACK_DELIVERY}/{owner}/{view.delivery_version}",
+    }
+
+
 def _verify_domains(view: RuntimeLayout, expected_w: str) -> None:
     if (
         "shared" in [p.lower() for p in view.root.split("/") if p]
@@ -432,37 +362,55 @@ def _verify_domains(view: RuntimeLayout, expected_w: str) -> None:
         raise LayoutError("fingerprint_shared_root_forbidden", view.root)
     if view.root in BROAD_ROOTS or view.root != expected_w:
         raise LayoutError("workspace_root_mismatch", view.root)
+    backing = _expected_backing(view)
+    if view.delivery_root in BROAD_ROOTS or view.delivery_root != backing["F"]:
+        raise LayoutError("delivery_domain_mount_forbidden", "delivery_root")
     dom_map = {item.domain: item for item in view.domains}
     if set(dom_map) != {"P", "I", "W", "F"} or len(view.domains) != 4:
         raise LayoutError("invalid_domains", "must contain P, I, W, F")
-    for code, expected_path in (
-        ("P", view.program_root),
-        ("I", view.input_root),
+    p_want = (
+        view.runtime_version,
+        backing["P"],
+        view.program_root,
+        True,
+        True,
+        False,
+        False,
+    )
+    i_want = (
+        view.input_version,
+        backing["I"],
+        view.input_root,
+        True,
+        True,
+        False,
+        False,
+    )
+    w_want = (None, backing["W"], view.work_root, False, True, True, False)
+    f_want = (
+        view.delivery_version,
+        backing["F"],
+        None,
+        *([True, False, False, True]),
+    )
+    for code, want, err in (
+        ("P", p_want, "readonly_domain_writable_forbidden"),
+        ("I", i_want, "readonly_domain_writable_forbidden"),
+        ("W", w_want, "workspace_root_mismatch"),
+        ("F", f_want, "delivery_domain_mount_forbidden"),
     ):
-        dom = dom_map[code]
-        if (
-            not dom.readonly
-            or not dom.mounted_in_execution
-            or dom.container_path != expected_path
-        ):
-            raise LayoutError("readonly_domain_writable_forbidden", code)
-    w_dom = dom_map["W"]
-    if (
-        w_dom.readonly
-        or not w_dom.mounted_in_execution
-        or not w_dom.initial_empty
-        or w_dom.backing_root != expected_w
-        or w_dom.container_path != view.work_root
-    ):
-        raise LayoutError("workspace_root_mismatch", "domain W")
-    f_dom = dom_map["F"]
-    if (
-        f_dom.mounted_in_execution
-        or not f_dom.publisher_only
-        or not f_dom.readonly
-        or f_dom.container_path is not None
-    ):
-        raise LayoutError("delivery_domain_mount_forbidden", "domain F")
+        d = dom_map[code]
+        got = (
+            d.version,
+            d.backing_root,
+            d.container_path,
+            d.readonly,
+            d.mounted_in_execution,
+            d.initial_empty,
+            d.publisher_only,
+        )
+        if got != want:
+            raise LayoutError(err, f"domain {code}")
 
 
 def _verify_mounts(view: RuntimeLayout, expected_w: str) -> None:
@@ -471,31 +419,62 @@ def _verify_mounts(view: RuntimeLayout, expected_w: str) -> None:
     mnt_map = {item.domain: item for item in view.mounts}
     if set(mnt_map) != {"P", "I", "W"}:
         raise LayoutError("delivery_domain_mount_forbidden", "mounts != P,I,W")
-    if mnt_map["P"].target != view.program_root or not mnt_map["P"].readonly:
-        raise LayoutError("readonly_domain_writable_forbidden", "mount P")
-    if mnt_map["I"].target != view.input_root or not mnt_map["I"].readonly:
-        raise LayoutError("readonly_domain_writable_forbidden", "mount I")
     w_mnt = mnt_map["W"]
     if w_mnt.target == view.work_root / "out" or w_mnt.target.name == "out":
         raise LayoutError("out_only_mount_forbidden", w_mnt.target.as_posix())
-    if (
-        w_mnt.readonly
-        or w_mnt.source != expected_w
-        or w_mnt.target != view.work_root
+    dom_map = {item.domain: item for item in view.domains}
+    backing = _expected_backing(view)
+    sources: list[PurePosixPath] = []
+    targets: list[PurePosixPath] = []
+    for code, want_target, want_ro, err in (
+        ("P", view.program_root, True, "readonly_domain_writable_forbidden"),
+        ("I", view.input_root, True, "readonly_domain_writable_forbidden"),
+        ("W", view.work_root, False, "workspace_root_mismatch"),
     ):
+        mnt = mnt_map[code]
+        src_p = PurePosixPath(mnt.source)
+        if mnt.source in BROAD_ROOTS:
+            raise LayoutError("broad_parent_mount_forbidden", code)
+        if overlap(src_p, PurePosixPath(backing["F"])):
+            raise LayoutError("delivery_domain_mount_forbidden", code)
+        if (
+            mnt.readonly is not want_ro
+            or mnt.target != want_target
+            or mnt.source != backing[code]
+            or mnt.source != dom_map[code].backing_root
+        ):
+            raise LayoutError(err, f"mount {code}")
+        if any(overlap(src_p, prev) for prev in sources) or any(
+            overlap(mnt.target, prev) for prev in targets
+        ):
+            raise LayoutError("alias_mount_forbidden", f"mount {code}")
+        sources.append(src_p)
+        targets.append(mnt.target)
+    if w_mnt.source != expected_w:
         raise LayoutError("workspace_root_mismatch", "mount W")
 
 
 def _verify_alias_and_secrets(view: RuntimeLayout) -> None:
     if view.private_alias is not None:
-        if overlap(view.private_alias, view.trusted_launcher):
+        alias = view.private_alias
+        if overlap(alias, view.trusted_launcher):
+            raise LayoutError("launcher_shadow_forbidden", alias.as_posix())
+        blocked = (
+            view.output,
+            view.history,
+            view.home_dir,
+            view.tmp_dir,
+            view.deps_dir,
+            view.logs_dir,
+            view.cache_dir,
+        )
+        if (
+            not within(alias, view.work_root)
+            or alias in {view.work_root, view.work_dir}
+            or any(within(alias, res) for res in blocked)
+        ):
             raise LayoutError(
-                "launcher_shadow_forbidden", view.private_alias.as_posix()
-            )
-        if not within(view.private_alias, view.work_root):
-            raise LayoutError(
-                "compat_scripts_outside_workspace",
-                view.private_alias.as_posix(),
+                "compat_scripts_outside_workspace", alias.as_posix()
             )
     if any(sensitive_key(k) for k in view.param_keys):
         raise LayoutError("forbidden_secret_key", "param_keys")
@@ -507,15 +486,45 @@ def _verify_alias_and_secrets(view: RuntimeLayout) -> None:
 
 
 def _verify_paths(view: RuntimeLayout) -> None:
-    for field_name in _REQUIRED_SUBDIRS:
+    roots = (
+        (view.work_root, PurePosixPath(_WORK_ROOT)),
+        (
+            view.program_root,
+            PurePosixPath(f"{_PROGRAM_PFX}/{view.runtime_version}"),
+        ),
+        (view.input_root, PurePosixPath(f"{_INPUT_PFX}/{view.input_version}")),
+    )
+    if any(actual != expected for actual, expected in roots):
+        raise LayoutError("invalid_container_root", "canonical root mismatch")
+    c_roots = (
+        view.program_root,
+        view.input_root,
+        view.work_root,
+        PurePosixPath("/exec/f"),
+    )
+    if any(
+        overlap(c_roots[i], c_roots[j])
+        for i in range(len(c_roots))
+        for j in range(i + 1, len(c_roots))
+    ):
+        raise LayoutError("invalid_container_root", "overlapping domain roots")
+    if view.history_pattern != _HISTORY_PATTERN:
+        raise LayoutError("invalid_history_pattern", view.history_pattern)
+    for field_name in REQUIRED_SUBDIRS:
         if getattr(view, field_name).parent != view.work_root:
             raise LayoutError("invalid_parent", f"{field_name} parent != W")
+    for field_name, want_name in SUBDIR_NAMES:
+        if getattr(view, field_name).name != want_name:
+            raise LayoutError("invalid_subdir_name", field_name)
     if not view.history.name.startswith("out_"):
         raise LayoutError("invalid_history_name", view.history.name)
     stamp = view.history.name.removeprefix("out_")
     if not _STAMP_RE.fullmatch(stamp):
         raise LayoutError("invalid_history_timestamp", stamp)
-    if not within(view.trusted_launcher, view.program_root):
+    if (
+        not within(view.trusted_launcher, view.program_root)
+        or view.trusted_launcher == view.program_root
+    ):
         raise LayoutError("invalid_launcher", view.trusted_launcher.as_posix())
     if not within(view.native_cwd, view.work_root):
         raise LayoutError("invalid_native_cwd", view.native_cwd.as_posix())
@@ -552,9 +561,9 @@ def verify_layout(view: RuntimeLayout) -> None:
     ):
         raise LayoutError("invalid_manifest", view.runtime_manifest_digest)
     expected_w = _expected_root(view.start)
+    _verify_paths(view)
     _verify_domains(view, expected_w)
     _verify_mounts(view, expected_w)
-    _verify_paths(view)
     if not is_sha256_digest(view.digest):
         raise LayoutError("invalid_digest", view.digest)
     expected = sha256_prefixed(canonical_json_bytes(view.to_canonical_body()))
@@ -572,7 +581,7 @@ def verify_distinct_roots(layouts: Sequence[RuntimeLayout]) -> None:
 
 
 def _parse_domain(raw: object, idx: int) -> DomainEntry:
-    data = _exact_map(raw, _DOMAIN_KEYS, f"domains[{idx}]")
+    data = _exact_map(raw, DOMAIN_KEYS, f"domains[{idx}]")
     cpath = _get_opt_str(data, "container_path", f"domains[{idx}]")
     return DomainEntry(
         domain=_get_str(data, "domain", f"domains[{idx}]"),
@@ -595,7 +604,7 @@ def _parse_domain(raw: object, idx: int) -> DomainEntry:
 
 
 def _parse_mount(raw: object, idx: int) -> MountEntry:
-    data = _exact_map(raw, _MOUNT_KEYS, f"mounts[{idx}]")
+    data = _exact_map(raw, MOUNT_KEYS, f"mounts[{idx}]")
     return MountEntry(
         name=_get_str(data, "name", f"mounts[{idx}]"),
         domain=_get_str(data, "domain", f"mounts[{idx}]"),
@@ -607,7 +616,7 @@ def _parse_mount(raw: object, idx: int) -> MountEntry:
 
 def parse_layout_dict(raw: object) -> RuntimeLayout:
     """Strictly parse and independently verify a neutral layout mapping."""
-    data = _exact_map(raw, _LAYOUT_KEYS, "layout")
+    data = _exact_map(raw, LAYOUT_KEYS, "layout")
     raw_domains = data["domains"]
     raw_mounts = data["mounts"]
     if not isinstance(raw_domains, list) or not isinstance(raw_mounts, list):
@@ -638,7 +647,7 @@ def parse_layout_dict(raw: object) -> RuntimeLayout:
     values["runtime_manifest_digest"] = _get_opt_str(
         data, "runtime_manifest_digest", "layout"
     )
-    for field_name in _PATH_FIELDS:
+    for field_name in PATH_FIELDS:
         values[field_name] = abs_path(data[field_name], f"layout.{field_name}")
     for str_key in (
         "contract_name",

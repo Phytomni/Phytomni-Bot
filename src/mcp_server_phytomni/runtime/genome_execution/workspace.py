@@ -309,6 +309,10 @@ def _validate_binding(binding: Binding) -> str:
         raise WorkspacePolicyError(
             "binding_has_rejections", ",".join(binding.rejection_reasons)
         )
+    if binding.compatibility_mode == "rejected":
+        raise WorkspacePolicyError(
+            "binding_rejected_mode", binding.compatibility_mode
+        )
     if binding.digest is None or not _HEX64_RE.fullmatch(binding.digest):
         raise WorkspacePolicyError(
             "invalid_binding_digest", str(binding.digest)
@@ -406,7 +410,7 @@ def _resolve_versions(binding_digest: str, opts: LayoutOptions) -> _Versions:
 def _resolve_alias_and_cwd(
     wroot: PurePosixPath,
     launcher: PurePosixPath,
-    reserved: set[PurePosixPath],
+    no_alias_trees: tuple[PurePosixPath, ...],
     opts: LayoutOptions,
 ) -> tuple[PurePosixPath | None, PurePosixPath]:
     cwd = (
@@ -424,7 +428,11 @@ def _resolve_alias_and_cwd(
     alias = norm_abs_path(opts.compat_scripts_path, "compat_scripts_path")
     if paths_overlap(alias, launcher):
         raise WorkspacePolicyError("launcher_shadow_forbidden", str(alias))
-    if not is_within(alias, wroot) or alias in reserved:
+    if (
+        not is_within(alias, wroot)
+        or alias in {wroot, wroot / "work"}
+        or any(is_within(alias, tree) for tree in no_alias_trees)
+    ):
         raise WorkspacePolicyError(
             "compat_scripts_outside_workspace", str(alias)
         )
@@ -456,9 +464,16 @@ def _build_paths(
         for k in ("work", "out", "home", "tmp", "deps", "logs", "cache")
     }
     history = wroot / f"out_{stamp}"
-    alias, cwd = _resolve_alias_and_cwd(
-        wroot, launcher, {wroot, history, *sub.values()}, opts
+    blocked = (
+        sub["out"],
+        history,
+        sub["home"],
+        sub["tmp"],
+        sub["deps"],
+        sub["logs"],
+        sub["cache"],
     )
+    alias, cwd = _resolve_alias_and_cwd(wroot, launcher, blocked, opts)
     return _ViewPaths(
         backing,
         prog,
@@ -618,20 +633,46 @@ def _resolve_symlink(
     return cursor
 
 
+def _require_path_pair(
+    item: Mapping[str, Any], keys: tuple[str, str], err_code: str
+) -> tuple[str | PurePosixPath, str | PurePosixPath]:
+    first_key, second_key = keys
+    if first_key not in item or second_key not in item:
+        raise WorkspacePolicyError(err_code, "missing required path fields")
+    first_val, second_val = item[first_key], item[second_key]
+    if not isinstance(first_val, (str, PurePosixPath)) or not isinstance(
+        second_val, (str, PurePosixPath)
+    ):
+        raise WorkspacePolicyError(err_code, "path values must be str or path")
+    return first_val, second_val
+
+
 def _validate_symlinks(
     requests: Sequence[SymlinkRequest | Mapping[str, Any]], paths: _ViewPaths
 ) -> None:
+    protected = frozenset({paths.work_root, paths.output, paths.history})
     for item in requests:
         if isinstance(item, SymlinkRequest):
             link = norm_abs_path(item.link_path, "symlink.link")
             target_raw = item.target_path
         elif isinstance(item, Mapping):
-            link = norm_abs_path(str(item["link_path"]), "symlink.link")
-            target_raw = str(item["target_path"])
+            raw_link, raw_target = _require_path_pair(
+                item, ("link_path", "target_path"), "invalid_symlink"
+            )
+            link = norm_abs_path(raw_link, "symlink.link")
+            target_raw = (
+                raw_target.as_posix()
+                if isinstance(raw_target, PurePosixPath)
+                else raw_target
+            )
         else:
             raise WorkspacePolicyError("invalid_symlink", "bad entry")
         if paths_overlap(link, paths.launcher):
             raise WorkspacePolicyError("cross_domain_symlink_forbidden", "bin")
+        if link in protected:
+            raise WorkspacePolicyError(
+                "workspace_root_symlink_forbidden", str(link)
+            )
         if _classify_domain(link, paths) != "W":
             raise WorkspacePolicyError("cross_domain_symlink_forbidden", "src")
         target = _resolve_symlink(link, target_raw, paths.work_root)
@@ -648,8 +689,11 @@ def _validate_renames(
             src = norm_abs_path(item.src_path, "rename.src")
             dst = norm_abs_path(item.dst_path, "rename.dst")
         elif isinstance(item, Mapping):
-            src = norm_abs_path(str(item["src_path"]), "rename.src")
-            dst = norm_abs_path(str(item["dst_path"]), "rename.dst")
+            raw_src, raw_dst = _require_path_pair(
+                item, ("src_path", "dst_path"), "invalid_rename"
+            )
+            src = norm_abs_path(raw_src, "rename.src")
+            dst = norm_abs_path(raw_dst, "rename.dst")
         else:
             raise WorkspacePolicyError("invalid_rename", "bad entry")
         if (
