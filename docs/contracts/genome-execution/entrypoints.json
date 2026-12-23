@@ -70,8 +70,12 @@
     {
       "id": "http_submit_retry",
       "scope": "all_entrypoints",
-      "source": "src/mcp_server_phytomni/agents/analyst/graph.py:_post_submit_job",
-      "mechanism": "request_response_with_retries (MAX_RETRIES, RETRIABLE_CODES)"
+      "source": "direct: src/mcp_server_phytomni/agents/analyst/graph.py:_post_submit_job -> request_response_with_retries (AnalystConfig); relay: src/mcp_server_phytomni/common/relay_client.py:189,910-923 -> post_json_with_retries (ServerConfig)",
+      "mechanism": "Direct mode retries using AnalystConfig TIMEOUT/MAX_RETRIES/RETRIABLE_CODES via request_response_with_retries; relay mode delegates to current_relay_client().post_json('analysis/tasks', ...) using ServerConfig TIMEOUT/MAX_RETRIES/RETRIABLE_CODES via post_json_with_retries.",
+      "config_ownership": {
+        "direct": "AnalystConfig",
+        "relay": "ServerConfig"
+      }
     },
     {
       "id": "platform_automatic_recreate",
@@ -89,7 +93,7 @@
       "id": "research_outbox_recovery",
       "scope": "research.dispatch_outbox",
       "source": "src/mcp_server_phytomni/agents/research/recovery.py:878 -> src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:recover_dispatch_outbox",
-      "mechanism": "Re-drives pending or expired-lease outbox rows."
+      "mechanism": "Pending or expired-lease leased rows re-drive dispatch_once (may submit); expired-lease sent rows run reconcile_once (query only, no resubmit)."
     }
   ],
   "entrypoints": [
@@ -1076,16 +1080,19 @@
             "research_memory_relaunch",
             "research_outbox_recovery"
           ],
-          "status": "covered",
+          "status": "insufficient_evidence",
           "live_status": "Needs Verification",
           "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
             "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
             "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
             "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
             "src/mcp_server_phytomni/agents/research/recovery.py:876-889",
             "src/mcp_server_phytomni/runtime/task_reconcile.py:376-459",
             "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
-          ]
+          ],
+          "needs_verification": true,
+          "reason": "Submit payload sets automatic=True; Bot memory relaunch and pending-row recovery are mapped, but native platform recreate controllability and post-recreate isolation remain unverified."
         },
         {
           "field_spec": "field_spec_a",
@@ -1114,16 +1121,19 @@
             "research_memory_relaunch",
             "research_outbox_recovery"
           ],
-          "status": "covered",
+          "status": "insufficient_evidence",
           "live_status": "Needs Verification",
           "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
             "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
             "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
             "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
             "src/mcp_server_phytomni/agents/research/recovery.py:876-889",
             "src/mcp_server_phytomni/runtime/task_reconcile.py:376-459",
             "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
-          ]
+          ],
+          "needs_verification": true,
+          "reason": "Submit payload sets automatic=True; Bot memory relaunch and pending-row recovery are mapped, but native platform recreate controllability and post-recreate isolation remain unverified."
         },
         {
           "field_spec": "field_spec_a",
@@ -1154,16 +1164,19 @@
             "research_memory_relaunch",
             "research_outbox_recovery"
           ],
-          "status": "covered",
+          "status": "insufficient_evidence",
           "live_status": "Needs Verification",
           "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
             "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
             "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
             "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
             "src/mcp_server_phytomni/agents/research/recovery.py:876-889",
             "src/mcp_server_phytomni/runtime/task_reconcile.py:376-459",
             "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
-          ]
+          ],
+          "needs_verification": true,
+          "reason": "Submit payload sets automatic=True; Bot memory relaunch and pending-row recovery are mapped, but native platform recreate controllability and post-recreate isolation remain unverified."
         },
         {
           "field_spec": "field_spec_a",
@@ -1194,16 +1207,19 @@
             "research_memory_relaunch",
             "research_outbox_recovery"
           ],
-          "status": "covered",
+          "status": "insufficient_evidence",
           "live_status": "Needs Verification",
           "evidence": [
+            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
             "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
             "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
             "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
             "src/mcp_server_phytomni/agents/research/recovery.py:876-889",
             "src/mcp_server_phytomni/runtime/task_reconcile.py:376-459",
             "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
-          ]
+          ],
+          "needs_verification": true,
+          "reason": "Submit payload sets automatic=True; Bot memory relaunch and pending-row recovery are mapped, but native platform recreate controllability and post-recreate isolation remain unverified."
         },
         {
           "field_spec": "field_spec_b",
@@ -3941,7 +3957,8 @@
       "classification": "read_except_research_memory_relaunch",
       "evidence": [
         "src/mcp_server_phytomni/mcp/handlers.py:601-619",
-        "src/mcp_server_phytomni/runtime/task_reconcile.py:376-462"
+        "src/mcp_server_phytomni/runtime/task_reconcile.py:376-459",
+        "src/mcp_server_phytomni/runtime/task_reconcile.py:462-655"
       ],
       "notes": "Status polling is read-only except Research memory-class relaunch captured in relaunch_paths; Analyst skips resubmit."
     },

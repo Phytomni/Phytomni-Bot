@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import sqlite3
 import threading
@@ -123,15 +124,21 @@ class FakeTempStorage:
     def _digest_bytes(self, data: bytes) -> str:
         return hashlib.sha256(data).hexdigest()
 
+    def _is_readonly(self, normalized: str) -> bool:
+        return any(
+            normalized == prefix or normalized.startswith(f"{prefix}/")
+            for prefix in self._readonly
+        )
+
     def mark_readonly(self, rel_path: str) -> None:
-        """Mark one relative path immutable against writes and deletes."""
+        """Mark one file or directory prefix immutable against writes."""
         normalized, _target = self._resolve(rel_path)
         self._readonly.add(normalized)
 
     def write_bytes(self, rel_path: str, data: bytes) -> Path:
         """Write bytes under the confined root unless marked read-only."""
         normalized, target = self._resolve(rel_path)
-        if normalized in self._readonly:
+        if self._is_readonly(normalized):
             self.operations.append(
                 StorageOp("write", normalized, None, False, "readonly")
             )
@@ -155,7 +162,7 @@ class FakeTempStorage:
     def delete(self, rel_path: str) -> None:
         """Delete one file under the confined root unless read-only."""
         normalized, target = self._resolve(rel_path)
-        if normalized in self._readonly:
+        if self._is_readonly(normalized):
             self.operations.append(
                 StorageOp("delete", normalized, None, False, "readonly")
             )
@@ -183,36 +190,47 @@ class FakeTempStorage:
 
 
 @dataclass
+class _PlatformInternals:
+    """Thread-safe synchronization, counters, and fault queue for stub."""
+
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    fault_queue: deque[str] = field(default_factory=deque)
+    job_seq: int = 0
+    instance_seq: int = 0
+
+
+@dataclass
 class FakePlatform:
-    """Fault-injectable platform stub recording creates, bindings, exits."""
+    """Thread-safe fault-injectable platform stub for offline tests."""
 
     create_posts: list[PlatformCreatePost] = field(default_factory=list)
     bindings: list[PlatformBinding] = field(default_factory=list)
     jobs: dict[str, dict[str, Any]] = field(default_factory=dict)
     instances: list[dict[str, Any]] = field(default_factory=list)
     exits: list[dict[str, Any]] = field(default_factory=list)
-    _fault_queue: deque[str] = field(default_factory=deque)
-    _counters: list[int] = field(default_factory=lambda: [0, 0])
+    _state: _PlatformInternals = field(default_factory=_PlatformInternals)
 
     @property
     def create_post_count(self) -> int:
         """Return total number of recorded create POST attempts."""
-        return len(self.create_posts)
+        with self._state.lock:
+            return len(self.create_posts)
 
     def inject_fault(self, outcome: str) -> None:
         """Queue one fault outcome for the next submit call."""
         allowed = {"ok", "timeout", "error_500", "drop_ack", "recreate"}
         if outcome not in allowed:
             raise ValueError(f"unsupported fault outcome: {outcome}")
-        self._fault_queue.append(outcome)
+        with self._state.lock:
+            self._state.fault_queue.append(outcome)
 
     def _next_ids(self) -> tuple[int, str, str]:
-        self._counters[0] += 1
-        self._counters[1] += 1
+        self._state.job_seq += 1
+        self._state.instance_seq += 1
         return (
-            self._counters[0],
-            f"job-{self._counters[0]:04d}",
-            f"inst-{self._counters[1]:04d}",
+            self._state.job_seq,
+            f"job-{self._state.job_seq:04d}",
+            f"inst-{self._state.instance_seq:04d}",
         )
 
     def _record_job_state(
@@ -234,8 +252,8 @@ class FakePlatform:
             {"job_id": job_id, "instance_id": instance_id, "origin": origin}
         )
         if outcome == "recreate":
-            self._counters[1] += 1
-            recreated_id = f"inst-{self._counters[1]:04d}"
+            self._state.instance_seq += 1
+            recreated_id = f"inst-{self._state.instance_seq:04d}"
             self.instances.append(
                 {
                     "job_id": job_id,
@@ -256,45 +274,49 @@ class FakePlatform:
         origin: str = "initial",
     ) -> dict[str, Any]:
         """Record one job submission and apply any queued fault."""
-        seq, job_id, instance_id = self._next_ids()
-        outcome = self._fault_queue.popleft() if self._fault_queue else "ok"
-        resolved_app = app_id or str(payload.get("tool_id") or "")
-        compute_raw = payload.get("compute_resource")
-        automatic = bool(payload.get("automatic", False))
-        self.create_posts.append(
-            PlatformCreatePost(
-                seq=seq,
-                payload=dict(payload),
-                channel=channel,
-                app_id=resolved_app,
-                routing_mode=routing_mode,
-                origin=origin,
-                job_id=job_id,
-                instance_id=instance_id,
-                outcome=outcome,
+        with self._state.lock:
+            seq, job_id, instance_id = self._next_ids()
+            queue = self._state.fault_queue
+            outcome = queue.popleft() if queue else "ok"
+            resolved_app = app_id or str(payload.get("tool_id") or "")
+            compute_raw = payload.get("compute_resource")
+            automatic = bool(payload.get("automatic", False))
+            self.create_posts.append(
+                PlatformCreatePost(
+                    seq=seq,
+                    payload=copy.deepcopy(payload),
+                    channel=channel,
+                    app_id=resolved_app,
+                    routing_mode=routing_mode,
+                    origin=origin,
+                    job_id=job_id,
+                    instance_id=instance_id,
+                    outcome=outcome,
+                )
             )
-        )
-        self.bindings.append(
-            PlatformBinding(
-                job_id=job_id,
-                channel=channel,
-                app_id=resolved_app,
-                compute_resource=(
-                    str(compute_raw) if compute_raw is not None else None
-                ),
-                automatic=automatic,
+            self.bindings.append(
+                PlatformBinding(
+                    job_id=job_id,
+                    channel=channel,
+                    app_id=resolved_app,
+                    compute_resource=(
+                        str(compute_raw) if compute_raw is not None else None
+                    ),
+                    automatic=automatic,
+                )
             )
-        )
-        if outcome == "timeout":
-            raise TimeoutError(f"injected timeout for {job_id}")
-        if outcome == "error_500":
-            raise RuntimeError(f"injected HTTP 500 for {job_id}")
-        state = self._record_job_state(
-            job_id, instance_id, (resolved_app, origin, automatic, outcome)
-        )
-        if outcome == "drop_ack":
-            raise ConnectionError(f"injected dropped ack for {job_id}")
-        return dict(state)
+            if outcome == "timeout":
+                raise TimeoutError(f"injected timeout for {job_id}")
+            if outcome == "error_500":
+                raise RuntimeError(f"injected HTTP 500 for {job_id}")
+            state = self._record_job_state(
+                job_id,
+                instance_id,
+                (resolved_app, origin, automatic, outcome),
+            )
+            if outcome == "drop_ack":
+                raise ConnectionError(f"injected dropped ack for {job_id}")
+            return dict(state)
 
     def record_exit(
         self,
@@ -303,19 +325,25 @@ class FakePlatform:
         exit_code: int,
         reason: str,
     ) -> None:
-        """Record a terminal exit event for one simulated job instance."""
-        self.exits.append(
-            {
-                "job_id": job_id,
-                "instance_id": instance_id,
-                "exit_code": exit_code,
-                "reason": reason,
-            }
-        )
-        if job_id in self.jobs:
-            self.jobs[job_id]["status"] = (
-                "SUCCEEDED" if exit_code == 0 else "FAILED"
+        """Record a terminal exit event for the active job instance."""
+        with self._state.lock:
+            job = self.jobs.get(job_id)
+            if job is None:
+                raise ValueError(f"unknown job_id: {job_id}")
+            if job["instance_id"] != instance_id:
+                raise ValueError(
+                    f"stale instance_id {instance_id} for {job_id}; "
+                    f"active instance is {job['instance_id']}"
+                )
+            self.exits.append(
+                {
+                    "job_id": job_id,
+                    "instance_id": instance_id,
+                    "exit_code": exit_code,
+                    "reason": reason,
+                }
             )
+            job["status"] = "SUCCEEDED" if exit_code == 0 else "FAILED"
 
 
 class ConcurrencyBarrier:
