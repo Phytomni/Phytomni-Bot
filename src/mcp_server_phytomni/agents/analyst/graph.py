@@ -34,6 +34,11 @@ from ...common.prompts import get_prompt
 from ...common.relay_client import RelayRequestOptions, current_relay_client
 from ...config.relay_mode import relay_mode_enabled
 from ...runtime.artifact_roles import append_artifact_manifest_contract
+from ...runtime.genome_execution.time_budget import (
+    TIMEOUT_PROJECTION_FIELD,
+    TimeoutProjection,
+    validate_projection_integrity,
+)
 from ...runtime.outbound import (
     OutboundPoolName,
     current_outbound_http_client,
@@ -370,6 +375,8 @@ class AnalystGraphMixin:
         state: AnalystAgentsState,
         obs_task_path: str,
         obs_model_path: str,
+        *,
+        timeout_projection: TimeoutProjection | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Build analysis platform job name and payload."""
         time_stamp = datetime.datetime.now().strftime("%H%M%S-%f")
@@ -385,9 +392,25 @@ class AnalystGraphMixin:
             if relay_mode_enabled()
             else {"tool_id": self.analyst_config.APP_ID[compute_res]}
         )
+        raw_projection = (
+            timeout_projection
+            if timeout_projection is not None
+            else state.get(TIMEOUT_PROJECTION_FIELD)
+        )
+        timeout_fields: dict[str, Any]
+        if raw_projection is None:
+            timeout_fields = {
+                "timeout": self.analyst_config.ANALYSIS_JOB_TIMEOUT
+            }
+        else:
+            validated = validate_projection_integrity(raw_projection)
+            timeout_fields = {
+                "timeout": validated.value,
+                TIMEOUT_PROJECTION_FIELD: validated.to_dict(),
+            }
         return job_name, {
             "name": job_name,
-            "timeout": self.analyst_config.ANALYSIS_JOB_TIMEOUT,
+            **timeout_fields,
             **app_binding,
             "tool_type": "app",
             "tasks": [

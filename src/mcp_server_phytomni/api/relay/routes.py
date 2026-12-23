@@ -43,6 +43,11 @@ from ...runtime.genome_execution.platform import (
     mint_relay_prebind_proof,
     verify_relay_prebind_request,
 )
+from ...runtime.genome_execution.time_budget import (
+    RELAY_TIMEOUT_PROJECTION_HEADER,
+    TimeBudgetError,
+    validate_relay_timeout_body,
+)
 from ...runtime.outbound import OutboundPoolName
 from ...runtime.outbound.lifecycle import resolve_deployment_manifest_summary
 from ...runtime.request_context import current_request_id
@@ -415,6 +420,21 @@ def _verify_analysis_prebind(
         ) from None
 
 
+def _validate_analysis_timeout(request: Request, body: bytes) -> bytes:
+    """Validate and strip an optional unit-bearing timeout projection."""
+    try:
+        return validate_relay_timeout_body(
+            body,
+            header_value=request.headers.get(RELAY_TIMEOUT_PROJECTION_HEADER),
+            now=_prebind_now_epoch(),
+            platform_config=DeepGenomeConfig(),
+        )
+    except TimeBudgetError as exc:
+        raise HTTPException(
+            status_code=exc.status_code, detail=exc.code
+        ) from None
+
+
 def _research_analysis_relay_handler(
     spec: _PlatformRelaySpec,
 ) -> Callable[..., Awaitable[Response]]:
@@ -431,6 +451,7 @@ def _research_analysis_relay_handler(
         body, prebind_ctx = _extract_analysis_prebind(request, body)
         body = _bind_operator_analysis_app(body)
         _verify_analysis_prebind(prebind_ctx, body, principal)
+        body = _validate_analysis_timeout(request, body)
         return await _forward_platform_body(
             request=request,
             body=body,
