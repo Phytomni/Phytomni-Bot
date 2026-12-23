@@ -15,6 +15,7 @@ import io
 import os
 import posixpath
 import shutil
+import stat
 import tarfile
 import tempfile
 from pathlib import Path
@@ -117,7 +118,10 @@ def _is_safe_target_string(target_location: str) -> bool:
         return False
     if any(char in target_location for char in ("?", "#", "\\")):
         return False
-    return not any(ch.isspace() or ord(ch) < 32 for ch in target_location)
+    return not any(
+        ch.isspace() or ord(ch) < 32 or ord(ch) == 127
+        for ch in target_location
+    )
 
 
 def _validate_publisher_and_target(
@@ -156,13 +160,47 @@ def _ensure_no_symlink_ancestors(source_root: Path, rel_path: str) -> None:
             raise BuildError("unexpected_symlink", str(current))
 
 
+def _is_bad_symlink_target(target: str) -> bool:
+    return (
+        not target
+        or os.path.isabs(target)
+        or "\\" in target
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in target)
+    )
+
+
+def _check_symlink_target(
+    candidate: Path, resolved_root: Path, rel_path: str
+) -> str:
+    target = os.readlink(candidate)
+    if _is_bad_symlink_target(target):
+        raise BuildError("symlink_escape", f"{rel_path}->{target}")
+    lexical = posixpath.normpath(
+        posixpath.join(posixpath.dirname(rel_path), target)
+    )
+    if lexical == ".." or lexical.startswith("../"):
+        raise BuildError("symlink_escape", f"{rel_path}->{target}")
+    if is_forbidden_path(lexical):
+        raise BuildError("forbidden_path", f"{rel_path}->{target}")
+    resolved_target = (candidate.parent / target).resolve(strict=False)
+    if not resolved_target.is_relative_to(resolved_root):
+        raise BuildError("symlink_escape", f"{rel_path}->{target}")
+    target_rel = resolved_target.relative_to(resolved_root).as_posix()
+    if is_forbidden_path(target_rel):
+        raise BuildError("forbidden_path", f"{rel_path}->{target}")
+    return target
+
+
 def _read_component_member(
     component: Component, source_root: Path
 ) -> _StagedMember:
     rel_path = relative_load_path(component.load_path)
     if is_forbidden_path(rel_path):
         raise BuildError("forbidden_path", rel_path)
-    resolved_root = source_root.resolve(strict=True)
+    try:
+        resolved_root = source_root.resolve(strict=True)
+    except OSError as exc:
+        raise BuildError("missing_source_root", str(source_root)) from exc
     _ensure_no_symlink_ancestors(resolved_root, rel_path)
     candidate = resolved_root / rel_path
     if not candidate.exists() and not candidate.is_symlink():
@@ -172,14 +210,8 @@ def _read_component_member(
     if component.kind == ComponentKind.SYMLINK.value:
         if not candidate.is_symlink():
             raise BuildError("expected_symlink", rel_path)
-        target = os.readlink(candidate)
-        if os.path.isabs(target):
-            raise BuildError("symlink_escape", f"{rel_path}->{target}")
-        resolved_target = (candidate.parent / target).resolve(strict=False)
-        if not resolved_target.is_relative_to(resolved_root):
-            raise BuildError("symlink_escape", f"{rel_path}->{target}")
-        actual_digest = sha256_prefixed(f"symlink:{target}".encode())
-        if actual_digest != component.digest:
+        target = _check_symlink_target(candidate, resolved_root, rel_path)
+        if sha256_prefixed(f"symlink:{target}".encode()) != component.digest:
             raise BuildError("digest_mismatch", rel_path)
         return _StagedMember(
             member_name=member_name,
@@ -434,14 +466,10 @@ def _check_archive_member_safety(member: tarfile.TarInfo) -> None:
         or any(seg in {"", ".", ".."} for seg in name.split("/"))
     ):
         raise BuildError("unsafe_archive_member", name)
-    if (
-        member.islnk()
-        or member.isdev()
-        or member.ischr()
-        or member.isblk()
-        or member.isfifo()
-    ):
-        raise BuildError("unsafe_archive_member", f"special entry {name}")
+    if not member.isfile() and not member.issym():
+        raise BuildError("unsafe_archive_member", f"unsupported entry {name}")
+    if (member.mode & 0o7000) != 0:
+        raise BuildError("unsafe_archive_member", f"special mode {name}")
     if not member.issym() and (member.mode & 0o222) != 0:
         raise BuildError("writable_archive_member", name)
     rel = name.removeprefix(_BUNDLE_PREFIX)
@@ -467,29 +495,38 @@ def _verify_archive_contents(
     seen_names: set[str] = set()
     seen_bundle: set[str] = set()
 
-    with tarfile.open(
-        fileobj=io.BytesIO(archive_bytes), mode="r:gz"
-    ) as archive:
-        for member in archive.getmembers():
-            _check_archive_member_safety(member)
-            if member.name in seen_names:
-                raise BuildError("duplicate_archive_member", member.name)
-            seen_names.add(member.name)
+    try:
+        with tarfile.open(
+            fileobj=io.BytesIO(archive_bytes), mode="r:gz"
+        ) as archive:
+            for member in archive.getmembers():
+                _check_archive_member_safety(member)
+                if member.name in seen_names:
+                    raise BuildError("duplicate_archive_member", member.name)
+                seen_names.add(member.name)
 
-            if member.name == _MANIFEST_FILENAME:
-                extracted = archive.extractfile(member)
-                if extracted is None or extracted.read() != manifest_bytes:
-                    raise BuildError("manifest_digest_mismatch", member.name)
-                continue
+                if member.name == _MANIFEST_FILENAME:
+                    if not member.isfile():
+                        raise BuildError("not_regular_file", member.name)
+                    if stat.S_IMODE(member.mode) != 0o444:
+                        raise BuildError("invalid_member_mode", member.name)
+                    extracted = archive.extractfile(member)
+                    if extracted is None or extracted.read() != manifest_bytes:
+                        raise BuildError(
+                            "manifest_digest_mismatch", member.name
+                        )
+                    continue
 
-            if not member.name.startswith(_BUNDLE_PREFIX):
-                raise BuildError("unexpected_archive_member", member.name)
-            rel = member.name.removeprefix(_BUNDLE_PREFIX)
-            if rel in excluded_paths or rel not in expected_public:
-                raise BuildError("unexpected_archive_member", member.name)
-            component = expected_public[rel]
-            _verify_member_digest(archive, member, component, rel)
-            seen_bundle.add(rel)
+                if not member.name.startswith(_BUNDLE_PREFIX):
+                    raise BuildError("unexpected_archive_member", member.name)
+                rel = member.name.removeprefix(_BUNDLE_PREFIX)
+                if rel in excluded_paths or rel not in expected_public:
+                    raise BuildError("unexpected_archive_member", member.name)
+                component = expected_public[rel]
+                _verify_member_digest(archive, member, component, rel)
+                seen_bundle.add(rel)
+    except (tarfile.TarError, EOFError, OSError) as exc:
+        raise BuildError("corrupt_archive", str(exc)) from exc
 
     if _MANIFEST_FILENAME not in seen_names:
         raise BuildError("missing_archive_member", _MANIFEST_FILENAME)
@@ -509,17 +546,27 @@ def _verify_member_digest(
         if not member.issym():
             raise BuildError("expected_symlink", rel_path)
         target = member.linkname
-        if os.path.isabs(target):
+        if _is_bad_symlink_target(target):
             raise BuildError("symlink_escape", f"{rel_path}->{target}")
         resolved = posixpath.normpath(
             posixpath.join(posixpath.dirname(rel_path), target)
         )
         if resolved == ".." or resolved.startswith("../"):
             raise BuildError("symlink_escape", f"{rel_path}->{target}")
+        if is_forbidden_path(resolved):
+            raise BuildError("forbidden_path", f"{rel_path}->{target}")
         actual = sha256_prefixed(f"symlink:{target}".encode())
     else:
-        if not member.isfile():
+        if member.issym():
             raise BuildError("unexpected_symlink", rel_path)
+        if not member.isfile():
+            raise BuildError("not_regular_file", rel_path)
+        expected_mode = _file_mode_for_permissions(component.permissions)
+        actual_mode = stat.S_IMODE(member.mode)
+        if actual_mode != expected_mode:
+            raise BuildError(
+                "invalid_member_mode", f"{rel_path}:{oct(actual_mode)}"
+            )
         extracted = archive.extractfile(member)
         if extracted is None:
             raise BuildError("missing_archive_member", rel_path)

@@ -11,10 +11,12 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tarfile
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -27,6 +29,8 @@ from execution_runtime.build import (
 )
 from execution_runtime.manifest import (
     CONTRACT_GENERATION,
+    CONTRACT_NAME,
+    FORBIDDEN_VERSION_TOKENS,
     Component,
     ComponentKind,
     ComponentOrigin,
@@ -34,10 +38,18 @@ from execution_runtime.manifest import (
     Manifest,
     ManifestError,
     build_manifest,
+    canonical_json_bytes,
     compare_load_order,
     dump_manifest,
     load_manifest,
     verify_manifest,
+)
+
+from mcp_server_phytomni.contracts import (
+    canonical_json as bot_canonical_json,
+)
+from mcp_server_phytomni.contracts import (
+    genome_execution as bot_contract,
 )
 
 pytestmark = pytest.mark.unit
@@ -198,6 +210,35 @@ def _archive_bundle_paths(archive_path: Path) -> set[str]:
         }
 
 
+def _build(
+    manifest: Manifest,
+    source_root: Path,
+    out_dir: Path,
+    *,
+    publisher: str = _DEFAULT_PUBLISHER,
+    target_location: str = _DEFAULT_TARGET,
+) -> BuildArtifact:
+    return build_bundle(
+        manifest,
+        source_root,
+        out_dir,
+        publisher=publisher,
+        target_location=target_location,
+    )
+
+
+def _pub(
+    art_dir: Path,
+    dst: Path,
+    *,
+    publisher: str = _DEFAULT_PUBLISHER,
+    target_location: str = _DEFAULT_TARGET,
+) -> BuildArtifact:
+    return publish_bundle(
+        art_dir, dst, publisher=publisher, target_location=target_location
+    )
+
+
 def _assert_same_version_swap_rejected(
     published: Manifest,
     source_root: Path,
@@ -220,27 +261,12 @@ def _assert_same_version_swap_rejected(
         tuple(alt_parts), manifest_version="runtime-1.0.0"
     )
     with pytest.raises(BuildError, match="immutable_version_conflict"):
-        build_bundle(
-            alt_manifest,
-            alt_source,
-            build_dir,
-            publisher=_DEFAULT_PUBLISHER,
-            target_location=_DEFAULT_TARGET,
-        )
-    alt_artifact = build_bundle(
-        alt_manifest,
-        alt_source,
-        build_dir.parent / "alt_build",
-        publisher=_DEFAULT_PUBLISHER,
-        target_location=_DEFAULT_TARGET,
+        _build(alt_manifest, alt_source, build_dir)
+    alt_artifact = _build(
+        alt_manifest, alt_source, build_dir.parent / "alt_build"
     )
     with pytest.raises(BuildError, match="immutable_version_conflict"):
-        publish_bundle(
-            alt_artifact.archive_path.parent,
-            publish_root,
-            publisher=_DEFAULT_PUBLISHER,
-            target_location=_DEFAULT_TARGET,
-        )
+        _pub(alt_artifact.archive_path.parent, publish_root)
     assert pub_artifact.archive_path.read_bytes() == orig_bytes
 
 
@@ -273,13 +299,7 @@ def _assert_masquerade_rejected(
         "print('masqueraded task output')\n", "utf-8"
     )
     with pytest.raises(BuildError, match="digest_mismatch"):
-        build_bundle(
-            published,
-            swapped_source,
-            tmp_path / "swapped_build",
-            publisher=_DEFAULT_PUBLISHER,
-            target_location=_DEFAULT_TARGET,
-        )
+        _build(published, swapped_source, tmp_path / "swapped_build")
 
 
 def test_runtime_manifest_boundary(tmp_path: Path) -> None:
@@ -291,19 +311,8 @@ def test_runtime_manifest_boundary(tmp_path: Path) -> None:
         source_root
     )
 
-    artifact = build_bundle(
-        published,
-        source_root,
-        build_dir,
-        publisher=_DEFAULT_PUBLISHER,
-        target_location=_DEFAULT_TARGET,
-    )
-    pub_artifact = publish_bundle(
-        artifact.archive_path.parent,
-        publish_root,
-        publisher=_DEFAULT_PUBLISHER,
-        target_location=_DEFAULT_TARGET,
-    )
+    artifact = _build(published, source_root, build_dir)
+    pub_artifact = _pub(artifact.archive_path.parent, publish_root)
     loaded = load_manifest(pub_artifact.manifest_path)
     verified_manifest, verified_artifact = verify_bundle(
         pub_artifact.archive_path.parent,
@@ -314,6 +323,7 @@ def test_runtime_manifest_boundary(tmp_path: Path) -> None:
     assert loaded.digest == published.digest
     assert verified_manifest.digest == published.digest
     assert not historical_files & bundled
+    assert private_parts.isdisjoint(bundled)
     assert private_parts.isdisjoint(set(verified_artifact.bundled_components))
     assert "images/genome-base" not in bundled
     assert all(
@@ -325,41 +335,34 @@ def test_runtime_manifest_boundary(tmp_path: Path) -> None:
     _assert_same_version_swap_rejected(
         published, source_root, build_dir, publish_root, pub_artifact
     )
-    repeat = publish_bundle(
-        artifact.archive_path.parent,
-        publish_root,
-        publisher=_DEFAULT_PUBLISHER,
-        target_location=_DEFAULT_TARGET,
-    )
+    repeat = _pub(artifact.archive_path.parent, publish_root)
     assert repeat.archive_digest == pub_artifact.archive_digest
 
 
 def test_reproducible_isolated_builds_match_byte_for_byte(
     tmp_path: Path,
 ) -> None:
-    """Two isolated builds produce identical manifests and archives."""
-    source_a = tmp_path / "source_a"
-    source_b = tmp_path / "source_b"
+    """Isolated builds match despite mtime and input-order differences."""
+    source_a, source_b = tmp_path / "source_a", tmp_path / "source_b"
     manifest_a, _, _ = _create_baseline_tree(source_a)
-    manifest_b, _, _ = _create_baseline_tree(source_b)
+    manifest_b_orig, _, _ = _create_baseline_tree(source_b)
+    manifest_b = build_manifest(
+        tuple(reversed(manifest_b_orig.components)),
+        manifest_version=manifest_b_orig.version,
+    )
+    for rel, ts in (
+        ("scripts/run_analysis.py", 1_700_000_000),
+        ("init/bootstrap.sh", 1_700_010_000),
+        ("schemas/config_schema.json", 1_700_020_000),
+    ):
+        os.utime(source_a / rel, (ts, ts))
+        os.utime(source_b / rel, (ts + 86_400, ts + 86_400))
 
     assert manifest_a.digest == manifest_b.digest
     assert manifest_a.version == manifest_b.version
 
-    art_a = build_bundle(
-        manifest_a,
-        source_a,
-        tmp_path / "out_a",
-        publisher=_DEFAULT_PUBLISHER,
-        target_location=_DEFAULT_TARGET,
-    )
-    art_b = build_bundle(
-        manifest_b,
-        source_b,
-        tmp_path / "out_b",
-        publisher=_DEFAULT_PUBLISHER,
-        target_location=_DEFAULT_TARGET,
-    )
+    art_a = _build(manifest_a, source_a, tmp_path / "out_a")
+    art_b = _build(manifest_b, source_b, tmp_path / "out_b")
     assert art_a.manifest_digest == art_b.manifest_digest
     assert art_a.archive_digest == art_b.archive_digest
     assert art_a.manifest_path.read_bytes() == art_b.manifest_path.read_bytes()
@@ -432,6 +435,15 @@ def test_build_manifest_derives_deterministic_version_when_omitted() -> None:
         ({"load_path": ".codex/private.py"}, "forbidden_load_path"),
         ({"load_path": ".superpowers/tmp.py"}, "forbidden_load_path"),
         ({"load_path": "task_outputs/out.py"}, "forbidden_load_path"),
+        ({"load_path": ".cache/item.py"}, "forbidden_load_path"),
+        ({"load_path": "cache/item.py"}, "forbidden_load_path"),
+        ({"load_path": "caches/item.py"}, "forbidden_load_path"),
+        ({"load_path": "scripts/__pycache__/x.pyc"}, "forbidden_load_path"),
+        ({"load_path": ".pytest_cache/v"}, "forbidden_load_path"),
+        ({"load_path": ".mypy_cache/3.12"}, "forbidden_load_path"),
+        ({"load_path": ".ruff_cache/x"}, "forbidden_load_path"),
+        ({"load_path": "data/state.sqlite3"}, "forbidden_load_path"),
+        ({"load_path": ".envrc"}, "forbidden_load_path"),
     ],
 )
 def test_manifest_rejects_invalid_provenance_and_permissions(
@@ -465,6 +477,14 @@ def test_manifest_override_rules_and_load_order_diff() -> None:
 
     with pytest.raises(ManifestError, match="missing_override_target"):
         build_manifest((overlay,))
+    hop_a = _component(
+        name="ha", load_path="a.sh", load_order=1, overrides="hb"
+    )
+    hop_b = _component(
+        name="hb", load_path="b.sh", load_order=2, overrides="mz"
+    )
+    with pytest.raises(ManifestError, match="missing_override_target"):
+        build_manifest((hop_a, hop_b))
     with pytest.raises(ManifestError, match="override_cycle"):
         build_manifest(
             (
@@ -563,16 +583,8 @@ def test_manifest_strict_json_and_tamper_rejection(tmp_path: Path) -> None:
     with pytest.raises(ManifestError, match="manifest_digest_mismatch"):
         load_manifest(tmp_path / "tampered.json")
 
-    bad_manifest = Manifest(
-        schema_version=manifest.schema_version,
-        contract_name=manifest.contract_name,
-        contract_generation=manifest.contract_generation,
-        version="latest",
-        components=manifest.components,
-        digest=manifest.digest,
-    )
     with pytest.raises(ManifestError, match="floating_version_forbidden"):
-        verify_manifest(bad_manifest)
+        verify_manifest(manifest._replace(version="latest"))
 
 
 def test_bundle_rejects_symlink_escape_and_missing_files(
@@ -599,13 +611,7 @@ def test_bundle_rejects_symlink_escape_and_missing_files(
         manifest_version="escape-1.0.0",
     )
     with pytest.raises(BuildError, match="symlink_escape"):
-        build_bundle(
-            escape_manifest,
-            escape_root,
-            tmp_path / "escape_out",
-            publisher=_DEFAULT_PUBLISHER,
-            target_location="obs://runtime-releases/escape-1.0.0",
-        )
+        _build(escape_manifest, escape_root, tmp_path / "escape_out")
 
     reg_sym_root = tmp_path / "reg_sym_src"
     (reg_sym_root / "scripts").mkdir(parents=True)
@@ -622,24 +628,33 @@ def test_bundle_rejects_symlink_escape_and_missing_files(
         manifest_version="regsym-1.0.0",
     )
     with pytest.raises(BuildError, match="unexpected_symlink"):
-        build_bundle(
-            reg_sym_manifest,
-            reg_sym_root,
-            tmp_path / "reg_sym_out",
-            publisher=_DEFAULT_PUBLISHER,
-            target_location="obs://runtime-releases/regsym-1.0.0",
-        )
+        _build(reg_sym_manifest, reg_sym_root, tmp_path / "reg_sym_out")
 
     empty_root = tmp_path / "empty_src"
     empty_root.mkdir()
     with pytest.raises(BuildError, match="missing_component_file"):
-        build_bundle(
-            reg_sym_manifest,
-            empty_root,
-            tmp_path / "empty_out",
-            publisher=_DEFAULT_PUBLISHER,
-            target_location="obs://runtime-releases/regsym-1.0.0",
+        _build(reg_sym_manifest, empty_root, tmp_path / "empty_out")
+    with pytest.raises(BuildError, match="missing_source_root"):
+        _build(reg_sym_manifest, tmp_path / "no_src", tmp_path / "no_src_out")
+    for bad_target in ("../.env", "../historical_task_output/run.py"):
+        slug = bad_target.replace("/", "_")
+        leak_root = tmp_path / f"leak_{slug}"
+        (leak_root / "bin").mkdir(parents=True)
+        os.symlink(bad_target, leak_root / "bin" / "leak")
+        leak_m = build_manifest(
+            (
+                _component(
+                    name="leak",
+                    kind=ComponentKind.SYMLINK.value,
+                    digest=_sha256_bytes(f"symlink:{bad_target}".encode()),
+                    load_path="bin/leak",
+                    load_order=1,
+                ),
+            ),
+            manifest_version="leak-1.0.0",
         )
+        with pytest.raises(BuildError, match="forbidden_path"):
+            _build(leak_m, leak_root, tmp_path / f"o_{slug}")
 
 
 def _rewrite_archive_with_member(
@@ -649,26 +664,24 @@ def _rewrite_archive_with_member(
     payload: bytes,
     mode: int,
 ) -> None:
-    tar_path = artifact_dir / archive_name
-    os.chmod(tar_path, 0o644)
-    buf = io.BytesIO()
-    with (
-        tarfile.open(tar_path, "r:gz") as orig,
-        tarfile.open(fileobj=buf, mode="w:gz") as patched,
-    ):
-        for member in orig.getmembers():
-            patched.addfile(member, orig.extractfile(member))
-        info = tarfile.TarInfo(member_name)
-        info.size = len(payload)
-        info.mode = mode
-        patched.addfile(info, io.BytesIO(payload))
-    new_bytes = buf.getvalue()
-    tar_path.write_bytes(new_bytes)
-    meta_path = artifact_dir / "metadata.json"
-    os.chmod(meta_path, 0o644)
-    meta = json.loads(meta_path.read_text("utf-8"))
-    meta["archive_digest"] = _sha256_bytes(new_bytes)
-    meta_path.write_text(json.dumps(meta), "utf-8")
+    def _inject(tar_path: Path) -> bytes:
+        buf = io.BytesIO()
+        with (
+            tarfile.open(tar_path, "r:gz") as orig,
+            tarfile.open(fileobj=buf, mode="w:gz") as patched,
+        ):
+            for member in orig.getmembers():
+                patched.addfile(member, orig.extractfile(member))
+            info = tarfile.TarInfo(member_name)
+            info.size = len(payload)
+            info.mode = mode
+            patched.addfile(info, io.BytesIO(payload))
+        return buf.getvalue()
+
+    tmp_copy = artifact_dir.parent / f".tmp_{artifact_dir.name}"
+    _patch_archive_and_meta(artifact_dir, tmp_copy, archive_name, _inject)
+    shutil.rmtree(artifact_dir)
+    tmp_copy.rename(artifact_dir)
 
 
 def test_verify_bundle_rejects_archive_tampering_and_extras(
@@ -677,30 +690,22 @@ def test_verify_bundle_rejects_archive_tampering_and_extras(
     """Reject wrong digests, stray entries, and injected archive members."""
     good_src = tmp_path / "good_src"
     manifest, _, _ = _create_baseline_tree(good_src)
-    artifact = build_bundle(
-        manifest,
-        good_src,
-        tmp_path / "good_out",
-        publisher=_DEFAULT_PUBLISHER,
-        target_location=_DEFAULT_TARGET,
-    )
-    artifact_dir = artifact.archive_path.parent
+    art = _build(manifest, good_src, tmp_path / "good_out")
+    art_dir = art.archive_path.parent
     with pytest.raises(BuildError, match="manifest_digest_mismatch"):
-        verify_bundle(
-            artifact_dir, expected_manifest_digest="sha256:" + "0" * 64
-        )
+        verify_bundle(art_dir, expected_manifest_digest="sha256:" + "0" * 64)
 
-    stray_file = artifact_dir / "stray.txt"
+    stray_file = art_dir / "stray.txt"
     stray_file.write_text("stray\n", "utf-8")
     with pytest.raises(BuildError, match="unexpected_artifact_entry"):
-        verify_bundle(artifact_dir)
+        verify_bundle(art_dir)
     stray_file.unlink()
 
     private_dir = tmp_path / "tampered_private"
-    shutil.copytree(artifact_dir, private_dir)
+    shutil.copytree(art_dir, private_dir)
     _rewrite_archive_with_member(
         private_dir,
-        artifact.archive_path.name,
+        art.archive_path.name,
         "bundle/vendor/solver",
         b"private-vendor-binary",
         0o555,
@@ -709,10 +714,10 @@ def test_verify_bundle_rejects_archive_tampering_and_extras(
         verify_bundle(private_dir)
 
     writable_dir = tmp_path / "tampered_writable"
-    shutil.copytree(artifact_dir, writable_dir)
+    shutil.copytree(art_dir, writable_dir)
     _rewrite_archive_with_member(
         writable_dir,
-        artifact.archive_path.name,
+        art.archive_path.name,
         "bundle/extra.sh",
         b"echo writable\n",
         0o755,
@@ -721,49 +726,132 @@ def test_verify_bundle_rejects_archive_tampering_and_extras(
         verify_bundle(writable_dir)
 
 
+def _patch_archive_and_meta(
+    src_dir: Path,
+    dst_dir: Path,
+    archive_name: str,
+    transform: Callable[[Path], bytes],
+) -> None:
+    shutil.copytree(src_dir, dst_dir)
+    tar_path = dst_dir / archive_name
+    os.chmod(tar_path, 0o644)
+    new_bytes = transform(tar_path)
+    tar_path.write_bytes(new_bytes)
+    meta_path = dst_dir / "metadata.json"
+    os.chmod(meta_path, 0o644)
+    meta = json.loads(meta_path.read_text("utf-8"))
+    meta["archive_digest"] = _sha256_bytes(new_bytes)
+    meta_path.write_text(json.dumps(meta), "utf-8")
+
+
+def _make_repacker(
+    target_name: str, new_mode: int, link: str | None = None
+) -> Callable[[Path], bytes]:
+    def _repack(tar_path: Path) -> bytes:
+        buf = io.BytesIO()
+        with (
+            tarfile.open(tar_path, "r:gz") as orig,
+            tarfile.open(fileobj=buf, mode="w:gz") as patched,
+        ):
+            for member in orig.getmembers():
+                data = orig.extractfile(member)
+                if member.name == target_name:
+                    member.mode = new_mode
+                    if link is not None:
+                        member.linkname = link
+                patched.addfile(member, None if member.issym() else data)
+        return buf.getvalue()
+
+    return _repack
+
+
+def test_verify_bundle_rejects_modes_bad_links_and_corrupt_archive(
+    tmp_path: Path,
+) -> None:
+    """Reject special bits, mode drift, bad link targets, and corrupt tar."""
+    src = tmp_path / "src"
+    manifest, _, _ = _create_baseline_tree(src)
+    art = _build(manifest, src, tmp_path / "out")
+    art_dir, tar_name = art.archive_path.parent, art.archive_path.name
+    cases = (
+        ("suid", "bundle/scripts/run_analysis.py", 0o4555, None, "unsafe"),
+        ("sgid", "bundle/scripts/run_analysis.py", 0o2555, None, "unsafe"),
+        (
+            "sticky",
+            "bundle/schemas/config_schema.json",
+            0o1444,
+            None,
+            "unsafe",
+        ),
+        ("rx_drift", "bundle/scripts/run_analysis.py", 0o444, None, "mode"),
+        ("manifest_mode", "manifest.json", 0o555, None, "invalid_member_mode"),
+        ("forbid_link", "bundle/bin/run_analysis", 0o777, "../.env", "forbid"),
+        ("empty_link", "bundle/bin/run_analysis", 0o777, "", "symlink_escape"),
+        ("bs_link", "bundle/bin/run_analysis", 0o777, r"..\a", "escape"),
+    )
+    for tag, member, mode, link, pattern in cases:
+        dst = tmp_path / f"case_{tag}"
+        _patch_archive_and_meta(
+            art_dir, dst, tar_name, _make_repacker(member, mode, link)
+        )
+        with pytest.raises(BuildError, match=pattern):
+            verify_bundle(dst)
+
+    corrupt_dir = tmp_path / "corrupt"
+    _patch_archive_and_meta(
+        art_dir, corrupt_dir, tar_name, lambda _p: b"not-a-gzip-tar"
+    )
+    with pytest.raises(BuildError, match="corrupt_archive"):
+        verify_bundle(corrupt_dir)
+    with pytest.raises(BuildError, match="invalid_target_location"):
+        _build(
+            manifest,
+            src,
+            tmp_path / "del_target",
+            target_location="obs://runtime-releases/v1\x7f0",
+        )
+
+
+def test_cross_task_contract_parity() -> None:
+    """Runtime manifest constants and JSON encoding match Bot contract."""
+    assert CONTRACT_NAME == bot_contract.CONTRACT_NAME
+    assert CONTRACT_GENERATION == bot_contract.CONTRACT_GENERATION
+    assert FORBIDDEN_VERSION_TOKENS == bot_contract.FORBIDDEN_VERSION_TOKENS
+    sample = {"b": [1, "稻"], "a": None}
+    assert canonical_json_bytes(sample) == (
+        bot_canonical_json.canonical_json_bytes(sample)
+    )
+    manifest = build_manifest((_component(),), manifest_version="v1.0.0")
+    assert manifest.digest.startswith("sha256:")
+    assert re.fullmatch(
+        r"[a-f0-9]{64}", manifest.digest.removeprefix("sha256:")
+    )
+
+
 def test_publish_rejects_mismatched_publisher_or_floating_target(
     tmp_path: Path,
 ) -> None:
     """Publisher mismatch, bad targets, and floating locations fail closed."""
     source_root = tmp_path / "src"
     manifest, _, _ = _create_baseline_tree(source_root)
-    artifact = build_bundle(
-        manifest,
-        source_root,
-        tmp_path / "build",
-        publisher=_DEFAULT_PUBLISHER,
-        target_location=_DEFAULT_TARGET,
-    )
+    art = _build(manifest, source_root, tmp_path / "build")
     with pytest.raises(BuildError, match="publisher_mismatch"):
-        publish_bundle(
-            artifact.archive_path.parent,
-            tmp_path / "pub",
-            publisher="other-publisher",
-            target_location=_DEFAULT_TARGET,
-        )
+        _pub(art.archive_path.parent, tmp_path / "p", publisher="other")
     with pytest.raises(BuildError, match="target_location_mismatch"):
-        publish_bundle(
-            artifact.archive_path.parent,
-            tmp_path / "pub_alt",
-            publisher=_DEFAULT_PUBLISHER,
+        _pub(
+            art.archive_path.parent,
+            tmp_path / "p2",
             target_location="obs://runtime-releases/runtime-1.0.1",
         )
     with pytest.raises(BuildError, match="invalid_target_location"):
-        build_bundle(
+        _build(
             manifest,
             source_root,
-            tmp_path / "bad_build",
-            publisher=_DEFAULT_PUBLISHER,
+            tmp_path / "b2",
             target_location="obs://runtime-releases/latest",
         )
     with pytest.raises(BuildError, match="invalid_publisher"):
-        build_bundle(
-            manifest,
-            source_root,
-            tmp_path / "bad_pub",
-            publisher="latest",
-            target_location=_DEFAULT_TARGET,
-        )
+        _build(manifest, source_root, tmp_path / "b3", publisher="latest")
 
 
 def test_execution_runtime_isolation_and_wheel_boundary() -> None:

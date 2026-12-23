@@ -57,10 +57,17 @@ _READONLY_PERMS: Final[frozenset[str]] = frozenset({"r", "rx", "0444", "0555"})
 _FORBIDDEN_PATH_SEGMENTS: Final[frozenset[str]] = frozenset(
     {
         ".aws",
+        ".cache",
         ".codex",
         ".git",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
         ".ssh",
         ".superpowers",
+        "__pycache__",
+        "cache",
+        "caches",
         "historical_task_output",
         "historical_tasks",
         "snapshots",
@@ -74,6 +81,7 @@ _FORBIDDEN_SUFFIXES: Final[tuple[str, ...]] = (
     ".key",
     ".pem",
     ".sqlite",
+    ".sqlite3",
 )
 _COMPONENT_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -294,9 +302,8 @@ def is_forbidden_path(rel_path: str) -> bool:
         return True
     name = lowered[-1]
     return (
-        name == ".env"
+        name in {".env", ".envrc", ".license_key"}
         or name.startswith(".env.")
-        or name == ".license_key"
         or name.endswith(_FORBIDDEN_SUFFIXES)
     )
 
@@ -416,8 +423,11 @@ def _validate_overrides(by_name: dict[str, Component]) -> None:
         while cursor is not None:
             if cursor in seen:
                 raise ManifestError("override_cycle", cursor)
+            node = by_name.get(cursor)
+            if node is None:
+                raise ManifestError("missing_override_target", cursor)
             seen.add(cursor)
-            cursor = by_name[cursor].overrides
+            cursor = node.overrides
 
 
 def _ordered_components(

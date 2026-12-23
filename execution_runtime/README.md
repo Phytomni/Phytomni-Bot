@@ -17,10 +17,12 @@ publicly cleared execution runtime baseline.
   reference metadata (`origin="third_party_private_ref"`,
   `license_status="private_controlled"`, `public_bundle_eligible=False`) and
   are never copied into the public bundle.
-- **No local configuration:** `.env*`, `.license_key`, private keys,
-  databases, local tooling directories, `.git/`, historical task outputs,
-  snapshots, caches, and user workspace files are rejected by path rules and
-  never bundled.
+- **No local configuration:** `.env*`, `.envrc`, `.license_key`, private
+  keys, databases (`.db`, `.sqlite`, `.sqlite3`), cache directories
+  (`.cache`, `cache`, `caches`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`),
+  `__pycache__`, local tooling directories, `.git/`, historical task outputs,
+  snapshots, and user workspace files are rejected by path rules and never
+  bundled.
 
 ## Baseline Manifest Contract
 
