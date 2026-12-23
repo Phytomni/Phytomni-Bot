@@ -27,10 +27,16 @@ from ..shared.claim_verification.materials import (
 CITATION_PATTERN = (
     r"\[(?:add )?document [^\]]+\]|\[[Ss]?\d+-\d{3}\]|\[[sS]?\d{3}\]"
 )
+_CITATION_BLOCK_SORT_PATTERN = re.compile(
+    r"\[document:\d+\](?:[\s,]*\[document:\d+\])+",
+    re.ASCII,
+)
 _NUMBERED_TAG_PATTERN = re.compile(
     r"\[document:(\d+)\]|<sup>\[?(\d+)\]?</sup>|\[(\d+)\]",
     re.ASCII,
 )
+
+type TextEdit = tuple[int, int, str]
 
 
 def build_review_chat_kwargs(
@@ -109,6 +115,90 @@ def _copy_doc_with_number(
     return doc_copy
 
 
+def _collect_renumber_tags(
+    summary_text: str,
+) -> tuple[dict[str, int], tuple[str, ...]]:
+    tag_to_number: dict[str, int] = {}
+    ordered_norm_ids: list[str] = []
+    for tag in dict.fromkeys(re.findall(CITATION_PATTERN, summary_text)):
+        norm_id = _normalize_citation_id(tag.strip("[]"))
+        norm_tag = f"[{norm_id}]"
+        if norm_tag in tag_to_number:
+            continue
+        tag_to_number[norm_tag] = len(ordered_norm_ids) + 1
+        ordered_norm_ids.append(norm_id)
+    return tag_to_number, tuple(ordered_norm_ids)
+
+
+def _apply_renumber_pass1(
+    summary_text: str, tag_to_number: Mapping[str, int]
+) -> tuple[str, tuple[TextEdit, ...], dict[str, str]]:
+    edits: list[TextEdit] = []
+    parts: list[str] = []
+    ref_map: dict[str, str] = {}
+    cursor = 0
+    for match in re.finditer(CITATION_PATTERN, summary_text):
+        raw_tag = match.group(0)
+        norm_id = _normalize_citation_id(raw_tag.strip("[]"))
+        ref_number = tag_to_number.get(f"[{norm_id}]", "?")
+        repl = f"[document:{ref_number}]"
+        ref_map[raw_tag] = repl
+        ref_map[f"[{norm_id}]"] = repl
+        parts.append(summary_text[slice(cursor, match.start())])
+        parts.append(repl)
+        if repl != raw_tag:
+            edits.append((match.start(), match.end(), repl))
+        cursor = match.end()
+    parts.append(summary_text[cursor:])
+    return "".join(parts), tuple(edits), ref_map
+
+
+def _apply_renumber_pass2(step1_text: str) -> tuple[str, tuple[TextEdit, ...]]:
+    edits: list[TextEdit] = []
+    parts: list[str] = []
+    cursor = 0
+    for match in _CITATION_BLOCK_SORT_PATTERN.finditer(step1_text):
+        nums = [
+            int(num)
+            for num in re.findall(r"\[document:(\d+)\]", match.group(0))
+        ]
+        repl = "".join(f"[document:{num}]" for num in sorted(set(nums)))
+        parts.append(step1_text[slice(cursor, match.start())])
+        parts.append(repl)
+        if repl != match.group(0):
+            edits.append((match.start(), match.end(), repl))
+        cursor = match.end()
+    parts.append(step1_text[cursor:])
+    return "".join(parts), tuple(edits)
+
+
+def compute_renumber_edits(
+    summary_text: str,
+) -> tuple[
+    str,
+    tuple[str, ...],
+    tuple[tuple[TextEdit, ...], tuple[TextEdit, ...]],
+    dict[str, str],
+]:
+    """Renumber Review tags to ``[document:N]`` and return exact edit passes.
+
+    Returns ``(formatted_text, ordered_norm_ids, (pass1, pass2), ref_map)``
+    where ``pass1`` records tag replacements and ``pass2`` records adjacent
+    citation-cluster sorting/deduplication without consuming trailing space.
+    """
+    tag_to_number, ordered_norm_ids = _collect_renumber_tags(summary_text)
+    step1_text, pass1_edits, ref_map = _apply_renumber_pass1(
+        summary_text, tag_to_number
+    )
+    formatted_text, pass2_edits = _apply_renumber_pass2(step1_text)
+    return (
+        formatted_text,
+        ordered_norm_ids,
+        (pass1_edits, pass2_edits),
+        ref_map,
+    )
+
+
 def _renumber_citations(
     summary_text: str, doc_list: list[dict[str, Any]]
 ) -> tuple[str, list[dict[str, Any]]]:
@@ -118,45 +208,13 @@ def _renumber_citations(
         for doc in doc_list
         if doc.get("doc_id")
     }
-    raw_tags = list(dict.fromkeys(re.findall(CITATION_PATTERN, summary_text)))
-    tag_to_number: dict[str, int] = {}
-    ordered_doc_list: list[dict[str, Any]] = []
-    current_ref_number = 1
-
-    for tag in raw_tags:
-        norm_id = _normalize_citation_id(tag.strip("[]"))
-        norm_tag = f"[{norm_id}]"
-        if norm_tag in tag_to_number:
-            continue
-        tag_to_number[norm_tag] = current_ref_number
-        ordered_doc_list.append(
-            _copy_doc_with_number(
-                final_doc_lookup.get(norm_id), current_ref_number
-            )
-        )
-        current_ref_number += 1
-
-    def replace_with_number(match: re.Match[str]) -> str:
-        norm_id = _normalize_citation_id(match.group(0).strip("[]"))
-        ref_number = tag_to_number.get(f"[{norm_id}]", "?")
-        return f"[document:{ref_number}]"
-
-    formatted_text = re.sub(
-        CITATION_PATTERN, replace_with_number, summary_text
+    formatted_text, ordered_norm_ids, _passes, _ref_map = (
+        compute_renumber_edits(summary_text)
     )
-
-    def sort_citation_block(match: re.Match[str]) -> str:
-        nums = [
-            int(num)
-            for num in re.findall(r"\[document:(\d+)\]", match.group(0))
-        ]
-        return "".join(f"[document:{num}]" for num in sorted(set(nums)))
-
-    formatted_text = re.sub(
-        r"(?:\[document:\d+\][\s,]*){2,}",
-        sort_citation_block,
-        formatted_text,
-    )
+    ordered_doc_list = [
+        _copy_doc_with_number(final_doc_lookup.get(norm_id), idx)
+        for idx, norm_id in enumerate(ordered_norm_ids, start=1)
+    ]
     return formatted_text, ordered_doc_list
 
 

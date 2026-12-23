@@ -12,8 +12,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
+from pydantic import ValidationError
+
 from ...agents.shared.claim_verification._primary_hooks import (
     current_primary_verification,
+)
+from ...agents.shared.claim_verification._service_support import (
+    resolve_verification_id,
 )
 from ...agents.shared.claim_verification.types import (
     FrozenAnswer,
@@ -26,6 +31,8 @@ from ...contracts.claim_evidence import (
     ClaimEvidenceContractError,
     ClaimInventoryItem,
     ClaimOccurrence,
+    EvidenceBundle,
+    OriginalCitationCheck,
     validate_against_answer,
 )
 from ._shared import first_message, mapping_sequence
@@ -151,6 +158,23 @@ def _remap_context(
     return formatted_answer[slice(trimmed[0], trimmed[1])]
 
 
+def _remap_original_citations(
+    citations: Sequence[OriginalCitationCheck],
+    old_to_new: Mapping[int, int],
+) -> tuple[OriginalCitationCheck, ...]:
+    """Remap citation refs and collapse multi-chunk duplicates per paper."""
+    deduped: list[OriginalCitationCheck] = []
+    seen: set[tuple[str, str, str | None]] = set()
+    for cit in citations:
+        new_ref = _remap_citation_ref(cit.citation_ref, old_to_new)
+        key = (new_ref, cit.doc_id, cit.version)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(cit.model_copy(update={"citation_ref": new_ref}))
+    return tuple(deduped)
+
+
 def _remap_occurrence(
     occ: ClaimOccurrence,
     raw_answer: str,
@@ -167,16 +191,7 @@ def _remap_occurrence(
     new_context = _remap_context(
         raw_answer, formatted_answer, occ, passes, new_quote
     )
-    new_cits = tuple(
-        cit.model_copy(
-            update={
-                "citation_ref": _remap_citation_ref(
-                    cit.citation_ref, old_to_new
-                )
-            }
-        )
-        for cit in occ.original_citations
-    )
+    new_cits = _remap_original_citations(occ.original_citations, old_to_new)
     fields: dict[str, Any] = {
         "context": new_context,
         "original_citations": new_cits,
@@ -251,26 +266,38 @@ def _rebuild_run_with_bundle(
     assert run.bundle is not None and run.answer is not None
     new_sha = _sha256_text(formatted_answer)
     new_identity = _with_answer_sha(run.bundle.answer_identity, new_sha)
-    rebound_bundle = run.bundle.model_copy(
-        update={
-            "answer_identity": new_identity,
-            "claim_inventory": new_claims,
-        }
-    )
+    bundle_updates: dict[str, Any] = {
+        "answer_identity": new_identity,
+        "claim_inventory": new_claims,
+    }
+    next_meta = run.meta
+    if run.answer.agent == "review" and run.verification_id is not None:
+        fresh_ver_id = resolve_verification_id(
+            None, "ver", avoid=run.verification_id
+        )
+        bundle_updates["verification_id"] = fresh_ver_id
+        next_meta = replace(run.meta, verification_id=fresh_ver_id)
+    rebound_bundle = run.bundle.model_copy(update=bundle_updates)
     try:
-        validate_against_answer(rebound_bundle, formatted_answer)
-    except ClaimEvidenceContractError:
+        validated_bundle = EvidenceBundle.model_validate(
+            rebound_bundle.model_dump(mode="python")
+        )
+        validate_against_answer(validated_bundle, formatted_answer)
+    except (ClaimEvidenceContractError, ValidationError):
         return run
+    remapped_raw_map = tuple(
+        dict.fromkeys(
+            (_remap_citation_ref(ref, old_to_new), doc_id)
+            for ref, doc_id in run.answer.raw_citation_map
+        )
+    )
     new_frozen = FrozenAnswer(
         answer_identity=new_identity,
         text=formatted_answer,
         answer_sha256=new_sha,
         agent=run.answer.agent,
         section_spans=(),
-        raw_citation_map=tuple(
-            (_remap_citation_ref(ref, old_to_new), doc_id)
-            for ref, doc_id in run.answer.raw_citation_map
-        ),
+        raw_citation_map=remapped_raw_map,
     )
     outputs = run.outputs
     return replace(
@@ -279,17 +306,24 @@ def _rebuild_run_with_bundle(
         outputs=replace(
             outputs,
             inventory=(
-                replace(outputs.inventory, claims=new_claims)
+                replace(
+                    outputs.inventory,
+                    claims=validated_bundle.claim_inventory,
+                )
                 if outputs.inventory is not None
                 else None
             ),
             checks=(
-                replace(outputs.checks, claim_outcomes=new_claims)
+                replace(
+                    outputs.checks,
+                    claim_outcomes=validated_bundle.claim_inventory,
+                )
                 if outputs.checks is not None
                 else None
             ),
-            bundle=rebound_bundle,
+            bundle=validated_bundle,
         ),
+        meta=next_meta,
     )
 
 

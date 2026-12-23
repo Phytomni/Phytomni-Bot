@@ -57,7 +57,11 @@ from .claim_review_publisher import (
     resolve_verification_status,
     review_publisher_scope,
 )
-from .claim_review_rebind import can_rebind, rebind_verification_run
+from .claim_review_rebind import (
+    can_rebind,
+    rebind_system_renumbered_run,
+    rebind_verification_run,
+)
 from .helpers import extract_review_raw_citation_bindings
 
 _VERIFY_DRAFT_CAUGHT: tuple[type[Exception], ...] = (Exception,)
@@ -662,11 +666,21 @@ def rebind_follow_up_draft(
     curr_frozen = _build_frozen_for_answer(
         formatted_text, curr_map, snap.run.answer.answer_identity
     )
-    rebound = rebind_verification_run(
+    approval_origin = str(outcome.get("approval_origin") or "pending")
+    human_approved = bool(outcome.get("human_approved"))
+    preserve_initial = approval_origin == "auto_approve" and not human_approved
+    rebound = rebind_system_renumbered_run(
         snap.run,
         curr_frozen,
-        human_approved=bool(outcome.get("human_approved")),
+        human_approved=human_approved,
+        preserve_initial_kind=preserve_initial,
     )
+    if rebound is None and not preserve_initial:
+        rebound = rebind_verification_run(
+            snap.run,
+            curr_frozen,
+            human_approved=human_approved,
+        )
     if rebound is None:
         return {
             "c3_review_outcome": {
@@ -678,13 +692,13 @@ def rebind_follow_up_draft(
     rebound_snap = publisher.publish(
         rebound,
         draft_revision=snap.draft_revision,
-        approval_origin=str(outcome.get("approval_origin") or "pending"),
+        approval_origin=approval_origin,
     )
     rebound_snap = (
         publisher.record_approval(
             rebound_snap.handle_id,
-            human_approved=bool(outcome.get("human_approved")),
-            approval_origin=str(outcome.get("approval_origin") or "pending"),
+            human_approved=human_approved,
+            approval_origin=approval_origin,
             delivery=rebound.delivery,
         )
         or rebound_snap
@@ -694,8 +708,8 @@ def rebind_follow_up_draft(
         "c3_review_outcome": _build_outcome_from_snapshot(
             rebound_snap,
             approved=bool(outcome.get("approved")),
-            human_approved=bool(outcome.get("human_approved")),
-            approval_origin=str(outcome.get("approval_origin") or "pending"),
+            human_approved=human_approved,
+            approval_origin=approval_origin,
             rebound=True,
         )
     }

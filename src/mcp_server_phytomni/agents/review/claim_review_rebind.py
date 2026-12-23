@@ -9,6 +9,9 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from typing import Literal
+
+from pydantic import ValidationError
 
 from ...contracts.claim_evidence import (
     ClaimEvidenceContractError,
@@ -29,7 +32,11 @@ from ..shared.claim_verification.types import (
     VerificationRun,
 )
 from .claim_review_publisher import is_delivery_retrievable
-from .helpers import _normalize_citation_id
+from .helpers import (
+    TextEdit,
+    _normalize_citation_id,
+    compute_renumber_edits,
+)
 
 _CITATION_TOKEN_RE = re.compile(
     r"<sup>\[?\d+\]?</sup>"
@@ -45,6 +52,7 @@ _DOC_NUM_RE = re.compile(r"^\[document:(\d+)\]$", re.ASCII)
 
 type _MaterialTarget = tuple[str, str | None]
 type _TokenSpan = tuple[str, int, int]
+type _RecordKind = Literal["initial", "supplement", "recheck"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -401,8 +409,8 @@ def _assemble_rebound_run(
         ),
         meta=VerificationRecordMeta(
             verification_id=new_ver_id,
-            record_kind="recheck",
-            parent_verification_id=run.verification_id,
+            record_kind=rebound_bundle.record_kind,
+            parent_verification_id=rebound_bundle.parent_verification_id,
         ),
     )
     approved_flag = (
@@ -462,4 +470,275 @@ def rebind_verification_run(
     )
 
 
-__all__ = ["can_rebind", "rebind_verification_run"]
+def _shift_offset(
+    pos: int, edits: Sequence[TextEdit], *, end_side: bool
+) -> int:
+    offset = 0
+    for start, end, repl in edits:
+        if end <= pos:
+            offset += len(repl) - (end - start)
+        elif start < pos < end:
+            return start + offset + (len(repl) if end_side else 0)
+        else:
+            break
+    return pos + offset
+
+
+def _shift_span(
+    bounds: tuple[int, int],
+    passes: Sequence[Sequence[TextEdit]],
+) -> tuple[int, int]:
+    lo, hi = bounds
+    for edits in passes:
+        if edits:
+            lo = _shift_offset(lo, edits, end_side=False)
+            hi = _shift_offset(hi, edits, end_side=True)
+    return lo, hi
+
+
+def _verify_system_ref_targets(
+    ref_map: Mapping[str, str],
+    maps: tuple[Mapping[str, str], Mapping[str, str]],
+    corpora: tuple[Corpus | None, Corpus | None],
+) -> bool:
+    prev_map, curr_map = maps
+    prev_corpus, curr_corpus = corpora
+    eff_curr = curr_corpus if curr_corpus is not None else prev_corpus
+    for raw_tag, new_tag in ref_map.items():
+        in_prev = any(alias in prev_map for alias in _lookup_aliases(raw_tag))
+        if in_prev:
+            p_ok, p_target = _resolve_token_target(
+                raw_tag, prev_map, prev_corpus, check_mappings=True
+            )
+            c_ok, c_target = _resolve_token_target(
+                new_tag,
+                curr_map,
+                eff_curr,
+                check_mappings=(curr_corpus is not None),
+            )
+            if not p_ok or not c_ok or p_target != c_target:
+                return False
+            continue
+        if eff_curr is not None and any(
+            alias in curr_map for alias in _lookup_aliases(new_tag)
+        ):
+            c_ok, _ = _resolve_token_target(
+                new_tag, curr_map, eff_curr, check_mappings=False
+            )
+            if c_ok:
+                return False
+    return True
+
+
+def _remap_system_citations(
+    citations: Sequence[OriginalCitationCheck],
+    ref_map: Mapping[str, str],
+    curr_map: Mapping[str, str],
+) -> tuple[OriginalCitationCheck, ...] | None:
+    remapped: list[OriginalCitationCheck] = []
+    seen: set[tuple[str, str, str | None]] = set()
+    for cit in citations:
+        new_ref = _remap_ref(cit.citation_ref, ref_map)
+        if new_ref is None:
+            if curr_map.get(cit.citation_ref) == cit.doc_id:
+                new_ref = cit.citation_ref
+            else:
+                return None
+        dedup_key = (new_ref, cit.doc_id, cit.version)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        remapped.append(cit.model_copy(update={"citation_ref": new_ref}))
+    return tuple(remapped)
+
+
+@dataclass(frozen=True, slots=True)
+class _SystemRebindContext:
+    prev_text: str
+    curr_text: str
+    passes: tuple[tuple[TextEdit, ...], tuple[TextEdit, ...]]
+    ref_map: Mapping[str, str]
+    curr_map: Mapping[str, str]
+
+
+def _trim_bounds(text: str, lo: int, hi: int) -> tuple[int, int] | None:
+    start = max(0, min(lo, len(text)))
+    end = max(start, min(hi, len(text)))
+    while start < end and text[start].isspace():
+        start += 1
+    while end > start and text[end - 1].isspace():
+        end -= 1
+    return (start, end) if end > start else None
+
+
+def _remap_system_context(
+    occ: ClaimOccurrence,
+    ctx: _SystemRebindContext,
+    fallback_quote: str,
+) -> str:
+    search_lo = max(0, occ.start - len(occ.context))
+    search_hi = min(len(ctx.prev_text), occ.end + len(occ.context))
+    ctx_pos = ctx.prev_text.find(occ.context, search_lo, search_hi)
+    if ctx_pos < 0:
+        return fallback_quote
+    c_lo, c_hi = _shift_span((ctx_pos, ctx_pos + len(occ.context)), ctx.passes)
+    trimmed = _trim_bounds(ctx.curr_text, c_lo, c_hi)
+    if trimmed is None:
+        return fallback_quote
+    return ctx.curr_text[slice(trimmed[0], trimmed[1])]
+
+
+def _remap_system_occurrence(
+    occ: ClaimOccurrence,
+    ctx: _SystemRebindContext,
+) -> ClaimOccurrence | None:
+    lo, hi = _shift_span((occ.start, occ.end), ctx.passes)
+    trimmed = _trim_bounds(ctx.curr_text, lo, hi)
+    if trimmed is None:
+        return None
+    new_quote = ctx.curr_text[slice(trimmed[0], trimmed[1])]
+    new_cits = _remap_system_citations(
+        occ.original_citations, ctx.ref_map, ctx.curr_map
+    )
+    if new_cits is None:
+        return None
+    return occ.model_copy(
+        update={
+            "start": trimmed[0],
+            "end": trimmed[1],
+            "quote": new_quote,
+            "context": _remap_system_context(occ, ctx, new_quote),
+            "original_citations": new_cits,
+        }
+    )
+
+
+def _build_system_rebound_bundle(
+    bundle: EvidenceBundle,
+    current: FrozenAnswer,
+    ctx: _SystemRebindContext,
+    identity_meta: tuple[str, _RecordKind, str | None],
+) -> EvidenceBundle | None:
+    rebound_claims: list[ClaimInventoryItem] = []
+    for item in bundle.claim_inventory:
+        occs: list[ClaimOccurrence] = []
+        for occ in item.occurrences:
+            mapped = _remap_system_occurrence(occ, ctx)
+            if mapped is None:
+                return None
+            occs.append(mapped)
+        rebound_claims.append(
+            item.model_copy(update={"occurrences": tuple(occs)})
+        )
+    candidate = bundle.model_copy(
+        update={
+            "answer_identity": current.answer_identity,
+            "verification_id": identity_meta[0],
+            "record_kind": identity_meta[1],
+            "parent_verification_id": identity_meta[2],
+            "claim_inventory": tuple(rebound_claims),
+        }
+    )
+    try:
+        validated = EvidenceBundle.model_validate(
+            candidate.model_dump(mode="python")
+        )
+        validate_against_answer(validated, current.text)
+    except (ClaimEvidenceContractError, ValidationError):
+        return None
+    return validated
+
+
+def _prepare_system_rebind_context(
+    run: VerificationRun,
+    current: FrozenAnswer,
+    current_corpus: Corpus | None,
+) -> _SystemRebindContext | None:
+    if (
+        run.answer is None
+        or run.bundle is None
+        or run.verification_id is None
+        or run.answer.agent != current.agent
+    ):
+        return None
+    expected_text, _norm_ids, passes, ref_map = compute_renumber_edits(
+        run.answer.text
+    )
+    if expected_text != current.text:
+        return None
+    prev_map = _build_ref_to_doc_map(run.answer.raw_citation_map)
+    curr_map = _build_ref_to_doc_map(current.raw_citation_map)
+    if prev_map is None or curr_map is None:
+        return None
+    if not _verify_system_ref_targets(
+        ref_map, (prev_map, curr_map), (run.corpus, current_corpus)
+    ):
+        return None
+    return _SystemRebindContext(
+        prev_text=run.answer.text,
+        curr_text=current.text,
+        passes=passes,
+        ref_map=ref_map,
+        curr_map=curr_map,
+    )
+
+
+def rebind_system_renumbered_run(
+    run: VerificationRun,
+    current: FrozenAnswer,
+    *,
+    current_corpus: Corpus | None = None,
+    human_approved: bool | None = None,
+    preserve_initial_kind: bool = False,
+) -> VerificationRun | None:
+    """Rebind a run across Review's deterministic ``_renumber_citations``.
+
+    Verifies byte-for-byte that ``current.text`` matches the exact
+    deterministic renumbering and cluster-sorting output of
+    ``run.answer.text`` and that every mapped citation preserves its
+    ``(doc_id, version)`` target. Keeps ``can_rebind`` strict for user edits.
+    """
+    ctx = _prepare_system_rebind_context(run, current, current_corpus)
+    if ctx is None:
+        return None
+    assert (
+        run.answer is not None
+        and run.bundle is not None
+        and run.verification_id is not None
+    )
+    new_ver_id = resolve_verification_id(
+        None, "ver", avoid=run.verification_id
+    )
+    identity_meta: tuple[str, _RecordKind, str | None] = (
+        (new_ver_id, "initial", None)
+        if preserve_initial_kind and run.bundle.record_kind == "initial"
+        else (new_ver_id, "recheck", run.bundle.verification_id)
+    )
+    rebound_bundle = _build_system_rebound_bundle(
+        run.bundle, current, ctx, identity_meta
+    )
+    if rebound_bundle is None:
+        return None
+    new_spans = tuple(
+        (sec_id, *_shift_span((start, end), ctx.passes))
+        for sec_id, start, end in run.answer.section_spans
+    )
+    target_run = (
+        replace(run, outputs=replace(run.outputs, corpus=current_corpus))
+        if current_corpus is not None
+        else run
+    )
+    return _assemble_rebound_run(
+        target_run,
+        replace(current, section_spans=new_spans),
+        rebound_bundle,
+        new_ver_id,
+        human_approved,
+    )
+
+
+__all__ = [
+    "can_rebind",
+    "rebind_system_renumbered_run",
+    "rebind_verification_run",
+]
