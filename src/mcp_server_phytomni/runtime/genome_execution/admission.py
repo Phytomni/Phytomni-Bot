@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from typing import Any, NamedTuple
+from typing import Any, Final, NamedTuple
 
 from ...contracts.canonical_json import canonical_sha256
 from ...contracts.genome_execution import (
@@ -23,12 +23,16 @@ from ...contracts.genome_execution import (
     CONTRACT_GENERATION,
     CONTRACT_NAME,
     Binding,
+    IdentityIsolationMode,
+    MountIsolationMode,
     Requirement,
     RetryController,
 )
 from ...storage.path_policy import StartKey
 from .platform import (
     ACCEPTABLE_STORAGE_ENFORCEMENT_MODES,
+    STORAGE_PLATFORM_VOLUME,
+    STORAGE_SCOPED_GRANT,
     AppMapping,
     PrebindProof,
     Proof,
@@ -56,6 +60,24 @@ __all__ = [
     "admit",
     "run_prebound_stage",
 ]
+
+
+_COHERENT_ENFORCEMENT_TRIPLES: Final[frozenset[tuple[str, str, str]]] = (
+    frozenset(
+        {
+            (
+                STORAGE_SCOPED_GRANT,
+                IdentityIsolationMode.SCOPED_EXECUTION_IDENTITY.value,
+                MountIsolationMode.SCOPED_STORAGE_GRANT.value,
+            ),
+            (
+                STORAGE_PLATFORM_VOLUME,
+                IdentityIsolationMode.PLATFORM_MEDIATED_NO_DIRECT_CRED.value,
+                MountIsolationMode.EXCLUSIVE_VOLUME_ENFORCED.value,
+            ),
+        }
+    )
+)
 
 
 class AdmissionOptions(NamedTuple):
@@ -228,10 +250,9 @@ def _check_binding_and_view(
         reasons.add("view_domains_invalid")
 
 
-def _check_requirement_parity(
+def _check_requirement_prebind(
     req: Requirement,
     prebind_proof: PrebindProof,
-    barrier: StartupBarrierEvidence,
     reasons: set[str],
 ) -> None:
     pairs = (
@@ -250,6 +271,18 @@ def _check_requirement_parity(
         ),
         ("image_digest", req.image_digest, prebind_proof.image_digest),
         ("tier", req.requested_tier, prebind_proof.compute_resource),
+    )
+    for label, expected, actual in pairs:
+        if expected != actual:
+            reasons.add(f"requirement_{label}_mismatch")
+
+
+def _check_requirement_barrier(
+    req: Requirement,
+    barrier: StartupBarrierEvidence,
+    reasons: set[str],
+) -> None:
+    pairs = (
         (
             "identity_mode",
             req.identity_isolation_mode,
@@ -302,6 +335,19 @@ def _check_barrier(
         and barrier.native_auto_retry_disabled is not True
     ):
         reasons.add("native_auto_retry_not_disabled")
+    if (
+        barrier.storage_enforcement_mode
+        in ACCEPTABLE_STORAGE_ENFORCEMENT_MODES
+        and barrier.actual_identity_mode in ACCEPTABLE_IDENTITY_MODES
+        and barrier.actual_mount_mode in ACCEPTABLE_MOUNT_MODES
+        and (
+            barrier.storage_enforcement_mode,
+            barrier.actual_identity_mode,
+            barrier.actual_mount_mode,
+        )
+        not in _COHERENT_ENFORCEMENT_TRIPLES
+    ):
+        reasons.add("storage_identity_mount_incoherent")
     _check_barrier_actuals(view, prebind_proof, barrier, reasons)
 
 
@@ -383,29 +429,21 @@ def _build_permit(
     )
 
 
-def admit(
+def _check_prebind_common(
     view: View,
     proof: Proof,
     binding: Binding,
-    *,
-    options: AdmissionOptions | None = None,
-) -> Permit:
-    """Admit one execution only after every fail-closed invariant passes."""
-    opts = options or AdmissionOptions()
-    if not isinstance(view, View) or not isinstance(binding, Binding):
-        return _deny({"invalid_admission_input"})
-    if not isinstance(proof, Proof):
-        return _deny({"invalid_proof"}, view=view, binding=binding)
+    opts: AdmissionOptions | StageOptions,
+) -> tuple[PrebindProof | None, int, set[str]]:
     reasons: set[str] = set()
     _check_binding_and_view(view, binding, reasons)
     if not proof.ok or proof.rejection_reasons:
         reasons.update(proof.rejection_reasons or ("prebind_failed",))
+    now = int(time.time()) if opts.now is None else opts.now
     if proof.prebind is None:
         reasons.add("missing_prebind_proof")
-        return _deny(reasons, view=view, binding=binding)
-
+        return None, now, reasons
     prebind_proof = proof.prebind
-    now = int(time.time()) if opts.now is None else opts.now
     reasons.update(
         verify_prebind_proof(
             prebind_proof,
@@ -422,6 +460,33 @@ def admit(
         view.start.owner_id
     ):
         reasons.add("proof_owner_scope_mismatch")
+    if view.runtime_manifest_digest is not None:
+        expected_rt = view.runtime_manifest_digest.removeprefix("sha256:")
+        if prebind_proof.runtime_manifest_digest != expected_rt:
+            reasons.add("runtime_manifest_digest_mismatch")
+    if opts.requirement is not None:
+        _check_requirement_prebind(opts.requirement, prebind_proof, reasons)
+    return prebind_proof, now, reasons
+
+
+def admit(
+    view: View,
+    proof: Proof,
+    binding: Binding,
+    *,
+    options: AdmissionOptions | None = None,
+) -> Permit:
+    """Admit one execution only after every fail-closed invariant passes."""
+    opts = options or AdmissionOptions()
+    if not isinstance(view, View) or not isinstance(binding, Binding):
+        return _deny({"invalid_admission_input"})
+    if not isinstance(proof, Proof):
+        return _deny({"invalid_proof"}, view=view, binding=binding)
+    prebind_proof, now, reasons = _check_prebind_common(
+        view, proof, binding, opts
+    )
+    if prebind_proof is None:
+        return _deny(reasons, view=view, binding=binding)
     if opts.live_mapping is not None:
         reasons.update(
             compare_mapping_to_prebind(prebind_proof, opts.live_mapping)
@@ -435,9 +500,7 @@ def admit(
         _check_barrier(view, prebind_proof, barrier, reasons)
         storage_ok = barrier.underlying_storage_enforced
         if opts.requirement is not None:
-            _check_requirement_parity(
-                opts.requirement, prebind_proof, barrier, reasons
-            )
+            _check_requirement_barrier(opts.requirement, barrier, reasons)
 
     sup_decision = evaluate_supervision(
         view.start,
@@ -467,27 +530,16 @@ def _check_pre_stage(
     binding: Binding,
     opts: StageOptions,
 ) -> tuple[PrebindProof | None, tuple[str, ...]]:
-    if not proof.ok or proof.prebind is None or proof.rejection_reasons:
-        return None, proof.rejection_reasons or ("prebind_failed",)
-    if not binding.allowed or not binding.digest:
-        return None, ("binding_not_allowed",)
-    effective_now = int(time.time()) if opts.now is None else opts.now
-    authority = opts.authority or get_default_authority()
-    reasons = set(
-        verify_prebind_proof(
-            proof.prebind,
-            authority=authority,
-            now=effective_now,
-            expected_owner_scope=opts.expected_owner_scope,
-        )
+    if not isinstance(view, View) or not isinstance(binding, Binding):
+        return None, ("invalid_admission_input",)
+    if not isinstance(proof, Proof):
+        return None, ("invalid_proof",)
+    prebind_proof, _now, reasons = _check_prebind_common(
+        view, proof, binding, opts
     )
-    if proof.prebind.start != view.start:
-        reasons.add("proof_start_mismatch")
-    if proof.prebind.binding_digest != binding.digest:
-        reasons.add("proof_binding_digest_mismatch")
-    if reasons:
+    if prebind_proof is None or reasons:
         return None, tuple(sorted(reasons))
-    return proof.prebind, ()
+    return prebind_proof, ()
 
 
 def run_prebound_stage(

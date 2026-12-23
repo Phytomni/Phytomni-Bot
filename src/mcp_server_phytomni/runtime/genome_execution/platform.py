@@ -150,6 +150,7 @@ class AppMapping(NamedTuple):
     image_digest: str
     retry_controller: str = RetryController.PLATFORM_CONTROLLED.value
     supported_capabilities: tuple[str, ...] = ()
+    synthetic_metadata: bool = False
 
 
 class PrebindProof(NamedTuple):
@@ -246,7 +247,7 @@ class StartupBarrierEvidence(NamedTuple):
     actual_retry_controller: str
     actual_generation: int
     native_auto_retry_disabled: bool = False
-    underlying_storage_enforced: bool = True
+    underlying_storage_enforced: bool = False
 
 
 class PrebindOptions(NamedTuple):
@@ -366,13 +367,84 @@ def sign_prebind_proof(
     ).hexdigest()
 
 
+def _optional_tier_map(
+    config: object, attr: str
+) -> tuple[bool, Mapping[str, Any]]:
+    if config is None or not hasattr(config, attr):
+        return False, {}
+    raw = getattr(config, attr)
+    if not isinstance(raw, Mapping):
+        raise PlatformPrebindError(
+            "invalid_app_mapping", f"{attr} must be a mapping"
+        )
+    return True, raw
+
+
+def _validate_mapping_metadata(mapping: AppMapping, reasons: set[str]) -> None:
+    tokens = (
+        mapping.compute_resource,
+        mapping.app_id,
+        mapping.app_spec,
+        mapping.app_version,
+    )
+    if any(not tok or _is_floating(tok) for tok in tokens):
+        reasons.add("latest_fallback_forbidden")
+    if not _is_hex64(mapping.app_spec_digest):
+        reasons.add("invalid_app_spec_digest")
+    if not _is_hex64(mapping.runtime_manifest_digest):
+        reasons.add("invalid_runtime_manifest_digest")
+    if not _IMAGE_DIGEST_RE.fullmatch(mapping.image_digest):
+        reasons.add("invalid_image_digest")
+
+
+def _pick_tier_str(
+    config: object,
+    attr: str,
+    tier: str,
+    fallback: str,
+) -> tuple[str, bool]:
+    present, table = _optional_tier_map(config, attr)
+    if not present or tier not in table:
+        return fallback, True
+    value = table[tier]
+    if not isinstance(value, str) or not value or _is_floating(value):
+        raise PlatformPrebindError(
+            "invalid_app_mapping", f"invalid operator {attr} value"
+        )
+    return value, False
+
+
+def _build_tier_mapping(tier: str, app_id: str, config: object) -> AppMapping:
+    spec, s1 = _pick_tier_str(config, "APP_SPECS", tier, f"tier:{tier}")
+    ver, s2 = _pick_tier_str(
+        config, "APP_VERSIONS", tier, "operator-pinned-v1"
+    )
+    spec_fb = canonical_sha256(
+        {"app_id": app_id, "app_spec": spec, "app_version": ver, "tier": tier}
+    )
+    sdg, s3 = _pick_tier_str(config, "APP_SPEC_DIGESTS", tier, spec_fb)
+    rt_dg, s4 = _pick_runtime_digest(config, app_id)
+    img_fb = f"sha256:{canonical_sha256({'image_for': app_id})}"
+    img, s5 = _pick_tier_str(config, "IMAGE_DIGESTS", tier, img_fb)
+    return AppMapping(
+        tier,
+        app_id,
+        spec,
+        ver,
+        sdg,
+        rt_dg,
+        img,
+        synthetic_metadata=any((s1, s2, s3, s4, s5)),
+    )
+
+
 def resolve_operator_app_mapping(
     compute_resource: object,
     app_ids: Mapping[str, str],
     *,
     config: object = None,
 ) -> AppMapping:
-    """Resolve one semantic compute tier into operator-owned app metadata."""
+    """Resolve one semantic tier into validated operator-owned app metadata."""
     if (
         not isinstance(compute_resource, str)
         or not compute_resource
@@ -386,53 +458,24 @@ def resolve_operator_app_mapping(
         raise PlatformPrebindError(
             "invalid_app_mapping", "unpinned operator app id"
         )
-    specs = getattr(config, "APP_SPECS", {}) if config is not None else {}
-    versions = (
-        getattr(config, "APP_VERSIONS", {}) if config is not None else {}
-    )
-    digests = (
-        getattr(config, "APP_SPEC_DIGESTS", {}) if config is not None else {}
-    )
-    images = getattr(config, "IMAGE_DIGESTS", {}) if config is not None else {}
-    app_spec = str(specs.get(compute_resource, f"tier:{compute_resource}"))
-    app_version = str(versions.get(compute_resource, "operator-pinned-v1"))
-    spec_digest = str(
-        digests.get(
-            compute_resource,
-            canonical_sha256(
-                {
-                    "app_id": app_id,
-                    "app_spec": app_spec,
-                    "app_version": app_version,
-                    "compute_resource": compute_resource,
-                }
-            ),
-        )
-    )
-    rt_digest = str(
-        getattr(
-            config,
-            "RUNTIME_MANIFEST_DIGEST",
-            canonical_sha256(
-                {"app_id": app_id, "contract_generation": CONTRACT_GENERATION}
-            ),
-        )
-    )
-    image_digest = str(
-        images.get(
-            compute_resource,
-            f"sha256:{canonical_sha256({'image_for': app_id})}",
-        )
-    )
-    return AppMapping(
-        compute_resource,
-        app_id,
-        app_spec,
-        app_version,
-        spec_digest,
-        rt_digest,
-        image_digest,
-    )
+    mapping = _build_tier_mapping(compute_resource, app_id, config)
+    bad: set[str] = set()
+    _validate_mapping_metadata(mapping, bad)
+    if bad:
+        raise PlatformPrebindError(sorted(bad)[0], "invalid operator mapping")
+    return mapping
+
+
+def _pick_runtime_digest(config: object, app_id: str) -> tuple[str, bool]:
+    if config is not None and hasattr(config, "RUNTIME_MANIFEST_DIGEST"):
+        rt_raw = getattr(config, "RUNTIME_MANIFEST_DIGEST")
+        if not _is_hex64(rt_raw):
+            raise PlatformPrebindError(
+                "invalid_runtime_manifest_digest", "invalid runtime digest"
+            )
+        return str(rt_raw), False
+    fallback = {"app_id": app_id, "contract_generation": CONTRACT_GENERATION}
+    return canonical_sha256(fallback), True
 
 
 def _validate_binding_and_mapping(
@@ -464,20 +507,7 @@ def _validate_binding_and_mapping(
     if mapping is None:
         reasons.add("missing_trusted_mapping")
         return
-    tokens = (
-        mapping.compute_resource,
-        mapping.app_id,
-        mapping.app_spec,
-        mapping.app_version,
-    )
-    if any(not tok or _is_floating(tok) for tok in tokens):
-        reasons.add("latest_fallback_forbidden")
-    if not _is_hex64(mapping.app_spec_digest):
-        reasons.add("invalid_app_spec_digest")
-    if not _is_hex64(mapping.runtime_manifest_digest):
-        reasons.add("invalid_runtime_manifest_digest")
-    if not _IMAGE_DIGEST_RE.fullmatch(mapping.image_digest):
-        reasons.add("invalid_image_digest")
+    _validate_mapping_metadata(mapping, reasons)
     if opts.required_capabilities and not set(
         opts.required_capabilities
     ).issubset(set(mapping.supported_capabilities)):
@@ -487,34 +517,30 @@ def _validate_binding_and_mapping(
 def _build_signed_prebind(
     start: StartKey, mapping: AppMapping, meta: _SignMeta
 ) -> PrebindProof:
-    body: dict[str, Any] = {
-        "app_id": mapping.app_id,
-        "app_spec": mapping.app_spec,
-        "app_spec_digest": mapping.app_spec_digest,
-        "app_version": mapping.app_version,
-        "authority_id": meta.authority.authority_id,
-        "authority_kind": meta.authority.authority_kind,
-        "binding_digest": meta.binding_digest,
-        "compute_resource": mapping.compute_resource,
-        "contract_generation": CONTRACT_GENERATION,
-        "contract_name": CONTRACT_NAME,
-        "expires_at": meta.issued_at + meta.ttl_seconds,
-        "generation": start.generation,
-        "image_digest": mapping.image_digest,
-        "issued_at": meta.issued_at,
-        "owner_scope": meta.owner_scope,
-        "runtime_manifest_digest": mapping.runtime_manifest_digest,
-        "schema_version": PREBIND_SCHEMA_VERSION,
-        "start": start.to_dict(),
-        "start_key_digest": start_key_digest(start),
-    }
-    return PrebindProof(
-        **{
-            **body,
-            "start": start,
-            "attestation_mac": sign_prebind_proof(body, meta.authority),
-        }
+    prelim = PrebindProof(
+        PREBIND_SCHEMA_VERSION,
+        CONTRACT_NAME,
+        CONTRACT_GENERATION,
+        meta.authority.authority_id,
+        meta.authority.authority_kind,
+        meta.owner_scope,
+        start,
+        start_key_digest(start),
+        start.generation,
+        meta.binding_digest,
+        mapping.compute_resource,
+        mapping.app_id,
+        mapping.app_spec,
+        mapping.app_version,
+        mapping.app_spec_digest,
+        mapping.runtime_manifest_digest,
+        mapping.image_digest,
+        meta.issued_at,
+        meta.issued_at + meta.ttl_seconds,
+        "",
     )
+    mac = sign_prebind_proof(prelim.to_canonical_body(), meta.authority)
+    return prelim._replace(attestation_mac=mac)
 
 
 def prebind(
@@ -534,6 +560,23 @@ def prebind(
         reasons.add("invalid_timestamp")
     _check_authority(authority, reasons)
     _validate_binding_and_mapping(binding, opts, reasons)
+    owner_scope = ""
+    if opts.owner_scope is not None:
+        if (
+            not isinstance(opts.owner_scope, str)
+            or not opts.owner_scope.strip()
+            or opts.owner_scope != opts.owner_scope.strip()
+        ):
+            reasons.add("invalid_owner_scope")
+        elif (
+            isinstance(start, StartKey)
+            and opts.owner_scope.split(":", maxsplit=1)[0] != start.owner_id
+        ):
+            reasons.add("owner_scope_mismatch")
+        else:
+            owner_scope = opts.owner_scope
+    elif isinstance(start, StartKey):
+        owner_scope = start.owner_id
     if reasons or opts.mapping is None or binding.digest is None:
         return Proof(
             False,
@@ -544,7 +587,7 @@ def prebind(
         )
     meta = _SignMeta(
         authority,
-        opts.owner_scope or start.owner_id,
+        owner_scope,
         binding.digest,
         effective_now,
         opts.ttl_seconds,
@@ -595,11 +638,15 @@ def verify_prebind_proof(
         or proof.authority_kind != authority.authority_kind
     ):
         reasons.add("proof_untrusted_authority")
-    elif not hmac.compare_digest(
-        sign_prebind_proof(proof.to_canonical_body(), authority),
-        proof.attestation_mac,
-    ):
+    elif not _is_hex64(proof.attestation_mac):
         reasons.add("proof_attestation_invalid")
+    elif "proof_untrusted_authority" not in reasons:
+        expected_mac = sign_prebind_proof(proof.to_canonical_body(), authority)
+        if not hmac.compare_digest(
+            expected_mac.encode("ascii"),
+            proof.attestation_mac.encode("ascii"),
+        ):
+            reasons.add("proof_attestation_invalid")
     if proof.start_key_digest != start_key_digest(proof.start):
         reasons.add("proof_start_digest_mismatch")
     if proof.generation != proof.start.generation:
@@ -609,14 +656,18 @@ def verify_prebind_proof(
         and proof.owner_scope != expected_owner_scope
     ):
         reasons.add("proof_owner_scope_mismatch")
-    tokens = (
-        proof.app_id,
-        proof.app_spec,
-        proof.app_version,
-        proof.compute_resource,
+    _validate_mapping_metadata(
+        AppMapping(
+            proof.compute_resource,
+            proof.app_id,
+            proof.app_spec,
+            proof.app_version,
+            proof.app_spec_digest,
+            proof.runtime_manifest_digest,
+            proof.image_digest,
+        ),
+        reasons,
     )
-    if any(not tok or _is_floating(tok) for tok in tokens):
-        reasons.add("latest_fallback_forbidden")
     _check_proof_window(proof, now, reasons)
     return tuple(sorted(reasons))
 
@@ -625,20 +676,20 @@ def compare_mapping_to_prebind(
     prebind_proof: PrebindProof, mapping: AppMapping
 ) -> tuple[str, ...]:
     """Compare a live operator mapping strictly against an immutable proof."""
-    checks = (
-        ("compute_resource", prebind_proof.compute_resource),
-        ("app_id", prebind_proof.app_id),
-        ("app_spec", prebind_proof.app_spec),
-        ("app_version", prebind_proof.app_version),
-        ("app_spec_digest", prebind_proof.app_spec_digest),
-        ("runtime_manifest_digest", prebind_proof.runtime_manifest_digest),
-        ("image_digest", prebind_proof.image_digest),
+    fields = (
+        "compute_resource",
+        "app_id",
+        "app_spec",
+        "app_version",
+        "app_spec_digest",
+        "runtime_manifest_digest",
+        "image_digest",
     )
     return tuple(
         sorted(
             f"mapping_{field}_drift"
-            for field, expected in checks
-            if getattr(mapping, field) != expected
+            for field in fields
+            if getattr(mapping, field) != getattr(prebind_proof, field)
         )
     )
 

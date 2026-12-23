@@ -176,11 +176,13 @@ def evaluate_supervision(
     status, cfg = check.status, check.config
     if status is not None and status.state not in KNOWN_SUPERVISION_STATES:
         reasons.add("unknown_supervision_state")
-    elif status is not None and status.underlying_storage_enforced is not True:
+    if status is not None and status.underlying_storage_enforced is not True:
         reasons.add("underlying_storage_not_enforced")
 
-    must_supervise = check.supervision_required or bool(
-        cfg is not None and cfg.enabled
+    must_supervise = (
+        check.supervision_required
+        or bool(cfg is not None and cfg.enabled)
+        or bool(status is not None and (status.enabled or status.connected))
     )
     if must_supervise:
         _check_enabled_supervision(start, check, reasons)
@@ -202,11 +204,8 @@ def evaluate_supervision(
             mode="rejected",
             rejection_reasons=tuple(sorted(reasons)),
         )
-    supervised = must_supervise or bool(
-        status is not None and status.enabled and status.connected
-    )
     return SupervisionDecision(
         allowed=True,
-        mode="supervised" if supervised else "native_only",
+        mode="supervised" if must_supervise else "native_only",
         rejection_reasons=(),
     )
