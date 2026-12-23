@@ -8,9 +8,17 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 
+from ...runtime.genome_execution.resources import (
+    BottleneckEvidence,
+    ResourceTierSpec,
+    validate_upgrade_evidence,
+)
+
 __all__ = [
     "START_COMPUTE_RESOURCE",
     "TIERS",
+    "can_upgrade_with_evidence",
+    "classify_bottleneck_evidence",
     "is_memory_class_failure",
     "next_compute_resource",
 ]
@@ -77,6 +85,49 @@ def is_memory_class_failure(
     if not haystack.strip():
         return False
     return _MEMORY_TOKEN_PATTERN.search(haystack) is not None
+
+
+def classify_bottleneck_evidence(
+    status_payload: object,
+    log_payload: object = None,
+    *,
+    verified_evidence: BottleneckEvidence | None = None,
+) -> BottleneckEvidence:
+    """Distinguish verified platform evidence from keyword-only log text."""
+    if verified_evidence is not None:
+        return verified_evidence
+    if is_memory_class_failure(status_payload, log_payload):
+        return BottleneckEvidence(
+            source="log_text_match",
+            dimension="memory",
+            verified=False,
+            log_keyword_only=True,
+            detail="log keyword match alone cannot justify tier upgrade",
+        )
+    haystack = " ".join(_haystack_parts(status_payload, log_payload)).strip()
+    if not haystack:
+        return BottleneckEvidence(
+            source="empty_probe",
+            dimension="none",
+            verified=False,
+            probe_empty=True,
+            detail="empty status and log probe",
+        )
+    return BottleneckEvidence(
+        source="unverified_failure",
+        dimension="none",
+        verified=False,
+        detail="failure lacks verified platform bottleneck evidence",
+    )
+
+
+def can_upgrade_with_evidence(
+    current_tier: ResourceTierSpec,
+    target_tier: ResourceTierSpec,
+    evidence: BottleneckEvidence | None,
+) -> tuple[bool, tuple[str, ...]]:
+    """Require verified bottleneck evidence and real physical capacity gain."""
+    return validate_upgrade_evidence(current_tier, target_tier, evidence)
 
 
 def _haystack_parts(

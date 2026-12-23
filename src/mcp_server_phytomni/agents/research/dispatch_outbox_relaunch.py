@@ -6,15 +6,21 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from importlib import import_module
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
+from ...runtime.genome_execution.resources import (
+    BottleneckEvidence,
+    ResourceTierSpec,
+)
 from ...runtime.sqlite import sqlite_transaction
 from ..shared.memory_relaunch import (
     START_COMPUTE_RESOURCE,
+    can_upgrade_with_evidence,
+    classify_bottleneck_evidence,
     is_memory_class_failure,
     next_compute_resource,
 )
@@ -22,8 +28,11 @@ from . import dispatch_outbox_storage as _storage
 from .input_contracts import ResearchErrorCode
 
 __all__ = [
+    "IsolatedRelaunchContext",
+    "check_isolated_relaunch_budget",
     "recover_dispatch_outbox",
     "relaunch_memory_exhausted",
+    "relaunch_memory_exhausted_isolated",
 ]
 
 _TRACKING_FAILED: ResearchErrorCode = "research_run_tracking_failed"
@@ -35,6 +44,70 @@ _CANCEL_OPTIONS = ("cancelled", _UNAVAILABLE, ("pending", "leased"))
 def _host() -> Any:
     """Load the outbox module after it has finished initializing."""
     return import_module("mcp_server_phytomni.agents.research.dispatch_outbox")
+
+
+class IsolatedRelaunchContext(NamedTuple):
+    """Opt-in D21/D22 evidence and budget gate for isolated relaunches."""
+
+    gate: Callable[[Any, BottleneckEvidence, str], Any]
+    bottleneck: BottleneckEvidence | None = None
+    current_tier: ResourceTierSpec | None = None
+    target_tier: ResourceTierSpec | None = None
+
+
+def check_isolated_relaunch_budget(
+    record: Any,
+    status_payload: object,
+    log_payload: object,
+    isolated: IsolatedRelaunchContext,
+) -> tuple[bool, str | None, tuple[str, ...]]:
+    """Verify bottleneck proof, physical increase, and D22 gate ticket."""
+    current = str(
+        record.payload.get("compute_resource") or START_COMPUTE_RESOURCE
+    )
+    next_tier = next_compute_resource(current)
+    if next_tier is None:
+        return False, None, ("no_next_tier",)
+    evidence = classify_bottleneck_evidence(
+        status_payload,
+        log_payload,
+        verified_evidence=isolated.bottleneck,
+    )
+    if isolated.current_tier is not None and isolated.target_tier is not None:
+        ok_ev, ev_reasons = can_upgrade_with_evidence(
+            isolated.current_tier, isolated.target_tier, evidence
+        )
+        if not ok_ev:
+            return False, None, ev_reasons
+    ticket = isolated.gate(record, evidence, next_tier)
+    if not getattr(ticket, "allowed", False):
+        raw_reasons = getattr(ticket, "rejection_reasons", ())
+        return False, None, tuple(str(item) for item in raw_reasons)
+    requested = getattr(ticket, "requested_tier", None)
+    resolved_tier = (
+        str(requested.tier_name) if requested is not None else next_tier
+    )
+    return True, resolved_tier, ()
+
+
+async def _execute_relaunch(
+    outbox: Any,
+    dispatch_id: str,
+    record: Any,
+    timestamp: datetime,
+) -> Any:
+    submit_record = _relaunch_submit_record(record)
+    task_id = await _submit_relaunch(outbox, submit_record)
+    if not task_id:
+        return _existing_disposition(dispatch_id, record)
+    accepted = _cas_relaunch(outbox.store, submit_record, task_id, timestamp)
+    if accepted is None:
+        if not _storage.parent_run_is_live(
+            outbox.store.db_path, record.run_id
+        ):
+            return _cancelled(dispatch_id)
+        return _ambiguous(dispatch_id)
+    return accepted
 
 
 async def relaunch_memory_exhausted(
@@ -64,18 +137,33 @@ async def relaunch_memory_exhausted(
     )
     if blocked is not None:
         return blocked
-    submit_record = _relaunch_submit_record(record)
-    task_id = await _submit_relaunch(outbox, submit_record)
-    if not task_id:
-        return _existing_disposition(dispatch_id, record)
-    accepted = _cas_relaunch(outbox.store, submit_record, task_id, timestamp)
-    if accepted is None:
-        if not _storage.parent_run_is_live(
-            outbox.store.db_path, record.run_id
-        ):
-            return _cancelled(dispatch_id)
+    return await _execute_relaunch(outbox, dispatch_id, record, timestamp)
+
+
+async def relaunch_memory_exhausted_isolated(
+    outbox: Any,
+    dispatch_id: str,
+    failure: tuple[object, object],
+    isolated: IsolatedRelaunchContext,
+    now: datetime | None = None,
+) -> Any:
+    """Relaunch one child only when D21/D22 evidence and gate allow it."""
+    timestamp = now or outbox.options.now()
+    try:
+        record = outbox.load(dispatch_id)
+    except KeyError:
         return _ambiguous(dispatch_id)
-    return accepted
+    if not _storage.parent_run_is_live(outbox.store.db_path, record.run_id):
+        _storage.mark_row(
+            outbox.store.db_path, record, _iso(timestamp), _CANCEL_OPTIONS
+        )
+        return _cancelled(dispatch_id)
+    allowed, _tier, _reasons = check_isolated_relaunch_budget(
+        record, failure[0], failure[1], isolated
+    )
+    if not allowed:
+        return _existing_disposition(dispatch_id, record)
+    return await _execute_relaunch(outbox, dispatch_id, record, timestamp)
 
 
 async def recover_dispatch_outbox(
@@ -151,11 +239,11 @@ def _relaunch_blocked(
         return _cancelled(dispatch_id)
     payload = record.payload
     current = str(payload.get("compute_resource") or START_COMPUTE_RESOURCE)
-    if next_compute_resource(current) is None:
-        return _existing_disposition(dispatch_id, record)
-    if not is_memory_class_failure(status_payload, log_payload):
-        return _existing_disposition(dispatch_id, record)
-    if _payload_generation(payload) >= 2:
+    if (
+        next_compute_resource(current) is None
+        or not is_memory_class_failure(status_payload, log_payload)
+        or _payload_generation(payload) >= 2
+    ):
         return _existing_disposition(dispatch_id, record)
     return None
 
