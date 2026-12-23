@@ -49,12 +49,14 @@ Observed evidence reported by the target environment:
 - Same identity, version, app, digest, and boundary fields as
   `Requirement` (with `proven_capabilities` instead of
   `required_capabilities`).
-- Supervision readiness: `supervision_state` (`disabled` by default when
-  native isolation suffices; `ready` when required; `unready` and `unknown`
-  fail closed).
-- Runtime tier and quota support: `supported_tiers`, optional
-  `quota_policy_version`.
-- Optional `compatibility_voucher` for differing component versions within
+- Supervision readiness: `supervision_state` (required explicit JSON
+  field; `"disabled"` when native isolation suffices, `"ready"` when
+  required; `"unready"` and `"unknown"` fail closed).
+- Runtime tier and quota support: `supported_tiers` (every entry must be a
+  pinned non-floating identifier), optional `quota_policy_version`.
+- `compatibility_voucher`: required explicit JSON field (nullable `null`
+  when absent). Whenever present — even on exact version match — it is
+  fully verified; it is mandatory when component versions differ within
   the same contract generation.
 
 ### CompatibilityVoucher
@@ -90,7 +92,8 @@ Frozen at acceptance and never defaulted to the latest policy:
   - `latest_source_selection_offset_seconds < late_delivery_window_seconds`
     minus `delivery_reserve_seconds`
   - finite `late_delivery_max_attempts >= 1`
-- Quota lock: `storage_quota_enabled` defaults to `false`; when `true`, a
+- Quota lock: `storage_quota_enabled` is a required explicit JSON boolean
+  (policy default is explicitly `false`, never omitted); when `true`, a
   pinned `quota_policy_version` is required, `quota_enforcement` must be
   proven, and `Capability.quota_policy_version` must match.
 - Candidate retention durations (`retention`, all positive integers):
@@ -146,18 +149,40 @@ hashed with SHA-256 to lowercase 64-hex:
 - `policy_digest` hashes the serialized `Policy` without `policy_digest`.
 - `voucher_digest` hashes the serialized `CompatibilityVoucher` without
   `voucher_digest`.
-- `Binding.digest` hashes the normalized binding payload containing
-  contract identity, both sides' versions and digests, sorted unique
-  capability sets, app mapping, image digest, isolation/retry/snapshot/
-  time-unit/publication/supervision fields, requested tier, policy version
-  and digest, quota flag and version, compatibility mode, and voucher
-  digest (or `null`).
+- `Binding.digest` hashes a JSON object containing these exact 32 keys
+  (sorted by code point; `required_capabilities` and `proven_capabilities`
+  are sorted unique arrays):
+  - `app_id`, `app_spec`, `app_spec_digest` (from `Capability`)
+  - `compatibility_mode` (`"exact"` or `"bidirectional_voucher"`)
+  - `compatibility_voucher_digest` (voucher digest string or `null`)
+  - `contract_generation`, `contract_name` (from `Requirement`)
+  - `identity_isolation_mode`, `image_digest`, `mount_isolation_mode`
+    (from `Capability`)
+  - `policy_digest`, `policy_version` (from `Requirement.policy`)
+  - `proven_capabilities` (sorted unique array from `Capability`)
+  - `publication_protocol` (from `Capability`)
+  - `quota_policy_version` (from `Requirement.policy`, string or `null`)
+  - `req_app_spec_digest`, `req_app_version`, `req_bot_version`,
+    `req_runtime_manifest_digest`, `req_runtime_version`
+    (from `Requirement`)
+  - `requested_tier` (from `Requirement`)
+  - `required_capabilities` (sorted unique array from `Requirement`)
+  - `retry_controller` (from `Capability`)
+  - `seen_app_version`, `seen_bot_version`,
+    `seen_runtime_manifest_digest`, `seen_runtime_version`
+    (from `Capability`)
+  - `snapshot_mode` (from `Capability`)
+  - `storage_quota_enabled` (boolean from `Requirement.policy`)
+  - `supervision_required` (boolean from `Requirement`)
+  - `supervision_state`, `time_unit` (from `Capability`)
 
 ## Strict parsing and verification
 
-Payloads reject missing keys (`missing_field`), unknown keys
-(`unknown_field`), and mismatched primitive types including booleans passed
-as integers (`invalid_type`).
+Payloads reject missing keys (`missing_field`, including omitted nullable
+fields such as `compatibility_voucher` and `quota_policy_version`, or
+policy defaults such as `storage_quota_enabled` and `supervision_state`),
+unknown keys (`unknown_field`), and mismatched primitive types including
+booleans passed as integers (`invalid_type`).
 
 The offline contract test suite evaluates `cases.json` using both Bot's
 `mcp_server_phytomni.contracts.genome_execution` module and an independent

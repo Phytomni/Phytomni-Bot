@@ -449,7 +449,7 @@ class Capability(_ContractModel):
     supervision_state: str
     supported_tiers: _StrTuple
     quota_policy_version: str | None
-    compatibility_voucher: CompatibilityVoucher | None = None
+    compatibility_voucher: CompatibilityVoucher | None
 
 
 class Binding(_ContractModel):
@@ -685,7 +685,15 @@ def _check_policy_and_quota(
         reasons.add("tier_not_authorized")
     if len(seen.supported_tiers) != len(set(seen.supported_tiers)):
         reasons.add("duplicate_supported_tier")
-    elif req.requested_tier not in seen.supported_tiers:
+    for tier in seen.supported_tiers:
+        if _is_forbidden_token(tier):
+            reasons.add("latest_fallback_forbidden")
+        elif not _is_pinned_id(tier):
+            reasons.add("invalid_identifier")
+    if (
+        len(seen.supported_tiers) == len(set(seen.supported_tiers))
+        and req.requested_tier not in seen.supported_tiers
+    ):
         reasons.add("tier_not_supported")
 
     if policy.storage_quota_enabled:
@@ -702,32 +710,12 @@ def _check_policy_and_quota(
         reasons.add("latest_fallback_forbidden")
 
 
-def _check_compatibility(
-    req: Requirement, seen: Capability, reasons: set[str]
-) -> tuple[str, str | None]:
-    versions_match = (
-        req.bot_version == seen.bot_version
-        and req.runtime_version == seen.runtime_version
-        and req.app_version == seen.app_version
-    )
-    if (
-        req.runtime_version == seen.runtime_version
-        and req.runtime_manifest_digest != seen.runtime_manifest_digest
-    ):
-        reasons.add("runtime_manifest_digest_mismatch")
-    if (
-        req.app_version == seen.app_version
-        and req.app_spec_digest != seen.app_spec_digest
-    ):
-        reasons.add("app_spec_digest_mismatch")
-    if versions_match:
-        return "exact", None
-
-    voucher = seen.compatibility_voucher
-    if voucher is None:
-        reasons.add("missing_compatibility_voucher")
-        return "bidirectional_voucher", None
-
+def _validate_voucher(
+    req: Requirement,
+    seen: Capability,
+    voucher: CompatibilityVoucher,
+    reasons: set[str],
+) -> None:
     if (
         not _is_sha256(voucher.voucher_digest)
         or voucher.voucher_digest != voucher.compute_digest()
@@ -769,6 +757,37 @@ def _check_compatibility(
     )
     if attested_pair != expected_pair:
         reasons.add("compatibility_voucher_mismatch")
+
+
+def _check_compatibility(
+    req: Requirement, seen: Capability, reasons: set[str]
+) -> tuple[str, str | None]:
+    versions_match = (
+        req.bot_version == seen.bot_version
+        and req.runtime_version == seen.runtime_version
+        and req.app_version == seen.app_version
+    )
+    if (
+        req.runtime_version == seen.runtime_version
+        and req.runtime_manifest_digest != seen.runtime_manifest_digest
+    ):
+        reasons.add("runtime_manifest_digest_mismatch")
+    if (
+        req.app_version == seen.app_version
+        and req.app_spec_digest != seen.app_spec_digest
+    ):
+        reasons.add("app_spec_digest_mismatch")
+    voucher = seen.compatibility_voucher
+    if versions_match:
+        if voucher is None:
+            return "exact", None
+        _validate_voucher(req, seen, voucher, reasons)
+        return "exact", voucher.voucher_digest
+
+    if voucher is None:
+        reasons.add("missing_compatibility_voucher")
+        return "bidirectional_voucher", None
+    _validate_voucher(req, seen, voucher, reasons)
     return "bidirectional_voucher", voucher.voucher_digest
 
 

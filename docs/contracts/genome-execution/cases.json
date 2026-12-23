@@ -3335,6 +3335,421 @@
       "expected": {
         "error_code": "unknown_field"
       }
+    },
+    {
+      "id": "parse_missing_capability_field",
+      "stage": "parse",
+      "target": "capability",
+      "description": "Missing compatibility_voucher key is rejected rather than defaulted to null.",
+      "payload": {
+        "contract_name": "genome-execution",
+        "contract_generation": 1,
+        "bot_version": "0.1.5",
+        "runtime_version": "1.0.0",
+        "app_version": "2.0.1",
+        "proven_capabilities": [
+          "controlled_retry",
+          "exclusive_workspace",
+          "identity_isolation",
+          "readonly_input_tree",
+          "readonly_program_tree",
+          "same_instance_snapshot",
+          "separated_publication",
+          "time_unit_normalization"
+        ],
+        "app_spec": "field_spec_a",
+        "app_id": "app-field-a-v201",
+        "app_spec_digest": "16f485cd255aa4d72eaa88954ab04ce1b3593bc125809344effc1c22f5898caf",
+        "runtime_manifest_digest": "a5ecae88e816e115ebaf7d05f943829e82c1360445551db1ccd4fdc5939250d4",
+        "image_digest": "registry.example.invalid/genome-runtime@sha256:22a6cf24b1ccc085b3b5a6333d40810dd5112769107411aa1310d0e161a78274",
+        "mount_isolation_mode": "exclusive_volume_enforced",
+        "identity_isolation_mode": "scoped_execution_identity",
+        "snapshot_mode": "private_parent_same_instance",
+        "retry_controller": "bot_exclusive_native_off",
+        "time_unit": "seconds",
+        "publication_protocol": "separated_verified_v1",
+        "supervision_state": "disabled",
+        "supported_tiers": [
+          "small",
+          "medium",
+          "large"
+        ],
+        "quota_policy_version": null
+      },
+      "expected": {
+        "error_code": "missing_field"
+      }
+    },
+    {
+      "id": "exact_match_with_tampered_voucher",
+      "stage": "negotiate",
+      "description": "Exact version match still rejects a non-null compatibility voucher with a mismatched digest.",
+      "requirement": {
+        "contract_name": "genome-execution",
+        "contract_generation": 1,
+        "bot_version": "0.1.5",
+        "runtime_version": "1.0.0",
+        "app_version": "2.0.1",
+        "required_capabilities": [
+          "controlled_retry",
+          "exclusive_workspace",
+          "identity_isolation",
+          "readonly_input_tree",
+          "readonly_program_tree",
+          "same_instance_snapshot",
+          "separated_publication",
+          "time_unit_normalization"
+        ],
+        "app_spec": "field_spec_a",
+        "app_id": "app-field-a-v201",
+        "app_spec_digest": "16f485cd255aa4d72eaa88954ab04ce1b3593bc125809344effc1c22f5898caf",
+        "runtime_manifest_digest": "a5ecae88e816e115ebaf7d05f943829e82c1360445551db1ccd4fdc5939250d4",
+        "image_digest": "registry.example.invalid/genome-runtime@sha256:22a6cf24b1ccc085b3b5a6333d40810dd5112769107411aa1310d0e161a78274",
+        "mount_isolation_mode": "exclusive_volume_enforced",
+        "identity_isolation_mode": "scoped_execution_identity",
+        "snapshot_mode": "private_parent_same_instance",
+        "retry_controller": "bot_exclusive_native_off",
+        "time_unit": "seconds",
+        "publication_protocol": "separated_verified_v1",
+        "supervision_required": false,
+        "requested_tier": "small",
+        "policy": {
+          "policy_version": "exec-policy-v1.0.0",
+          "authorized_tiers": [
+            "small",
+            "medium",
+            "large"
+          ],
+          "stop_reserve_seconds": 120,
+          "delivery_reserve_seconds": 300,
+          "parent_deadline_seconds": 86400,
+          "min_remote_dispatch_seconds": 60,
+          "max_remote_execution_seconds": 85980,
+          "late_delivery_window_seconds": 3600,
+          "latest_source_selection_offset_seconds": 1800,
+          "late_delivery_max_attempts": 3,
+          "storage_quota_enabled": false,
+          "quota_policy_version": null,
+          "retention": {
+            "success_workspace_hours": 24,
+            "failed_workspace_days": 7,
+            "supervision_features_days": 30,
+            "supervision_aggregates_days": 180,
+            "continuation_material_days": 7
+          },
+          "policy_digest": "3ecd4e38de7a10c12a7780041525cf770a016556d86a6364301763864edcebb2"
+        }
+      },
+      "capability": {
+        "contract_name": "genome-execution",
+        "contract_generation": 1,
+        "bot_version": "0.1.5",
+        "runtime_version": "1.0.0",
+        "app_version": "2.0.1",
+        "proven_capabilities": [
+          "controlled_retry",
+          "exclusive_workspace",
+          "identity_isolation",
+          "readonly_input_tree",
+          "readonly_program_tree",
+          "same_instance_snapshot",
+          "separated_publication",
+          "time_unit_normalization"
+        ],
+        "app_spec": "field_spec_a",
+        "app_id": "app-field-a-v201",
+        "app_spec_digest": "16f485cd255aa4d72eaa88954ab04ce1b3593bc125809344effc1c22f5898caf",
+        "runtime_manifest_digest": "a5ecae88e816e115ebaf7d05f943829e82c1360445551db1ccd4fdc5939250d4",
+        "image_digest": "registry.example.invalid/genome-runtime@sha256:22a6cf24b1ccc085b3b5a6333d40810dd5112769107411aa1310d0e161a78274",
+        "mount_isolation_mode": "exclusive_volume_enforced",
+        "identity_isolation_mode": "scoped_execution_identity",
+        "snapshot_mode": "private_parent_same_instance",
+        "retry_controller": "bot_exclusive_native_off",
+        "time_unit": "seconds",
+        "publication_protocol": "separated_verified_v1",
+        "supervision_state": "disabled",
+        "supported_tiers": [
+          "small",
+          "medium",
+          "large"
+        ],
+        "quota_policy_version": null,
+        "compatibility_voucher": {
+          "contract_name": "genome-execution",
+          "contract_generation": 1,
+          "req_bot_version": "0.1.5",
+          "req_runtime_version": "1.0.0",
+          "req_app_version": "2.0.1",
+          "req_runtime_manifest_digest": "a5ecae88e816e115ebaf7d05f943829e82c1360445551db1ccd4fdc5939250d4",
+          "req_app_spec_digest": "16f485cd255aa4d72eaa88954ab04ce1b3593bc125809344effc1c22f5898caf",
+          "seen_bot_version": "0.1.5",
+          "seen_runtime_version": "1.0.0",
+          "seen_app_version": "2.0.1",
+          "seen_runtime_manifest_digest": "a5ecae88e816e115ebaf7d05f943829e82c1360445551db1ccd4fdc5939250d4",
+          "seen_app_spec_digest": "16f485cd255aa4d72eaa88954ab04ce1b3593bc125809344effc1c22f5898caf",
+          "req_accepts_seen": true,
+          "seen_accepts_req": true,
+          "evidence_digest": "6082ea7e0a1fc7f82ffb424c55cd965d260a00cc080f9efa7744aa9b3517868c",
+          "voucher_digest": "3e606c0f42c5f064e45e61f1675dc5e3c7e7cae6dedaf52a3e365786e4e1a89b"
+        }
+      },
+      "expected": {
+        "allowed": false,
+        "compatibility_mode": "rejected",
+        "digest": null,
+        "rejection_reasons": [
+          "compatibility_voucher_digest_mismatch"
+        ]
+      }
+    },
+    {
+      "id": "mixed_invalid_authorized_tiers",
+      "stage": "policy",
+      "description": "Mixed floating and malformed authorized tiers report both rejection reasons.",
+      "policy": {
+        "policy_version": "exec-policy-v1.0.0",
+        "authorized_tiers": [
+          "latest",
+          "bad tier!"
+        ],
+        "stop_reserve_seconds": 120,
+        "delivery_reserve_seconds": 300,
+        "parent_deadline_seconds": 86400,
+        "min_remote_dispatch_seconds": 60,
+        "max_remote_execution_seconds": 85980,
+        "late_delivery_window_seconds": 3600,
+        "latest_source_selection_offset_seconds": 1800,
+        "late_delivery_max_attempts": 3,
+        "storage_quota_enabled": false,
+        "quota_policy_version": null,
+        "retention": {
+          "success_workspace_hours": 24,
+          "failed_workspace_days": 7,
+          "supervision_features_days": 30,
+          "supervision_aggregates_days": 180,
+          "continuation_material_days": 7
+        },
+        "policy_digest": "6dde9813bfd8e4f8b9dc47fd8e1ae2f782c8f28bd83c68e8a45e4587c329d0d4"
+      },
+      "expected": {
+        "valid": false,
+        "rejection_reasons": [
+          "policy_invalid_tier",
+          "policy_latest_fallback_forbidden"
+        ]
+      }
+    },
+    {
+      "id": "supported_tiers_latest_token_rejected",
+      "stage": "negotiate",
+      "description": "Capability supported_tiers containing latest fails closed.",
+      "requirement": {
+        "contract_name": "genome-execution",
+        "contract_generation": 1,
+        "bot_version": "0.1.5",
+        "runtime_version": "1.0.0",
+        "app_version": "2.0.1",
+        "required_capabilities": [
+          "controlled_retry",
+          "exclusive_workspace",
+          "identity_isolation",
+          "readonly_input_tree",
+          "readonly_program_tree",
+          "same_instance_snapshot",
+          "separated_publication",
+          "time_unit_normalization"
+        ],
+        "app_spec": "field_spec_a",
+        "app_id": "app-field-a-v201",
+        "app_spec_digest": "16f485cd255aa4d72eaa88954ab04ce1b3593bc125809344effc1c22f5898caf",
+        "runtime_manifest_digest": "a5ecae88e816e115ebaf7d05f943829e82c1360445551db1ccd4fdc5939250d4",
+        "image_digest": "registry.example.invalid/genome-runtime@sha256:22a6cf24b1ccc085b3b5a6333d40810dd5112769107411aa1310d0e161a78274",
+        "mount_isolation_mode": "exclusive_volume_enforced",
+        "identity_isolation_mode": "scoped_execution_identity",
+        "snapshot_mode": "private_parent_same_instance",
+        "retry_controller": "bot_exclusive_native_off",
+        "time_unit": "seconds",
+        "publication_protocol": "separated_verified_v1",
+        "supervision_required": false,
+        "requested_tier": "small",
+        "policy": {
+          "policy_version": "exec-policy-v1.0.0",
+          "authorized_tiers": [
+            "small",
+            "medium",
+            "large"
+          ],
+          "stop_reserve_seconds": 120,
+          "delivery_reserve_seconds": 300,
+          "parent_deadline_seconds": 86400,
+          "min_remote_dispatch_seconds": 60,
+          "max_remote_execution_seconds": 85980,
+          "late_delivery_window_seconds": 3600,
+          "latest_source_selection_offset_seconds": 1800,
+          "late_delivery_max_attempts": 3,
+          "storage_quota_enabled": false,
+          "quota_policy_version": null,
+          "retention": {
+            "success_workspace_hours": 24,
+            "failed_workspace_days": 7,
+            "supervision_features_days": 30,
+            "supervision_aggregates_days": 180,
+            "continuation_material_days": 7
+          },
+          "policy_digest": "3ecd4e38de7a10c12a7780041525cf770a016556d86a6364301763864edcebb2"
+        }
+      },
+      "capability": {
+        "contract_name": "genome-execution",
+        "contract_generation": 1,
+        "bot_version": "0.1.5",
+        "runtime_version": "1.0.0",
+        "app_version": "2.0.1",
+        "proven_capabilities": [
+          "controlled_retry",
+          "exclusive_workspace",
+          "identity_isolation",
+          "readonly_input_tree",
+          "readonly_program_tree",
+          "same_instance_snapshot",
+          "separated_publication",
+          "time_unit_normalization"
+        ],
+        "app_spec": "field_spec_a",
+        "app_id": "app-field-a-v201",
+        "app_spec_digest": "16f485cd255aa4d72eaa88954ab04ce1b3593bc125809344effc1c22f5898caf",
+        "runtime_manifest_digest": "a5ecae88e816e115ebaf7d05f943829e82c1360445551db1ccd4fdc5939250d4",
+        "image_digest": "registry.example.invalid/genome-runtime@sha256:22a6cf24b1ccc085b3b5a6333d40810dd5112769107411aa1310d0e161a78274",
+        "mount_isolation_mode": "exclusive_volume_enforced",
+        "identity_isolation_mode": "scoped_execution_identity",
+        "snapshot_mode": "private_parent_same_instance",
+        "retry_controller": "bot_exclusive_native_off",
+        "time_unit": "seconds",
+        "publication_protocol": "separated_verified_v1",
+        "supervision_state": "disabled",
+        "supported_tiers": [
+          "small",
+          "medium",
+          "large",
+          "latest"
+        ],
+        "quota_policy_version": null,
+        "compatibility_voucher": null
+      },
+      "expected": {
+        "allowed": false,
+        "compatibility_mode": "rejected",
+        "digest": null,
+        "rejection_reasons": [
+          "latest_fallback_forbidden"
+        ]
+      }
+    },
+    {
+      "id": "supported_tiers_invalid_token_rejected",
+      "stage": "negotiate",
+      "description": "Capability supported_tiers containing a malformed identifier fails closed.",
+      "requirement": {
+        "contract_name": "genome-execution",
+        "contract_generation": 1,
+        "bot_version": "0.1.5",
+        "runtime_version": "1.0.0",
+        "app_version": "2.0.1",
+        "required_capabilities": [
+          "controlled_retry",
+          "exclusive_workspace",
+          "identity_isolation",
+          "readonly_input_tree",
+          "readonly_program_tree",
+          "same_instance_snapshot",
+          "separated_publication",
+          "time_unit_normalization"
+        ],
+        "app_spec": "field_spec_a",
+        "app_id": "app-field-a-v201",
+        "app_spec_digest": "16f485cd255aa4d72eaa88954ab04ce1b3593bc125809344effc1c22f5898caf",
+        "runtime_manifest_digest": "a5ecae88e816e115ebaf7d05f943829e82c1360445551db1ccd4fdc5939250d4",
+        "image_digest": "registry.example.invalid/genome-runtime@sha256:22a6cf24b1ccc085b3b5a6333d40810dd5112769107411aa1310d0e161a78274",
+        "mount_isolation_mode": "exclusive_volume_enforced",
+        "identity_isolation_mode": "scoped_execution_identity",
+        "snapshot_mode": "private_parent_same_instance",
+        "retry_controller": "bot_exclusive_native_off",
+        "time_unit": "seconds",
+        "publication_protocol": "separated_verified_v1",
+        "supervision_required": false,
+        "requested_tier": "small",
+        "policy": {
+          "policy_version": "exec-policy-v1.0.0",
+          "authorized_tiers": [
+            "small",
+            "medium",
+            "large"
+          ],
+          "stop_reserve_seconds": 120,
+          "delivery_reserve_seconds": 300,
+          "parent_deadline_seconds": 86400,
+          "min_remote_dispatch_seconds": 60,
+          "max_remote_execution_seconds": 85980,
+          "late_delivery_window_seconds": 3600,
+          "latest_source_selection_offset_seconds": 1800,
+          "late_delivery_max_attempts": 3,
+          "storage_quota_enabled": false,
+          "quota_policy_version": null,
+          "retention": {
+            "success_workspace_hours": 24,
+            "failed_workspace_days": 7,
+            "supervision_features_days": 30,
+            "supervision_aggregates_days": 180,
+            "continuation_material_days": 7
+          },
+          "policy_digest": "3ecd4e38de7a10c12a7780041525cf770a016556d86a6364301763864edcebb2"
+        }
+      },
+      "capability": {
+        "contract_name": "genome-execution",
+        "contract_generation": 1,
+        "bot_version": "0.1.5",
+        "runtime_version": "1.0.0",
+        "app_version": "2.0.1",
+        "proven_capabilities": [
+          "controlled_retry",
+          "exclusive_workspace",
+          "identity_isolation",
+          "readonly_input_tree",
+          "readonly_program_tree",
+          "same_instance_snapshot",
+          "separated_publication",
+          "time_unit_normalization"
+        ],
+        "app_spec": "field_spec_a",
+        "app_id": "app-field-a-v201",
+        "app_spec_digest": "16f485cd255aa4d72eaa88954ab04ce1b3593bc125809344effc1c22f5898caf",
+        "runtime_manifest_digest": "a5ecae88e816e115ebaf7d05f943829e82c1360445551db1ccd4fdc5939250d4",
+        "image_digest": "registry.example.invalid/genome-runtime@sha256:22a6cf24b1ccc085b3b5a6333d40810dd5112769107411aa1310d0e161a78274",
+        "mount_isolation_mode": "exclusive_volume_enforced",
+        "identity_isolation_mode": "scoped_execution_identity",
+        "snapshot_mode": "private_parent_same_instance",
+        "retry_controller": "bot_exclusive_native_off",
+        "time_unit": "seconds",
+        "publication_protocol": "separated_verified_v1",
+        "supervision_state": "disabled",
+        "supported_tiers": [
+          "small",
+          "medium",
+          "large",
+          "bad tier!"
+        ],
+        "quota_policy_version": null,
+        "compatibility_voucher": null
+      },
+      "expected": {
+        "allowed": false,
+        "compatibility_mode": "rejected",
+        "digest": null,
+        "rejection_reasons": [
+          "invalid_identifier"
+        ]
+      }
     }
   ]
 }

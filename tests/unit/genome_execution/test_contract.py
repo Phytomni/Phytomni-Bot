@@ -297,14 +297,20 @@ def _peer_policy_reasons(policy: dict[str, Any]) -> list[str]:
         reasons.add("policy_digest_mismatch")
 
     tiers = policy["authorized_tiers"]
-    if not tiers:
-        reasons.add("policy_empty_authorized_tiers")
-    elif len(tiers) != len(set(tiers)):
+    if len(tiers) != len(set(tiers)):
         reasons.add("policy_duplicate_tier")
-    elif any(_peer_banned(t) for t in tiers):
-        reasons.add("policy_latest_fallback_forbidden")
-    elif any(not _IDENT.fullmatch(t) for t in tiers):
-        reasons.add("policy_invalid_tier")
+    elif not tiers:
+        reasons.add("policy_empty_authorized_tiers")
+    else:
+        reasons.update(
+            (
+                "policy_latest_fallback_forbidden"
+                if _peer_banned(t)
+                else "policy_invalid_tier"
+            )
+            for t in tiers
+            if _peer_banned(t) or not _IDENT.fullmatch(t)
+        )
 
     _peer_policy_window_reasons(policy, reasons)
     _peer_policy_quota_retention_reasons(policy, reasons)
@@ -390,35 +396,20 @@ def _peer_check_identity_and_caps(
     elif req["contract_generation"] != 1:
         reasons.add("unsupported_contract_generation")
 
-    for src, keys in (
-        (
-            req,
-            (
-                "bot_version",
-                "runtime_version",
-                "app_version",
-                "app_spec",
-                "app_id",
-                "requested_tier",
-            ),
-        ),
-        (
-            seen,
-            (
-                "bot_version",
-                "runtime_version",
-                "app_version",
-                "app_spec",
-                "app_id",
-            ),
-        ),
-    ):
-        for key in keys:
-            val = src[key]
-            if _peer_banned(val):
-                reasons.add("latest_fallback_forbidden")
-            elif not _IDENT.fullmatch(val):
-                reasons.add("invalid_identifier")
+    common = (
+        "bot_version",
+        "runtime_version",
+        "app_version",
+        "app_spec",
+        "app_id",
+    )
+    for val in [req[k] for k in (*common, "requested_tier")] + [
+        seen[k] for k in common
+    ]:
+        if _peer_banned(val):
+            reasons.add("latest_fallback_forbidden")
+        elif not _IDENT.fullmatch(val):
+            reasons.add("invalid_identifier")
     _peer_check_caps_and_app(req, seen, reasons)
 
 
@@ -469,31 +460,12 @@ def _peer_check_digests_and_modes(
     _peer_check_modes_and_supervision(req, seen, reasons)
 
 
-def _peer_check_compat(
-    req: dict[str, Any], seen: dict[str, Any], reasons: set[str]
-) -> tuple[str, str | None]:
-    same_ver = all(
-        req[k] == seen[k]
-        for k in ("bot_version", "runtime_version", "app_version")
-    )
-    if (
-        req["runtime_version"] == seen["runtime_version"]
-        and req["runtime_manifest_digest"] != seen["runtime_manifest_digest"]
-    ):
-        reasons.add("runtime_manifest_digest_mismatch")
-    if (
-        req["app_version"] == seen["app_version"]
-        and req["app_spec_digest"] != seen["app_spec_digest"]
-    ):
-        reasons.add("app_spec_digest_mismatch")
-    if same_ver:
-        return "exact", None
-
-    voucher = seen["compatibility_voucher"]
-    if voucher is None:
-        reasons.add("missing_compatibility_voucher")
-        return "bidirectional_voucher", None
-
+def _peer_validate_voucher(
+    req: dict[str, Any],
+    seen: dict[str, Any],
+    voucher: dict[str, Any],
+    reasons: set[str],
+) -> str:
     raw_vdigest = str(voucher["voucher_digest"])
     vbody = {k: v for k, v in voucher.items() if k != "voucher_digest"}
     if not _HEX64.fullmatch(raw_vdigest) or raw_vdigest != _peer_hash(vbody):
@@ -520,7 +492,39 @@ def _peer_check_compat(
     expected = tuple(req[k] for k in fields) + tuple(seen[k] for k in fields)
     if attested != expected:
         reasons.add("compatibility_voucher_mismatch")
-    return "bidirectional_voucher", raw_vdigest
+    return raw_vdigest
+
+
+def _peer_check_compat(
+    req: dict[str, Any], seen: dict[str, Any], reasons: set[str]
+) -> tuple[str, str | None]:
+    same_ver = all(
+        req[k] == seen[k]
+        for k in ("bot_version", "runtime_version", "app_version")
+    )
+    if (
+        req["runtime_version"] == seen["runtime_version"]
+        and req["runtime_manifest_digest"] != seen["runtime_manifest_digest"]
+    ):
+        reasons.add("runtime_manifest_digest_mismatch")
+    if (
+        req["app_version"] == seen["app_version"]
+        and req["app_spec_digest"] != seen["app_spec_digest"]
+    ):
+        reasons.add("app_spec_digest_mismatch")
+    voucher = seen["compatibility_voucher"]
+    if same_ver:
+        if voucher is None:
+            return "exact", None
+        return "exact", _peer_validate_voucher(req, seen, voucher, reasons)
+
+    if voucher is None:
+        reasons.add("missing_compatibility_voucher")
+        return "bidirectional_voucher", None
+    return (
+        "bidirectional_voucher",
+        _peer_validate_voucher(req, seen, voucher, reasons),
+    )
 
 
 def _peer_negotiate(
@@ -536,7 +540,15 @@ def _peer_negotiate(
     sup_tiers = seen["supported_tiers"]
     if len(sup_tiers) != len(set(sup_tiers)):
         reasons.add("duplicate_supported_tier")
-    elif req["requested_tier"] not in sup_tiers:
+    for tier in sup_tiers:
+        if _peer_banned(tier):
+            reasons.add("latest_fallback_forbidden")
+        elif not _IDENT.fullmatch(tier):
+            reasons.add("invalid_identifier")
+    if (
+        len(sup_tiers) == len(set(sup_tiers))
+        and req["requested_tier"] not in sup_tiers
+    ):
         reasons.add("tier_not_supported")
     if pol["storage_quota_enabled"]:
         if "quota_enforcement" not in seen["proven_capabilities"]:
