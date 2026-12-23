@@ -265,45 +265,53 @@ def _reconcile_claim_evidence(
     return redact_claim_evidence(validated)
 
 
+def _replace_citation_cluster(
+    match: re.Match[str], old_to_new: Mapping[int, int]
+) -> str:
+    lead = match.group("lead") or ""
+    token = match.group(0).removeprefix(lead)
+    if token.lower().startswith("<sup"):
+        sup_match = _SUP_PATTERN.fullmatch(token)
+        inner = sup_match.group(1) if sup_match is not None else ""
+        source_numbers = list(numbers_from_compact(inner))
+    else:
+        source_numbers = [
+            old_index
+            for citation in _CITATION_PATTERN.finditer(token)
+            for old_index in numbers_from_match(citation)
+        ]
+    new_numbers = [
+        old_to_new[old_index]
+        for old_index in source_numbers
+        if old_index in old_to_new
+    ]
+    compacted = compact_citation_numbers(new_numbers)
+    if compacted:
+        return f"{lead}<sup>{compacted}</sup>"
+    return ""
+
+
 def _rewrite_citation_tokens(
     answer: str, old_to_new: Mapping[int, int]
 ) -> str:
-    def replace_citation_or_superscript(match: re.Match[str]) -> str:
-        lead = match.group("lead") or ""
-        token = match.group(0).removeprefix(lead)
-        if token.lower().startswith("<sup"):
-            sup_match = _SUP_PATTERN.fullmatch(token)
-            inner = sup_match.group(1) if sup_match is not None else ""
-            source_numbers = list(numbers_from_compact(inner))
-        else:
-            source_numbers = [
-                old_index
-                for citation in _CITATION_PATTERN.finditer(token)
-                for old_index in numbers_from_match(citation)
-            ]
-        new_numbers = [
-            old_to_new[old_index]
-            for old_index in source_numbers
-            if old_index in old_to_new
-        ]
-        compacted = compact_citation_numbers(new_numbers)
-        if compacted:
-            return f"{lead}<sup>{compacted}</sup>"
-        return ""
-
     return _CITATION_OR_SUP_PATTERN.sub(
-        replace_citation_or_superscript, answer
+        lambda match: _replace_citation_cluster(match, old_to_new),
+        answer,
     )
 
 
-def _normalize_citations_detailed(
+def _select_cited_documents(
     answer: str,
     doc_list: Sequence[Mapping[str, Any]],
     *,
     omit_unmatched: bool | None = None,
-    raw_claims: Sequence[Mapping[str, Any]] = (),
-) -> _CitationNormalization:
-    """Return normalized citations plus selected metadata status."""
+) -> tuple[
+    list[Mapping[str, Any]],
+    list[tuple[int, Mapping[str, Any]]],
+    dict[int, int],
+    bool,
+]:
+    """Select deduplicated references and build old-to-new index map."""
     if omit_unmatched is None:
         omit_unmatched = _omit_unmatched_enabled()
     selected_docs: list[Mapping[str, Any]] = []
@@ -334,6 +342,25 @@ def _normalize_citations_detailed(
         selected_pairs.append((old_index, doc))
         seen_keys[doc_key] = len(selected_docs)
         old_to_new[old_index] = len(selected_docs)
+
+    return selected_docs, selected_pairs, old_to_new, metadata_degraded
+
+
+def _normalize_citations_detailed(
+    answer: str,
+    doc_list: Sequence[Mapping[str, Any]],
+    *,
+    omit_unmatched: bool | None = None,
+    raw_claims: Sequence[Mapping[str, Any]] = (),
+) -> _CitationNormalization:
+    """Return normalized citations plus selected metadata status."""
+    selected_docs, selected_pairs, old_to_new, metadata_degraded = (
+        _select_cited_documents(
+            answer,
+            doc_list,
+            omit_unmatched=omit_unmatched,
+        )
+    )
 
     rewritten = _rewrite_citation_tokens(answer, old_to_new)
     return _CitationNormalization(

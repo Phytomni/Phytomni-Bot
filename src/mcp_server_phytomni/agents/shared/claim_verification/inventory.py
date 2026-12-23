@@ -27,7 +27,9 @@ from ....contracts.claim_evidence import (
 from ._inventory_semantics import (
     CITATION_GROUP_RE,
     CITATION_LIKE_RE,
+    DOC_PREFIX_ITEM_RE,
     NUMERIC_RANGE_RE,
+    SUP_CITATION_RE,
     ProposalValidationError,
     check_semantic_preservation,
     clean_claim_text,
@@ -170,6 +172,16 @@ def _build_segments(
     return segments, True
 
 
+_SUP_SINGLE_NUM_RE: Final[re.Pattern[str]] = re.compile(
+    r"^<sup(?:\s[^>]*)?>(\d+)</sup>$", re.IGNORECASE
+)
+_TRAILING_SUP_RE: Final[re.Pattern[str]] = re.compile(
+    r"<sup(?:\s[^>]*)?>(\d+(?:\s*[-–]\s*\d+)?"
+    r"(?:\s*,\s*\d+(?:\s*[-–]\s*\d+)?)*)</sup>$",
+    re.IGNORECASE,
+)
+
+
 def _build_citation_lookup(
     raw_citation_map: tuple[tuple[str, str], ...],
 ) -> dict[str, tuple[str, str]]:
@@ -186,12 +198,36 @@ def _build_citation_lookup(
         alias = ref[1:-1].strip() if ref.startswith("[") else f"[{ref}]"
         if alias and (not ref.startswith("[") or ref.endswith("]")):
             lookup.setdefault(alias, (ref, doc_id))
+        doc_match = (
+            DOC_PREFIX_ITEM_RE.fullmatch(alias)
+            if ref.startswith("[") and ref.endswith("]")
+            else None
+        )
+        if doc_match is not None:
+            num = doc_match.group(1)
+            lookup.setdefault(num, (ref, doc_id))
+            lookup.setdefault(f"[{num}]", (ref, doc_id))
+        sup_match = _SUP_SINGLE_NUM_RE.fullmatch(ref.strip())
+        if sup_match is not None:
+            num = sup_match.group(1)
+            lookup.setdefault(num, (ref, doc_id))
+            lookup.setdefault(f"[{num}]", (ref, doc_id))
     return lookup
 
 
 def _expand_numeric_part(
     part: str, lookup: Mapping[str, tuple[str, str]]
 ) -> tuple[list[tuple[str, str]], list[str]]:
+    doc_match = DOC_PREFIX_ITEM_RE.fullmatch(part)
+    if doc_match is not None:
+        num = doc_match.group(1)
+        hit = (
+            lookup.get(f"[{part}]")
+            or lookup.get(part)
+            or lookup.get(num)
+            or lookup.get(f"[{num}]")
+        )
+        return ([hit], []) if hit is not None else ([], [f"[{part}]"])
     range_match = NUMERIC_RANGE_RE.fullmatch(part)
     if range_match is not None:
         lo, hi = int(range_match.group(1)), int(range_match.group(2))
@@ -216,6 +252,8 @@ def _resolve_bracket_group(
     exact = lookup.get(raw_token) or lookup.get(stripped)
     if exact is not None:
         return [exact], []
+    if DOC_PREFIX_ITEM_RE.fullmatch(stripped):
+        return _expand_numeric_part(stripped, lookup)
     parts = [p.strip() for p in re.split(r"[,;]", stripped) if p.strip()]
     if len(parts) > 1 or NUMERIC_RANGE_RE.fullmatch(stripped):
         resolved: list[tuple[str, str]] = []
@@ -235,8 +273,15 @@ def _extract_refs_in_text(
 ) -> tuple[list[tuple[str, str]], list[str]]:
     resolved: list[tuple[str, str]] = []
     unmapped: list[str] = []
-    for match in CITATION_GROUP_RE.finditer(text):
-        hits, misses = _resolve_bracket_group(match.group(1), lookup)
+    matches: list[tuple[int, str]] = [
+        (m.start(), m.group(1)) for m in CITATION_GROUP_RE.finditer(text)
+    ]
+    matches.extend(
+        (m.start(), m.group(1)) for m in SUP_CITATION_RE.finditer(text)
+    )
+    matches.sort(key=lambda item: item[0])
+    for _, inner in matches:
+        hits, misses = _resolve_bracket_group(inner, lookup)
         resolved.extend(p for p in hits if p not in resolved)
         unmapped.extend(m for m in misses if m not in unmapped)
     return resolved, unmapped
@@ -252,17 +297,30 @@ def _extract_trailing_refs(
     trailing: list[tuple[str, str]] = []
     has_unmapped = False
     pos = len(body)
-    while pos > 0 and body[pos - 1] == "]":
-        open_idx = body.rfind("[", 0, pos)
-        inner = body[slice(open_idx + 1, pos - 1)] if open_idx != -1 else ""
-        if open_idx == -1 or "\n" in inner or not inner.strip():
+    while pos > 0:
+        if body[pos - 1] == "]":
+            open_idx = body.rfind("[", 0, pos)
+            inner = (
+                body[slice(open_idx + 1, pos - 1)] if open_idx != -1 else ""
+            )
+            if open_idx == -1 or "\n" in inner or not inner.strip():
+                break
+            hits, misses = _resolve_bracket_group(inner, lookup)
+            if not hits and not misses:
+                break
+            trailing = hits + trailing
+            has_unmapped = has_unmapped or bool(misses)
+            pos = len(body[:open_idx].rstrip())
+            continue
+        sup_match = _TRAILING_SUP_RE.search(body[:pos])
+        if sup_match is None:
             break
-        hits, misses = _resolve_bracket_group(inner, lookup)
+        hits, misses = _resolve_bracket_group(sup_match.group(1), lookup)
         if not hits and not misses:
             break
         trailing = hits + trailing
         has_unmapped = has_unmapped or bool(misses)
-        pos = len(body[:open_idx].rstrip())
+        pos = len(body[: sup_match.start()].rstrip())
     return tuple(dict.fromkeys(trailing)), has_unmapped
 
 
@@ -281,7 +339,10 @@ def _is_sentence_boundary(text: str, idx: int) -> bool:
         if _ABBREV_RE.search(text[slice(max(0, idx - 12), idx + 1)]):
             return False
     return (
-        idx + 1 >= len(text) or text[idx + 1].isspace() or text[idx + 1] == "["
+        idx + 1 >= len(text)
+        or text[idx + 1].isspace()
+        or text[idx + 1] == "["
+        or text[slice(idx + 1, idx + 5)].lower() == "<sup"
     )
 
 
@@ -299,11 +360,18 @@ def _split_sentences(
             continue
         end = idx + 1
         if raw_text[idx] != "\n":
-            while end < seg_end and raw_text[end] == "[":
-                close = raw_text.find("]", end, seg_end)
-                if close == -1:
-                    break
-                end = close + 1
+            while end < seg_end:
+                if raw_text[end] == "[":
+                    close = raw_text.find("]", end, seg_end)
+                    if close == -1:
+                        break
+                    end = close + 1
+                    continue
+                sup_match = SUP_CITATION_RE.match(raw_text, end, seg_end)
+                if sup_match is not None:
+                    end = sup_match.end()
+                    continue
+                break
         trimmed = trim_span(raw_text, cursor, end)
         if trimmed is not None:
             spans.append(trimmed)

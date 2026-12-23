@@ -25,6 +25,7 @@ from ..agents.shared.a2ui import (
 )
 from ..agents.shared.intermediate_state import merge_intermediate_state
 from ..mcp.app import _maybe_enrich_cited
+from ..mcp.formatting._c3_rebind import rebind_primary_run_for_cited_payload
 from ..mcp.result_formatting import build_tool_result_envelope
 from .lifecycle_contract import (
     SafeApiError,
@@ -124,6 +125,7 @@ async def format_review_result(
         extra_excluded_keys=C3_INTERNAL_STATE_KEYS,
     )
     await _maybe_enrich_cited("ReviewAgent", raw_payload)
+    rebind_primary_run_for_cited_payload(raw_payload)
     envelope = build_tool_result_envelope(
         "ReviewAgent",
         raw_payload,

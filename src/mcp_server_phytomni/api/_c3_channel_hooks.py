@@ -21,7 +21,7 @@ from ..agents.review.claim_review_publisher import (
 from ..agents.shared.claim_verification._primary_hooks import (
     PrimaryVerificationContext,
     current_primary_verification,
-    primary_verification_scope,
+    refine_primary_verification_scope,
 )
 from ..agents.shared.claim_verification.request import (
     ClarificationRequiredError,
@@ -31,7 +31,6 @@ from ..agents.shared.claim_verification.request import (
     resolve_request,
     sanitize_brief_gene_identifier,
 )
-from ..agents.shared.claim_verification.service import VerifyAnswerKwargs
 from ..agents.shared.claim_verification.types import (
     AccessContext,
     AdmissionOptions,
@@ -203,12 +202,8 @@ def review_c3_runtime_scope(
             material_permissions=mat_perms,
         )
     )
-    ctx = PrimaryVerificationContext(
-        plan=plan,
-        verify_kwargs={"access_context": resolved_access},
-    )
     with (
-        primary_verification_scope(ctx),
+        refine_primary_verification_scope(plan=plan, access=resolved_access),
         review_publisher_scope(publisher),
     ):
         yield publisher
@@ -266,22 +261,6 @@ def build_http_c3_scope_config(
     )
 
 
-@contextmanager
-def _temporary_access_context(
-    kwargs: VerifyAnswerKwargs, access: AccessContext
-) -> Iterator[None]:
-    had_key = "access_context" in kwargs
-    previous = kwargs.get("access_context")
-    kwargs["access_context"] = access
-    try:
-        yield
-    finally:
-        if had_key:
-            kwargs["access_context"] = previous
-        else:
-            kwargs.pop("access_context", None)
-
-
 def attach_and_lock_expert_verification(
     tool_name: str,
     slug: str,
@@ -326,12 +305,7 @@ def expert_c3_scope(
     if plan is None:
         yield None
         return
-    verify_kwargs: VerifyAnswerKwargs = (
-        {"access_context": access} if access is not None else {}
-    )
-    with primary_verification_scope(
-        PrimaryVerificationContext(plan=plan, verify_kwargs=verify_kwargs)
-    ):
+    with refine_primary_verification_scope(plan=plan, access=access):
         yield plan
 
 
@@ -364,19 +338,9 @@ def http_c3_verification_scope(
         yield None
         return
     with ExitStack() as stack:
-        if active_ctx is None:
-            active_ctx = stack.enter_context(
-                primary_verification_scope(
-                    PrimaryVerificationContext(
-                        plan=plan,
-                        verify_kwargs={"access_context": access},
-                    )
-                )
-            )
-        elif "access_context" not in active_ctx.verify_kwargs:
-            stack.enter_context(
-                _temporary_access_context(active_ctx.verify_kwargs, access)
-            )
+        bound_ctx = stack.enter_context(
+            refine_primary_verification_scope(plan=plan, access=access)
+        )
         if (
             config.bind_review_publisher
             and agent == "review"
@@ -390,7 +354,7 @@ def http_c3_verification_scope(
                 material_permissions=config.material_permissions,
             )
             stack.enter_context(review_publisher_scope(publisher))
-        yield active_ctx
+        yield bound_ctx
 
 
 def attach_http_recorded_delivery(

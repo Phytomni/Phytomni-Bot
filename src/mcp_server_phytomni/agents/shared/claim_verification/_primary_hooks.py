@@ -109,6 +109,40 @@ def primary_verification_scope(
         _PRIMARY_CTX.reset(token)
 
 
+@contextmanager
+def refine_primary_verification_scope(
+    plan: VerificationPlan | None = None,
+    *,
+    access: AccessContext | None = None,
+) -> Iterator[PrimaryVerificationContext]:
+    """Bind ``plan``/``access`` while preserving any outer V2 identity."""
+    active = _PRIMARY_CTX.get()
+    if active is None:
+        vk: VerifyAnswerKwargs = (
+            {"access_context": access} if access is not None else {}
+        )
+        with primary_verification_scope(
+            PrimaryVerificationContext(plan=plan, verify_kwargs=vk)
+        ) as created:
+            yield created
+        return
+    prev_plan = active.plan
+    had_access = "access_context" in active.verify_kwargs
+    prev_access = active.verify_kwargs.get("access_context")
+    if active.plan is None and plan is not None:
+        active.plan = plan
+    if access is not None and not had_access:
+        active.verify_kwargs["access_context"] = access
+    try:
+        yield active
+    finally:
+        active.plan = prev_plan
+        if had_access:
+            active.verify_kwargs["access_context"] = prev_access
+        elif access is not None:
+            active.verify_kwargs.pop("access_context", None)
+
+
 def current_primary_verification() -> PrimaryVerificationContext | None:
     """Return the active primary verification context, if any."""
     return _PRIMARY_CTX.get()
@@ -315,14 +349,28 @@ class DocumentMaterialAccess:
                 yield MaterialSegment(*meta, locator, text)
 
 
+_DOC_TAG_RE: Final[re.Pattern[str]] = re.compile(
+    r"\[(?:document|doc)[:\s]*(\d+)\]",
+    re.IGNORECASE,
+)
+
+
 def extract_raw_citation_bindings(
     text: str,
     docs: Sequence[Mapping[str, Any]],
 ) -> tuple[tuple[str, str], ...]:
-    """Capture pre-renumbering ``[n] -> doc_id`` bindings for literature."""
+    """Capture pre-renumbering citation token -> ``doc_id`` bindings."""
     if not text or not docs:
         return ()
+    doc_tags_by_num: dict[int, list[str]] = {}
+    for match in _DOC_TAG_RE.finditer(text):
+        num = int(match.group(1))
+        tag = match.group(0)
+        bucket = doc_tags_by_num.setdefault(num, [])
+        if tag not in bucket:
+            bucket.append(tag)
     bindings: list[tuple[str, str]] = []
+    seen_tags: set[str] = set()
     for number in citation_order_for(text):
         if not 1 <= number <= len(docs):
             continue
@@ -331,7 +379,17 @@ def extract_raw_citation_bindings(
         if mat_type == "database_annotation":
             continue
         doc_id = _resolve_doc_id(doc, number)
-        bindings.append((f"[{number}]", doc_id))
+        matched_tags = doc_tags_by_num.get(number)
+        if matched_tags:
+            for tag in matched_tags:
+                if tag not in seen_tags:
+                    seen_tags.add(tag)
+                    bindings.append((tag, doc_id))
+        else:
+            tag = f"[{number}]"
+            if tag not in seen_tags:
+                seen_tags.add(tag)
+                bindings.append((tag, doc_id))
     return tuple(bindings)
 
 
@@ -392,42 +450,106 @@ def build_brief_gene_section_spans(
     return tuple(spans)
 
 
+def _coalesce_chunk_group(
+    entries: Sequence[tuple[Mapping[str, Any], _IndexedDoc]],
+) -> Mapping[str, Any]:
+    if len(entries) == 1:
+        return entries[0][0]
+    merged = dict(entries[0][0])
+    segments: list[dict[str, str]] = []
+    seen_texts: set[str] = set()
+    chunk_num = 0
+    for _, indexed in entries:
+        chunk_segments = [
+            (loc, seg_text)
+            for loc, seg_text in indexed.segments
+            if seg_text not in seen_texts
+        ]
+        if not chunk_segments:
+            continue
+        chunk_num += 1
+        for loc, seg_text in chunk_segments:
+            seen_texts.add(seg_text)
+            segments.append(
+                {"locator": f"chunk{chunk_num}#{loc}", "text": seg_text}
+            )
+    if segments:
+        merged["segments"] = segments
+    return merged
+
+
+def _doc_dedupe_meta(
+    doc: Mapping[str, Any], indexed: _IndexedDoc
+) -> tuple[tuple[Any, ...], tuple[Any, ...] | None]:
+    mat_type, _ = classify_doc_identity(doc)
+    perm = _first_str(doc, ("permission_scope",)) or ""
+    vis = _first_str(doc, ("visibility",)) or ""
+    level = _first_str(doc, ("access_level",)) or ""
+    restricted = bool(
+        doc.get("restricted") or doc.get("is_restricted") or doc.get("private")
+    )
+    explicit_id = indexed.handle_id if indexed.explicit_handle_id else ""
+    dedupe_key = (
+        indexed.doc_id,
+        indexed.version,
+        mat_type,
+        indexed.channel,
+        perm,
+        vis,
+        level,
+        restricted,
+        explicit_id,
+        indexed.content_hash,
+        indexed.segments,
+    )
+    can_coalesce = (
+        indexed.version is None
+        and indexed.content_hash is None
+        and indexed.channel == "retrieval"
+        and mat_type != "database_annotation"
+        and not indexed.restricted
+        and not restricted
+        and not indexed.explicit_handle_id
+        and bool(indexed.segments)
+    )
+    group_key = (
+        (indexed.doc_id, mat_type, indexed.channel, perm, vis, level)
+        if can_coalesce
+        else None
+    )
+    return dedupe_key, group_key
+
+
 def _dedupe_corpus_docs(
     docs: Sequence[Mapping[str, Any]],
 ) -> list[Mapping[str, Any]]:
-    """Collapse exact duplicate fan-out docs without merging channels."""
+    """Collapse duplicate fan-out docs and same-paper unversioned chunks."""
     seen: set[tuple[Any, ...]] = set()
-    unique: list[Mapping[str, Any]] = []
+    order: list[tuple[str, Any]] = []
+    chunk_groups: dict[
+        tuple[Any, ...], list[tuple[Mapping[str, Any], _IndexedDoc]]
+    ] = {}
     for idx, doc in enumerate(docs, start=1):
         indexed = _index_doc(doc, idx)
-        mat_type, _ = classify_doc_identity(doc)
-        perm = _first_str(doc, ("permission_scope",)) or ""
-        vis = _first_str(doc, ("visibility",)) or ""
-        level = _first_str(doc, ("access_level",)) or ""
-        restricted = bool(
-            doc.get("restricted")
-            or doc.get("is_restricted")
-            or doc.get("private")
-        )
-        explicit_id = indexed.handle_id if indexed.explicit_handle_id else ""
-        key = (
-            indexed.doc_id,
-            indexed.version,
-            mat_type,
-            indexed.channel,
-            perm,
-            vis,
-            level,
-            restricted,
-            explicit_id,
-            indexed.content_hash,
-            indexed.segments,
-        )
-        if key in seen:
+        dedupe_key, group_key = _doc_dedupe_meta(doc, indexed)
+        if dedupe_key in seen:
             continue
-        seen.add(key)
-        unique.append(doc)
-    return unique
+        seen.add(dedupe_key)
+        if group_key is not None:
+            if group_key not in chunk_groups:
+                chunk_groups[group_key] = []
+                order.append(("group", group_key))
+            chunk_groups[group_key].append((doc, indexed))
+        else:
+            order.append(("doc", doc))
+    return [
+        (
+            _coalesce_chunk_group(chunk_groups[payload])
+            if kind == "group"
+            else payload
+        )
+        for kind, payload in order
+    ]
 
 
 def _build_answer_identity(
@@ -567,6 +689,7 @@ __all__ = [
     "is_nested_verification_scope",
     "nested_verification_scope",
     "primary_verification_scope",
+    "refine_primary_verification_scope",
     "run_primary_verification",
     "validate_brief_gene_entry",
 ]

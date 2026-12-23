@@ -81,6 +81,7 @@ from ._claim_stream import (
     resolve_stdio_plan_for_tool,
     seed_verification_state,
 )
+from .formatting._c3_rebind import rebind_primary_run_for_cited_payload
 from .formatting.models import (
     formatted_result_to_dict,
     with_claim_evidence_artifact,
@@ -291,6 +292,8 @@ def _public_result_for_tool(
     arguments: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Project formatted output and inline claim-evidence artifacts for V2."""
+    if is_cited_tool(tool_name):
+        rebind_primary_run_for_cited_payload(value)
     formatted = format_tool_result(tool_name, value, arguments=arguments)
     result: dict[str, Any] = {"formatted": formatted_result_to_dict(formatted)}
     return {

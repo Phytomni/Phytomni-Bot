@@ -121,6 +121,13 @@ def default_claim_evidence_storage_root(db_path: str | Path) -> Path:
     return Path(db_path).resolve().parent / DEFAULT_CLAIM_EVIDENCE_STORAGE_DIR
 
 
+def default_claim_evidence_store(db_path: str | Path) -> ClaimEvidenceStore:
+    """Return a ClaimEvidenceStore co-located beside ``db_path``."""
+    return ClaimEvidenceStore(
+        db_path, default_claim_evidence_storage_root(db_path)
+    )
+
+
 def claim_evidence_delivery_ref(verification_id: str, view_id: str) -> str:
     """Return the opaque server-side delivery reference for one C3 view."""
     return f"{CLAIM_EVIDENCE_DELIVERY_PREFIX}{verification_id}:{view_id}"
@@ -438,6 +445,7 @@ __all__ = [
     "chain_first_chunk",
     "claim_evidence_delivery_ref",
     "default_claim_evidence_storage_root",
+    "default_claim_evidence_store",
     "fetch_authorized_view_row",
     "handle_claim_evidence_content",
     "has_c3_query_args",

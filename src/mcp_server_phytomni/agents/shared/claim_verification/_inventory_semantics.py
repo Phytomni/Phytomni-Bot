@@ -17,6 +17,15 @@ from .types import ClaimProposal
 CITATION_GROUP_RE: Final[re.Pattern[str]] = re.compile(
     r"\[([^\[\]\n]{1,64})\]"
 )
+DOC_PREFIX_ITEM_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:document|doc)[:\s]*(\d+)$",
+    re.IGNORECASE,
+)
+SUP_CITATION_RE: Final[re.Pattern[str]] = re.compile(
+    r"<sup(?:\s[^>]*)?>(\d+(?:\s*[-–]\s*\d+)?"
+    r"(?:\s*,\s*\d+(?:\s*[-–]\s*\d+)?)*)</sup>",
+    re.IGNORECASE,
+)
 NUMERIC_RANGE_RE: Final[re.Pattern[str]] = re.compile(
     r"^(\d+)\s*[-–]\s*(\d+)$"
 )
@@ -224,11 +233,15 @@ def _is_citation_bracket(
         return False
     if f"[{inner}]" in known_refs or stripped in known_refs:
         return True
-    if CITATION_LIKE_RE.fullmatch(stripped):
+    if CITATION_LIKE_RE.fullmatch(stripped) or DOC_PREFIX_ITEM_RE.fullmatch(
+        stripped
+    ):
         return True
     parts = [p.strip() for p in re.split(r"[,;]", stripped) if p.strip()]
     return len(parts) > 1 and all(
-        NUMERIC_RANGE_RE.fullmatch(part) or CITATION_LIKE_RE.fullmatch(part)
+        NUMERIC_RANGE_RE.fullmatch(part)
+        or CITATION_LIKE_RE.fullmatch(part)
+        or DOC_PREFIX_ITEM_RE.fullmatch(part)
         for part in parts
     )
 
@@ -244,6 +257,7 @@ def clean_claim_text(
         return match.group(0)
 
     cleaned = CITATION_GROUP_RE.sub(_replace, text)
+    cleaned = SUP_CITATION_RE.sub("", cleaned)
     cleaned = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", cleaned)
     return _MULTI_SPACE_RE.sub(" ", cleaned).strip()
 

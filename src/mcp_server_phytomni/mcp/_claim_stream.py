@@ -18,7 +18,7 @@ from ..agents.review.claim_review_publisher import (
 from ..agents.shared.claim_verification._primary_hooks import (
     PrimaryVerificationContext,
     current_primary_verification,
-    primary_verification_scope,
+    refine_primary_verification_scope,
 )
 from ..agents.shared.claim_verification.request import (
     ClarificationRequiredError,
@@ -50,6 +50,7 @@ from ._claim_resources import (
     DEFAULT_CLAIM_RESOURCE_REGISTRY,
     ClaimResourceRegistry,
 )
+from .formatting._c3_rebind import rebind_run_for_cited_payload
 from .formatting._claim_delivery_codec import (
     extract_v2_delivery_mapping,
     is_v2_claim_delivery,
@@ -353,7 +354,12 @@ def attach_recorded_delivery(
     ):
         return payload
     cfg = config if config is not None else DeliveryAttachmentConfig()
-    encoded = encode_and_register_run(active_ctx.recorded_runs[-1], cfg)
+    latest_run = rebind_run_for_cited_payload(
+        active_ctx.recorded_runs[-1], payload
+    )
+    if latest_run is not active_ctx.recorded_runs[-1]:
+        active_ctx.recorded_runs[-1] = latest_run
+    encoded = encode_and_register_run(latest_run, cfg)
     updated_choices = list(choices)
     updated_first = dict(first)
     updated_msg = dict(msg)
@@ -428,16 +434,11 @@ def mcp_verification_scope(
     """Bind primary verification scope (and real Review store when absent)."""
     resolved_access = _canonical_access(access, "mcp-local")
     with ExitStack() as stack:
-        active_primary = current_primary_verification()
-        if active_primary is None:
-            active_primary = stack.enter_context(
-                primary_verification_scope(
-                    PrimaryVerificationContext(
-                        plan=plan,
-                        verify_kwargs={"access_context": resolved_access},
-                    )
-                )
+        active_primary = stack.enter_context(
+            refine_primary_verification_scope(
+                plan=plan, access=resolved_access
             )
+        )
         if agent == "review" and current_review_publisher() is None:
             db_path = resolve_tasks_db_path()
             store = ClaimEvidenceStore(

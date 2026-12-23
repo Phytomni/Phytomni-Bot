@@ -19,6 +19,7 @@ from ..public_agent_catalog import (
     public_agent_spec,
 )
 from ..storage.path_policy import IdFactory
+from ._execution_c3_http_v2 import default_claim_evidence_store
 from .execution_drivers_v2 import CANONICAL_DRIVER_TYPES
 from .execution_entrypoint_v2 import invoke_public_agent_operation
 from .execution_event_flags import execution_log_artifact_enabled
@@ -328,6 +329,9 @@ class DomainTerminalReconciler:
                     else None
                 ),
                 json_artifact_store=SQLiteExecutionJsonArtifactStore(
+                    self._reservations.db_path
+                ),
+                claim_evidence_store=default_claim_evidence_store(
                     self._reservations.db_path
                 ),
             )

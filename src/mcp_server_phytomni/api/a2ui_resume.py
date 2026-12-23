@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 
+from ..agents.review.claim_review_publisher import current_review_publisher
 from ..agents.shared.a2ui import (
     A2uiActionEnvelope,
     action_to_resume_payload,
@@ -48,6 +50,10 @@ from ..runtime.run_registry import (
     RunRegistry,
 )
 from . import run_lifecycle
+from ._c3_channel_hooks import (
+    resolve_http_access_context,
+    review_c3_runtime_scope,
+)
 from .a2ui_projection import (
     ReviewSurfaceProjectionError,
     chat_interrupt_body,
@@ -539,6 +545,24 @@ def _record_terminal_resume(
     )
 
 
+def _review_resume_scope(
+    db_path: str,
+    owner: str,
+    run_id: str,
+    persistence: Any,
+    *,
+    is_review: bool = True,
+) -> Any:
+    if not is_review or current_review_publisher() is not None:
+        return nullcontext()
+    return review_c3_runtime_scope(
+        db_path,
+        owner,
+        run_id=run_id,
+        access=resolve_http_access_context(owner, persistence),
+    )
+
+
 async def resume_a2ui_run(
     *,
     run_id: str,
@@ -563,44 +587,53 @@ async def resume_a2ui_run(
         else ()
     )
     db_path = dependencies.persistence.tasks_db_path()
-    final_state, last_step = await _invoke_resume_tracked(
+    with _review_resume_scope(
         db_path,
-        context.agent,
-        body.action_id,
-        context.surface,
-        _GraphResumeRequest(
-            run_id=run_id,
-            graph=context.graph,
-            payload=context.resume_payload,
-            resume_graph=dependencies.graphs.resume_graph,
-            failure_detail="a2ui resume failed",
-        ),
-    )
-    interrupt_after = detect_interrupt(final_state, run_id)
-    if interrupt_after is not None:
-        return _settled_action_interrupt(
-            run_id=run_id,
-            context=context,
-            interrupt=redact_attachment_references(
-                interrupt_after, references
+        context.owner,
+        run_id,
+        dependencies.persistence,
+        is_review=(context.agent == "review"),
+    ):
+        final_state, last_step = await _invoke_resume_tracked(
+            db_path,
+            context.agent,
+            body.action_id,
+            context.surface,
+            _GraphResumeRequest(
+                run_id=run_id,
+                graph=context.graph,
+                payload=context.resume_payload,
+                resume_graph=dependencies.graphs.resume_graph,
+                failure_detail="a2ui resume failed",
             ),
         )
+        interrupt_after = detect_interrupt(final_state, run_id)
+        if interrupt_after is not None:
+            return _settled_action_interrupt(
+                run_id=run_id,
+                context=context,
+                interrupt=redact_attachment_references(
+                    interrupt_after, references
+                ),
+            )
 
-    _record_terminal_resume(
-        db_path=db_path,
-        run_id=run_id,
-        agent=context.agent,
-        operation_id=body.action_id,
-        info=(context.surface, context.resume_payload, last_step),
-    )
-    result = redact_attachment_references(
-        await _terminal_action_result(
-            context=context,
-            final_state=final_state,
-            format_review_result=dependencies.persistence.format_review_result,
-        ),
-        references,
-    )
+        _record_terminal_resume(
+            db_path=db_path,
+            run_id=run_id,
+            agent=context.agent,
+            operation_id=body.action_id,
+            info=(context.surface, context.resume_payload, last_step),
+        )
+        result = redact_attachment_references(
+            await _terminal_action_result(
+                context=context,
+                final_state=final_state,
+                format_review_result=(
+                    dependencies.persistence.format_review_result
+                ),
+            ),
+            references,
+        )
     response_result = result if debug else strip_agent_result(result)
     return (
         run_lifecycle.agent_run_response(
@@ -761,47 +794,50 @@ async def resume_review_run(
         f"review-resume:{content_digest(resume_payload)}"
     )
     db_path = dependencies.persistence.tasks_db_path()
-    final_state, last_step = await _invoke_resume_tracked(
-        db_path,
-        "review",
-        op_id,
-        prior_surface,
-        _GraphResumeRequest(
-            run_id=thread_id,
-            graph=graph,
-            payload=resume_payload,
-            resume_graph=dependencies.graphs.resume_graph,
-            failure_detail="review resume failed",
-        ),
-    )
-    interrupt = detect_interrupt(final_state, thread_id)
-    if interrupt is not None:
-        return _review_reinterrupt_response(
-            context=context,
-            thread_id=thread_id,
-            interrupt=redact_attachment_references(interrupt, references),
+    with _review_resume_scope(
+        db_path, context.owner, thread_id, dependencies.persistence
+    ):
+        final_state, last_step = await _invoke_resume_tracked(
+            db_path,
+            "review",
+            op_id,
+            prior_surface,
+            _GraphResumeRequest(
+                run_id=thread_id,
+                graph=graph,
+                payload=resume_payload,
+                resume_graph=dependencies.graphs.resume_graph,
+                failure_detail="review resume failed",
+            ),
         )
-    _record_terminal_resume(
-        db_path=db_path,
-        run_id=thread_id,
-        agent="review",
-        operation_id=op_id,
-        info=(prior_surface, resume_payload, last_step),
-    )
-    result = redact_attachment_references(
-        {
-            **(
-                await dependencies.persistence.format_review_result(
-                    final_state
-                )
-            ),
-            "a2ui": submitted_a2ui_value(
-                prior_surface,
-                {"approved": payload.approved},
-            ),
-        },
-        references,
-    )
+        interrupt = detect_interrupt(final_state, thread_id)
+        if interrupt is not None:
+            return _review_reinterrupt_response(
+                context=context,
+                thread_id=thread_id,
+                interrupt=redact_attachment_references(interrupt, references),
+            )
+        _record_terminal_resume(
+            db_path=db_path,
+            run_id=thread_id,
+            agent="review",
+            operation_id=op_id,
+            info=(prior_surface, resume_payload, last_step),
+        )
+        result = redact_attachment_references(
+            {
+                **(
+                    await dependencies.persistence.format_review_result(
+                        final_state
+                    )
+                ),
+                "a2ui": submitted_a2ui_value(
+                    prior_surface,
+                    {"approved": payload.approved},
+                ),
+            },
+            references,
+        )
     return (
         review_run_body(
             ReviewExecution(

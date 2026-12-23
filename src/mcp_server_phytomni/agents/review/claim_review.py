@@ -628,6 +628,16 @@ async def prepare_approval_interrupt(
     }
 
 
+def _record_review_run(run: VerificationRun) -> None:
+    active_ctx = current_primary_verification()
+    if active_ctx is None:
+        return
+    if active_ctx.recorded_runs:
+        active_ctx.recorded_runs[-1] = run
+    else:
+        active_ctx.recorded_runs.append(run)
+
+
 def rebind_follow_up_draft(
     agent: Any,
     state: Mapping[str, Any],
@@ -644,6 +654,7 @@ def rebind_follow_up_draft(
     if snap is None or snap.run is None or snap.run.answer is None:
         return {}
     if formatted_text == snap.run.answer.text:
+        _record_review_run(snap.run)
         return {}
     curr_map = extract_review_raw_citation_bindings(
         formatted_text, ordered_doc_list
@@ -678,6 +689,7 @@ def rebind_follow_up_draft(
         )
         or rebound_snap
     )
+    _record_review_run(rebound)
     return {
         "c3_review_outcome": _build_outcome_from_snapshot(
             rebound_snap,

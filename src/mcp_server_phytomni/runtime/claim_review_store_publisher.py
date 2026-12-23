@@ -120,6 +120,11 @@ def _serialize_run_meta(run: VerificationRun) -> str:
         "answer_agent": (
             run.answer.agent if run.answer is not None else "review"
         ),
+        "raw_citation_map": (
+            [list(pair) for pair in run.answer.raw_citation_map]
+            if run.answer is not None
+            else []
+        ),
         "inventory_status": (
             run.inventory.inventory_status
             if run.inventory is not None
@@ -139,6 +144,27 @@ def _serialize_run_meta(run: VerificationRun) -> str:
         ),
     }
     return json.dumps(payload, separators=(",", ":"))
+
+
+def _reconstruct_frozen(
+    meta: dict[str, Any],
+    row: Sequence[Any],
+    bundle: EvidenceBundle | None,
+) -> FrozenAnswer | None:
+    if bundle is None:
+        return None
+    raw_map = tuple(
+        (str(pair[0]), str(pair[1]))
+        for pair in (meta.get("raw_citation_map") or ())
+        if isinstance(pair, (list, tuple)) and len(pair) == 2
+    )
+    return FrozenAnswer(
+        answer_identity=bundle.answer_identity,
+        text=str(meta.get("answer_text", "")),
+        answer_sha256=str(row[4]),
+        agent=meta.get("answer_agent", "review"),
+        raw_citation_map=raw_map,
+    )
 
 
 def _reconstruct_run(
@@ -173,16 +199,7 @@ def _reconstruct_run(
             locked_at_routing=bool(p_raw["locked_at_routing"]),
         ),
     )
-    frozen = (
-        FrozenAnswer(
-            answer_identity=bundle.answer_identity,
-            text=str(meta.get("answer_text", "")),
-            answer_sha256=str(row[4]),
-            agent=meta.get("answer_agent", "review"),
-        )
-        if bundle is not None
-        else None
-    )
+    frozen = _reconstruct_frozen(meta, row, bundle)
     inv_items = bundle.claim_inventory if bundle is not None else ()
     ev_rows = bundle.claim_evidence if bundle is not None else ()
     inv_status = (
@@ -190,10 +207,9 @@ def _reconstruct_run(
         if bundle is not None
         else meta.get("inventory_status", "not_collected")
     )
-    delivery_status = row[10]
     assessment = (
         DeliveryAssessment(
-            status=delivery_status,
+            status=row[10],
             verification_gap=row[11],
             human_approved=bool(row[13]),
             unverified_original_citation_count=int(
@@ -201,7 +217,7 @@ def _reconstruct_run(
             ),
             required_verification=bool(row[12]),
         )
-        if delivery_status is not None
+        if row[10] is not None
         else None
     )
     delivery = Delivery(

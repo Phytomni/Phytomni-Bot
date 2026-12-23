@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ...public_agent_catalog import public_agent_spec
+from ...runtime._execution_c3_http_v2 import default_claim_evidence_store
 from ...runtime._execution_c3_recheck import validate_v2_admission_recheck
 from ...runtime.decision_events import (
     latest_decision_event,
@@ -482,6 +483,9 @@ def _register_cancel_route(
                 else None
             ),
             json_artifact_store=SQLiteExecutionJsonArtifactStore(
+                dependencies.tasks_db_path()
+            ),
+            claim_evidence_store=default_claim_evidence_store(
                 dependencies.tasks_db_path()
             ),
         )

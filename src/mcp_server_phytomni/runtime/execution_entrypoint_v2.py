@@ -24,6 +24,7 @@ from inspect import Parameter, Signature
 from typing import Any, NotRequired, TypedDict, Unpack
 
 from ..public_agent_catalog import Driver, public_agent_spec
+from ._execution_c3_http_v2 import default_claim_evidence_store
 from ._execution_c3_recheck import guard_entrypoint_recheck
 from .async_iterator_v2 import close_async_iterator
 from .execution_drivers_v2 import CANONICAL_DRIVER_TYPES
@@ -566,6 +567,7 @@ def _build_runtime(
             else None
         ),
         json_artifact_store=SQLiteExecutionJsonArtifactStore(db_path),
+        claim_evidence_store=default_claim_evidence_store(db_path),
     )
 
 
