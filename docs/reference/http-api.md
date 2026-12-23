@@ -521,11 +521,21 @@ keeps operator probes and does not repeat the full list.
   catalog keys are rejected before any OBS write.
 
 - **Method:** `POST`
+  **Path:** `/v1/relay/analysis/prebind`
+  **Auth:** relay
+  **Purpose:** Operator-attested prebind endpoint for isolated analysis runs;
+  binds authenticated owner scope, `StartKey`, generation, contract digest,
+  expiry, and operator-owned `APP_ID` mapping without trusting caller app IDs.
+
+- **Method:** `POST`
   **Path:** `/v1/relay/analysis/tasks`
   **Auth:** relay
   **Purpose:** Analysis-platform submit relay (envelope); injects the operator
   IAM `X-Auth-Token` for the analysis region and maps the child
-  `compute_resource` tier to the operator-owned `APP_ID`.
+  `compute_resource` tier to the operator-owned `APP_ID`. When a prebind proof
+  is supplied via `X-Phytomni-Prebind-Proof` or `prebind_proof`, verifies it
+  against the live operator binding before forwarding and rejects drift with
+  HTTP 409.
 
 - **Method:** `GET`
   **Path:** `/v1/relay/analysis/{task_id}`

@@ -31,6 +31,18 @@ from ...auth.iam import get_token
 from ...common.relay_client import is_opaque_relay_text
 from ...config.defaults import ApiConfig, DeepGenomeConfig
 from ...config.settings import get_sensitive_config
+from ...runtime.genome_execution.platform import (
+    RELAY_ISOLATED_HEADER,
+    RELAY_PREBIND_HEADER,
+    PlatformPrebindError,
+    RelayMintContext,
+    RelayPrebindContext,
+    RelayVerifyContext,
+    extract_relay_prebind_token,
+    get_relay_authority,
+    mint_relay_prebind_proof,
+    verify_relay_prebind_request,
+)
 from ...runtime.outbound import OutboundPoolName
 from ...runtime.outbound.lifecycle import resolve_deployment_manifest_summary
 from ...runtime.request_context import current_request_id
@@ -310,6 +322,99 @@ def _platform_relay_handler(
     return _handler
 
 
+def _prebind_now_epoch() -> int:
+    """Return the current integer UTC epoch seconds for prebind checks."""
+    return int(time.time())
+
+
+def _analysis_prebind_handler() -> Callable[..., Awaitable[Response]]:
+    """Build the operator-attested prebind handler for isolated analysis."""
+
+    async def _handler(
+        request: Request,
+        principal: ApiPrincipal = Depends(require_relay_access("analysis")),
+    ) -> Response:
+        started = time.monotonic()
+        config = ApiConfig()
+        body = await read_relay_body(request, config.RELAY_REQUEST_MAX_BYTES)
+        try:
+            proof = mint_relay_prebind_proof(
+                body,
+                RelayMintContext(
+                    owner_id=principal.user_id,
+                    key_prefix=principal.key_prefix,
+                    config=DeepGenomeConfig(),
+                    now=_prebind_now_epoch(),
+                    authority=get_relay_authority(),
+                ),
+            )
+        except PlatformPrebindError as exc:
+            raise HTTPException(
+                status_code=exc.status_code, detail=exc.code
+            ) from None
+        entry = RelayAuditRecord(
+            request_id=current_request_id() or "",
+            user_id=principal.user_id,
+            key_prefix=principal.key_prefix,
+            service="analysis",
+            operation="analysis_prebind",
+            status_code=200,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            request_body=json.dumps(
+                {
+                    "compute_resource": proof.compute_resource,
+                    "generation": proof.generation,
+                }
+            ),
+        )
+        get_audit_store(config.RELAY_AUDIT_DB_PATH).record(entry)
+        return JSONResponse({"prebind_proof": proof.to_dict()})
+
+    return _handler
+
+
+def _extract_analysis_prebind(
+    request: Request, body: bytes
+) -> tuple[bytes, RelayPrebindContext | None]:
+    """Extract and strip an optional prebind envelope from an analysis POST."""
+    try:
+        return extract_relay_prebind_token(
+            body,
+            header_value=request.headers.get(RELAY_PREBIND_HEADER),
+            isolated_header=request.headers.get(RELAY_ISOLATED_HEADER),
+        )
+    except PlatformPrebindError as exc:
+        raise HTTPException(
+            status_code=exc.status_code, detail=exc.code
+        ) from None
+
+
+def _verify_analysis_prebind(
+    context: RelayPrebindContext | None,
+    bound_body: bytes,
+    principal: ApiPrincipal,
+) -> None:
+    """Reject prebound analysis submits if proof or operator app drifted."""
+    if context is None:
+        return
+    try:
+        verify_relay_prebind_request(
+            context,
+            bound_body,
+            RelayVerifyContext(
+                owner_scope=f"{principal.user_id}:{principal.key_prefix}",
+                owner_id=principal.user_id,
+                config=DeepGenomeConfig(),
+                now=_prebind_now_epoch(),
+                authority=get_relay_authority(),
+            ),
+        )
+    except PlatformPrebindError as exc:
+        raise HTTPException(
+            status_code=exc.status_code, detail=exc.code
+        ) from None
+
+
 def _research_analysis_relay_handler(
     spec: _PlatformRelaySpec,
 ) -> Callable[..., Awaitable[Response]]:
@@ -323,7 +428,9 @@ def _research_analysis_relay_handler(
         config = ApiConfig()
         body = await read_relay_body(request, config.RELAY_REQUEST_MAX_BYTES)
         body = _unwrap_research_analysis_body(body, principal, grant_store)
+        body, prebind_ctx = _extract_analysis_prebind(request, body)
         body = _bind_operator_analysis_app(body)
+        _verify_analysis_prebind(prebind_ctx, body, principal)
         return await _forward_platform_body(
             request=request,
             body=body,
@@ -758,6 +865,9 @@ def create_relay_router() -> APIRouter:
         )
 
     router.add_api_route("/bi/query", _bi_query_handler(), methods=["POST"])
+    router.add_api_route(
+        "/analysis/prebind", _analysis_prebind_handler(), methods=["POST"]
+    )
 
     # Registered after the literal /analysis/tasks submit route so a POST to
     # it matches the submit, not the {task_id} param route.

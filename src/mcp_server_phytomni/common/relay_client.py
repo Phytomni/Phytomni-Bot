@@ -33,6 +33,11 @@ from ..api.research_capabilities import (
 )
 from ..config.defaults import ServerConfig
 from ..config.settings import SensitiveConfig, get_sensitive_config
+from ..runtime.genome_execution.platform import (
+    PlatformPrebindError,
+    PrebindProof,
+    decode_relay_prebind_response,
+)
 from ..runtime.outbound import OutboundPoolName, current_outbound_runtime
 from ..runtime.outbound._egress_gate import relay_gateway_hop
 from ..storage.research_objects import (
@@ -390,6 +395,32 @@ class RelayClient:
         except (TypeError, ValueError, KeyError):
             raise McpError(
                 ErrorData(code=INTERNAL_ERROR, message=_RESEARCH_GRANT_MESSAGE)
+            ) from None
+
+    async def prebind_analysis(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        request_timeout: float | None = None,
+    ) -> PrebindProof:
+        """Request an operator-attested prebind proof before staging."""
+        response = await self.post_json(
+            "analysis/prebind",
+            dict(payload),
+            pool=OutboundPoolName.RELAY_CONTROL,
+            options=RelayRequestOptions(
+                message="relay analysis prebind failed",
+                request_timeout=request_timeout,
+            ),
+        )
+        try:
+            return decode_relay_prebind_response(response)
+        except PlatformPrebindError:
+            raise McpError(
+                ErrorData(
+                    code=INTERNAL_ERROR,
+                    message="relay analysis prebind failed",
+                )
             ) from None
 
     async def put_obs_object(
