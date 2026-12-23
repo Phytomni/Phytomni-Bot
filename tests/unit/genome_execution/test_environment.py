@@ -722,6 +722,7 @@ def test_bootstrap_is_stdlib_only_no_bot_imports() -> None:
         "build",
         "layout",
         "manifest",
+        "snapshot",
     }
     for mod_path in (
         BOOTSTRAP_MODULE,
