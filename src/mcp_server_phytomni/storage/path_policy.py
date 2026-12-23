@@ -7,25 +7,59 @@
 Classes: PathPolicyError, IdFactory, RunIdentity.
 Functions: resolve_user_id, safe_path_segment, run_root_key, task_root_key,
     task_output_key, shared_output_key, shared_job_output_key, task_tmp_key,
-    task_downloads_key.
+    task_downloads_key, create_start_key, private_workspace_root_key.
 """
 
 from __future__ import annotations
 
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from secrets import token_hex
 
 from ..config.relay_mode import relay_mode_enabled
 
+__all__ = [
+    "AGENT_DATA_ROOT",
+    "DEFAULT_USER_ID",
+    "EXECUTION_WORKSPACES_ROOT",
+    "USER_DATA_ROOT",
+    "IdFactory",
+    "PathPolicyError",
+    "RunIdentity",
+    "StartKey",
+    "create_start_key",
+    "private_workspace_root_key",
+    "resolve_user_id",
+    "run_root_key",
+    "safe_path_segment",
+    "shared_job_output_key",
+    "shared_output_key",
+    "task_downloads_key",
+    "task_output_key",
+    "task_root_key",
+    "task_tmp_key",
+]
+
 DEFAULT_USER_ID = "anonymous"
 AGENT_DATA_ROOT = "agent_data"
 USER_DATA_ROOT = f"{AGENT_DATA_ROOT}/user_data"
+EXECUTION_WORKSPACES_ROOT = "isolated_workspaces"
 
 _SAFE_SEGMENT_PATTERN = re.compile(r"[^A-Za-z0-9_.-]+")
+_START_SEGMENT_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,179}$")
+_START_KEY_FIELDS = frozenset(
+    {
+        "attempt_seq",
+        "child_id",
+        "dispatch_key",
+        "generation",
+        "owner_id",
+        "run_id",
+    }
+)
 
 
 class PathPolicyError(ValueError):
@@ -365,3 +399,205 @@ def task_downloads_key(identity: RunIdentity, task: str) -> str:
 def _contains_path_separator(value: str) -> bool:
     """Return whether a value contains path separators."""
     return "/" in value or "\\" in value
+
+
+def _validate_start_segment(value: object, field_name: str) -> str:
+    """Validate one strict, traversal-free execution start segment."""
+    if not isinstance(value, str):
+        raise PathPolicyError(f"{field_name} must be a string")
+    if (
+        not value
+        or value != value.strip()
+        or _contains_path_separator(value)
+        or ".." in value
+        or not _START_SEGMENT_PATTERN.fullmatch(value)
+    ):
+        raise PathPolicyError(f"Unsafe {field_name}: {value!r}")
+    return value
+
+
+def _validate_positive_int(value: object, field_name: str) -> int:
+    """Validate a strict positive integer while rejecting booleans."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise PathPolicyError(
+            f"{field_name} must be a positive int, got {value!r}"
+        )
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class StartKey:
+    """Immutable, non-rebindable identity for one actual execution start.
+
+    Attributes:
+        owner_id: Sanitized tenant/user identifier owning this execution.
+        run_id: Traceable parent workflow run identifier.
+        child_id: Traceable logical child-task identifier under ``run_id``.
+        attempt_seq: Strict positive execution attempt sequence number.
+        generation: Strict positive authorization generation number.
+        dispatch_key: Unique per-start dispatch token preventing reuse.
+    """
+
+    owner_id: str
+    run_id: str
+    child_id: str
+    attempt_seq: int
+    generation: int
+    dispatch_key: str
+
+    def __post_init__(self) -> None:
+        """Validate every field eagerly so instances stay canonical."""
+        _validate_start_segment(self.owner_id, "owner_id")
+        _validate_start_segment(self.run_id, "run_id")
+        _validate_start_segment(self.child_id, "child_id")
+        _validate_positive_int(self.attempt_seq, "attempt_seq")
+        _validate_positive_int(self.generation, "generation")
+        _validate_start_segment(self.dispatch_key, "dispatch_key")
+
+    def to_dict(self) -> dict[str, str | int]:
+        """Serialize this start key to a neutral JSON-compatible dict."""
+        return {
+            "attempt_seq": self.attempt_seq,
+            "child_id": self.child_id,
+            "dispatch_key": self.dispatch_key,
+            "generation": self.generation,
+            "owner_id": self.owner_id,
+            "run_id": self.run_id,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: object) -> StartKey:
+        """Strictly parse a neutral mapping into an immutable StartKey."""
+        if not isinstance(raw, Mapping) or not all(
+            isinstance(key, str) for key in raw
+        ):
+            raise PathPolicyError("StartKey payload must be a JSON object")
+        keys = set(raw.keys())
+        missing = sorted(_START_KEY_FIELDS - keys)
+        if missing:
+            raise PathPolicyError(f"StartKey missing field: {missing[0]}")
+        extra = sorted(keys - _START_KEY_FIELDS)
+        if extra:
+            raise PathPolicyError(f"StartKey unknown field: {extra[0]}")
+        return cls(
+            owner_id=_validate_start_segment(raw["owner_id"], "owner_id"),
+            run_id=_validate_start_segment(raw["run_id"], "run_id"),
+            child_id=_validate_start_segment(raw["child_id"], "child_id"),
+            attempt_seq=_validate_positive_int(
+                raw["attempt_seq"], "attempt_seq"
+            ),
+            generation=_validate_positive_int(raw["generation"], "generation"),
+            dispatch_key=_validate_start_segment(
+                raw["dispatch_key"], "dispatch_key"
+            ),
+        )
+
+    @classmethod
+    def create(
+        cls,
+        identity: RunIdentity,
+        *,
+        child_label: str = "child",
+        attempt_seq: int = 1,
+        generation: int = 1,
+        id_factory: IdFactory | None = None,
+    ) -> StartKey:
+        """Derive a traceable start key from ``RunIdentity`` and ``IdFactory``.
+
+        Args:
+            identity: Parent workflow run identity.
+            child_label: Readable label used when minting a new child ID.
+            attempt_seq: Strict positive attempt sequence number.
+            generation: Strict positive authorization generation number.
+            id_factory: Optional factory for deterministic test IDs.
+
+        Returns:
+            StartKey: New immutable, non-rebindable start identity.
+        """
+        factory = id_factory or IdFactory()
+        safe_label = safe_path_segment(child_label, "child")
+        resolved_child = identity.scoped_id("child", safe_label)
+        attempt_val = _validate_positive_int(attempt_seq, "attempt_seq")
+        gen_val = _validate_positive_int(generation, "generation")
+        dispatch_key = factory.new_id(
+            "dispatch",
+            safe_label,
+            f"a{attempt_val}",
+            f"g{gen_val}",
+        )
+        return cls(
+            owner_id=identity.user_id,
+            run_id=identity.run_id,
+            child_id=resolved_child,
+            attempt_seq=attempt_val,
+            generation=gen_val,
+            dispatch_key=dispatch_key,
+        )
+
+    def next_attempt(
+        self,
+        *,
+        generation: int | None = None,
+        id_factory: IdFactory | None = None,
+    ) -> StartKey:
+        """Mint a fresh replacement start key preserving logical child scope.
+
+        Increments ``attempt_seq``, optionally advances ``generation``, and
+        generates a new unique ``dispatch_key`` so replacement instances never
+        reuse the prior execution's backing root.
+        """
+        factory = id_factory or IdFactory()
+        next_seq = self.attempt_seq + 1
+        next_gen = (
+            self.generation + 1
+            if generation is None
+            else _validate_positive_int(generation, "generation")
+        )
+        dispatch_key = factory.new_id(
+            "dispatch",
+            f"a{next_seq}",
+            f"g{next_gen}",
+        )
+        return StartKey(
+            owner_id=self.owner_id,
+            run_id=self.run_id,
+            child_id=self.child_id,
+            attempt_seq=next_seq,
+            generation=next_gen,
+            dispatch_key=dispatch_key,
+        )
+
+
+def create_start_key(
+    identity: RunIdentity,
+    *,
+    child_label: str = "child",
+    attempt_seq: int = 1,
+    generation: int = 1,
+    id_factory: IdFactory | None = None,
+) -> StartKey:
+    """Create a traceable, non-rebindable execution :class:`StartKey`."""
+    return StartKey.create(
+        identity,
+        child_label=child_label,
+        attempt_seq=attempt_seq,
+        generation=generation,
+        id_factory=id_factory,
+    )
+
+
+def private_workspace_root_key(start: StartKey) -> str:
+    """Return the unique private writable backing root key for ``start``.
+
+    Includes every identity component so initial attempts, replacements,
+    sibling children, and independent requests sharing a content fingerprint
+    never collide on underlying backing storage.
+    """
+    if not isinstance(start, StartKey):
+        raise PathPolicyError("start must be a StartKey instance")
+    return (
+        f"{EXECUTION_WORKSPACES_ROOT}/{start.owner_id}/{start.run_id}/"
+        f"{start.child_id}/"
+        f"attempt-{start.attempt_seq}-gen-{start.generation}-"
+        f"{start.dispatch_key}"
+    )
