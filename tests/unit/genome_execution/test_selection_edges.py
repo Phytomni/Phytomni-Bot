@@ -730,26 +730,27 @@ def test_user_confirmation_no_deadline_extension_and_guards(
             DEADLINE + 20,
         )
 
-    # Confirmation past late_delivery_cutoff rejected (no extension).
-    with (
-        ledger.transaction() as tx,
-        pytest.raises(
-            SelectionError, match="confirmation_after_late_delivery_cutoff"
-        ),
-    ):
-        confirm_user_choice(
-            tx,
-            UserChoiceDecision(
-                owner_id=OWNER,
-                parent_id=PARENT_ID,
-                child_id="c-usr",
-                confirmation_key="conf-late",
-                selected_source_id="B",
-                expected_base_revision=tie.base_revision,
-                expected_manifest_digest=MANIFEST_DIGEST,
+    # Confirmation at or past late_delivery_cutoff rejected (no extension).
+    for expired_at in (LATE_CUTOFF, LATE_CUTOFF + 1):
+        with (
+            ledger.transaction() as tx,
+            pytest.raises(
+                SelectionError, match="confirmation_after_late_delivery_cutoff"
             ),
-            LATE_CUTOFF + 1,
-        )
+        ):
+            confirm_user_choice(
+                tx,
+                UserChoiceDecision(
+                    owner_id=OWNER,
+                    parent_id=PARENT_ID,
+                    child_id="c-usr",
+                    confirmation_key="conf-late",
+                    selected_source_id="B",
+                    expected_base_revision=tie.base_revision,
+                    expected_manifest_digest=MANIFEST_DIGEST,
+                ),
+                expired_at,
+            )
 
     # Valid confirmation locks B without extending any deadline/cutoff.
     decision = UserChoiceDecision(

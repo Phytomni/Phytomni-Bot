@@ -514,12 +514,16 @@ def _potential_beats_winner(ev: CandidateEval, winner: CandidateEval) -> bool:
         return False
     pot_opt = set(ev.covered_optional) | set(ev.pending_optional)
     win_opt = set(winner.covered_optional)
-    if len(pot_opt) > len(win_opt):
+    if len(pot_opt) > len(win_opt) or (
+        len(pot_opt) == len(win_opt) and pot_opt != win_opt
+    ):
         return True
-    return len(pot_opt) == len(win_opt) and (
-        ev.candidate.attempt_seq,
-        ev.candidate.generation,
-    ) > (winner.candidate.attempt_seq, winner.candidate.generation)
+    if pot_opt != win_opt:
+        return False
+    return (ev.candidate.attempt_seq, ev.candidate.generation) >= (
+        winner.candidate.attempt_seq,
+        winner.candidate.generation,
+    )
 
 
 def is_decisive_pending(

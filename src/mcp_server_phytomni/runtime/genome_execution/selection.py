@@ -464,10 +464,17 @@ def _unsettled_reasons(meta: _ChoiceMeta) -> tuple[str, ...]:
 def _conflict_outcome(
     meta: _ChoiceMeta, conflicts: tuple[str, ...]
 ) -> tuple[Choice, tuple[OptionDetail, ...]]:
-    options = (
-        tuple(ev for ev in meta.summary.evals if ev.covered_required)
-        or meta.summary.evals
-    )
+    options = tuple(ev for ev in meta.summary.evals if ev.covered_required)
+    if not options:
+        reasons = ["no_qualified_source", *conflicts]
+        reasons.extend(exc for _sid, exc in meta.summary.excluded)
+        base = _base_choice(
+            meta,
+            status=CHOICE_STATUS_GAP,
+            flags=(False, False, False, True),
+            reasons=tuple(reasons),
+        )
+        return base._replace(conflict_details=conflicts), ()
     opt_ids = tuple(sorted(ev.candidate.source_id for ev in options))
     base = _base_choice(
         meta,
@@ -678,13 +685,9 @@ def select(tx: Tx, candidates: Snapshot, now: int) -> Choice:
                 )
             )
             return existing.choice._replace(reason_codes=reasons)
-        # Never allow later notifications to push latest_selection_point out.
-        pinned_point = min(
-            bounds.latest_selection_point,
-            existing.choice.latest_selection_point,
-        )
+        # Pin the persisted latest_selection_point so digest and DB match.
         bounds = bounds._replace(
-            latest_selection_point=pinned_point,
+            latest_selection_point=existing.choice.latest_selection_point,
             verify_deliver_reserve=existing.choice.verify_deliver_reserve,
         )
     current_rev = existing.choice.base_revision if existing is not None else 0
@@ -722,16 +725,22 @@ def _check_confirm_containment(
         ):
             raise SelectionError("containment_breach_active", old.child_id)
     if table_exists(tx.conn, "ge_containment_holds"):
-        for digest in chosen.file_digests:
+        targets: tuple[str | None, ...] = chosen.file_digests or (None,)
+        for digest in targets:
+            bare = (
+                normalize_bare_digest(digest) if digest is not None else None
+            )
             if is_artifact_frozen(
                 tx,
                 artifact_id=None,
-                content_digest=normalize_bare_digest(digest),
+                content_digest=bare,
                 owner_id=old.owner_id,
                 child_id=old.child_id,
                 is_historical=True,
             ):
-                raise SelectionError("artifact_frozen_by_hold", digest)
+                raise SelectionError(
+                    "artifact_frozen_by_hold", digest or old.child_id
+                )
 
 
 def _validate_confirm_target(
@@ -751,10 +760,10 @@ def _validate_confirm_target(
                 "confirmation_key_conflict", decision.confirmation_key
             )
         raise SelectionError("selection_already_locked", old.child_id)
-    if now > old.late_delivery_cutoff:
+    if now >= old.late_delivery_cutoff:
         raise SelectionError(
             "confirmation_after_late_delivery_cutoff",
-            f"{now} > {old.late_delivery_cutoff}",
+            f"{now} >= {old.late_delivery_cutoff}",
         )
     if not old.needs_choice or old.status != CHOICE_STATUS_NEEDS_CHOICE:
         raise SelectionError("selection_not_awaiting_choice", old.status)

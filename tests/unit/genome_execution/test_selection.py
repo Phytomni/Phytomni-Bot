@@ -27,6 +27,9 @@ from mcp_server_phytomni.runtime.genome_execution import (
     Checked,
     GenomeLedger,
 )
+from mcp_server_phytomni.runtime.genome_execution._selection_models import (
+    compute_lock_digest,
+)
 from mcp_server_phytomni.runtime.genome_execution.exit_obligations import (
     confirm_exit_and_flush,
     ensure_exit_obligations_schema,
@@ -38,11 +41,15 @@ from mcp_server_phytomni.runtime.genome_execution.incidents import (
     ensure_incidents_schema,
 )
 from mcp_server_phytomni.runtime.genome_execution.selection import (
+    CHOICE_STATUS_GAP,
     Choice,
     SelectionError,
     Snapshot,
     SourceCandidate,
+    UserChoiceDecision,
     compute_latest_selection_point,
+    confirm_user_choice,
+    get_selection_choice,
     select,
 )
 from mcp_server_phytomni.runtime.genome_execution.supervision import (
@@ -784,3 +791,185 @@ def test_live_exit_ticket_and_containment_gates(tmp_path: Path) -> None:
     )
     assert after_exit.source == "A" and after_exit.locked is True
     _assert_d10_cutoff(ledger, clock)
+
+
+def test_earlier_point_keeps_pinned_digest_and_pending_ties(
+    tmp_path: Path,
+) -> None:
+    """Verify lock_digest stays consistent and pending ties trigger wait."""
+    ledger, _clock = _ledger(tmp_path)
+
+    # Finding 1: smaller latest_selection_point on re-evaluation must not
+    # diverge from persisted row or corrupt lock_digest.
+    a_pin = _cand("A", 2, "c-pin", "table")
+    b_wait = _cand("B", 1, "c-pin", "table", pending_items=("figure",))
+    waiting = _run_select(
+        ledger,
+        _make_snapshot(
+            (a_pin, b_wait),
+            child_id="c-pin",
+            latest_selection_point=LATEST_POINT,
+        ),
+        DEADLINE + 5,
+    )
+    assert waiting.waiting is True
+    assert waiting.latest_selection_point == LATEST_POINT
+
+    b_done = _cand("B", 1, "c-pin", "table", "figure")
+    locked = _run_select(
+        ledger,
+        _make_snapshot(
+            (a_pin, b_done),
+            child_id="c-pin",
+            latest_selection_point=DEADLINE + 20,
+        ),
+        DEADLINE + 15,
+    )
+    with ledger.transaction(readonly=True) as tx:
+        stored = get_selection_choice(tx, OWNER, PARENT_ID, "c-pin")
+    assert stored is not None and stored.locked is True
+    assert locked.latest_selection_point == LATEST_POINT
+    assert stored.latest_selection_point == LATEST_POINT
+    assert stored.lock_digest == locked.lock_digest
+    assert compute_lock_digest(stored) == stored.lock_digest
+
+    # Finding 2a: pending optional creating distinct optional-set tie waits.
+    opt_tie = _run_select(
+        ledger,
+        _make_snapshot(
+            (
+                _cand("A", 2, "c-otie", "table", "code"),
+                _cand(
+                    "B",
+                    1,
+                    "c-otie",
+                    "table",
+                    pending_optional_items=("notebook",),
+                ),
+            ),
+            child_id="c-otie",
+        ),
+        DEADLINE,
+    )
+    assert opt_tie.waiting is True and opt_tie.locked is False
+    assert opt_tie.pending_sources == ("B",)
+
+    # Finding 2b: pending optional matching equal (attempt_seq, gen) waits.
+    eq_tie = _run_select(
+        ledger,
+        _make_snapshot(
+            (
+                _cand("A", 1, "c-eqtie", "table", "code", generation=1),
+                _cand(
+                    "B",
+                    1,
+                    "c-eqtie",
+                    "table",
+                    generation=1,
+                    pending_optional_items=("code",),
+                ),
+            ),
+            child_id="c-eqtie",
+        ),
+        DEADLINE,
+    )
+    assert eq_tie.waiting is True and eq_tie.locked is False
+    assert eq_tie.pending_sources == ("B",)
+
+
+def test_conflict_without_required_coverage_and_empty_digest_hold(
+    tmp_path: Path,
+) -> None:
+    """Verify empty/zero-req conflicts yield gap and empty digests hit hold."""
+    ledger, _clock = _ledger(tmp_path)
+
+    # Finding 3a: conflict with no eligible candidates yields gap.
+    empty_conf = _run_select(
+        ledger,
+        _make_snapshot(
+            (),
+            child_id="c-cgap",
+            substantive_conflict=True,
+            conflict_reasons=("contradictory_input",),
+        ),
+        LATEST_POINT,
+    )
+    assert empty_conf.status == CHOICE_STATUS_GAP
+    assert empty_conf.has_gap is True and empty_conf.needs_choice is False
+    assert empty_conf.candidate_options == ()
+    assert empty_conf.conflict_details == ("contradictory_input",)
+
+    # Finding 3b: conflict with zero required coverage yields gap.
+    opt_only = _cand("A", 1, "c-czero", "code")
+    zero_conf = _run_select(
+        ledger,
+        _make_snapshot(
+            (opt_only,),
+            child_id="c-czero",
+            substantive_conflict=True,
+            conflict_reasons=("contradictory_opt",),
+        ),
+        LATEST_POINT,
+    )
+    assert zero_conf.status == CHOICE_STATUS_GAP
+    assert zero_conf.has_gap is True and zero_conf.needs_choice is False
+    assert zero_conf.candidate_options == ()
+    assert zero_conf.conflict_details == ("contradictory_opt",)
+
+    # Finding 3c: persisted empty-digest option still triggers open hold check.
+    tie = _run_select(
+        ledger,
+        _make_snapshot(
+            (
+                _cand("A", 1, "c-ehld", "table"),
+                _cand("B", 2, "c-ehld", "figure"),
+            ),
+            child_id="c-ehld",
+        ),
+        DEADLINE + 5,
+    )
+    with ledger.transaction() as tx:
+        ensure_incidents_schema(tx.conn)
+        tx.conn.execute(
+            "UPDATE ge_source_selections SET option_details_json = ? "
+            "WHERE owner_id = ? AND parent_id = ? AND child_id = ?",
+            (
+                '[{"source_id":"A","attempt_seq":1,"generation":1,'
+                '"dispatch_key":"dk-1","covered_required":["table"],'
+                '"covered_optional":[],"file_digests":[]}]',
+                OWNER,
+                PARENT_ID,
+                "c-ehld",
+            ),
+        )
+        tx.conn.execute(
+            "INSERT INTO ge_containment_holds ("
+            "hold_id, owner_id, parent_id, child_id, event_key, "
+            "classification, severity, status, stopped, stop_child, "
+            "stop_writers, retry_allowed, success_allowed, violation_count, "
+            "stopped_at, all_genome, scope_known, evidence_preserved, "
+            "quarantine_inflight, quarantine_published, reuse_disabled, "
+            "auto_retry_blocked, scientific_correction_bypassable, "
+            "siblings_deliverable, affected_children_json, "
+            "affected_parents_json, affected_volumes_json, "
+            "affected_grants_json, affected_runtime_versions_json, "
+            "affected_content_digests_json, affected_artifacts_json, "
+            "reason_codes_json, proof_digest, created_at, updated_at, "
+            "released_at"
+            ") VALUES ('h-all', ?, ?, 'c-ehld', 'evt-all', "
+            "'confirmed_breach', 'tier3_confirmed', 'open', 1, 1, 1, 0, 0, 1, "
+            "?, 1, 0, 1, 1, 1, 1, 1, 0, 0, '[]', '[]', '[]', '[]', '[]', "
+            "'[]', '[]', '[]', NULL, ?, ?, NULL)",
+            (OWNER, PARENT_ID, BASE_NOW, BASE_NOW, BASE_NOW),
+        )
+        dec = UserChoiceDecision(
+            OWNER,
+            PARENT_ID,
+            "c-ehld",
+            "ck-empty",
+            "A",
+            tie.base_revision,
+            MANIFEST_DIGEST,
+        )
+        with pytest.raises(SelectionError, match="artifact_frozen_by_hold"):
+            confirm_user_choice(tx, dec, DEADLINE + 10)
