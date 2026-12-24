@@ -209,17 +209,7 @@ class AnalystGraphMixin:
                 research_grant_sidecar=state.get("research_grant_sidecar"),
             ),
             identity_from_result=lambda value: str(value.get("task_id") or ""),
-            max_attempts=max(
-                1,
-                int(
-                    getattr(
-                        getattr(self, "analyst_config", None),
-                        "MAX_RETRIES",
-                        0,
-                    )
-                )
-                + 1,
-            ),
+            max_attempts=1,
         )
 
     def _submit_run_identity(self: Any) -> RunIdentity:
@@ -471,7 +461,10 @@ class AnalystGraphMixin:
                 "analysis/tasks",
                 relay_body,
                 pool=OutboundPoolName.ANALYSIS_CONTROL,
-                options=RelayRequestOptions(message="Failed to submit task"),
+                options=RelayRequestOptions(
+                    message="Failed to submit task",
+                    max_retries=0,
+                ),
             )
             logger.info(
                 "Submit (relay): job_name=%s task_id=%s output_dir=%s "
@@ -487,7 +480,6 @@ class AnalystGraphMixin:
                 "output_dir": output_dir,
             }
         timeout = self.analyst_config.TIMEOUT
-        max_retries = self.analyst_config.MAX_RETRIES
         analysis_url = self.analyst_config.ANALYSIS_URL
         outbound_body = _prepare_direct_analysis_body(
             job_data, self.analyst_config
@@ -505,7 +497,7 @@ class AnalystGraphMixin:
             ),
             JsonPostRetry(
                 timeout=timeout,
-                max_retries=max_retries,
+                max_retries=0,
                 retriable_codes=self.analyst_config.RETRIABLE_CODES,
                 message="Failed to submit task",
             ),

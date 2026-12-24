@@ -10,9 +10,17 @@ import json
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
+from datetime import datetime
 from importlib import import_module
 from typing import Any, NamedTuple, cast
 
+from ...runtime.genome_execution.exit_obligations import (
+    has_unresolved_obligation_for_run_in_conn,
+    mark_obligation_unknown_in_conn,
+    obligation_blocks_dispatch_in_conn,
+    preserve_cancel_for_dispatch_in_conn,
+    record_obligation_accepted_in_conn,
+)
 from ...runtime.sqlite import sqlite_transaction
 from ...storage.research_objects import (
     RESEARCH_OBJECT_SNAPSHOT_FIELD_NAMES,
@@ -577,6 +585,30 @@ def insert_dispatch_row(
         raise sqlite3.IntegrityError("research dispatch outbox collision")
 
 
+def _effective_dispatch_key(record: Any) -> str:
+    """Return the linked isolated ``StartKey.dispatch_key`` or outbox ID."""
+    payload = getattr(record, "payload", None)
+    if isinstance(payload, Mapping):
+        linked = payload.get("dispatch_key")
+        if isinstance(linked, str) and linked.strip():
+            return linked.strip()
+    return str(record.dispatch_id)
+
+
+def _row_dispatch_key(row: Any, fallback: str) -> str:
+    """Extract an optional linked ``dispatch_key`` from ``payload_json``."""
+    try:
+        raw = row["payload_json"]
+        parsed = json.loads(raw) if isinstance(raw, str) and raw else None
+    except (IndexError, KeyError, TypeError, ValueError):
+        return fallback
+    if isinstance(parsed, Mapping):
+        linked = parsed.get("dispatch_key")
+        if isinstance(linked, str) and linked.strip():
+            return linked.strip()
+    return fallback
+
+
 def claim_row(request: ClaimRequest) -> bool:
     """CAS-claim one pending or expired leased outbox row."""
     sql = request.sql
@@ -587,6 +619,12 @@ def claim_row(request: ClaimRequest) -> bool:
             sql.select_sql, (request.dispatch_id,)
         ).fetchone()
         if row is None or not _parent_live(connection, row["run_id"]):
+            return False
+        if obligation_blocks_dispatch_in_conn(
+            connection,
+            dispatch_key=_row_dispatch_key(row, request.dispatch_id),
+            run_id=row["run_id"],
+        ):
             return False
         state, stored_expiry = row["state"], row["lease_expires_at"]
         if state not in {"pending", "leased"} or (
@@ -621,6 +659,12 @@ def relaunch_row(request: RelaunchRequest) -> bool:
         record
     )
     with sqlite_transaction(sql.db_path) as connection:
+        if obligation_blocks_dispatch_in_conn(
+            connection,
+            dispatch_key=_effective_dispatch_key(record),
+            run_id=record.run_id,
+        ):
+            return False
         changed = connection.execute(
             "UPDATE research_dispatch_outbox SET state='accepted', "
             "remote_task_id=?, payload_json=?, payload_digest=?, "
@@ -674,6 +718,12 @@ def mark_sent(request: SentRequest) -> bool:
         record
     )
     with sqlite_transaction(sql.db_path) as connection:
+        if obligation_blocks_dispatch_in_conn(
+            connection,
+            dispatch_key=_effective_dispatch_key(record),
+            run_id=record.run_id,
+        ):
+            return False
         changed = connection.execute(
             "UPDATE research_dispatch_outbox SET state='sent', "
             "lease_owner=?, lease_expires_at=?, sent_at=?, updated_at=?, "
@@ -743,6 +793,36 @@ OUTBOX_ROW_SELECT = (
 )
 
 
+def _epoch_from_iso(value: str) -> int:
+    """Convert an ISO timestamp into non-negative UTC integer seconds."""
+    try:
+        return max(0, int(datetime.fromisoformat(value).timestamp()))
+    except ValueError:
+        return 0
+
+
+def has_unresolved_obligation(
+    connection: sqlite3.Connection, run_id: str
+) -> bool:
+    """Return True when ``run_id`` still holds an unresolved exit lock."""
+    return has_unresolved_obligation_for_run_in_conn(connection, run_id)
+
+
+def record_accepted_obligation(
+    connection: sqlite3.Connection,
+    record: Any,
+    platform_job_id: str,
+    now_iso: str,
+) -> None:
+    """Link an accepted remote task ID to any durable exit obligation."""
+    record_obligation_accepted_in_conn(
+        connection,
+        dispatch_key=_effective_dispatch_key(record),
+        platform_job_id=platform_job_id,
+        now=_epoch_from_iso(now_iso),
+    )
+
+
 def mark_row(
     db_path: str,
     record: Any,
@@ -752,6 +832,7 @@ def mark_row(
     """CAS-mark one outbox row with a bounded terminal state."""
     state, failure, allowed = options
     placeholders = ",".join("?" for _ in allowed)
+    now_epoch = _epoch_from_iso(now_iso)
     with sqlite_transaction(db_path) as connection:
         cursor = connection.execute(
             "UPDATE research_dispatch_outbox SET state=?, "
@@ -769,4 +850,19 @@ def mark_row(
                 *allowed,
             ),
         )
+        if state == "cancelled":
+            preserve_cancel_for_dispatch_in_conn(
+                connection,
+                dispatch_key=_effective_dispatch_key(record),
+                run_id=record.run_id,
+                now=now_epoch,
+                reason=failure,
+            )
+        elif state == "ambiguous" and cursor.rowcount == 1:
+            mark_obligation_unknown_in_conn(
+                connection,
+                dispatch_key=_effective_dispatch_key(record),
+                now=now_epoch,
+                reason=failure,
+            )
     return cursor.rowcount == 1

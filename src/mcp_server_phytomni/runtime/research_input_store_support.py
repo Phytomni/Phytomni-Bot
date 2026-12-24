@@ -15,6 +15,7 @@ from sqlite3 import Row
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from .execution_reservation_v2 import ExecutionReservationConflictError
+from .genome_execution.dispatch import cancel_dispatch_in_conn
 from .research_input_types import (
     ResearchAdmissionReservation,
     ResearchWorkUnitRecord,
@@ -691,7 +692,9 @@ def cancel_research_run(
     """CAS-cancel a Research parent, including after a remote send."""
     if not _valid_cancel_arguments(run_id, owner, expected_revision):
         raise ResearchCancellationConflict()
-    now = _utc_iso(datetime.now(UTC))
+    now_dt = datetime.now(UTC)
+    now = _utc_iso(now_dt)
+    now_epoch = int(now_dt.timestamp())
     expires_at = _expires_at_for("failed", now)
     with sqlite_transaction(store.db_path, timeout=30.0) as connection:
         connection.row_factory = Row
@@ -738,6 +741,13 @@ def cancel_research_run(
             "updated_at = ?, revision = revision + 1 WHERE run_id = ? "
             "AND kind = 'dispatch' AND state = 'succeeded'",
             (now, now, run_id),
+        )
+        cancel_dispatch_in_conn(
+            connection,
+            owner_id=owner,
+            parent_id=run_id,
+            now=now_epoch,
+            reason="research_run_cancelled",
         )
         connection.execute(
             "UPDATE research_dispatch_outbox SET state = 'cancelled', "

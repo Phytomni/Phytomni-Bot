@@ -74,6 +74,8 @@ class _RuntimeBindings:
 
     async def submit(self, row: ResearchDispatchRecord) -> object:
         """Submit one child through the real Analyst graph adapter."""
+        if row.state == "cancelled":
+            raise RuntimeError("cancelled dispatch cannot be submitted")
         payload = row.payload
         request = RemoteAnalysisRequest(
             analysis_type="research",

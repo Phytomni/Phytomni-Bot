@@ -93,6 +93,7 @@ class RelayRequestOptions:
     message: str
     extra_headers: Mapping[str, str] | None = None
     request_timeout: float | None = None
+    max_retries: int | None = None
 
 
 @dataclass(frozen=True)
@@ -152,12 +153,19 @@ class RelayClient:
         return headers
 
     def _retry(
-        self, message: str, *, timeout: float | None = None
+        self,
+        message: str,
+        *,
+        timeout: float | None = None,
+        max_retries: int | None = None,
     ) -> JsonPostRetry:
-        """Return the retry policy with an optional per-call timeout."""
+        """Return the retry policy with optional per-call overrides."""
+        effective_retries = (
+            self.max_retries if max_retries is None else max_retries
+        )
         return JsonPostRetry(
             timeout=self.timeout if timeout is None else timeout,
-            max_retries=self.max_retries,
+            max_retries=effective_retries,
             retriable_codes=self.retriable_codes,
             message=message,
         )
@@ -169,6 +177,7 @@ class RelayClient:
         *,
         pool: OutboundPoolName,
         request_timeout: float | None = None,
+        max_retries: int | None = None,
     ) -> Any:
         """Run one relay request through the shared retry/JSON helper.
 
@@ -185,6 +194,13 @@ class RelayClient:
         relay_path = request.url.removeprefix(
             f"{self.base_url}/{_RELAY_PREFIX}/"
         )
+        route_parts = relay_path.split("?", 1)[0].strip("/").split("/")
+        effective_retries = (
+            0
+            if request.method.upper() == "POST"
+            and route_parts == ["analysis", "tasks"]
+            else max_retries
+        )
         with relay_gateway_hop(
             base_url=self.base_url,
             relay_path=relay_path,
@@ -194,7 +210,11 @@ class RelayClient:
             return await post_json_with_retries(
                 client,
                 request,
-                self._retry(message, timeout=effective_timeout),
+                self._retry(
+                    message,
+                    timeout=effective_timeout,
+                    max_retries=effective_retries,
+                ),
             )
 
     async def post_json(
@@ -231,6 +251,7 @@ class RelayClient:
             options.message,
             pool=pool,
             request_timeout=options.request_timeout,
+            max_retries=options.max_retries,
         )
 
     async def get_json(
@@ -266,6 +287,7 @@ class RelayClient:
             options.message,
             pool=pool,
             request_timeout=options.request_timeout,
+            max_retries=options.max_retries,
         )
 
     async def get_research_capabilities(self) -> ResearchRelayCapabilities:

@@ -270,7 +270,9 @@ def _commit_plan(
             "state IN ('sent','accepted','ambiguous') LIMIT 1",
             (run_id,),
         ).fetchone()
-        if blocked is not None:
+        if blocked is not None or _storage.has_unresolved_obligation(
+            connection, run_id
+        ):
             return None
         connection.execute(
             "DELETE FROM research_dispatch_outbox WHERE run_id=?", (run_id,)
@@ -836,6 +838,9 @@ async def _accept_row(
                 record.output_dir,
             ):
                 raise sqlite3.IntegrityError("research task attachment failed")
+            _storage.record_accepted_obligation(
+                connection, record, task_id, now_iso
+            )
     latest = _load_row(store, record.dispatch_id)
     if latest is not None and latest.record.state == "accepted":
         if attach_task is not None:

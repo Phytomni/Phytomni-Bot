@@ -12,11 +12,14 @@ from datetime import UTC, datetime
 from importlib import import_module
 from typing import Any, NamedTuple, cast
 
+from ...runtime.genome_execution.exit_obligations import pending_exits
+from ...runtime.genome_execution.ledger import GenomeLedger
 from ...runtime.genome_execution.resources import (
     BottleneckEvidence,
     ResourceTierSpec,
 )
 from ...runtime.sqlite import sqlite_transaction
+from ...storage.path_policy import StartKey
 from ..shared.memory_relaunch import (
     START_COMPUTE_RESOURCE,
     can_upgrade_with_evidence,
@@ -31,6 +34,7 @@ __all__ = [
     "IsolatedRelaunchContext",
     "check_isolated_relaunch_budget",
     "recover_dispatch_outbox",
+    "recover_dispatch_outbox_and_exits",
     "relaunch_memory_exhausted",
     "relaunch_memory_exhausted_isolated",
 ]
@@ -223,6 +227,20 @@ async def recover_dispatch_outbox(
             )
         outcomes.append(disposition.state)
     return tuple(outcomes)
+
+
+async def recover_dispatch_outbox_and_exits(
+    outbox: Any,
+    now: datetime,
+    limit: int,
+    lease_owner: str,
+) -> tuple[tuple[Any, ...], tuple[StartKey, ...]]:
+    """Recover eligible outbox rows separately from unresolved exits."""
+    outcomes = await recover_dispatch_outbox(outbox, now, limit, lease_owner)
+    ledger = GenomeLedger(outbox.store.db_path, initialize=False)
+    with ledger.transaction(readonly=True) as tx:
+        unresolved = pending_exits(tx)
+    return outcomes, unresolved
 
 
 async def _submit_relaunch(outbox: Any, record: Any) -> str | None:
