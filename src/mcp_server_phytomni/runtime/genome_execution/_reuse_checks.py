@@ -30,11 +30,13 @@ from ._reuse_models import (
     AuthChecker,
     InvalidationChecker,
     ReuseCandidateSummary,
+    ReuseFingerprintInput,
     ReuseQuerySpec,
     VersionProvenance,
     build_reuse_fingerprint,
+    fingerprint_from_query,
     normalize_hex_digest,
-    validate_required_deliverables,
+    resolve_required_deliverables,
 )
 from ._reuse_sql import (
     fetch_source_publication_block,
@@ -71,6 +73,7 @@ class PublishGuardRequest(NamedTuple):
     provenance: Mapping[str, VersionProvenance] | None = None
     invalidation_checker: InvalidationChecker | None = None
     auth_checker: AuthChecker | None = None
+    pins: Pins | None = None
 
 
 class CandidateCheckContext(NamedTuple):
@@ -290,21 +293,16 @@ def _check_candidate_env(
 def _check_candidate_fingerprint(
     prov: VersionProvenance, target_fp: str
 ) -> list[str]:
-    cand_fp: str | None = None
-    if prov.fingerprint_input is not None:
-        computed, errs = build_reuse_fingerprint(prov.fingerprint_input)
-        if errs or computed is None:
-            return list(errs or ("incomplete_reuse_evidence",))
-        if prov.reuse_fingerprint is not None:
-            supplied = normalize_hex_digest(prov.reuse_fingerprint)
-            if supplied is None or not hmac.compare_digest(supplied, computed):
-                return ["candidate_fingerprint_tampered"]
-        cand_fp = computed
-    elif prov.reuse_fingerprint is not None:
-        cand_fp = normalize_hex_digest(prov.reuse_fingerprint)
-    if cand_fp is None:
-        return ["missing_candidate_fingerprint"]
-    if not hmac.compare_digest(cand_fp, target_fp):
+    if prov.fingerprint_input is None:
+        return ["incomplete_reuse_evidence"]
+    computed, errs = build_reuse_fingerprint(prov.fingerprint_input)
+    if errs or computed is None:
+        return list(errs or ("incomplete_reuse_evidence",))
+    if prov.reuse_fingerprint is not None:
+        supplied = normalize_hex_digest(prov.reuse_fingerprint)
+        if supplied is None or not hmac.compare_digest(supplied, computed):
+            return ["candidate_fingerprint_tampered"]
+    if not hmac.compare_digest(computed, target_fp):
         return ["reuse_fingerprint_mismatch"]
     return []
 
@@ -527,15 +525,68 @@ def build_reused_target_group(
     )
 
 
+def _check_publish_pins_binding(req: PublishGuardRequest) -> tuple[str, ...]:
+    if req.pins is None:
+        return ()
+    pin_errs = check_input_pins(req.parent, req.pins)
+    if pin_errs:
+        return pin_errs
+    query_fp, query_errs = fingerprint_from_query(
+        req.parent, req.pins, req.spec
+    )
+    if query_errs or query_fp is None:
+        return query_errs or ("incomplete_reuse_evidence",)
+    if not hmac.compare_digest(query_fp, req.target_fp):
+        return ("spec_pins_fingerprint_mismatch",)
+    return ()
+
+
+def _check_publish_spec_binding(
+    req: PublishGuardRequest,
+    required: tuple[str, ...],
+    prov: VersionProvenance | None,
+) -> tuple[str, ...]:
+    if prov is None or prov.fingerprint_input is None:
+        return ("incomplete_reuse_evidence",)
+    if req.spec.input_roles is not None:
+        cand_roles = tuple(
+            role.strip()
+            for role, _digest in prov.fingerprint_input.input_roles
+        )
+        spec_roles = tuple(role.strip() for role in req.spec.input_roles)
+        if spec_roles != cand_roles:
+            return ("spec_input_roles_mismatch",)
+    spec_fp_in = ReuseFingerprintInput(
+        rule_version=req.spec.rule_version,
+        goal=req.spec.goal,
+        input_roles=prov.fingerprint_input.input_roles,
+        semantic_params=(
+            req.spec.semantic_params
+            if req.spec.semantic_params is not None
+            else {}
+        ),
+        method=req.spec.method,
+        software_versions=req.spec.software_versions,
+        reference_versions=req.spec.reference_versions,
+        environment_digest=req.spec.environment_digest,
+        randomness_policy=req.spec.randomness_policy,
+        required_deliverables=required,
+    )
+    spec_fp, spec_errs = build_reuse_fingerprint(spec_fp_in)
+    if spec_errs or spec_fp is None:
+        return spec_errs or ("incomplete_reuse_evidence",)
+    if not hmac.compare_digest(spec_fp, req.target_fp):
+        return ("spec_target_fingerprint_mismatch",)
+    return _check_publish_pins_binding(req)
+
+
 def check_publish_time_guards(
     tx: Tx, req: PublishGuardRequest
 ) -> tuple[str, ...]:
     """Re-verify auth, deletion, holds, pins, and invalidation at publish."""
-    required = validate_required_deliverables(
-        req.spec.required_deliverables or req.parent.required_deliverables
-    )
-    if required is None:
-        return ("missing_required_deliverables",)
+    required, req_err = resolve_required_deliverables(req.parent, req.spec)
+    if req_err is not None or required is None:
+        return (req_err or "missing_required_deliverables",)
     env_errs = check_target_environment(req.spec)
     if env_errs:
         return env_errs
@@ -558,6 +609,9 @@ def check_publish_time_guards(
     )
     if not eligible:
         return reasons
+    binding_errs = _check_publish_spec_binding(req, required, prov)
+    if binding_errs:
+        return binding_errs
     pin_reasons: list[str] = []
     check_dependencies(tx, req.run, (), pin_reasons)
     return tuple(dict.fromkeys(pin_reasons))

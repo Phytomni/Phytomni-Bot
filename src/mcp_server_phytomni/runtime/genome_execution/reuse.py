@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import NamedTuple, TypedDict, Unpack
 
+from ...contracts.canonical_json import canonical_sha256
 from ...contracts.genome_execution import CONTRACT_GENERATION
 from ._groups_models import Group
 from ._ledger_sql import read_write_mode
@@ -52,7 +53,7 @@ from ._reuse_models import (
     VersionProvenance,
     build_reuse_fingerprint,
     fingerprint_from_query,
-    validate_required_deliverables,
+    resolve_required_deliverables,
 )
 from ._reuse_sql import (
     InvalidationWrite,
@@ -133,6 +134,7 @@ class PublishReuseOptions(TypedDict, total=False):
     target_child_id: str | None
     invalidation_checker: InvalidationChecker | None
     auth_checker: AuthChecker | None
+    pins: Pins | None
 
 
 class InvalidationOptions(TypedDict, total=False):
@@ -253,12 +255,18 @@ def _resolve_replay_match(
     versions: tuple[Group, ...],
     *,
     tx: Tx | None,
-    effective_force: bool,
+    options: ReuseOptions,
 ) -> Match:
     if tx is not None:
         prior = fetch_reuse_decision(tx.conn, parent.owner_id, parent.id)
         if prior is not None:
             return _match_from_persisted_replay(prior, versions)
+    intent_text = options.get("intent_text")
+    effective_force = detect_force_recompute(
+        intent_text if intent_text is not None else parent.intent_summary,
+        explicit_flag=parent.force_recompute
+        or options.get("explicit_force_recompute", False),
+    )
     return _make_match(
         _ReuseResultSpec(
             replayed=True,
@@ -381,15 +389,13 @@ def _evaluate_fresh_reuse(
                 reasons=env_errs,
             )
         )
-    required = validate_required_deliverables(
-        spec.required_deliverables or parent.required_deliverables
-    )
-    if required is None:
+    required, req_err = resolve_required_deliverables(parent, spec)
+    if req_err is not None or required is None:
         return _make_match(
             _ReuseResultSpec(
                 should_compute=True,
                 reuse_fingerprint=target_fp,
-                reasons=("missing_required_deliverables",),
+                reasons=(req_err or "missing_required_deliverables",),
             )
         )
     ctx = CandidateCheckContext(
@@ -439,16 +445,14 @@ def reuse(
             )
         )
     tx = options.get("tx")
+    if parent.replayed or bool(options.get("is_replayed_request")):
+        return _resolve_replay_match(parent, versions, tx=tx, options=options)
     intent_text = options.get("intent_text")
     effective_force = detect_force_recompute(
         intent_text if intent_text is not None else parent.intent_summary,
         explicit_flag=parent.force_recompute
         or options.get("explicit_force_recompute", False),
     )
-    if parent.replayed or bool(options.get("is_replayed_request")):
-        return _resolve_replay_match(
-            parent, versions, tx=tx, effective_force=effective_force
-        )
     pin_errs = check_input_pins(parent, pins)
     if pin_errs:
         return _make_match(_ReuseResultSpec(reasons=pin_errs))
@@ -624,18 +628,17 @@ def publish_reuse(
             provenance=options.get("provenance"),
             invalidation_checker=options.get("invalidation_checker"),
             auth_checker=options.get("auth_checker"),
+            pins=options.get("pins"),
         ),
     )
     if guard_errs:
+        reasons_digest = canonical_sha256({"reasons": list(guard_errs)})[:16]
         _emit_reuse_event(
             tx,
             _ReuseAuditEvent(
                 owner_id=parent.owner_id,
                 parent_id=parent.id,
-                event_key=(
-                    f"reuse_rej:{match.new_logical_id}:"
-                    f"{','.join(guard_errs)[:32]}"
-                ),
+                event_key=f"reuse_rej:{match.new_logical_id}:{reasons_digest}",
                 event_type="reuse_publish_rejected",
                 payload={
                     "new_logical_id": match.new_logical_id,

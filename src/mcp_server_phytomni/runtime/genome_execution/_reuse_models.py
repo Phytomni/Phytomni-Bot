@@ -36,6 +36,7 @@ __all__ = [
     "build_reuse_fingerprint",
     "fingerprint_from_query",
     "normalize_hex_digest",
+    "resolve_required_deliverables",
     "validate_required_deliverables",
 ]
 
@@ -55,6 +56,16 @@ REUSE_VALID_INVALIDATION_SCOPES: Final[frozenset[str]] = frozenset(
     {"group", "artifact", "logical_delivery", "propagation_pending"}
 )
 _HEX64_RE: Final[re.Pattern[str]] = re.compile(r"^[a-f0-9]{64}$")
+_NONDETERMINISTIC_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:stochastic|nondeterministic|non[-_]?deterministic|"
+    r"unseeded|random(?:ized)?|none|unknown|any)\b",
+    re.IGNORECASE,
+)
+_PINNED_DETERMINISM_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:deterministic(?::seed=([A-Za-z0-9._-]+))?"
+    r"|seeded:(?:seed=)?([A-Za-z0-9._-]+))$",
+    re.IGNORECASE,
+)
 
 InvalidationChecker = Callable[[Tx, Group], str | None]
 AuthChecker = Callable[[Tx | None, Group, str], bool]
@@ -226,6 +237,23 @@ def _clean_semantic_params(
     return normalized, None
 
 
+def _validate_randomness_policy(raw: object) -> tuple[str | None, str | None]:
+    policy = raw.strip() if isinstance(raw, str) else ""
+    if not policy:
+        return None, "missing_randomness_policy"
+    if not _is_pinned_text(policy) or _NONDETERMINISTIC_RE.search(policy):
+        return None, "non_deterministic_randomness_policy"
+    matched = _PINNED_DETERMINISM_RE.fullmatch(policy)
+    if matched is None:
+        return None, "non_deterministic_randomness_policy"
+    seed = matched.group(1) or matched.group(2)
+    if seed is not None and (
+        not _is_pinned_text(seed) or _NONDETERMINISTIC_RE.search(seed)
+    ):
+        return None, "non_deterministic_randomness_policy"
+    return policy, None
+
+
 def _collect_fp_errors(
     spec_input: ReuseFingerprintInput,
 ) -> tuple[dict[str, Any] | None, list[str]]:
@@ -260,13 +288,11 @@ def _collect_fp_errors(
     env_digest = normalize_hex_digest(spec_input.environment_digest)
     if env_digest is None:
         errors.append("invalid_environment_digest")
-    rand_policy = (
-        spec_input.randomness_policy.strip()
-        if isinstance(spec_input.randomness_policy, str)
-        else ""
+    rand_policy, rand_err = _validate_randomness_policy(
+        spec_input.randomness_policy
     )
-    if not rand_policy:
-        errors.append("missing_randomness_policy")
+    if rand_err is not None:
+        errors.append(rand_err)
     required = validate_required_deliverables(spec_input.required_deliverables)
     if required is None:
         errors.append("missing_required_deliverables")
@@ -327,6 +353,34 @@ def _ordered_pin_roles(
     return tuple(pairs), ()
 
 
+def resolve_required_deliverables(
+    parent: Parent, spec: ReuseQuerySpec
+) -> tuple[tuple[str, ...] | None, str | None]:
+    """Resolve required deliverables without overriding a locked manifest."""
+    spec_req = (
+        validate_required_deliverables(spec.required_deliverables)
+        if spec.required_deliverables
+        else None
+    )
+    if spec.required_deliverables and spec_req is None:
+        return None, "missing_required_deliverables"
+    if parent.manifest_locked and parent.required_deliverables:
+        parent_req = validate_required_deliverables(
+            parent.required_deliverables
+        )
+        if parent_req is None:
+            return None, "missing_required_deliverables"
+        if spec_req is not None and spec_req != parent_req:
+            return None, "required_deliverables_mismatch"
+        return parent_req, None
+    resolved = spec_req or validate_required_deliverables(
+        parent.required_deliverables
+    )
+    if resolved is None:
+        return None, "missing_required_deliverables"
+    return resolved, None
+
+
 def fingerprint_from_query(
     parent: Parent,
     pins: Pins,
@@ -338,7 +392,9 @@ def fingerprint_from_query(
     roles, role_errs = _ordered_pin_roles(pins, spec.input_roles)
     if role_errs or roles is None:
         return None, role_errs
-    required = spec.required_deliverables or parent.required_deliverables
+    required, req_err = resolve_required_deliverables(parent, spec)
+    if req_err is not None or required is None:
+        return None, (req_err or "missing_required_deliverables",)
     fp_input = ReuseFingerprintInput(
         rule_version=spec.rule_version,
         goal=spec.goal,

@@ -285,7 +285,7 @@ def _assert_fingerprint_variants() -> None:
         make_fp_input(software_versions={"deseq2": "1.43.0", "r": "4.3.2"}),
         make_fp_input(reference_versions={"irgsp": "2.0.0"}),
         make_fp_input(environment_digest=OLD_ENV),
-        make_fp_input(randomness_policy="stochastic:unseeded"),
+        make_fp_input(randomness_policy="deterministic:seed=99"),
         make_fp_input(required_deliverables=("summary", "table")),
     ):
         other_fp, v_errs = build_reuse_fingerprint(variant)

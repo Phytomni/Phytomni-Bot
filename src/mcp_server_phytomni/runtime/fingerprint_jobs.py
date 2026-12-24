@@ -376,11 +376,12 @@ def select_verified_immutable_reuse(
         ReuseOptions,
         {k: v for k, v in options.items() if k != "claimant_task_id"},
     )
-    reject_inflight_fingerprint_claim(
-        db_path,
-        fingerprint,
-        claimant_task_id=claimant_task_id,
-    )
+    if not (parent.replayed or bool(options.get("is_replayed_request"))):
+        reject_inflight_fingerprint_claim(
+            db_path,
+            fingerprint,
+            claimant_task_id=claimant_task_id,
+        )
     return reuse(parent, pins, versions, **reuse_opts)
 
 

@@ -164,7 +164,7 @@ def _assert_ineligible_cases(
         (
             src,
             make_prov(None, reuse_fingerprint=None),
-            "missing_candidate_fingerprint",
+            "incomplete_reuse_evidence",
         ),
         (
             src,
