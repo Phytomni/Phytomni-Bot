@@ -626,3 +626,123 @@ def read_verified_sdk_object(
         untrusted_etag=etag1,
         untrusted_mtime_ns=None,
     )
+
+
+_WILDCARD_CHARS = frozenset("*?[]")
+_HEX64_CHARS = frozenset("0123456789abcdef")
+
+
+class ExactVersionTarget(NamedTuple):
+    """Immutable exact-version identity required before any guarded delete."""
+
+    object_id: str
+    version_id: str
+    digest: str
+
+
+class ExactDeleteOutcome(NamedTuple):
+    """Outcome of a guarded exact-version deletion attempt."""
+
+    deleted: bool
+    object_id: str
+    version_id: str
+    digest: str
+    reason: str | None = None
+
+
+def _normalize_sha256(value: str, label: str) -> str:
+    raw = value.removeprefix("sha256:") if isinstance(value, str) else ""
+    if len(raw) != 64 or any(ch not in _HEX64_CHARS for ch in raw):
+        raise VerifiedReadError("invalid_digest", f"{label} must be sha256")
+    return f"sha256:{raw}"
+
+
+def _validate_exact_segment(value: object, label: str, *, slash: bool) -> str:
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise VerifiedReadError("invalid_target", f"{label} must be non-empty")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise VerifiedReadError("invalid_target", f"{label} has control char")
+    if "\\" in value or any(ch in _WILDCARD_CHARS for ch in value):
+        raise VerifiedReadError("prefix_delete_forbidden", label)
+    if slash:
+        if value.endswith("/") or value.startswith("/"):
+            raise VerifiedReadError("prefix_delete_forbidden", label)
+        parts = PurePosixPath(value).parts
+        if not parts or any(part in {".", "..", ""} for part in parts):
+            raise VerifiedReadError("path_traversal_forbidden", label)
+    elif "/" in value or value in {".", ".."}:
+        raise VerifiedReadError("invalid_target", f"{label} must be flat id")
+    return value
+
+
+def validate_exact_version_target(
+    target: ExactVersionTarget,
+) -> ExactVersionTarget:
+    """Validate target rejects prefix, wildcard, traversal, and bad digest."""
+    if not isinstance(target, ExactVersionTarget):
+        raise VerifiedReadError("invalid_target", "bad ExactVersionTarget")
+    obj = _validate_exact_segment(target.object_id, "object_id", slash=True)
+    ver = _validate_exact_segment(target.version_id, "version_id", slash=False)
+    dig = _normalize_sha256(target.digest, "digest")
+    return ExactVersionTarget(obj, ver, dig)
+
+
+def _unlink_verified_local_file(
+    target: ExactVersionTarget,
+    local_path: str | Path,
+    authorized_root: str | Path,
+) -> ExactDeleteOutcome:
+    path = Path(local_path)
+    root = Path(authorized_root)
+    _check_no_symlink_ancestors(path, root)
+    snap = read_verified_object_snapshot(
+        path,
+        authorized_root=root,
+        read_twice=False,
+        expected_sha256=target.digest,
+    )
+    if snap.is_symlink:
+        raise VerifiedReadError("symlink_forbidden", path.name)
+    path.unlink()
+    return ExactDeleteOutcome(True, *target)
+
+
+class DeleteExactOptions(TypedDict, total=False):
+    """Optional guard and deleter parameters for exact-version deletion."""
+
+    observed_version_id: str | None
+    observed_digest: str | None
+    deleter: Callable[[ExactVersionTarget], bool] | None
+    authorized_root: str | Path | None
+    local_path: str | Path | None
+
+
+def delete_exact_version(
+    target: ExactVersionTarget, **options: Unpack[DeleteExactOptions]
+) -> ExactDeleteOutcome:
+    """Delete strictly one exact object version after guard verification."""
+    clean = validate_exact_version_target(target)
+    obs_ver = options.get("observed_version_id")
+    if obs_ver is not None and obs_ver != clean.version_id:
+        raise VerifiedReadError("version_mismatch", clean.object_id)
+    obs_dig_raw = options.get("observed_digest")
+    if (
+        obs_dig_raw is not None
+        and _normalize_sha256(obs_dig_raw, "observed_digest") != clean.digest
+    ):
+        raise VerifiedReadError("digest_mismatch", clean.object_id)
+    deleter = options.get("deleter")
+    if deleter is not None:
+        ok = bool(deleter(clean))
+        return ExactDeleteOutcome(
+            ok,
+            clean.object_id,
+            clean.version_id,
+            clean.digest,
+            None if ok else "deleter_declined",
+        )
+    local_path = options.get("local_path")
+    root = options.get("authorized_root")
+    if local_path is not None and root is not None:
+        return _unlink_verified_local_file(clean, local_path, root)
+    raise VerifiedReadError("missing_deleter", clean.object_id)

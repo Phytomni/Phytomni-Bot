@@ -37,6 +37,10 @@ from ..runtime.conversation_context.store import ConversationContextStore
 from ..runtime.deep_genome_store import DeepGenomeStore
 from ..runtime.deep_genome_store_projection import snapshot_to_canonical_result
 from ..runtime.execution_event_producers import emit_run_settlement
+from ..runtime.genome_execution.retention import (
+    Cleanup as GenomeRetentionCleanup,
+)
+from ..runtime.genome_execution.retention import sweep_retention_if_initialized
 from ..runtime.research_input_store import (
     ResearchCancellationConflict,
     ResearchCancellationNotFound,
@@ -51,6 +55,7 @@ from ..runtime.run_registry import (
 )
 from ..runtime.run_registry_delivery import result_delivery_from_result
 from ..runtime.task_manager import resolve_tasks_db_path
+from ..storage.obs_storage import ExactVersionTarget
 from .lifecycle_contract import SafeApiError, project_research_lifecycle
 
 __all__ = [
@@ -75,6 +80,7 @@ __all__ = [
     "run_record_to_dict",
     "schedule_run_gc",
     "stamp_remote_request_info",
+    "sweep_genome_retention_best_effort",
 ]
 
 
@@ -345,6 +351,27 @@ def claim_run_gc() -> bool:
             return False
         _RUN_GC_ACTIVE.set()
         return True
+
+
+def sweep_genome_retention_best_effort(
+    *,
+    db_path: str | None = None,
+    now: int | None = None,
+    deleter: Callable[[ExactVersionTarget], bool] | None = None,
+    limit: int = 100,
+    logger: logging.Logger = _LOGGER,
+) -> tuple[GenomeRetentionCleanup, ...]:
+    """Run opt-in exact-version retention sweep without failing callers."""
+    ts = int(datetime.now(UTC).timestamp()) if now is None else now
+    try:
+        return sweep_retention_if_initialized(
+            _database_path(db_path), now=ts, deleter=deleter, limit=limit
+        )
+    except _RUN_GC_CAUGHT as exc:
+        logger.warning(
+            "genome retention sweep failed: %s", exc.__class__.__name__
+        )
+        return ()
 
 
 def release_run_gc() -> None:

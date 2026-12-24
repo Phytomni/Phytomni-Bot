@@ -331,6 +331,8 @@ from .resources import (
     TierSelection as ResourceTierSelection,
 )
 from .result_revision import ResultRevision, ResultRevisionError, seal
+from .retention import Cleanup, release
+from .retention import FileVersion as RetentionFileVersion
 from .reuse import Match, reuse
 from .selection import (
     SELECTION_SCHEMA_VERSION,
@@ -536,6 +538,7 @@ __all__ = [
     "ChildViolationState",
     "CleanupEligibility",
     "ContainmentOptions",
+    "Cleanup",
     "Continuation",
     "CopyNeed",
     "Decision",
@@ -577,6 +580,7 @@ __all__ = [
     "EnvironmentProfile",
     "Event",
     "ExitObligation",
+    "FileVersion",
     "FileVersion",
     "GenomeLedger",
     "Grant",
@@ -637,6 +641,7 @@ __all__ = [
     "RelayVerifyContext",
     "RelayPrebindContext",
     "Request",
+    "RetentionFileVersion",
     "RunKey",
     "ReserveOptions",
     "ResourceTierSelection",
@@ -775,6 +780,7 @@ __all__ = [
     "recover_pending_work",
     "register_artifact_version",
     "register_exit_obligation",
+    "release",
     "release_false_positive",
     "release_intent_unstarted",
     "release_pins",
