@@ -16,8 +16,12 @@ from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Literal, cast
+from typing import Any, Literal, Unpack, cast
 
+from .genome_execution.admission_record import Parent
+from .genome_execution.groups import Group
+from .genome_execution.references import Pins
+from .genome_execution.reuse import Match, ReuseOptions, reuse
 from .sqlite import sqlite_connection, sqlite_transaction
 
 __all__ = [
@@ -30,6 +34,7 @@ __all__ = [
     "FingerprintSharingForbiddenError",
     "RegisterResult",
     "RunCancelResult",
+    "VerifiedReuseOptions",
     "attach_reuse_claim",
     "cancel_run_claims",
     "ensure_schema",
@@ -39,6 +44,7 @@ __all__ = [
     "register_submitted_job",
     "reject_inflight_fingerprint_claim",
     "reusable_job_status",
+    "select_verified_immutable_reuse",
     "try_attach_reuse_claim",
 ]
 
@@ -98,6 +104,12 @@ class FingerprintJobDeadError(RuntimeError):
 
 class FingerprintSharingForbiddenError(RuntimeError):
     """Raised when isolated execution tries to share a fingerprint job."""
+
+
+class VerifiedReuseOptions(ReuseOptions, total=False):
+    """Optional arguments forwarded to ``genome_execution.reuse``."""
+
+    claimant_task_id: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -342,6 +354,34 @@ def reject_inflight_fingerprint_claim(
     raise FingerprintSharingForbiddenError(
         f"cannot share active fingerprint job {latest.ei_task_id}{suffix}"
     )
+
+
+def select_verified_immutable_reuse(
+    db_path: str,
+    fingerprint: str,
+    *,
+    parent: Parent,
+    pins: Pins,
+    versions: tuple[Group, ...],
+    **options: Unpack[VerifiedReuseOptions],
+) -> Match:
+    """Reject in-flight sharing, then evaluate verified immutable reuse.
+
+    Complements ``reject_inflight_fingerprint_claim`` without altering
+    legacy fingerprint job reads or writes. A legacy ``succeeded`` row
+    never grants reuse without verified immutable provenance.
+    """
+    claimant_task_id = options.get("claimant_task_id")
+    reuse_opts = cast(
+        ReuseOptions,
+        {k: v for k, v in options.items() if k != "claimant_task_id"},
+    )
+    reject_inflight_fingerprint_claim(
+        db_path,
+        fingerprint,
+        claimant_task_id=claimant_task_id,
+    )
+    return reuse(parent, pins, versions, **reuse_opts)
 
 
 def _insert_claim(

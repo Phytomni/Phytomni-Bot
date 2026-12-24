@@ -327,6 +327,7 @@ from .resources import (
     TierSelection as ResourceTierSelection,
 )
 from .result_revision import ResultRevision, ResultRevisionError, seal
+from .reuse import Match, reuse
 from .selection import (
     SELECTION_SCHEMA_VERSION,
     SELECTION_TABLE_NAMES,
@@ -582,6 +583,7 @@ __all__ = [
     "LedgerValidationError",
     "LedgerWriteBlockedError",
     "Manifest",
+    "Match",
     "MaterialClassification",
     "MaterialPolicyError",
     "MountRequest",
@@ -768,6 +770,7 @@ __all__ = [
     "resolve_operator_app_mapping",
     "resolve_platform_timeout_policy",
     "resolve_references",
+    "reuse",
     "run_prebound_stage",
     "seal",
     "select",

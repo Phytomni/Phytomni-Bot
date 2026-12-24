@@ -13,7 +13,7 @@ import logging
 import traceback
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Unpack
 
 from langgraph.types import Send
 
@@ -26,6 +26,8 @@ from ...runtime.agent_registry import (
     get_cached_agent,
 )
 from ...runtime.error_types import RemoteAnalysisSubmissionError
+from ...runtime.genome_execution import Group, Match, Parent, Pins, reuse
+from ...runtime.genome_execution.reuse import ReuseOptions
 from ...runtime.langgraph_runner import (
     ainvoke_graph,
     capture_workflow_boundary,
@@ -82,6 +84,7 @@ __all__ = [
     "copy_analyst_sensitive_config",
     "copy_user_analysis_config",
     "ensure_analysis_output_dir",
+    "evaluate_versioned_reuse",
     "get_cached_analysis_agent",
     "get_configured_analysis_agent",
     "invoke_analysis_agent",
@@ -667,6 +670,21 @@ async def run_analysis_graph(
         kwargs.get("thread_id"),
         result_keys,
     )
+
+
+def evaluate_versioned_reuse(
+    parent: Parent,
+    pins: Pins,
+    versions: tuple[Group, ...],
+    **options: Unpack[ReuseOptions],
+) -> Match:
+    """Run the opt-in versioned immutable reuse gate for analyst tasks.
+
+    Leaves legacy shared-directory helpers untouched while delegating
+    replay-first, force-recompute, and single-group reuse decisions to
+    ``genome_execution.reuse``.
+    """
+    return reuse(parent, pins, versions, **options)
 
 
 def get_cached_analysis_agent(
