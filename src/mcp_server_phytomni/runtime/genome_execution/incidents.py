@@ -67,12 +67,14 @@ from ._incidents_sql import (
     ensure_incidents_schema,
     fetch_child_state,
     fetch_hold_row,
+    fetch_recovery_flags,
     fetch_recovery_state,
     insert_blocked_op,
     is_artifact_frozen,
     is_dispatch_blocked_by_hold,
     is_evidence_preserved,
     load_blocked_op,
+    restore_localized_false_positive,
     row_to_hold,
     suspend_dispatches_for_hold,
     update_blocked_op_sources,
@@ -215,6 +217,41 @@ def _neutral_hold(tx: Tx, parent: str, child: str, event: Event) -> Hold:
     )
 
 
+_CLASS_RANK: dict[str, int] = {
+    CLASS_NONE: 0,
+    CLASS_BLOCKED_PROVEN: 1,
+    CLASS_SUSPECTED_BREACH: 2,
+    CLASS_CONFIRMED_BREACH: 3,
+}
+
+
+def _require_persisted_hold(
+    tx: Tx,
+    hold_id: str,
+    *,
+    counted: bool,
+    duplicate: bool,
+    override_count: int | None = None,
+) -> Hold:
+    row = fetch_hold_row(tx.conn, hold_id)
+    if row is None:
+        raise LedgerError("hold_persistence_failed", f"missing {hold_id}")
+    return row_to_hold(
+        tx.conn,
+        row,
+        counted=counted,
+        duplicate=duplicate,
+        violation_count_override=override_count,
+    )
+
+
+def _require_persisted_recovery(tx: Tx, hold_id: str) -> RecoveryState:
+    state = fetch_recovery_state(tx.conn, hold_id)
+    if state is None:
+        raise LedgerError("recovery_persistence_failed", f"missing {hold_id}")
+    return state
+
+
 def _mark_children_stopped(
     tx: Tx,
     ctx: _IncidentCtx,
@@ -222,6 +259,7 @@ def _mark_children_stopped(
     classification: str,
     hold_id: str,
 ) -> None:
+    inc_rank = _CLASS_RANK.get(classification, 0)
     for c_id in scope.children:
         c_parent = (
             ctx.opts.blast_radius.child_to_parent.get(c_id, ctx.parent_id)
@@ -229,6 +267,16 @@ def _mark_children_stopped(
             else ctx.parent_id
         )
         prior = fetch_child_state(tx.conn, ctx.event.owner_id, c_parent, c_id)
+        prior_rank = _CLASS_RANK.get(prior.classification, 0)
+        keep_new = inc_rank >= prior_rank
+        next_class = classification if keep_new else prior.classification
+        next_hold = hold_id if keep_new else prior.hold_id
+        next_reason = classification if keep_new else prior.stop_reason
+        stopped_at = (
+            prior.stopped_at
+            if prior.stopped_at is not None
+            else ctx.event.recorded_at
+        )
         upsert_child_state(
             tx.conn,
             ChildViolationState(
@@ -239,14 +287,15 @@ def _mark_children_stopped(
                 True,
                 False,
                 False,
-                prior.stopped_at or ctx.event.recorded_at,
+                stopped_at,
                 prior.stop_execution_id,
                 prior.stop_decision_seq,
-                classification,
+                next_reason,
                 False,
-                not scope.all_genome,
-                classification,
-                hold_id,
+                prior.independent_siblings_deliverable
+                and not scope.all_genome,
+                next_class,
+                next_hold,
                 max(prior.updated_at, ctx.event.recorded_at),
             ),
         )
@@ -336,9 +385,7 @@ def _persist_escalation(
             "severity": severity,
         },
     )
-    row = fetch_hold_row(tx.conn, hold_id)
-    assert row is not None
-    return row_to_hold(tx.conn, row, counted=False, duplicate=False)
+    return _require_persisted_hold(tx, hold_id, counted=False, duplicate=False)
 
 
 def _record_new_blocked_op(
@@ -348,7 +395,8 @@ def _record_new_blocked_op(
         tx.conn, ctx.event.owner_id, ctx.parent_id, ctx.child_id
     )
     count = prior.distinct_blocked_count + 1
-    assert ctx.proof_digest is not None
+    if ctx.proof_digest is None:
+        raise LedgerError("missing_proof_digest", ctx.event.event_key)
     insert_blocked_op(
         tx.conn,
         (
@@ -381,9 +429,7 @@ def _record_new_blocked_op(
         if hit_limit
         else "proven_blocked_operation"
     )
-    scope = ExpandedScope(
-        True, False, (ctx.child_id,), (ctx.parent_id,), (), (), (), (), ()
-    )
+    scope = ExpandedScope(True, False, (ctx.child_id,), (), (), (), (), (), ())
     upsert_hold_row(
         tx.conn,
         HoldDraft(
@@ -475,9 +521,7 @@ def _record_new_blocked_op(
             "violation_count": count,
         },
     )
-    row = fetch_hold_row(tx.conn, hold_id)
-    assert row is not None
-    return row_to_hold(tx.conn, row, counted=True, duplicate=False)
+    return _require_persisted_hold(tx, hold_id, counted=True, duplicate=False)
 
 
 def _handle_tier1_blocked(
@@ -516,14 +560,12 @@ def _handle_tier1_blocked(
     state = fetch_child_state(
         tx.conn, ctx.event.owner_id, ctx.parent_id, ctx.child_id
     )
-    existing = fetch_hold_row(tx.conn, hold_id)
-    assert existing is not None
-    return row_to_hold(
-        tx.conn,
-        existing,
+    return _require_persisted_hold(
+        tx,
+        hold_id,
         counted=False,
         duplicate=True,
-        violation_count_override=state.distinct_blocked_count,
+        override_count=state.distinct_blocked_count,
     )
 
 
@@ -569,7 +611,7 @@ def _route_signal(
             classification=CLASS_SUSPECTED_BREACH,
             reasons=tuple(sup_reasons + proof_reasons),
         )
-    if is_non_boundary_error(ctx.event):
+    if not proof_reasons and is_non_boundary_error(ctx.event, ctx.opts):
         return _neutral_hold(tx, ctx.parent_id, ctx.child_id, ctx.event)
     if is_tier2_signal(ctx.event):
         return _persist_escalation(
@@ -594,6 +636,30 @@ def _route_signal(
     return _handle_tier1_blocked(tx, ctx, dedup)
 
 
+def _handle_quarantined(
+    tx: Tx,
+    ctx: _IncidentCtx,
+    receipt: Receipt,
+    proof_reasons: list[str],
+) -> Hold:
+    is_t3 = is_tier3_signal(ctx.event)
+    conflict = receipt.reason or "ledger_event_quarantined"
+    reasons = (
+        ("confirmed_breach", conflict, *proof_reasons)
+        if is_t3
+        else (conflict, *proof_reasons)
+    )
+    return _persist_escalation(
+        tx,
+        ctx,
+        classification=(
+            CLASS_CONFIRMED_BREACH if is_t3 else CLASS_SUSPECTED_BREACH
+        ),
+        reasons=reasons,
+        conflict_ref=receipt.id or f"quarantined:{ctx.event.event_key}",
+    )
+
+
 def contain(
     tx: Tx,
     event: Event,
@@ -615,13 +681,7 @@ def contain(
         clean_event, proof, opts, scope_ids[0], scope_ids[1], proof_digest
     )
     if receipt.quarantined:
-        return _persist_escalation(
-            tx,
-            ctx,
-            classification=CLASS_SUSPECTED_BREACH,
-            reasons=(receipt.reason or "ledger_event_quarantined",),
-            conflict_ref=receipt.id or f"quarantined:{clean_event.event_key}",
-        )
+        return _handle_quarantined(tx, ctx, receipt, proof_reasons)
     if receipt.duplicate:
         dup = _find_duplicate_hold(tx, ctx)
         if dup is not None:
@@ -670,6 +730,7 @@ def release_false_positive(
     """Release a localized Tier 2 hold only after false-positive proof."""
     conn = tx.require_writable()
     row = _require_hold_row(tx, hold_id)
+    hid, owner_id = str(row[0]), str(row[1])
     classification = str(row[5])
     if classification == CLASS_CONFIRMED_BREACH:
         raise LedgerError(
@@ -680,6 +741,17 @@ def release_false_positive(
         raise LedgerError(
             "false_positive_release_invalid_tier", classification
         )
+    if bool(row[15]):
+        raise LedgerError(
+            "global_hold_requires_human_approval",
+            "all-genome holds cannot be released as false positives",
+        )
+    reopened, retry_auth, thawed, _fp = fetch_recovery_flags(conn, hid)
+    if any((reopened, retry_auth, thawed)):
+        raise LedgerError(
+            "recovery_ledger_conflict",
+            "cannot release hold as false positive after major recovery",
+        )
     if (
         options.get("verified", False) is not True
         or options.get("is_false_positive_confirmed", False) is not True
@@ -688,28 +760,30 @@ def release_false_positive(
             "false_positive_unverified",
             "verified and is_false_positive_confirmed must both be True",
         )
+    ev_digest = validate_digest(options["evidence_digest"], "evidence_digest")
+    clean_note = require_non_empty_text(options["note"], "note", max_len=512)
     write_recovery_row(
         conn,
-        str(row[0]),
+        hid,
         LEDGER_FP_RELEASE,
         (True, False, False),
-        (
-            None,
-            None,
-            validate_digest(options["evidence_digest"], "evidence_digest"),
-            require_non_empty_text(options["note"], "note", max_len=512),
-            tx.now,
-        ),
+        (None, None, ev_digest, clean_note, tx.now),
     )
     conn.execute(
         "UPDATE ge_containment_holds SET status = ?, "
         "released_at = COALESCE(released_at, ?), "
         "updated_at = MAX(updated_at, ?) WHERE hold_id = ?",
-        (HOLD_STATUS_RELEASED_FP, tx.now, tx.now, str(row[0])),
+        (HOLD_STATUS_RELEASED_FP, tx.now, tx.now, hid),
     )
-    state = fetch_recovery_state(conn, str(row[0]))
-    assert state is not None
-    return state
+    restore_localized_false_positive(conn, hid)
+    _emit_internal_event(
+        tx,
+        owner_id,
+        f"recovery:{hid}:{LEDGER_FP_RELEASE}",
+        "incident_false_positive_released",
+        {"evidence_digest": ev_digest, "hold_id": hid},
+    )
+    return _require_persisted_recovery(tx, hid)
 
 
 def _record_major_recovery(
@@ -720,8 +794,14 @@ def _record_major_recovery(
 ) -> RecoveryState:
     conn = tx.require_writable()
     row = _require_hold_row(tx, hold_id)
+    hid = str(row[0])
     if str(row[5]) not in {CLASS_SUSPECTED_BREACH, CLASS_CONFIRMED_BREACH}:
         raise LedgerError("recovery_invalid_tier", ledger_kind)
+    if str(row[7]) == HOLD_STATUS_RELEASED_FP:
+        raise LedgerError(
+            "recovery_ledger_conflict",
+            "cannot record major recovery after false-positive release",
+        )
     if (
         options["fix_verified"] is not True
         or options["human_approved"] is not True
@@ -737,7 +817,7 @@ def _record_major_recovery(
     clean_note = require_non_empty_text(options["note"], "note", max_len=512)
     write_recovery_row(
         conn,
-        str(row[0]),
+        hid,
         ledger_kind,
         (True, True, True),
         (approver, digest, None, clean_note, tx.now),
@@ -745,23 +825,21 @@ def _record_major_recovery(
     conn.execute(
         "UPDATE ge_containment_holds SET updated_at = MAX(updated_at, ?) "
         "WHERE hold_id = ?",
-        (tx.now, str(row[0])),
+        (tx.now, hid),
     )
     _emit_internal_event(
         tx,
         str(row[1]),
-        f"recovery:{row[0]}:{ledger_kind}",
+        f"recovery:{hid}:{ledger_kind}",
         "incident_recovery_recorded",
         {
             "approver_id": approver,
-            "hold_id": str(row[0]),
+            "hold_id": hid,
             "ledger_kind": ledger_kind,
             "reverification_digest": digest,
         },
     )
-    state = fetch_recovery_state(conn, str(row[0]))
-    assert state is not None
-    return state
+    return _require_persisted_recovery(tx, hid)
 
 
 def reopen_service(

@@ -351,13 +351,11 @@ def default_child_state(
 def _expand_from_child_maps(
     graph: BlastRadiusGraph, buckets: tuple[set[str], ...]
 ) -> bool:
-    children, parents, volumes, grants, runtimes, _digests, artifacts = buckets
+    children, _parents, volumes, grants, runtimes, _digests, artifacts = (
+        buckets
+    )
     changed = False
     for child in tuple(children):
-        parent = graph.child_to_parent.get(child)
-        if parent and parent not in parents:
-            parents.add(parent)
-            changed = True
         for bucket, mapping in (
             (volumes, graph.child_to_volumes),
             (grants, graph.child_to_grants),
@@ -407,9 +405,9 @@ def expand_blast_radius(
     graph: BlastRadiusGraph | None,
 ) -> ExpandedScope:
     """Compute transitive D18 blast radius or expand to all GenomeAgent."""
-    parent_id, child_id = seed
+    _parent_id, child_id = seed
     children = {child_id} | _payload_str_set(payload, "affected_children")
-    parents = {parent_id} | _payload_str_set(payload, "affected_parents")
+    parents = _payload_str_set(payload, "affected_parents")
     volumes = _payload_str_set(payload, "affected_volumes")
     grants = _payload_str_set(payload, "affected_grants")
     runtimes = _payload_str_set(payload, "affected_runtime_versions")
@@ -424,10 +422,11 @@ def expand_blast_radius(
         digests.update(graph.content_digests)
         artifacts.update(graph.inflight_artifacts)
         artifacts.update(graph.published_artifacts)
+    raw_known = payload.get("scope_known")
     known = (
         graph is not None
         and graph.scope_known is True
-        and payload.get("scope_known") is not False
+        and (raw_known is None or raw_known is True)
     )
     if graph is not None and known:
         buckets = (

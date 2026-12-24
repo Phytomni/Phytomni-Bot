@@ -136,9 +136,25 @@ def check_proof_reasons(
     )
     if pre.start.owner_id != event.owner_id:
         reasons.append("proof_owner_mismatch")
+    supplied_child = opt_str(event.payload, "child_id")
+    if supplied_child is not None and supplied_child != pre.start.child_id:
+        reasons.append("proof_child_mismatch")
+    start_digest = start_key_digest(pre.start)
     supplied_start = opt_str(event.payload, "start_digest")
-    if supplied_start and supplied_start != start_key_digest(pre.start):
+    if supplied_start and supplied_start != start_digest:
         reasons.append("proof_start_mismatch")
+    supplied_exec = opt_str(event.payload, "actual_execution_id")
+    if supplied_exec is not None and supplied_exec != start_digest:
+        reasons.append("proof_execution_mismatch")
+    raw_attempt = event.payload.get("attempt_seq")
+    if raw_attempt is not None and (
+        isinstance(raw_attempt, bool)
+        or not isinstance(raw_attempt, int)
+        or raw_attempt != pre.start.attempt_seq
+    ):
+        reasons.append("proof_attempt_mismatch")
+    if barrier.actual_generation != pre.start.generation:
+        reasons.append("barrier_generation_mismatch")
     for ok, code in (
         (barrier.pre_execution_enforced, "barrier_not_pre_execution"),
         (not barrier.observe_only, "barrier_observe_only"),
@@ -210,8 +226,10 @@ def is_tier2_signal(event: Event) -> bool:
     )
 
 
-def is_non_boundary_error(event: Event) -> bool:
+def is_non_boundary_error(event: Event, opts: ContainmentOptions) -> bool:
     """Return True only for ordinary errors free of any breach indicator."""
+    if event.event_type in _BOUNDARY_TYPES or opts.trusted_source is not True:
+        return False
     p = event.payload
     kind = opt_str(p, "signal_kind")
     code = opt_str(p, "error_code")
@@ -221,6 +239,9 @@ def is_non_boundary_error(event: Event) -> bool:
         p.get("result_uncertain") is True,
         p.get("boundary_crossed") is True,
         p.get("target_unchanged_proven") is False,
+        p.get("no_bypass_proven") is False,
+        p.get("blocked_completely") is False,
+        p.get("trusted_source") is False,
         kind in _TIER2_KINDS,
     )
     if any(breach_flags):
@@ -229,7 +250,6 @@ def is_non_boundary_error(event: Event) -> bool:
         kind is None
         and code is not None
         and code.upper() in _NON_BOUNDARY_CODES
-        and event.event_type not in _BOUNDARY_TYPES
     )
 
 

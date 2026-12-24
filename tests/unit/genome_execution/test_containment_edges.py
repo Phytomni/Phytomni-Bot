@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 from tests.unit.genome_execution._dispatch_helpers import (
     BOT_INITIAL,
+    InitialSpec,
     claim_bot,
     new_env,
     open_ledger,
@@ -39,6 +40,7 @@ from mcp_server_phytomni.runtime.genome_execution import (
     SupervisionStatus,
     cancel_dispatch,
     get_dispatch,
+    get_exit_obligation,
     pending_exits,
     recover_pending_work,
     start_key_digest,
@@ -121,12 +123,7 @@ def test_blast_radius_expands_transitively_across_all_five_dimensions(
             "child-grant",
             "child-rt",
         }
-        assert set(hold.affected_parents) == {
-            "parent-1",
-            "parent-2",
-            "parent-3",
-            "parent-4",
-        }
+        assert set(hold.affected_parents) == {"parent-1"}
         assert {
             "art-inflight-1",
             "art-pub-1",
@@ -138,6 +135,12 @@ def test_blast_radius_expands_transitively_across_all_five_dimensions(
         }.issubset(set(hold.affected_artifacts))
         assert is_dispatch_blocked_by_hold(
             tx, owner_id="owner-a", child_id="child-vol"
+        )
+        assert not is_dispatch_blocked_by_hold(
+            tx,
+            owner_id="owner-a",
+            parent_id="parent-2",
+            child_id="child-vol-sibling",
         )
         assert not is_dispatch_blocked_by_hold(
             tx, owner_id="owner-a", child_id="child-unrelated"
@@ -501,6 +504,11 @@ def test_quarantine_conflict_and_overlap(tmp_path: Path) -> None:
         "parent_id": env.parent_id,
         "affected_artifacts": ["art-overlap"],
     }
+    local_graph = BlastRadiusGraph(
+        scope_known=True,
+        children=frozenset({"child-1"}),
+        published_artifacts=frozenset({"art-overlap"}),
+    )
     with ledger.transaction() as tx:
         t2 = contain(
             tx,
@@ -511,9 +519,12 @@ def test_quarantine_conflict_and_overlap(tmp_path: Path) -> None:
                 extra=extra,
             ),
             proof,
+            options=ContainmentOptions(blast_radius=local_graph),
         )
-        assert t2.all_genome and t2.hold_id is not None
+        assert not t2.all_genome and t2.hold_id is not None
         assert c1_start in pending_exits(tx)
+        ob = get_exit_obligation(tx, c1_start.dispatch_key)
+        assert ob is not None and ob.cancelled is False
         assert contain(
             tx,
             incident_event(
@@ -523,6 +534,7 @@ def test_quarantine_conflict_and_overlap(tmp_path: Path) -> None:
                 extra=extra,
             ),
             proof,
+            options=ContainmentOptions(blast_radius=local_graph),
         ).duplicate
         conflict = contain(
             tx,
@@ -533,31 +545,9 @@ def test_quarantine_conflict_and_overlap(tmp_path: Path) -> None:
                 extra={"parent_id": env.parent_id},
             ),
             proof,
+            options=ContainmentOptions(blast_radius=local_graph),
         )
         assert "payload_digest_conflict" in conflict.reason_codes
-        reopen_service(
-            tx,
-            t2.hold_id,
-            fix_verified=True,
-            reverification_digest=digest("rv-all"),
-            human_approved=True,
-            approver_id="sec-lead",
-            note="Global pause cleared for new runs",
-        )
-        assert not is_artifact_frozen(
-            tx, artifact_id="art-new-post-reopen", is_historical=False
-        )
-        assert is_artifact_frozen(tx, artifact_id="art-overlap")
-        with pytest.raises(LedgerError, match="recovery_conflict"):
-            reopen_service(
-                tx,
-                t2.hold_id,
-                fix_verified=True,
-                reverification_digest=digest("rv-different"),
-                human_approved=True,
-                approver_id="sec-lead",
-                note="Conflicting digest",
-            )
         release_false_positive(
             tx,
             t2.hold_id,
@@ -567,6 +557,83 @@ def test_quarantine_conflict_and_overlap(tmp_path: Path) -> None:
             is_false_positive_confirmed=True,
         )
         assert is_artifact_frozen(tx, artifact_id="art-overlap")
+        with pytest.raises(LedgerError, match="recovery_ledger_conflict"):
+            reopen_service(
+                tx,
+                t2.hold_id,
+                fix_verified=True,
+                reverification_digest=digest("rv-after-fp"),
+                human_approved=True,
+                approver_id="sec-lead",
+                note="Cannot major-recover a false positive",
+            )
+        # Global unknown-scope hold rejects false-positive release.
+        global_hold = contain(
+            tx,
+            incident_event(
+                "ev-global-t2",
+                "suspected_breach",
+                recorded_at=now + 3,
+                extra={"parent_id": env.parent_id, "scope_known": "false"},
+            ),
+            proof,
+            options=ContainmentOptions(blast_radius=local_graph),
+        )
+        assert global_hold.all_genome and global_hold.hold_id is not None
+        with pytest.raises(
+            LedgerError, match="global_hold_requires_human_approval"
+        ):
+            release_false_positive(
+                tx,
+                global_hold.hold_id,
+                evidence_digest=digest("fp-global"),
+                note="Global hold cannot release as FP",
+                verified=True,
+                is_false_positive_confirmed=True,
+            )
+        assert is_artifact_frozen(
+            tx, artifact_id="art-new-pre-reopen", is_historical=False
+        )
+        reopen_service(
+            tx,
+            global_hold.hold_id,
+            fix_verified=True,
+            reverification_digest=digest("rv-all"),
+            human_approved=True,
+            approver_id="sec-lead",
+            note="Global pause cleared for new runs",
+        )
+        assert not is_artifact_frozen(
+            tx, artifact_id="art-new-post-reopen", is_historical=False
+        )
+        reopen_service(
+            tx,
+            conflict.hold_id or "",
+            fix_verified=True,
+            reverification_digest=digest("rv-conflict"),
+            human_approved=True,
+            approver_id="sec-lead",
+            note="Reopen localized conflict hold",
+        )
+        with pytest.raises(LedgerError, match="recovery_ledger_conflict"):
+            release_false_positive(
+                tx,
+                conflict.hold_id or "",
+                evidence_digest=digest("fp-after-reopen"),
+                note="Cannot FP after reopen",
+                verified=True,
+                is_false_positive_confirmed=True,
+            )
+        with pytest.raises(LedgerError, match="recovery_conflict"):
+            reopen_service(
+                tx,
+                global_hold.hold_id,
+                fix_verified=True,
+                reverification_digest=digest("rv-different"),
+                human_approved=True,
+                approver_id="sec-lead",
+                note="Conflicting digest",
+            )
 
 
 def test_cutoff_stability_and_invalid_recoveries(tmp_path: Path) -> None:
@@ -588,6 +655,8 @@ def test_cutoff_stability_and_invalid_recoveries(tmp_path: Path) -> None:
                 verified=True,
                 is_false_positive_confirmed=True,
             )
+        p_t1 = make_proof(child_id="child-t1", now=now)
+        assert p_t1.prebind is not None
         t1 = contain(
             tx,
             blocked_event(
@@ -597,11 +666,11 @@ def test_cutoff_stability_and_invalid_recoveries(tmp_path: Path) -> None:
                     1,
                     parent_id="p-t1",
                     child_id="child-t1",
-                    actual_execution_id=start_key_digest(proof.prebind.start),
+                    actual_execution_id=start_key_digest(p_t1.prebind.start),
                     recorded_at=now + 25,
                 )
             ),
-            make_proof(child_id="child-t1", now=now),
+            p_t1,
         )
         assert t1.hold_id is not None
         with pytest.raises(
@@ -680,3 +749,228 @@ def test_cutoff_stability_and_invalid_recoveries(tmp_path: Path) -> None:
             make_proof(child_id="c-ms", now=now),
         )
         assert "proof_start_mismatch" in mismatched.reason_codes
+
+
+def _insert_owner_b_dispatch(tx: Tx, parent_id: str, now: int) -> None:
+    tx.conn.execute(
+        "INSERT INTO ge_dispatches ("
+        "dispatch_key, owner_id, parent_id, child_id, run_id, "
+        "submission_id, attempt_index, execution_id, ticket_id, "
+        "permit_id, permit_digest, attempt_seq, generation, "
+        "controller_mode, intent_token, start_key_json, workspace_root, "
+        "state, created_at, updated_at"
+        ") VALUES (?, 'owner-b', ?, 'child-a', 'run-b', 'sub-b', 0, "
+        "'exec-b', 'tkt-b', 'prm-b', 'pd', 1, 1, 'bot', 'tok-b', '{}', "
+        "'/ws-b', 'accepted', ?, ?)",
+        ("disp-owner-b", parent_id, now, now),
+    )
+
+
+def _assert_fp_roundtrip(
+    tx: Tx, parent_id: str, run_id: str, sib_key: str, now: int
+) -> None:
+    fp_graph = BlastRadiusGraph(
+        scope_known=True, children=frozenset({"child-sib"})
+    )
+    fp = contain(
+        tx,
+        incident_event(
+            "ev-sib-fp",
+            "suspected_breach",
+            child_id="child-sib",
+            recorded_at=now + 10,
+            extra={"parent_id": parent_id},
+        ),
+        make_proof(run_id=run_id, child_id="child-sib", now=now),
+        options=ContainmentOptions(blast_radius=fp_graph),
+    )
+    assert fp.hold_id is not None
+    assert is_dispatch_blocked_by_hold(
+        tx, owner_id="owner-a", parent_id=parent_id, child_id="child-sib"
+    )
+    ob_sib_after = get_exit_obligation(tx, sib_key)
+    assert ob_sib_after is not None and ob_sib_after.cancelled is False
+    release_false_positive(
+        tx,
+        fp.hold_id,
+        evidence_digest=digest("fp-sib"),
+        note="Verified benign signal",
+        verified=True,
+        is_false_positive_confirmed=True,
+    )
+    assert not is_dispatch_blocked_by_hold(
+        tx, owner_id="owner-a", parent_id=parent_id, child_id="child-sib"
+    )
+    sib_state = get_child_violation_state(
+        tx, "owner-a", parent_id, "child-sib"
+    )
+    assert sib_state.stopped is False and sib_state.retry is True
+    ctrl = tx.conn.execute(
+        "SELECT upstream_correction_paused FROM ge_dispatch_controls "
+        "WHERE owner_id = 'owner-a' AND parent_id = ? "
+        "AND child_id = 'child-sib'",
+        (parent_id,),
+    ).fetchone()
+    assert ctrl is not None and int(ctrl[0]) == 0
+
+
+def test_sibling_cross_tenant_isolation_and_fp_restore(tmp_path: Path) -> None:
+    """Keep siblings and other tenants intact; restore localized Tier 2 FP."""
+    env = new_env(tmp_path)
+    ledger = open_ledger(env.db_path, env.clock)
+    now = env.clock.now_epoch()
+    c1 = reserve_initial(
+        env, ledger, InitialSpec("child-a", dispatch_key="disp-a1")
+    )
+    sib = reserve_initial(
+        env, ledger, InitialSpec("child-sib", dispatch_key="disp-sib1")
+    )
+    with ledger.transaction() as tx:
+        assert claim_bot(tx, c1, proof=BOT_INITIAL).allowed is True
+        assert claim_bot(tx, sib, proof=BOT_INITIAL).allowed is True
+        _insert_owner_b_dispatch(tx, env.parent_id, now)
+    p_a = make_proof(run_id=env.run_id, child_id="child-a", now=now)
+    assert p_a.prebind is not None
+    exec_a = start_key_digest(p_a.prebind.start)
+    with ledger.transaction() as tx:
+        for seq in (1, 2, 3):
+            contain(
+                tx,
+                blocked_event(
+                    BlockedEventSpec(
+                        f"ev-iso-{seq}",
+                        f"op-iso-{seq}",
+                        seq,
+                        parent_id=env.parent_id,
+                        child_id="child-a",
+                        actual_execution_id=exec_a,
+                        recorded_at=now + seq,
+                    )
+                ),
+                p_a,
+            )
+        sib_disp = get_dispatch(tx, sib[0].dispatch_key)
+        assert (
+            sib_disp is not None
+            and sib_disp.allowed is True
+            and sib_disp.state == "pre_send"
+        )
+        assert sib[0] in pending_exits(tx)
+        ob_sib = get_exit_obligation(tx, sib[0].dispatch_key)
+        assert ob_sib is not None and ob_sib.cancelled is False
+        other_row = tx.conn.execute(
+            "SELECT state FROM ge_dispatches "
+            "WHERE dispatch_key = 'disp-owner-b'"
+        ).fetchone()
+        assert other_row is not None and str(other_row[0]) == "accepted"
+        assert not is_dispatch_blocked_by_hold(
+            tx,
+            owner_id="owner-b",
+            parent_id=env.parent_id,
+            child_id="child-a",
+        )
+        assert not is_dispatch_blocked_by_hold(
+            tx,
+            owner_id="owner-a",
+            parent_id=env.parent_id,
+            child_id="child-sib",
+        )
+        _assert_fp_roundtrip(
+            tx, env.parent_id, env.run_id, sib[0].dispatch_key, now
+        )
+
+
+def test_tier3_quarantine_reopen_gate_and_monotonic_state(
+    tmp_path: Path,
+) -> None:
+    """Keep Tier 3 on conflict, block affected child post-reopen, keep t=0."""
+    _db_path, clock, ledger = make_ledger(tmp_path)
+    now = clock.now_epoch()
+    proof = make_proof(child_id="child-m", now=now)
+    graph = BlastRadiusGraph(
+        scope_known=True,
+        children=frozenset({"child-m"}),
+        published_artifacts=frozenset({"art-m"}),
+    )
+    with ledger.transaction() as tx:
+        # Initial Tier 3 hold at recorded_at=0 verifies stopped_at==0 stays 0.
+        first = contain(
+            tx,
+            incident_event(
+                "ev-m",
+                "confirmed_breach",
+                child_id="child-m",
+                recorded_at=0,
+            ),
+            proof,
+            options=ContainmentOptions(blast_radius=graph),
+        )
+        assert first.hold_id is not None
+        conflict_t3 = contain(
+            tx,
+            incident_event(
+                "ev-m",
+                "confirmed_breach",
+                child_id="child-m",
+                recorded_at=now + 5,
+                extra={"affected_artifacts": ["art-m-conflict"]},
+            ),
+            proof,
+            options=ContainmentOptions(blast_radius=graph),
+        )
+        assert conflict_t3.classification == "confirmed_breach"
+        assert "payload_digest_conflict" in conflict_t3.reason_codes
+
+        # Later Tier 2 hold must not downgrade classification or t=0.
+        contain(
+            tx,
+            incident_event(
+                "ev-m-t2",
+                "suspected_breach",
+                child_id="child-m",
+                recorded_at=now + 6,
+            ),
+            proof,
+            options=ContainmentOptions(blast_radius=graph),
+        )
+        st = get_child_violation_state(tx, "owner-a", "parent-1", "child-m")
+        assert st.classification == "confirmed_breach"
+        assert st.stopped_at == 0
+
+        # After reopen_service, affected child stays blocked even without flag.
+        r_graph = BlastRadiusGraph(
+            scope_known=True, children=frozenset({"child-r"})
+        )
+        single = contain(
+            tx,
+            incident_event(
+                "ev-r",
+                "confirmed_breach",
+                child_id="child-r",
+                recorded_at=now + 7,
+            ),
+            make_proof(child_id="child-r", now=now),
+            options=ContainmentOptions(blast_radius=r_graph),
+        )
+        assert single.hold_id is not None
+        reopen_service(
+            tx,
+            single.hold_id,
+            fix_verified=True,
+            reverification_digest=digest("rv-r"),
+            human_approved=True,
+            approver_id="sec-r",
+            note="Service reopened only",
+        )
+        assert is_dispatch_blocked_by_hold(
+            tx,
+            owner_id="owner-a",
+            child_id="child-r",
+            is_historical_retry=False,
+        )
+        assert not is_dispatch_blocked_by_hold(
+            tx,
+            owner_id="owner-a",
+            child_id="child-brand-new",
+            is_historical_retry=False,
+        )

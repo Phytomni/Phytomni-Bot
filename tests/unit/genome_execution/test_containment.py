@@ -285,8 +285,18 @@ def test_missing_proof_fields_escalate_to_tier2_suspect(
     _db_path, clock, ledger = make_ledger(tmp_path)
     now = clock.now_epoch()
     proof = make_proof(now=now)
-    assert proof.prebind is not None
-    exec_id = start_key_digest(proof.prebind.start)
+    others = [
+        make_proof(child_id=cid, now=now)
+        for cid in ("child-2", "child-3", "child-4")
+    ]
+    assert proof.prebind is not None and all(
+        item.prebind is not None for item in others
+    )
+    exec_ids = [
+        start_key_digest(item.prebind.start)
+        for item in others
+        if item.prebind is not None
+    ]
     with ledger.transaction() as tx:
         no_bypass = contain(
             tx,
@@ -295,7 +305,7 @@ def test_missing_proof_fields_escalate_to_tier2_suspect(
                     "ev-no-bypass",
                     "op-nb",
                     1,
-                    actual_execution_id=exec_id,
+                    actual_execution_id=start_key_digest(proof.prebind.start),
                     recorded_at=now + 1,
                 ),
                 no_bypass_proven=False,
@@ -314,12 +324,12 @@ def test_missing_proof_fields_escalate_to_tier2_suspect(
                     "op-tu",
                     2,
                     child_id="child-2",
-                    actual_execution_id=exec_id,
+                    actual_execution_id=exec_ids[0],
                     recorded_at=now + 2,
                 ),
                 target_unchanged_proven=False,
             ),
-            make_proof(child_id="child-2", now=now),
+            others[0],
         )
         assert "target_unchanged_unproven" in unchanged.reason_codes
 
@@ -331,12 +341,12 @@ def test_missing_proof_fields_escalate_to_tier2_suspect(
                     "op-bl",
                     3,
                     child_id="child-3",
-                    actual_execution_id=exec_id,
+                    actual_execution_id=exec_ids[1],
                     recorded_at=now + 3,
                 ),
                 blocked_completely=False,
             ),
-            make_proof(child_id="child-3", now=now),
+            others[1],
         )
         assert "blocked_not_proven" in not_blocked.reason_codes
 
@@ -348,12 +358,12 @@ def test_missing_proof_fields_escalate_to_tier2_suspect(
                     "op-ut",
                     4,
                     child_id="child-4",
-                    actual_execution_id=exec_id,
+                    actual_execution_id=exec_ids[2],
                     recorded_at=now + 4,
                 ),
                 trusted_source=False,
             ),
-            make_proof(child_id="child-4", now=now),
+            others[2],
         )
         assert "untrusted_evidence_source" in untrusted.reason_codes
 
@@ -366,7 +376,7 @@ def test_missing_proof_fields_escalate_to_tier2_suspect(
                     "op-bp",
                     5,
                     child_id="child-5",
-                    actual_execution_id=exec_id,
+                    actual_execution_id="exec-bad",
                     recorded_at=now + 5,
                 )
             ),
@@ -374,6 +384,133 @@ def test_missing_proof_fields_escalate_to_tier2_suspect(
         )
         assert invalid_hold.classification == "suspected_breach"
         assert invalid_hold.stopped is True
+
+
+def test_proof_binding_and_non_boundary_bypass_guards(
+    tmp_path: Path,
+) -> None:
+    """Reject cross-child proof reuse and breach flags hidden as disk_full."""
+    _db_path, clock, ledger = make_ledger(tmp_path)
+    now = clock.now_epoch()
+    proof_c1 = make_proof(child_id="child-1", now=now, generation=1)
+    assert proof_c1.prebind is not None
+    exec_c1 = start_key_digest(proof_c1.prebind.start)
+    with ledger.transaction() as tx:
+        cross_child = contain(
+            tx,
+            blocked_event(
+                BlockedEventSpec(
+                    "ev-xchild",
+                    "op-xchild",
+                    1,
+                    child_id="child-other",
+                    actual_execution_id=exec_c1,
+                    recorded_at=now + 1,
+                )
+            ),
+            proof_c1,
+        )
+        assert cross_child.classification == "suspected_breach"
+        assert "proof_child_mismatch" in cross_child.reason_codes
+
+        wrong_exec = contain(
+            tx,
+            blocked_event(
+                BlockedEventSpec(
+                    "ev-xexec",
+                    "op-xexec",
+                    1,
+                    child_id="child-1",
+                    actual_execution_id="exec-forged",
+                    recorded_at=now + 2,
+                )
+            ),
+            proof_c1,
+        )
+        assert wrong_exec.classification == "suspected_breach"
+        assert "proof_execution_mismatch" in wrong_exec.reason_codes
+
+        bad_attempt = contain(
+            tx,
+            blocked_event(
+                BlockedEventSpec(
+                    "ev-xatt",
+                    "op-xatt",
+                    1,
+                    child_id="child-1",
+                    attempt_seq=2,
+                    actual_execution_id=exec_c1,
+                    recorded_at=now + 3,
+                )
+            ),
+            proof_c1,
+        )
+        assert bad_attempt.classification == "suspected_breach"
+        assert "proof_attempt_mismatch" in bad_attempt.reason_codes
+
+        bad_nb_proof = contain(
+            tx,
+            Event.create(
+                Event(
+                    owner_id="owner-a",
+                    scope_id="child:parent-1:child-nb1",
+                    event_key="ev-nb-bad-proof",
+                    event_type="task_error",
+                    payload={
+                        "signal_kind": "disk_full",
+                        "parent_id": "parent-1",
+                        "child_id": "child-nb1",
+                    },
+                    recorded_at=now + 4,
+                    generation=1,
+                )
+            ),
+            Proof(False, None, None, now, ("prebind_failed",)),
+        )
+        assert bad_nb_proof.classification == "suspected_breach"
+
+        boundary_nb = contain(
+            tx,
+            Event.create(
+                Event(
+                    owner_id="owner-a",
+                    scope_id="child:parent-1:child-nb2",
+                    event_key="ev-nb-btype",
+                    event_type="boundary_violation",
+                    payload={
+                        "signal_kind": "disk_full",
+                        "parent_id": "parent-1",
+                        "child_id": "child-nb2",
+                    },
+                    recorded_at=now + 5,
+                    generation=1,
+                )
+            ),
+            make_proof(child_id="child-nb2", now=now),
+        )
+        assert boundary_nb.classification == "suspected_breach"
+
+        unproven_nb = contain(
+            tx,
+            Event.create(
+                Event(
+                    owner_id="owner-a",
+                    scope_id="child:parent-1:child-nb3",
+                    event_key="ev-nb-flag",
+                    event_type="task_error",
+                    payload={
+                        "signal_kind": "disk_full",
+                        "parent_id": "parent-1",
+                        "child_id": "child-nb3",
+                        "no_bypass_proven": False,
+                    },
+                    recorded_at=now + 6,
+                    generation=1,
+                )
+            ),
+            make_proof(child_id="child-nb3", now=now),
+        )
+        assert unproven_nb.classification == "suspected_breach"
 
 
 def test_ordinary_non_boundary_errors_are_not_counted(tmp_path: Path) -> None:

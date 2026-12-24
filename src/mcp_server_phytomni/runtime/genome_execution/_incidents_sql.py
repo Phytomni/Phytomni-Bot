@@ -19,6 +19,7 @@ from ._dispatch_sql import (
 from ._incidents_models import (
     CLASS_BLOCKED_PROVEN,
     CLASS_CONFIRMED_BREACH,
+    CLASS_NONE,
     CLASS_SUSPECTED_BREACH,
     HOLD_STATUS_OPEN,
     HOLD_STATUS_RELEASED_FP,
@@ -26,6 +27,7 @@ from ._incidents_models import (
     LEDGER_FP_RELEASE,
     LEDGER_HISTORICAL_RETRY,
     LEDGER_SERVICE_REOPEN,
+    MAX_PROVEN_BLOCKED_VIOLATIONS,
     ArtifactQueryOptions,
     BlockedOpRow,
     ChildViolationState,
@@ -37,7 +39,7 @@ from ._incidents_models import (
     SuspendParams,
     default_child_state,
 )
-from .exit_obligations import preserve_cancel_obligations_in_conn, table_exists
+from .exit_obligations import table_exists
 from .records import LedgerError, Tx, deterministic_id
 
 __all__ = [
@@ -53,6 +55,7 @@ __all__ = [
     "is_evidence_preserved",
     "list_hold_rows",
     "load_blocked_op",
+    "restore_localized_false_positive",
     "row_to_hold",
     "suspend_dispatches_for_hold",
     "update_blocked_op_sources",
@@ -587,9 +590,10 @@ def _collect_dispatch_targets(
                 for val in values:
                     rows = conn.execute(
                         f"SELECT DISTINCT owner_id, parent_id, child_id "
-                        f"FROM {table_name} WHERE {col} = ? AND state "
+                        f"FROM {table_name} WHERE owner_id = ? "
+                        f"AND {col} = ? AND state "
                         "NOT IN ('exited_clean', 'released_unstarted')",
-                        (val,),
+                        (owner_id, val),
                     ).fetchall()
                     targets.update(
                         (str(r[0]), str(r[1]), str(r[2])) for r in rows
@@ -600,7 +604,7 @@ def _collect_dispatch_targets(
 def suspend_dispatches_for_hold(
     conn: sqlite3.Connection, params: SuspendParams
 ) -> None:
-    """Pause or cancel matching dispatches while keeping exit locks intact."""
+    """Pause (reversible) or cancel matching dispatches without leaks."""
     targets = _collect_dispatch_targets(
         conn,
         params.scope,
@@ -616,22 +620,103 @@ def suspend_dispatches_for_hold(
                 now=params.now,
                 reason=params.reason,
             )
-        else:
-            if table_exists(conn, "ge_dispatch_controls"):
-                bump_control_flag(
-                    conn,
-                    ControlScope(t_owner, t_parent, t_child),
-                    is_cancel=False,
-                    now=params.now,
-                )
-            preserve_cancel_obligations_in_conn(
+        elif table_exists(conn, "ge_dispatch_controls"):
+            bump_control_flag(
                 conn,
-                owner_id=t_owner,
-                parent_id=t_parent,
-                child_id=t_child,
+                ControlScope(t_owner, t_parent, t_child),
+                is_cancel=False,
                 now=params.now,
-                reason=params.reason,
             )
+
+
+def _has_correction_pause(
+    conn: sqlite3.Connection, owner_id: str, parent_id: str, child_id: str
+) -> bool:
+    if not table_exists(conn, "ge_events"):
+        return False
+    row = conn.execute(
+        "SELECT 1 FROM ge_events WHERE owner_id = ? "
+        "AND scope_id IN (?, ?) AND event_type = 'dispatch_paused_correction' "
+        "LIMIT 1",
+        (owner_id, f"child:{parent_id}:{child_id}", f"child:{parent_id}:*"),
+    ).fetchone()
+    return row is not None
+
+
+def _child_covered_by_open_hold(
+    conn: sqlite3.Connection,
+    owner_id: str,
+    parent_id: str,
+    child_id: str,
+    excluded_id: str,
+) -> bool:
+    for row in list_hold_rows(conn):
+        if str(row[0]) == excluded_id or str(row[7]) != HOLD_STATUS_OPEN:
+            continue
+        hold = row_to_hold(conn, row)
+        if hold.all_genome or (
+            hold.owner_id == owner_id
+            and (
+                child_id in hold.affected_children
+                or parent_id in hold.affected_parents
+            )
+        ):
+            return True
+    return False
+
+
+def restore_localized_false_positive(
+    conn: sqlite3.Connection, hold_id: str
+) -> None:
+    """Restore child state and control pause flags after FP release."""
+    row = fetch_hold_row(conn, hold_id)
+    if row is None:
+        return
+    owner_id = str(row[1])
+    children = decode_str_tuple(str(row[24]))
+    for c_id in children:
+        state_rows = conn.execute(
+            "SELECT parent_id, distinct_blocked_count, hold_id "
+            "FROM ge_child_violation_state "
+            "WHERE owner_id = ? AND child_id = ?",
+            (owner_id, c_id),
+        ).fetchall()
+        for parent_raw, count_raw, state_hold in state_rows:
+            c_parent, count = str(parent_raw), int(count_raw)
+            if _child_covered_by_open_hold(
+                conn, owner_id, c_parent, c_id, hold_id
+            ):
+                continue
+            if str(state_hold or "") == hold_id:
+                hit_t1 = count >= MAX_PROVEN_BLOCKED_VIOLATIONS
+                base = default_child_state(owner_id, c_parent, c_id)
+                upsert_child_state(
+                    conn,
+                    base._replace(
+                        distinct_blocked_count=count,
+                        stopped=hit_t1,
+                        retry=not hit_t1,
+                        success_allowed=not hit_t1,
+                        stop_reason=(
+                            "third_proven_blocked_violation"
+                            if hit_t1
+                            else None
+                        ),
+                        classification=(
+                            CLASS_BLOCKED_PROVEN if count > 0 else CLASS_NONE
+                        ),
+                    ),
+                )
+            if table_exists(
+                conn, "ge_dispatch_controls"
+            ) and not _has_correction_pause(conn, owner_id, c_parent, c_id):
+                conn.execute(
+                    "UPDATE ge_dispatch_controls SET "
+                    "upstream_correction_paused = 0 "
+                    "WHERE owner_id = ? AND parent_id = ? AND child_id = ? "
+                    "AND cancelled = 0",
+                    (owner_id, c_parent, c_id),
+                )
 
 
 def _hold_matches_dispatch(hold: Hold, opts: DispatchQueryOptions) -> bool:
@@ -640,10 +725,11 @@ def _hold_matches_dispatch(hold: Hold, opts: DispatchQueryOptions) -> bool:
     owner_id = opts.get("owner_id")
     parent_id = opts.get("parent_id")
     child_id = opts.get("child_id")
+    owner_ok = owner_id is None or owner_id == hold.owner_id
     if hold.classification == CLASS_BLOCKED_PROVEN:
         return (
             hold.stopped
-            and (owner_id is None or owner_id == hold.owner_id)
+            and owner_ok
             and (parent_id is None or parent_id == hold.parent_id)
             and (child_id is not None and child_id == hold.child_id)
         )
@@ -651,8 +737,16 @@ def _hold_matches_dispatch(hold: Hold, opts: DispatchQueryOptions) -> bool:
     grants = opts.get("grant_ids", ())
     runtimes = opts.get("runtime_versions", ())
     return bool(
-        (child_id is not None and child_id in hold.affected_children)
-        or (parent_id is not None and parent_id in hold.affected_parents)
+        (
+            owner_ok
+            and (
+                (child_id is not None and child_id in hold.affected_children)
+                or (
+                    parent_id is not None
+                    and parent_id in hold.affected_parents
+                )
+            )
+        )
         or set(vols).intersection(hold.affected_volumes)
         or set(grants).intersection(hold.affected_grants)
         or set(runtimes).intersection(hold.affected_runtime_versions)
@@ -665,6 +759,8 @@ def is_dispatch_blocked_by_hold(
     """Return True if any active hold blocks this dispatch or retry."""
     conn = tx.conn
     is_hist_retry = options.get("is_historical_retry", False)
+    child_id = options.get("child_id")
+    owner_id = options.get("owner_id")
     for row in list_hold_rows(conn):
         hold = row_to_hold(conn, row)
         if hold.status != HOLD_STATUS_OPEN:
@@ -673,27 +769,36 @@ def is_dispatch_blocked_by_hold(
             continue
         if hold.classification == CLASS_BLOCKED_PROVEN:
             return True
-        reopened, retry_auth, _thawed, _fp = fetch_recovery_flags(
-            conn, hold.hold_id or ""
+        is_affected_child = (
+            child_id is not None
+            and child_id in hold.affected_children
+            and (owner_id is None or owner_id == hold.owner_id)
         )
-        if is_hist_retry and not retry_auth:
-            return True
-        if not is_hist_retry and not reopened:
+        if is_hist_retry or is_affected_child:
+            if not hold.historical_retry_authorized:
+                return True
+        elif not hold.service_reopened:
             return True
     return False
 
 
-def _matches_artifact(hold: Hold, opts: ArtifactQueryOptions) -> bool:
+def _matches_artifact(
+    hold: Hold, opts: ArtifactQueryOptions, reopened: bool
+) -> bool:
     art_id = opts.get("artifact_id")
     digest = opts.get("content_digest")
     child_id = opts.get("child_id")
+    owner_id = opts.get("owner_id")
     is_hist = opts.get("is_historical", True)
+    owner_ok = owner_id is None or owner_id == hold.owner_id
     return any(
         (
-            hold.all_genome and is_hist,
+            hold.all_genome and (is_hist or not reopened),
             art_id is not None and art_id in hold.affected_artifacts,
             digest is not None and digest in hold.affected_content_digests,
-            child_id is not None and child_id in hold.affected_children,
+            owner_ok
+            and child_id is not None
+            and child_id in hold.affected_children,
         )
     )
 
@@ -710,9 +815,9 @@ def is_artifact_frozen(
             CLASS_CONFIRMED_BREACH,
         }:
             continue
-        if fetch_recovery_flags(conn, hold.hold_id or "")[2]:
+        if hold.artifacts_thawed:
             continue
-        if _matches_artifact(hold, options):
+        if _matches_artifact(hold, options, hold.service_reopened):
             return True
     return False
 
@@ -722,12 +827,16 @@ def _matches_preservation(
     child_id: str | None,
     artifact_id: str | None,
     hold_id: str | None,
+    owner_id: str | None,
 ) -> bool:
+    owner_ok = owner_id is None or owner_id == hold.owner_id
     return any(
         (
             hold_id is not None and hold.hold_id == hold_id,
-            child_id is not None and hold.child_id == child_id,
-            child_id is not None and child_id in hold.affected_children,
+            owner_ok and child_id is not None and hold.child_id == child_id,
+            owner_ok
+            and child_id is not None
+            and child_id in hold.affected_children,
             artifact_id is not None and artifact_id in hold.affected_artifacts,
         )
     )
@@ -739,6 +848,7 @@ def is_evidence_preserved(
     child_id: str | None = None,
     artifact_id: str | None = None,
     hold_id: str | None = None,
+    owner_id: str | None = None,
 ) -> bool:
     """Return True while an active preservation exception overrides cleanup."""
     conn = tx.conn
@@ -749,6 +859,8 @@ def is_evidence_preserved(
             or hold.status == HOLD_STATUS_RELEASED_FP
         ):
             continue
-        if _matches_preservation(hold, child_id, artifact_id, hold_id):
+        if _matches_preservation(
+            hold, child_id, artifact_id, hold_id, owner_id
+        ):
             return True
     return False
