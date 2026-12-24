@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Literal, NoReturn, cast
+from typing import Any, Literal, NoReturn, TypedDict, Unpack, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -63,6 +63,13 @@ PUBLIC_TARGET_KINDS = (
     "trace",
 )
 PUBLIC_TARGET_KIND_SET = frozenset(PUBLIC_TARGET_KINDS)
+CONTAINMENT_EVENT_KIND = "extension.containment_incident"
+CONTAINMENT_CLASSIFICATIONS = frozenset(
+    {"blocked_proven", "suspected_breach", "confirmed_breach"}
+)
+CONTAINMENT_SEVERITIES = frozenset(
+    {"tier1_blocked", "tier2_suspected", "tier3_confirmed"}
+)
 ExecutionEventStatus = Literal[
     "queued", "running", "waiting", "succeeded", "failed", "cancelled"
 ]
@@ -260,6 +267,23 @@ class PublicExtensionPayload(BaseModel):
     """Safe data carried only by an explicitly ignorable extension."""
 
     model_config = ConfigDict(extra="allow", frozen=True)
+
+
+class PublicContainmentPayload(_PublicModel):
+    """Sanitized containment incident projection free of paths and logs."""
+
+    hold_id: str = Field(min_length=1, max_length=128)
+    classification: Literal[
+        "blocked_proven", "suspected_breach", "confirmed_breach"
+    ]
+    severity: Literal["tier1_blocked", "tier2_suspected", "tier3_confirmed"]
+    stopped: bool
+    all_genome: bool
+    violation_count: int = Field(ge=0)
+    service_reopened: bool
+    historical_retry_authorized: bool
+    artifacts_thawed: bool
+    reason_codes: tuple[str, ...] = ()
 
 
 PublicEventPayload = (
@@ -560,3 +584,93 @@ def parse_run_event_projection(value: object) -> RunEventProjectionV1:
         return RunEventProjectionV1.model_validate(value)
     except ValidationError as exc:
         raise ExecutionEventValidationError("invalid_projection") from exc
+
+
+_CONTAINMENT_STATUS_BY_CLASSIFICATION: dict[str, ExecutionEventStatus] = {
+    "blocked_proven": "running",
+    "suspected_breach": "waiting",
+    "confirmed_breach": "failed",
+}
+
+
+def project_containment_event_payload(
+    hold: Mapping[str, object],
+) -> PublicContainmentPayload:
+    """Project a sanitized containment hold mapping into a public payload.
+
+    Validates the entire input mapping against the public execution safety
+    boundary before projecting fields so forbidden keys or values fail closed.
+    """
+    if not isinstance(hold, Mapping):
+        _fail("invalid_public_payload")
+    _validate_public_value(hold)
+    raw_reasons = hold.get("reason_codes", ())
+    if not isinstance(raw_reasons, (list, tuple)) or not all(
+        isinstance(item, str) for item in raw_reasons
+    ):
+        _fail("invalid_public_payload")
+    projected = {
+        "hold_id": hold.get("hold_id"),
+        "classification": hold.get("classification"),
+        "severity": hold.get("severity"),
+        "stopped": hold.get("stopped"),
+        "all_genome": hold.get("all_genome"),
+        "violation_count": hold.get("violation_count"),
+        "service_reopened": hold.get("service_reopened"),
+        "historical_retry_authorized": hold.get("historical_retry_authorized"),
+        "artifacts_thawed": hold.get("artifacts_thawed"),
+        "reason_codes": tuple(raw_reasons),
+    }
+    try:
+        return PublicContainmentPayload.model_validate(projected)
+    except ValidationError as exc:
+        raise ExecutionEventValidationError("invalid_public_payload") from exc
+
+
+class ContainmentEventMeta(TypedDict, total=False):
+    """Optional correlation metadata for a containment execution event."""
+
+    idempotency_key: str | None
+    task_id: str | None
+
+
+def build_containment_execution_event(
+    *,
+    run_id: str,
+    seq: int,
+    event_id: str,
+    occurred_at: str,
+    **details: Unpack[_ContainmentEventDetails],
+) -> ExecutionEventV1:
+    """Build a validated ignorable extension event for a containment hold."""
+    hold = details["hold"]
+    summary_text = details["summary_text"]
+    idempotency_key = details.get("idempotency_key")
+    task_id = details.get("task_id")
+    payload = project_containment_event_payload(hold)
+    status = _CONTAINMENT_STATUS_BY_CLASSIFICATION[payload.classification]
+    envelope: dict[str, object] = {
+        "schema_version": 1,
+        "event_id": event_id,
+        "run_id": run_id,
+        "seq": seq,
+        "occurred_at": occurred_at,
+        "kind": CONTAINMENT_EVENT_KIND,
+        "status": status,
+        "summary": {
+            "key": f"activity.containment.{payload.classification}",
+            "text": summary_text,
+        },
+        "payload": payload.model_dump(mode="json"),
+        "ignorable": True,
+    }
+    if idempotency_key is not None:
+        envelope["idempotency_key"] = idempotency_key
+    if task_id is not None:
+        envelope["task_id"] = task_id
+    return parse_execution_event(envelope)
+
+
+class _ContainmentEventDetails(ContainmentEventMeta):
+    hold: Mapping[str, object]
+    summary_text: str
