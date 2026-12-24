@@ -296,6 +296,8 @@ class ArchiveCheckSpec(NamedTuple):
     expected_mapping_digest: str
     expected_group_ids: tuple[str, ...]
     close_order_known: bool = True
+    expected_formal_map: Mapping[str, str] | None = None
+    expected_group_digests: Mapping[str, str] | None = None
 
 
 def validate_target(target: str) -> str:

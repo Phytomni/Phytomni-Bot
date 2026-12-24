@@ -21,7 +21,11 @@ from ._groups_models import (
 )
 from ._late_delivery_models import DeliveryKey
 from ._outcomes_models import ORDER_ACTION_EFFECTIVE, ORDER_ACTION_RECEIPT
-from ._targets_guards import arbitrate_seal_order, check_open_guards
+from ._targets_guards import (
+    arbitrate_seal_order,
+    check_open_guards,
+    validate_archive_request,
+)
 from ._targets_models import (
     TARGET_BOT,
     TARGET_WEB,
@@ -59,9 +63,7 @@ from ._targets_sql import (
     upsert_publication,
     upsert_receipt,
 )
-from .exit_obligations import table_exists
 from .records import Tx, require_non_empty_text, require_strict_non_neg_int
-from .result_revision import get_result_revision, list_supplemental_groups
 
 __all__ = [
     "archive_manifest_to_target",
@@ -622,35 +624,52 @@ def publish_to_target(
     )
 
 
-def _validate_archive_request(
-    tx: Tx, req: ArchiveWriteRequest, clean_target: str
-) -> str | None:
-    _ = clean_target
-    err: str | None = None
-    if not req.close_order_known:
-        err = "close_order_unrecognized"
-    elif not req.revision_id or req.revision_number < 1:
-        err = "revision_unrecognized"
-    elif table_exists(tx.conn, "ge_result_revisions"):
-        rev = get_result_revision(
-            tx, req.owner_id, req.parent_id, req.revision_id
-        )
-        if rev is None:
-            err = "revision_unrecognized"
-        elif (
-            rev.revision_number != req.revision_number
-            or rev.mapping_digest != req.mapping_digest
+def _archive_matches_write(
+    readback: TargetArchive | None,
+    req: ArchiveWriteRequest,
+    digests: dict[str, str],
+    supp_ids: tuple[str, ...],
+) -> bool:
+    if readback is None or not readback.close_order_known:
+        return False
+    if (
+        readback.mapping_digest != req.mapping_digest
+        or dict(readback.formal_map) != dict(req.formal_map)
+        or readback.revision_number != req.revision_number
+    ):
+        return False
+    if any(readback.group_digests.get(k) != v for k, v in digests.items()):
+        return False
+    return set(supp_ids).issubset(set(readback.supplemental_ids))
+
+
+def _collect_archive_groups(
+    req: ArchiveWriteRequest,
+) -> tuple[dict[str, str], tuple[str, ...]]:
+    digests = dict(req.group_digests or {})
+    supp_list = list(req.supplemental_ids)
+    for grp in req.groups:
+        digests.setdefault(grp.id, grp.group_digest)
+        if (
+            grp.category == GROUP_CATEGORY_SUPPLEMENTAL
+            and grp.id not in supp_list
         ):
-            err = "revision_digest_mismatch"
-        elif req.supplemental_ids:
-            known_supp = set(
-                list_supplemental_groups(
-                    tx, req.owner_id, req.parent_id, req.revision_id
-                )
-            )
-            if not set(req.supplemental_ids).issubset(known_supp):
-                err = "group_set_unrecognized"
-    return err
+            supp_list.append(grp.id)
+    return digests, tuple(dict.fromkeys(supp_list))
+
+
+def _has_pointer_conflict(
+    ptr: TargetPointer | None, req: ArchiveWriteRequest
+) -> bool:
+    return (
+        ptr is not None
+        and ptr.current_revision_number == req.revision_number
+        and (
+            ptr.current_revision_id != req.revision_id
+            or ptr.current_mapping_digest != req.mapping_digest
+            or dict(ptr.formal_map) != dict(req.formal_map)
+        )
+    )
 
 
 def archive_manifest_to_target(
@@ -662,18 +681,21 @@ def archive_manifest_to_target(
     clean_target = validate_target(req.target)
     clean_now = require_strict_non_neg_int(now, "now")
     ensure_targets_schema(conn)
-    err = _validate_archive_request(tx, req, clean_target)
+    digests, supp_ids = _collect_archive_groups(req)
+    err = validate_archive_request(tx, req, digests, supp_ids)
     if err is not None:
         return _archive_fail(clean_target, req.revision_id, err)
-    digests = dict(req.group_digests or {})
-    supp_ids = list(req.supplemental_ids)
-    for grp in req.groups:
-        digests.setdefault(grp.id, grp.group_digest)
-        if (
-            grp.category == GROUP_CATEGORY_SUPPLEMENTAL
-            and grp.id not in supp_ids
-        ):
-            supp_ids.append(grp.id)
+    scope = (
+        clean_target,
+        req.owner_id,
+        req.parent_id,
+        req.business_attempt,
+        req.manifest_digest,
+    )
+    if _has_pointer_conflict(fetch_pointer(conn, scope), req):
+        return _archive_fail(
+            clean_target, req.revision_id, "revision_conflict"
+        )
     prev = fetch_archive(conn, clean_target, req.revision_id)
     unchanged = tuple(
         sorted(
@@ -693,20 +715,19 @@ def archive_manifest_to_target(
         req.mapping_digest,
         MappingProxyType(dict(req.formal_map)),
         MappingProxyType(dict(sorted(digests.items()))),
-        tuple(dict.fromkeys(supp_ids)),
+        supp_ids,
         req.close_order_known,
         req.closed_at,
         clean_now,
     )
-    upsert_archive(conn, archive)
+    if not upsert_archive(conn, archive):
+        return _archive_fail(
+            clean_target, req.revision_id, "archive_conflict", prev
+        )
     _, overwrote = upsert_pointer_monotonic(
         conn,
         TargetPointer(
-            clean_target,
-            req.owner_id,
-            req.parent_id,
-            req.business_attempt,
-            req.manifest_digest,
+            *scope,
             req.revision_id,
             req.revision_number,
             req.mapping_digest,
@@ -715,13 +736,14 @@ def archive_manifest_to_target(
         ),
     )
     readback = fetch_archive(conn, clean_target, req.revision_id)
-    if readback is None or readback.mapping_digest != req.mapping_digest:
+    if not _archive_matches_write(readback, req, digests, supp_ids):
         return _archive_fail(
             clean_target,
             req.revision_id,
             "archive_readback_mismatch",
             readback,
         )
+    assert readback is not None
     return ArchiveReadbackResult(
         True,
         "ok",
@@ -730,9 +752,38 @@ def archive_manifest_to_target(
         True,
         overwrote,
         unchanged,
-        archive.supplemental_ids,
+        readback.supplemental_ids,
         readback,
     )
+
+
+def _archive_spec_error(
+    archive: TargetArchive, spec: ArchiveCheckSpec
+) -> str | None:
+    if not archive.close_order_known:
+        return "close_order_unrecognized"
+    if (
+        archive.revision_number != spec.expected_revision_number
+        or archive.mapping_digest != spec.expected_mapping_digest
+    ):
+        return "revision_digest_mismatch"
+    expected_set = set(spec.expected_group_ids)
+    known = set(archive.formal_map.values()) | set(archive.supplemental_ids)
+    if (
+        (
+            spec.expected_formal_map is not None
+            and dict(archive.formal_map) != dict(spec.expected_formal_map)
+        )
+        or not expected_set
+        or expected_set != known
+    ):
+        return "group_set_unrecognized"
+    if spec.expected_group_digests is not None and any(
+        archive.group_digests.get(gid) != gdig
+        for gid, gdig in spec.expected_group_digests.items()
+    ):
+        return "group_digest_mismatch"
+    return None
 
 
 def verify_target_archive_readback(
@@ -749,22 +800,9 @@ def verify_target_archive_readback(
         return _archive_fail(
             clean_target, spec.revision_id, "revision_unrecognized"
         )
-    if not archive.close_order_known:
-        return _archive_fail(
-            clean_target, spec.revision_id, "close_order_unrecognized", archive
-        )
-    if (
-        archive.revision_number != spec.expected_revision_number
-        or archive.mapping_digest != spec.expected_mapping_digest
-    ):
-        return _archive_fail(
-            clean_target, spec.revision_id, "revision_digest_mismatch", archive
-        )
-    known = set(archive.group_digests) | set(archive.supplemental_ids)
-    if not set(spec.expected_group_ids).issubset(known):
-        return _archive_fail(
-            clean_target, spec.revision_id, "group_set_unrecognized", archive
-        )
+    err = _archive_spec_error(archive, spec)
+    if err is not None:
+        return _archive_fail(clean_target, spec.revision_id, err, archive)
     return ArchiveReadbackResult(
         True,
         "ok",

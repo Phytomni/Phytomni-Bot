@@ -18,8 +18,6 @@ from tests.unit.genome_execution.test_publication import (
     _run_key,
 )
 from tests.unit.genome_execution.test_recovery import (
-    CUTOFF,
-    DEADLINE,
     _accept_parent,
     _build_revision,
     _delivery_key,
@@ -29,6 +27,10 @@ from tests.unit.genome_execution.test_recovery import (
     _pub_event,
 )
 
+from mcp_server_phytomni.api import run_lifecycle
+from mcp_server_phytomni.runtime import (
+    execution_command_reconciler_v2 as reconciler_mod,
+)
 from mcp_server_phytomni.runtime import task_reconcile
 from mcp_server_phytomni.runtime.conversation_context.store import (
     ConversationContextStore,
@@ -94,6 +96,7 @@ from mcp_server_phytomni.runtime.genome_execution.targets import (
     TargetArchive,
     archive_manifest_to_target,
     claim_target_work,
+    derive_publication_key,
     get_target_publication,
     mark_target_frozen_unknown,
     publish_to_target,
@@ -226,24 +229,16 @@ def _assert_receipt_and_scan_errors(tx: Any, p: Any, f: Any, r: Any) -> None:
     )
     assert not unk.ok and unk.frozen
     closed = reconcile(
-        Event(
-            kind="receipt",
-            tx=tx,
-            group=f,
-            revision_id=r.id,
+        _pub_event("receipt", tx, TARGET_WEB, (p, f, r))._replace(
             closed_at=90,
             effective_at=95,
+            receipt_digest=_digest("closed-race"),
         ),
         now=106,
     )
     assert not closed.ok and closed.status == "intercepted"
     bad_ts = reconcile(
-        Event(
-            kind="receipt",
-            tx=tx,
-            target=TARGET_WEB,
-            group=f,
-            revision_id=r.id,
+        _pub_event("receipt", tx, TARGET_WEB, (p, f, r))._replace(
             delivery_key=dk,
             late_context=lctx,
             effective_at=p.deadline + 9,
@@ -280,15 +275,36 @@ def test_receipt_errors_claims_and_frozen_sweeps(tmp_path: Path) -> None:
         _settle_partial(tx, p, f, r)
         _assert_receipt_and_scan_errors(tx, p, f, r)
         assert claim_target_work(
-            tx, ClaimRequest(TARGET_BOT, "race", OWNER, p.id, "w1", 2), now=10
+            tx,
+            ClaimRequest(
+                TARGET_BOT,
+                derive_publication_key(_delivery_key(p, f, r, TARGET_BOT)),
+                OWNER,
+                p.id,
+                "w1",
+                2,
+            ),
+            now=10,
         ).acquired
         stale = claim_target_work(
-            tx, ClaimRequest(TARGET_BOT, "race", OWNER, p.id, "w2", 1), now=11
+            tx,
+            ClaimRequest(
+                TARGET_BOT,
+                derive_publication_key(_delivery_key(p, f, r, TARGET_BOT)),
+                OWNER,
+                p.id,
+                "w2",
+                1,
+            ),
+            now=11,
         )
         assert not stale.acquired and stale.reason == "stale_generation"
         cont = reconcile(
             _pub_event("publish", tx, TARGET_BOT, (p, f, r))._replace(
-                object_key="race", worker_id="w2", generation=2
+                object_key="race",
+                effective_at=90,
+                worker_id="w2",
+                generation=2,
             ),
             now=12,
         )
@@ -309,8 +325,14 @@ def test_receipt_errors_claims_and_frozen_sweeps(tmp_path: Path) -> None:
         assert mark_target_frozen_unknown(tx, web_req, now=93).already_visible
         assert publish_to_target(tx, web_req, now=94).already_visible
     assert any(
-        item.frozen
+        item.status == "claimed_elsewhere"
         for item in sweep_target_recovery_if_initialized(str(db_path), now=115)
+    )
+    assert any(
+        item.frozen
+        for item in sweep_target_recovery_if_initialized(
+            str(db_path), now=115, generation=3
+        )
     )
     missing = str(tmp_path / "missing.db")
     assert not sweep_target_recovery_if_initialized(missing, now=1)
@@ -380,8 +402,13 @@ def test_target_guards_open_failures(tmp_path: Path) -> None:
             owner_scope=OWNER,
         )
         dec_dl = publish_to_target(tx, no_dl, now=90)
-        assert "deadline_unverifiable" in dec_dl.rejection_reasons
+        assert "deadline_unverifiable" not in dec_dl.rejection_reasons
         assert "revision_digest_mismatch" in dec_dl.rejection_reasons
+        unanchored = no_dl._replace(
+            parent_id="p-no-db-row", run_id="run-no-db-row"
+        )
+        dec_unanch = publish_to_target(tx, unanchored, now=90)
+        assert "deadline_unverifiable" in dec_unanch.rejection_reasons
 
 
 def test_target_archive_fail_closed(tmp_path: Path) -> None:
@@ -466,8 +493,6 @@ def test_revision_conflict_and_exit_sweeps(tmp_path: Path) -> None:
         f2, _s2, r2 = _build_revision(tx, p2)
         ok_req = _open_req(TARGET_BOT, p2, f2, r2)._replace(
             effective_at=50,
-            parent_deadline_utc=DEADLINE,
-            cutoff_utc=CUTOFF,
             formal_map=dict(r2.formal),
         )
         assert publish_to_target(tx, ok_req, now=50).ok
@@ -550,6 +575,7 @@ def _command_args(target_capable: bool) -> dict[str, Any]:
         "obs_file_list": [],
         "__isolated_execution": True,
         "__target_enforcement_capable": target_capable,
+        "__execution_enforcement_capable": target_capable,
         "__conversation": {
             "schema_version": 1,
             "conversation_key": "018fdf9e-1f0b-7a63-a5a3-5e4625b43ad6",
@@ -667,3 +693,61 @@ def test_reconciler_and_task_reconcile_block_cancelled(
     monkeypatch.setattr(task_reconcile, "task_log", _fake_log)
     out = asyncio.run(task_reconcile.reconcile_task(rec_exec))
     assert out["status"] == "FAILED"
+
+
+def test_lifecycle_and_reconciler_invoke_sweeps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lifecycle purge and reconciler loop both invoke independent sweeps."""
+    db_path = str(tmp_path / "sweeps_hook.db")
+    calls: list[str] = []
+
+    def _lc_exit(**_kw: Any) -> tuple[Any, ...]:
+        calls.append("exit_lifecycle")
+        return ()
+
+    def _lc_target(**_kw: Any) -> tuple[Any, ...]:
+        calls.append("target_lifecycle")
+        return ()
+
+    monkeypatch.setattr(
+        run_lifecycle, "sweep_genome_pending_exits_best_effort", _lc_exit
+    )
+    monkeypatch.setattr(
+        run_lifecycle, "sweep_genome_target_recovery_best_effort", _lc_target
+    )
+    run_lifecycle.purge_expired_runs_best_effort(db_path=db_path)
+    assert "exit_lifecycle" in calls and "target_lifecycle" in calls
+
+    rec_calls: list[str] = []
+    swept = asyncio.Event()
+
+    def _rec_exit(*_a: Any, **_kw: Any) -> tuple[Any, ...]:
+        rec_calls.append("exit_rec")
+        return ()
+
+    def _rec_target(*_a: Any, **_kw: Any) -> tuple[Any, ...]:
+        rec_calls.append("target_rec")
+        swept.set()
+        return ()
+
+    monkeypatch.setattr(
+        reconciler_mod, "sweep_pending_exits_if_initialized", _rec_exit
+    )
+    monkeypatch.setattr(
+        reconciler_mod, "sweep_target_recovery_if_initialized", _rec_target
+    )
+
+    async def _run_once() -> None:
+        stop = asyncio.Event()
+        task = asyncio.create_task(
+            reconciler_mod.run_execution_command_reconciler(
+                db_path=db_path, stop=stop, poll_seconds=1.0
+            )
+        )
+        await asyncio.wait_for(swept.wait(), timeout=5.0)
+        stop.set()
+        await task
+
+    asyncio.run(_run_once())
+    assert "exit_rec" in rec_calls and "target_rec" in rec_calls

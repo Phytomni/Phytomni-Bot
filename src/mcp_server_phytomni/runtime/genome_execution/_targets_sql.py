@@ -28,8 +28,10 @@ from .records import WRITE_MODE_ACTIVE, LedgerWriteBlockedError
 __all__ = [
     "ensure_targets_schema",
     "fetch_archive",
+    "fetch_authoritative_parent_bounds",
     "fetch_child_cancelled",
     "fetch_claim",
+    "fetch_group_digest",
     "fetch_obligation_blocked",
     "fetch_parent_pub_guard",
     "fetch_pointer",
@@ -37,6 +39,7 @@ __all__ = [
     "fetch_receipt",
     "list_unresolved_publications",
     "require_targets_write_mode",
+    "resolve_eligibility_scope",
     "update_claim_state",
     "upsert_archive",
     "upsert_claim",
@@ -540,8 +543,51 @@ def fetch_receipt(
     )
 
 
-def upsert_archive(conn: sqlite3.Connection, archive: TargetArchive) -> None:
-    """Persist one whole-manifest target archive record."""
+def _archive_identity_matches(
+    prev: TargetArchive, archive: TargetArchive
+) -> bool:
+    prev_id = (
+        prev.owner_id,
+        prev.parent_id,
+        prev.business_attempt,
+        prev.manifest_digest,
+        prev.revision_number,
+        prev.mapping_digest,
+        dict(prev.formal_map),
+    )
+    new_id = (
+        archive.owner_id,
+        archive.parent_id,
+        archive.business_attempt,
+        archive.manifest_digest,
+        archive.revision_number,
+        archive.mapping_digest,
+        dict(archive.formal_map),
+    )
+    return prev_id == new_id
+
+
+def upsert_archive(conn: sqlite3.Connection, archive: TargetArchive) -> bool:
+    """Persist one whole-manifest archive; reject immutable-field conflicts."""
+    prev = fetch_archive(conn, archive.target, archive.revision_id)
+    merged_digests = dict(archive.group_digests)
+    merged_supp = archive.supplemental_ids
+    close_known = archive.close_order_known
+    closed_at = archive.closed_at
+    if prev is not None:
+        if not _archive_identity_matches(prev, archive):
+            return False
+        if any(
+            gid in prev.group_digests and prev.group_digests[gid] != gdig
+            for gid, gdig in archive.group_digests.items()
+        ):
+            return False
+        merged_digests = {**prev.group_digests, **archive.group_digests}
+        merged_supp = tuple(
+            dict.fromkeys((*prev.supplemental_ids, *archive.supplemental_ids))
+        )
+        close_known = prev.close_order_known and archive.close_order_known
+        closed_at = closed_at if closed_at is not None else prev.closed_at
     conn.execute(
         "INSERT INTO ge_target_archives (target, revision_id, owner_id, "
         "parent_id, business_attempt, manifest_digest, revision_number, "
@@ -565,15 +611,14 @@ def upsert_archive(conn: sqlite3.Connection, archive: TargetArchive) -> None:
             archive.revision_number,
             archive.mapping_digest,
             _encode_map(archive.formal_map),
-            _encode_map(archive.group_digests),
-            canonical_json_bytes(list(archive.supplemental_ids)).decode(
-                "utf-8"
-            ),
-            int(archive.close_order_known),
-            archive.closed_at,
+            _encode_map(merged_digests),
+            canonical_json_bytes(list(merged_supp)).decode("utf-8"),
+            int(close_known),
+            closed_at,
             archive.verified_at,
         ),
     )
+    return True
 
 
 def fetch_archive(
@@ -693,3 +738,113 @@ def fetch_obligation_blocked(
     if bool(row[0]) or str(row[1]) == "cancelling":
         return "obligation_cancelled"
     return "obligation_unknown"
+
+
+def fetch_group_digest(conn: sqlite3.Connection, group_id: str) -> str | None:
+    """Return persisted ``ge_groups.group_digest`` when table exists."""
+    if not table_exists(conn, "ge_groups"):
+        return None
+    row = conn.execute(
+        "SELECT group_digest FROM ge_groups WHERE group_id = ?", (group_id,)
+    ).fetchone()
+    return str(row[0]) if row is not None else None
+
+
+def fetch_authoritative_parent_bounds(
+    conn: sqlite3.Connection, owner_id: str, parent_id: str, run_id: str
+) -> tuple[int | None, int | None]:
+    """Return authoritative ``(deadline, cutoff)`` from ledger tables."""
+    guard = fetch_parent_pub_guard(conn, owner_id, parent_id, run_id)
+    if guard is not None and guard.parent_deadline_utc is not None:
+        return (
+            guard.parent_deadline_utc,
+            guard.parent_deadline_utc + guard.late_delivery_window_seconds,
+        )
+    if not table_exists(conn, "ge_parents"):
+        return None, None
+    sql = (
+        "SELECT deadline, late_delivery_window_seconds FROM ge_parents "
+        "WHERE owner_id = ? AND "
+    )
+    row = (
+        conn.execute(
+            sql + "(parent_id = ? OR run_id = ?) ORDER BY accepted_at DESC "
+            "LIMIT 1",
+            (owner_id, parent_id, run_id),
+        ).fetchone()
+        if run_id
+        else conn.execute(
+            sql + "parent_id = ? ORDER BY accepted_at DESC LIMIT 1",
+            (owner_id, parent_id),
+        ).fetchone()
+    )
+    if row is None:
+        return None, None
+    deadline = int(str(row[0]))
+    window = int(str(row[1]))
+    return deadline, deadline + window
+
+
+def _resolve_from_obligations(
+    conn: sqlite3.Connection,
+    owner_id: str,
+    run_id: str,
+    dispatch_key: str,
+) -> tuple[str, str, str]:
+    if not table_exists(conn, "ge_exit_obligations"):
+        return "", "", ""
+    if dispatch_key:
+        row = conn.execute(
+            "SELECT parent_id, child_id, dispatch_key "
+            "FROM ge_exit_obligations WHERE owner_id = ? "
+            "AND dispatch_key = ? LIMIT 1",
+            (owner_id, dispatch_key),
+        ).fetchone()
+    elif run_id:
+        row = conn.execute(
+            "SELECT parent_id, child_id, dispatch_key "
+            "FROM ge_exit_obligations WHERE owner_id = ? AND run_id = ? "
+            "ORDER BY updated_at DESC LIMIT 1",
+            (owner_id, run_id),
+        ).fetchone()
+    else:
+        return "", "", ""
+    if row is None:
+        return "", "", ""
+    return str(row[0]), str(row[1]), str(row[2])
+
+
+def resolve_eligibility_scope(
+    conn: sqlite3.Connection,
+    owner_id: str,
+    ids: tuple[str, str, str, str, str],
+) -> tuple[str, str, str]:
+    """Resolve ``(parent_id, child_id, dispatch_key)`` from ledger tables."""
+    parent_id, run_id, execution_id, dispatch_key, child_id = ids
+    key = run_id or execution_id
+    if not parent_id and key and table_exists(conn, "ge_parent_publications"):
+        row = conn.execute(
+            "SELECT parent_id FROM ge_parent_publications "
+            "WHERE owner_id = ? AND (run_id = ? OR execution_id = ?) "
+            "ORDER BY updated_at DESC LIMIT 1",
+            (owner_id, key, execution_id or key),
+        ).fetchone()
+        if row is not None:
+            parent_id = str(row[0])
+    if not parent_id and key and table_exists(conn, "ge_parents"):
+        row = conn.execute(
+            "SELECT parent_id FROM ge_parents "
+            "WHERE owner_id = ? AND (run_id = ? OR execution_id = ?) "
+            "ORDER BY accepted_at DESC LIMIT 1",
+            (owner_id, key, execution_id or key),
+        ).fetchone()
+        if row is not None:
+            parent_id = str(row[0])
+    if not (parent_id and child_id and dispatch_key):
+        o_parent, o_child, o_dk = _resolve_from_obligations(
+            conn, owner_id, key, dispatch_key
+        )
+        parent_id = parent_id or o_parent
+        child_id = child_id or o_child
+        dispatch_key = dispatch_key or o_dk
+    return parent_id, child_id, dispatch_key

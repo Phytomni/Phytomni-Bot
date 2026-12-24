@@ -260,7 +260,11 @@ def _delivery_key(
     )
 
 
-def _late_ctx(group: Group, finalized_at: int = 80) -> LateDeliveryContext:
+def _late_ctx(
+    group: Group,
+    finalized_at: int = 80,
+    parent_deadline_utc: int = DEADLINE,
+) -> LateDeliveryContext:
     proofs = tuple(
         FileFinalizationProof(
             candidate_id=m.candidate_id,
@@ -275,7 +279,7 @@ def _late_ctx(group: Group, finalized_at: int = 80) -> LateDeliveryContext:
     return LateDeliveryContext(
         group=group,
         finalization_proofs=proofs,
-        parent_deadline_utc=DEADLINE,
+        parent_deadline_utc=parent_deadline_utc,
         late_delivery_window_seconds=WINDOW,
         late_delivery_max_attempts=3,
     )
@@ -302,8 +306,8 @@ def _open_req(
         mapping_digest=rev.mapping_digest,
         phase="on_time",
         effective_at=90,
-        parent_deadline_utc=DEADLINE,
-        cutoff_utc=CUTOFF,
+        parent_deadline_utc=parent.deadline,
+        cutoff_utc=parent.deadline + WINDOW,
     )
 
 
@@ -330,24 +334,26 @@ def _pub_event(
         mapping_digest=rev.mapping_digest,
         formal_map=dict(rev.formal),
         group=formal,
-        parent_deadline_utc=DEADLINE,
-        cutoff_utc=CUTOFF,
+        parent_deadline_utc=parent.deadline,
+        cutoff_utc=parent.deadline + WINDOW,
     )
 
 
 def _run_dual_publish(
-    ledger: GenomeLedger,
+    db_path: Path,
 ) -> tuple[dict[str, int], Receipt, Receipt]:
-    counts: dict[str, int] = {"bot": 0, "web": 0}
-    with ledger.transaction(now=10) as tx:
+    with GenomeLedger(db_path).transaction(now=10) as tx:
         parent = _accept_parent(tx)
         formal, _supp, rev = _build_revision(tx, parent, finalized_at=80)
         settle(tx, _run_key(parent, rev.id), (formal,))
-        lctx = _late_ctx(formal, finalized_at=80)
+        lctx = _late_ctx(
+            formal, finalized_at=80, parent_deadline_utc=parent.deadline
+        )
         bundle = (parent, formal, rev)
-        for target in (TARGET_BOT, TARGET_WEB):
-            dkey = _delivery_key(parent, formal, rev, target)
-            pub_rec = reconcile(
+    for target in (TARGET_BOT, TARGET_WEB):
+        dkey = _delivery_key(parent, formal, rev, target)
+        with GenomeLedger(db_path).transaction(now=95) as tx:
+            reconcile(
                 _pub_event("publish", tx, target, bundle)._replace(
                     delivery_key=dkey,
                     late_context=lctx,
@@ -360,18 +366,18 @@ def _run_dual_publish(
                 ),
                 now=95,
             )
-            counts[target] += pub_rec.publications_added
-            dup_rec = reconcile(
+        with GenomeLedger(db_path).transaction(now=parent.deadline + 5) as tx:
+            reconcile(
                 _pub_event("late_delivery", tx, target, bundle)._replace(
                     delivery_key=dkey,
                     late_context=lctx,
-                    effective_at=105,
+                    effective_at=parent.deadline + 5,
                     worker_id=f"w-{target}-2",
                     generation=2,
                 ),
-                now=105,
+                now=parent.deadline + 5,
             )
-            counts[target] += dup_rec.publications_added
+    with GenomeLedger(db_path).transaction(now=parent.deadline + 8) as tx:
         rcpt_only = reconcile(
             _pub_event("receipt", tx, TARGET_BOT, bundle)._replace(
                 delivery_key=_delivery_key(parent, formal, rev, TARGET_BOT),
@@ -381,8 +387,9 @@ def _run_dual_publish(
                 saved=True,
                 owner_readable=True,
             ),
-            now=110,
+            now=parent.deadline + 8,
         )
+    with GenomeLedger(db_path).transaction(now=parent.deadline + 9) as tx:
         replay = reconcile(
             _pub_event("publish", tx, TARGET_WEB, bundle)._replace(
                 delivery_key=_delivery_key(parent, formal, rev, TARGET_WEB),
@@ -391,13 +398,22 @@ def _run_dual_publish(
                 worker_id="w-web-replay",
                 generation=3,
             ),
-            now=111,
+            now=parent.deadline + 9,
         )
+    with GenomeLedger(db_path).transaction(
+        readonly=True, now=parent.deadline + 10
+    ) as tx:
+        rows = tx.conn.execute(
+            "SELECT target, COUNT(*) FROM ge_target_publications "
+            "WHERE owner_id = ? AND parent_id = ? GROUP BY target",
+            (parent.owner_id, parent.id),
+        ).fetchall()
+        counts = {str(row[0]): int(str(row[1])) for row in rows}
     return counts, rcpt_only, replay
 
 
-def _run_disconnect_unknown(ledger: GenomeLedger) -> Receipt:
-    with ledger.transaction(now=10) as tx:
+def _run_disconnect_unknown(db_path: Path) -> Receipt:
+    with GenomeLedger(db_path).transaction(now=10) as tx:
         p2 = _accept_parent(
             tx,
             submission_id="sub-rec-2",
@@ -406,7 +422,8 @@ def _run_disconnect_unknown(ledger: GenomeLedger) -> Receipt:
         )
         f2, _s2, r2 = _build_revision(tx, p2, finalized_at=80)
         dk2 = _delivery_key(p2, f2, r2, TARGET_WEB)
-        lctx2 = _late_ctx(f2, finalized_at=80)
+        lctx2 = _late_ctx(f2, finalized_at=80, parent_deadline_utc=p2.deadline)
+    with GenomeLedger(db_path).transaction(now=108) as tx:
         reconcile(
             _pub_event("publish", tx, TARGET_WEB, (p2, f2, r2))._replace(
                 delivery_key=dk2,
@@ -417,6 +434,7 @@ def _run_disconnect_unknown(ledger: GenomeLedger) -> Receipt:
             ),
             now=108,
         )
+    with GenomeLedger(db_path).transaction(now=109) as tx:
         return reconcile(
             _pub_event("publish", tx, TARGET_WEB, (p2, f2, r2))._replace(
                 delivery_key=dk2,
@@ -489,11 +507,11 @@ def _run_cancel_exit_sequence(
 
 def test_recovery_boundary(tmp_path: Path) -> None:
     """Disconnected intent/send/effective/receipt never duplicate outputs."""
-    ledger = GenomeLedger(tmp_path / "recovery.db")
-    publications_per_key, receipt_only, replay = _run_dual_publish(ledger)
-    unknown = _run_disconnect_unknown(ledger)
+    db_path = tmp_path / "recovery.db"
+    publications_per_key, receipt_only, replay = _run_dual_publish(db_path)
+    unknown = _run_disconnect_unknown(db_path)
     late_start, pending_flush, all_confirmed, cancelled_dispatches = (
-        _run_cancel_exit_sequence(ledger)
+        _run_cancel_exit_sequence(GenomeLedger(db_path))
     )
 
     assert publications_per_key == {"bot": 1, "web": 1}
@@ -586,6 +604,25 @@ def test_dual_consumers_out_of_order_and_close_race(tmp_path: Path) -> None:
             )
             assert not res.ok and res.status == "intercepted"
             assert res.publications_added == 0
+        unopen = reconcile(
+            _pub_event("receipt", tx, TARGET_WEB, bundle)._replace(
+                effective_at=95,
+                closed_at=99,
+                receipt_digest=_digest("eff-before-close-unopen"),
+                saved=True,
+                owner_readable=True,
+            ),
+            now=105,
+        )
+        assert not unopen.ok and unopen.reason == "target_publication_not_open"
+        opened = reconcile(
+            _pub_event("publish", tx, TARGET_WEB, bundle)._replace(
+                effective_at=95,
+                closed_at=99,
+            ),
+            now=95,
+        )
+        assert opened.ok and opened.publications_added == 1
         rcpt = reconcile(
             _pub_event("receipt", tx, TARGET_WEB, bundle)._replace(
                 effective_at=95,

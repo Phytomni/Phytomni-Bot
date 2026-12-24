@@ -76,6 +76,53 @@ __all__ = [
 ]
 
 
+def _validate_receipt_order(
+    event: Event, pub_key: str, now: int
+) -> Receipt | None:
+    if not event.close_order_known or event.effective_at is None:
+        return base_receipt(
+            event,
+            ok=False,
+            status="frozen_unknown",
+            reason="ordering_unknown",
+        )._replace(frozen=True, publication_key=pub_key)
+    if event.closed_at is None or event.group is None or not event.revision_id:
+        return None
+    order = arbitrate_target_delivery(
+        TargetOrderingEvent(
+            action=ORDER_ACTION_RECEIPT,
+            target=event.target,
+            category=event.group.category,
+            revision_id=event.revision_id,
+            child_id=event.child_id or event.group.child_id,
+            group_id=event.group.id,
+            submission_id=event.run_id or event.parent_id or "sub",
+            manifest_digest=(
+                event.manifest_digest or event.group.manifest_digest
+            ),
+            business_attempt=event.business_attempt,
+            parent_id=event.parent_id or event.group.parent_id,
+            owner_id=event.owner_id or event.group.owner_id,
+            effective_at=event.effective_at,
+            closed_at=event.closed_at,
+            received_at=now,
+            parent_deadline_utc=event.parent_deadline_utc,
+            cutoff_utc=event.cutoff_utc,
+            already_effective=True,
+            current_delivery_index=event.delivery_index,
+        )
+    )
+    if order.decision == ORDER_DECISION_INTERCEPT_ORIGINAL:
+        return base_receipt(
+            event, ok=False, status="intercepted", reason=order.reason
+        )._replace(publication_key=pub_key)
+    if order.decision == ORDER_DECISION_RECONCILE_FIRST:
+        return base_receipt(
+            event, ok=False, status="frozen_unknown", reason=order.reason
+        )._replace(frozen=True, publication_key=pub_key)
+    return None
+
+
 def _reconcile_receipt_only(event: Event, now: int) -> Receipt:
     pub_key = derive_key_for_event(event)
     if pub_key is None or event.group is None or not event.revision_id:
@@ -85,53 +132,36 @@ def _reconcile_receipt_only(event: Event, now: int) -> Receipt:
             status="fail_closed",
             reason="receipt_identity_incomplete",
         )
-    if event.closed_at is not None:
-        if event.effective_at is None:
-            return base_receipt(
-                event,
-                ok=False,
-                status="frozen_unknown",
-                reason="ordering_unknown",
-            )._replace(frozen=True, publication_key=pub_key)
-        order = arbitrate_target_delivery(
-            TargetOrderingEvent(
-                action=ORDER_ACTION_RECEIPT,
-                target=event.target,
-                category=event.group.category,
-                revision_id=event.revision_id,
-                child_id=event.child_id or event.group.child_id,
-                group_id=event.group.id,
-                submission_id=event.run_id or event.parent_id or "sub",
-                manifest_digest=(
-                    event.manifest_digest or event.group.manifest_digest
-                ),
-                business_attempt=event.business_attempt,
-                parent_id=event.parent_id or event.group.parent_id,
-                owner_id=event.owner_id or event.group.owner_id,
-                effective_at=event.effective_at,
-                closed_at=event.closed_at,
-                received_at=now,
-                parent_deadline_utc=event.parent_deadline_utc,
-                cutoff_utc=event.cutoff_utc,
-                already_effective=True,
-                current_delivery_index=event.delivery_index,
-            )
+    order_err = _validate_receipt_order(event, pub_key, now)
+    if order_err is not None or event.effective_at is None:
+        return order_err or base_receipt(
+            event,
+            ok=False,
+            status="frozen_unknown",
+            reason="ordering_unknown",
+        )._replace(frozen=True, publication_key=pub_key)
+    req = build_open_request(event)
+    if req is None or not event.receipt_digest:
+        return base_receipt(
+            event,
+            ok=False,
+            status="fail_closed",
+            reason="receipt_identity_incomplete",
         )
-        if order.decision == ORDER_DECISION_INTERCEPT_ORIGINAL:
-            return base_receipt(
-                event, ok=False, status="intercepted", reason=order.reason
-            )._replace(publication_key=pub_key)
-        if order.decision == ORDER_DECISION_RECONCILE_FIRST:
-            return base_receipt(
-                event, ok=False, status="frozen_unknown", reason=order.reason
-            )._replace(frozen=True, publication_key=pub_key)
-    if event.delivery_key is not None and event.receipt_digest is not None:
-        eff_ts = now if event.effective_at is None else event.effective_at
+    existing_pub = fetch_publication(event.tx.conn, pub_key)
+    if existing_pub is None or not existing_pub.visible:
+        return base_receipt(
+            event,
+            ok=False,
+            status="fail_closed",
+            reason="target_publication_not_open",
+        )._replace(publication_key=pub_key)
+    if event.delivery_key is not None:
         grant = record_late_receipt(
             event.tx,
             event.delivery_key,
             now,
-            effective_at=eff_ts,
+            effective_at=event.effective_at,
             receipt_digest=event.receipt_digest,
             ctx=event.late_context,
         )
@@ -143,15 +173,12 @@ def _reconcile_receipt_only(event: Event, now: int) -> Receipt:
                 reason=grant.reason,
                 reasons=grant.rejection_reasons or (grant.reason,),
             )._replace(publication_key=pub_key)
-    if event.receipt_digest is not None:
-        req = build_open_request(event)
-        if req is not None:
-            persist_request_receipt(
-                event.tx,
-                req,
-                pub_key,
-                (event.revision_id, event.effective_at, now),
-            )
+    persist_request_receipt(
+        event.tx,
+        req,
+        pub_key,
+        (event.revision_id, event.effective_at, now),
+    )
     return Receipt(
         ok=True,
         status="receipt_recorded",
@@ -243,41 +270,69 @@ def _reconcile_late_debit_and_publish(
             ),
             False,
         )
-    decision = publish_to_target(event.tx, req, now)
-    if not decision.ok:
-        if decision.frozen:
-            record_grant_unknown(
-                event.tx, grant.debit_id, now, reason=decision.reason
-            )
-        else:
-            settle_grant_failed(
-                event.tx, grant.debit_id, now, reason=decision.reason
-            )
-        return (
-            Receipt(
-                ok=False,
-                status=decision.status,
-                reason=decision.reason,
-                event_kind=event.kind,
-                target=event.target,
-                object_key=event.object_key,
-                publication_key=decision.publication_key,
-                debits=debits,
-                frozen=decision.frozen,
-                grant_debit_id=grant.debit_id,
-                claim_generation=event.generation,
-                rejection_reasons=decision.rejection_reasons,
-            ),
-            False,
+    eff_ts = now if req.effective_at is None else req.effective_at
+    conn = event.tx.conn
+    conn.execute("SAVEPOINT sp_late_eff")
+    try:
+        eff_grant = mark_effective(
+            event.tx,
+            grant.debit_id,
+            now,
+            effective_at=eff_ts,
+            receipt_digest=event.receipt_digest,
+            ctx=event.late_context,
         )
-    mark_effective(
-        event.tx,
-        grant.debit_id,
-        now,
-        effective_at=decision.effective_at,
-        receipt_digest=event.receipt_digest,
-        ctx=event.late_context,
-    )
+        if not eff_grant.valid:
+            conn.execute("RELEASE sp_late_eff")
+            fail_status = (
+                "rejected"
+                if eff_grant.reason == "window_expired"
+                else "fail_closed"
+            )
+            return (
+                base_receipt(
+                    event,
+                    ok=False,
+                    status=fail_status,
+                    reason=eff_grant.reason,
+                    reasons=eff_grant.rejection_reasons or (eff_grant.reason,),
+                )._replace(debits=debits, grant_debit_id=grant.debit_id),
+                False,
+            )
+        decision = publish_to_target(event.tx, req, now)
+        if not decision.ok:
+            conn.execute("ROLLBACK TO sp_late_eff")
+            conn.execute("RELEASE sp_late_eff")
+            if decision.frozen:
+                record_grant_unknown(
+                    event.tx, grant.debit_id, now, reason=decision.reason
+                )
+            else:
+                settle_grant_failed(
+                    event.tx, grant.debit_id, now, reason=decision.reason
+                )
+            return (
+                Receipt(
+                    ok=False,
+                    status=decision.status,
+                    reason=decision.reason,
+                    event_kind=event.kind,
+                    target=event.target,
+                    object_key=event.object_key,
+                    publication_key=decision.publication_key,
+                    debits=debits,
+                    frozen=decision.frozen,
+                    grant_debit_id=grant.debit_id,
+                    claim_generation=event.generation,
+                    rejection_reasons=decision.rejection_reasons,
+                ),
+                False,
+            )
+        conn.execute("RELEASE sp_late_eff")
+    except Exception:
+        conn.execute("ROLLBACK TO sp_late_eff")
+        conn.execute("RELEASE sp_late_eff")
+        raise
     return (
         Receipt(
             ok=True,
@@ -308,16 +363,16 @@ def _reconcile_already_visible(
     existing: TargetPublicationRow,
     now: int,
 ) -> Receipt:
-    obj_key = event.object_key or existing.publication_key
+    pub_key = existing.publication_key
     persist_request_receipt(
         event.tx,
         req,
-        existing.publication_key,
+        pub_key,
         (existing.revision_id, existing.effective_at, now),
     )
     complete_target_claim(
         event.tx,
-        (event.target, obj_key, event.worker_id, event.generation),
+        (event.target, pub_key, event.worker_id, event.generation),
         now,
     )
     return Receipt(
@@ -326,12 +381,57 @@ def _reconcile_already_visible(
         reason="already_visible",
         event_kind=event.kind,
         target=event.target,
-        object_key=obj_key,
-        publication_key=existing.publication_key,
+        object_key=event.object_key or pub_key,
+        publication_key=pub_key,
         materials_released=maybe_release_retention(event, now),
         effective_at=existing.effective_at,
         delivery_index=existing.delivery_index,
         claim_generation=event.generation,
+    )
+
+
+def _run_publish_or_late(
+    event: Event, req: TargetOpenRequest, pub_key: str, now: int
+) -> tuple[Receipt, bool]:
+    is_late = (
+        event.kind == "late_delivery" or req.phase == "late" or req.linked_late
+    )
+    if is_late and event.delivery_key is None:
+        return (
+            base_receipt(
+                event,
+                ok=False,
+                status="fail_closed",
+                reason="late_delivery_key_missing",
+            )._replace(publication_key=pub_key),
+            False,
+        )
+    if is_late:
+        return _reconcile_late_debit_and_publish(event, req, now)
+    decision = publish_to_target(event.tx, req, now)
+    return (
+        Receipt(
+            ok=decision.ok,
+            status=decision.status,
+            reason=decision.reason,
+            event_kind=event.kind,
+            target=event.target,
+            object_key=event.object_key or pub_key,
+            publication_key=decision.publication_key,
+            publications_added=decision.publications_added,
+            frozen=decision.frozen,
+            materials_released=(
+                maybe_release_retention(event, now) if decision.ok else False
+            ),
+            pointer_preserved=decision.pointer_preserved,
+            overwrote_newer=decision.overwrote_newer,
+            receipt_digest=event.receipt_digest,
+            effective_at=decision.effective_at,
+            delivery_index=decision.delivery_index,
+            claim_generation=event.generation,
+            rejection_reasons=decision.rejection_reasons,
+        ),
+        decision.ok,
     )
 
 
@@ -345,12 +445,11 @@ def _reconcile_publish(event: Event, now: int) -> Receipt:
             status="fail_closed",
             reason="publication_identity_incomplete",
         )
-    obj_key = event.object_key or pub_key
     claim = claim_target_work(
         event.tx,
         ClaimRequest(
             event.target,
-            obj_key,
+            pub_key,
             req.owner_id,
             req.parent_id,
             event.worker_id,
@@ -363,7 +462,7 @@ def _reconcile_publish(event: Event, now: int) -> Receipt:
         return base_receipt(
             event, ok=False, status="claimed_elsewhere", reason=claim.reason
         )._replace(publication_key=pub_key)
-    claim_key = (event.target, obj_key, event.worker_id, event.generation)
+    claim_key = (event.target, pub_key, event.worker_id, event.generation)
     existing = fetch_publication(event.tx.conn, pub_key)
     if existing is not None and existing.visible:
         return _reconcile_already_visible(event, req, existing, now)
@@ -379,32 +478,7 @@ def _reconcile_publish(event: Event, now: int) -> Receipt:
         res = _handle_unknown_or_sent(event, req, pub_key, now)
         release_target_claim(event.tx, claim_key, now)
         return res
-    if event.kind == "late_delivery" and event.delivery_key is not None:
-        res, done = _reconcile_late_debit_and_publish(event, req, now)
-    else:
-        decision = publish_to_target(event.tx, req, now)
-        done = decision.ok
-        res = Receipt(
-            ok=decision.ok,
-            status=decision.status,
-            reason=decision.reason,
-            event_kind=event.kind,
-            target=event.target,
-            object_key=obj_key,
-            publication_key=decision.publication_key,
-            publications_added=decision.publications_added,
-            frozen=decision.frozen,
-            materials_released=(
-                maybe_release_retention(event, now) if decision.ok else False
-            ),
-            pointer_preserved=decision.pointer_preserved,
-            overwrote_newer=decision.overwrote_newer,
-            receipt_digest=event.receipt_digest,
-            effective_at=decision.effective_at,
-            delivery_index=decision.delivery_index,
-            claim_generation=event.generation,
-            rejection_reasons=decision.rejection_reasons,
-        )
+    res, done = _run_publish_or_late(event, req, pub_key, now)
     if done:
         complete_target_claim(event.tx, claim_key, now)
     else:

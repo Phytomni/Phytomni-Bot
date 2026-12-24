@@ -15,6 +15,7 @@ import json
 import logging
 import sqlite3
 from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
 from typing import Any, Literal, NamedTuple
 
 from mcp.shared.exceptions import McpError
@@ -358,8 +359,10 @@ def _task_input_fingerprint(db_path: str, task_id: str) -> str | None:
     return row[0].strip()
 
 
-def _task_owner_and_run_id(db_path: str, task_id: str) -> tuple[str, str]:
-    """Return persisted ``(user_id, run_id)`` for eligibility gating."""
+def _task_owner_and_run_id(
+    db_path: str, task_id: str
+) -> tuple[str, str] | None:
+    """Return ``(user_id, run_id)``, or ``None`` if the DB read fails."""
     try:
         with sqlite_transaction(db_path) as connection:
             row = connection.execute(
@@ -367,7 +370,7 @@ def _task_owner_and_run_id(db_path: str, task_id: str) -> tuple[str, str]:
                 (task_id,),
             ).fetchone()
     except sqlite3.Error:
-        return "", ""
+        return None
     if row is None:
         return "", ""
     owner = row[0].strip() if isinstance(row[0], str) else ""
@@ -424,13 +427,22 @@ async def _relaunch_research_memory(
 
 def _memory_relaunch_blocked(db_path: str, task_key: str) -> bool:
     """Return True when the unified eligibility gate blocks relaunch."""
-    owner_ref, run_id = _task_owner_and_run_id(db_path, task_key)
+    resolved = _task_owner_and_run_id(db_path, task_key)
+    if resolved is None:
+        logger.warning(
+            "reconcile: memory-class relaunch blocked for %s "
+            "reason=task_lookup_failed",
+            task_key,
+        )
+        return True
+    owner_ref, run_id = resolved
     elig = check_command_eligibility_if_initialized(
         db_path,
         owner_ref=owner_ref,
         execution_id=task_key,
         command_kind="delayed_message",
         run_id=run_id,
+        now=int(datetime.now(UTC).timestamp()),
     )
     if elig.ok:
         return False
