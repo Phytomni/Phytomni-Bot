@@ -185,6 +185,7 @@ from .platform import (
     verify_prebind_proof,
     verify_relay_prebind_request,
 )
+from .progress import Assessment, Signals, observe
 from .publication import (
     RunKey,
     Verdict,
@@ -526,6 +527,7 @@ __all__ = [
     "AdmissionOptions",
     "ActualAllocation",
     "ApproveOptions",
+    "Assessment",
     "AppMapping",
     "ArtifactVersion",
     "BindOptions",
@@ -639,6 +641,7 @@ __all__ = [
     "ResourceTierSelection",
     "ResourceTierSpec",
     "ScaleBucketSummary",
+    "Signals",
     "SchemaMigrationCheck",
     "SelectionError",
     "SideEffectIntent",
@@ -753,6 +756,7 @@ __all__ = [
     "mark_start_unknown",
     "mint_relay_prebind_proof",
     "minutes",
+    "observe",
     "pause_for_upstream_correction",
     "pending_exits",
     "pending_exits_for_child",
