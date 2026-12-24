@@ -10,6 +10,7 @@ import re
 from typing import Final, NamedTuple
 
 from ...contracts.genome_execution import Policy, RetentionPolicy
+from ._admission_sql import require_active_and_fence
 from ._cutover_fence import (
     FENCE_MODE_DRAINING,
     FENCE_MODE_FENCED,
@@ -91,6 +92,11 @@ __all__ = [
 
 _HEX40_RE: Final[re.Pattern[str]] = re.compile(r"^[a-f0-9]{40}$")
 _HEX64_RE: Final[re.Pattern[str]] = re.compile(r"^[a-f0-9]{64}$")
+_REHEARSAL_SAVEPOINT_SQL: Final[str] = "SAVEPOINT ge_rehearsal_probe"
+_REHEARSAL_ROLLBACK_SQL: Final[str] = (
+    "ROLLBACK TO SAVEPOINT ge_rehearsal_probe"
+)
+_REHEARSAL_RELEASE_SQL: Final[str] = "RELEASE SAVEPOINT ge_rehearsal_probe"
 _ALLOWED_MODE_TRANSITIONS: Final[dict[str, frozenset[str]]] = {
     FENCE_MODE_OPEN: frozenset({FENCE_MODE_DRAINING, FENCE_MODE_FENCED}),
     FENCE_MODE_DRAINING: frozenset({FENCE_MODE_DRAINING, FENCE_MODE_FENCED}),
@@ -463,14 +469,16 @@ def _default_rehearsal_policy() -> Policy:
     ).with_digest()
 
 
-def _attempt_blocked(
+def _probe_explicit_rerun_blocked(
     tx: Tx,
     req: Request,
     policy: Policy,
     expected_generation: int,
 ) -> bool:
+    conn = tx.conn
+    conn.execute(_REHEARSAL_SAVEPOINT_SQL)
     try:
-        res = accept(
+        accept(
             tx,
             req,
             policy,
@@ -478,7 +486,29 @@ def _attempt_blocked(
         )
     except LedgerWriteBlockedError:
         return True
-    return not res.accepted
+    finally:
+        conn.execute(_REHEARSAL_ROLLBACK_SQL)
+        conn.execute(_REHEARSAL_RELEASE_SQL)
+    return False
+
+
+def _probe_legacy_retry_blocked(
+    tx: Tx,
+    legacy_row: Parent,
+    expected_generation: int,
+) -> bool:
+    try:
+        require_active_and_fence(
+            tx.conn, REQUEST_KIND_INTERNAL_RETRY, expected_generation
+        )
+        require_active_and_fence(
+            tx.conn,
+            REQUEST_KIND_INTERNAL_RETRY,
+            legacy_row.maintenance_generation,
+        )
+    except LedgerWriteBlockedError:
+        return True
+    return False
 
 
 def _check_legacy_auto_reusable(tx: Tx, legacy_row: Parent) -> bool:
@@ -523,15 +553,11 @@ def _rehearse_with_parent(
         environment_baseline_digest=legacy_row.environment_baseline_digest,
         requested_at=tx.now,
     )
-    retry_req = rerun_req._replace(
-        request_key=f"rehearsal-retry-{legacy_row.id}",
-        execution_id=f"rehearsal-exec-retry-{legacy_row.id}",
-        run_id=f"rehearsal-run-retry-{legacy_row.id}",
-        request_kind=REQUEST_KIND_INTERNAL_RETRY,
-    )
     return (
-        _attempt_blocked(tx, rerun_req, eff_policy, expected_generation),
-        _attempt_blocked(tx, retry_req, eff_policy, expected_generation),
+        _probe_explicit_rerun_blocked(
+            tx, rerun_req, eff_policy, expected_generation
+        ),
+        _probe_legacy_retry_blocked(tx, legacy_row, expected_generation),
         _check_legacy_auto_reusable(tx, legacy_row),
     )
 

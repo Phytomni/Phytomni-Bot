@@ -532,6 +532,19 @@ def test_concurrent_drain_and_admission_barrier(
     _race_switch_vs_dispatch_publish(ledger_a, ledger_b, (parent, formal, rev))
 
 
+def _rehearsal_counts(tx: Tx) -> tuple[int, int]:
+    return (
+        int(tx.conn.execute("SELECT COUNT(*) FROM ge_parents").fetchone()[0]),
+        int(tx.conn.execute("SELECT COUNT(*) FROM ge_events").fetchone()[0]),
+    )
+
+
+def _rehearse_case(tx: Tx, gen: int, pid: str) -> Any:
+    return rehearse_retirement_negative(
+        tx, expected_generation=gen, legacy_parent_id=pid, owner_id=OWNER
+    )
+
+
 def test_retirement_negative_rehearsals(
     tmp_path: Path, fake_clock: FakeClock
 ) -> None:
@@ -542,21 +555,26 @@ def test_retirement_negative_rehearsals(
         parent = accept(
             tx, _make_request("legacy", env=OLD_ENV), _make_policy()
         )
-        fence(tx, expected=0, platform_backfill_blocked=True)
-        report = rehearse_retirement_negative(
-            tx,
-            expected_generation=0,
-            legacy_parent_id=parent.id,
-            owner_id=OWNER,
-            rollback_candidate_available=False,
-        )
-    assert report.legacy_new_execution_blocked
-    assert report.legacy_retry_blocked
+        counts = _rehearsal_counts(tx)
+        open_rep = _rehearse_case(tx, 0, parent.id)
+        assert not open_rep.legacy_new_execution_blocked
+        assert not open_rep.legacy_retry_blocked
+        assert open_rep.reopened_shared_write
+        assert not open_rep.stopped_new_writes
+        assert _rehearsal_counts(tx) == counts
+        advance_generation(tx, expected=0)
+        drift_rep = _rehearse_case(tx, 1, parent.id)
+        assert not drift_rep.legacy_new_execution_blocked
+        assert drift_rep.legacy_retry_blocked
+        assert drift_rep.reopened_shared_write
+        assert _rehearsal_counts(tx) == counts
+        fence(tx, expected=1, platform_backfill_blocked=True)
+        report = _rehearse_case(tx, 1, parent.id)
+    assert report.legacy_new_execution_blocked and report.legacy_retry_blocked
     assert report.historical_read_allowed
     assert report.explicit_reference_readonly
     assert not report.explicit_reference_auto_reusable
-    assert report.stopped_new_writes
-    assert not report.reopened_shared_write
+    assert report.stopped_new_writes and not report.reopened_shared_write
     assert not report.can_rollback
 
 
