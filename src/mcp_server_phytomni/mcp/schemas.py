@@ -12,9 +12,14 @@ These schemas are the public JSON-schema surface for MCP clients.
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..contracts.claim_evidence import VerificationRequest
+from ..contracts.genome_delivery import (
+    GenomeDeliveryContractError,
+    strip_transport_private_fields,
+    verify_mcp_schema_clean,
+)
 from ..public_agent_catalog import PUBLIC_AGENT_CATALOG
 from ..runtime.locale import SupportedLocale
 
@@ -137,6 +142,41 @@ class DataAgent(BaseModel):
     ] = None
 
 
+class DeliveryControlParams(BaseModel):
+    """Independent optional delivery and reuse controls for tool calls."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    recompute: bool = Field(
+        default=False,
+        description=(
+            "Skip calculation reuse while preserving replay deduplication "
+            "and explicitly authorized inputs."
+        ),
+    )
+    reference_ids: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Explicit authorized delivered artifact ids to bind as "
+            "read-only or copied inputs."
+        ),
+    )
+    confirmation_id: str | None = Field(
+        default=None,
+        description=(
+            "Explicit pending continuation confirmation id; does not imply "
+            "recompute or stop-late-delivery."
+        ),
+    )
+    stop_pending_late_delivery: bool = Field(
+        default=False,
+        description=(
+            "Stop remaining pending late-delivery grants without altering "
+            "prior run status or deleting delivered outputs."
+        ),
+    )
+
+
 class AnalystAgent(BaseModel):
     """Input parameters for bioinformatics workflow planning and submission.
 
@@ -198,6 +238,16 @@ class AnalystAgent(BaseModel):
     ]
     locale: Annotated[
         SupportedLocale | None, Field(description=_LOCALE_DESCRIPTION)
+    ] = None
+    delivery_controls: Annotated[
+        DeliveryControlParams | None,
+        Field(
+            description=(
+                "Optional independent controls for recompute, input "
+                "reference binding, continuation confirmation, or stopping "
+                "pending late delivery."
+            )
+        ),
     ] = None
 
 
@@ -459,6 +509,16 @@ class InSilicoResearchAgent(BaseModel):
     )
     locale: Annotated[
         SupportedLocale | None, Field(description=_LOCALE_DESCRIPTION)
+    ] = None
+    delivery_controls: Annotated[
+        DeliveryControlParams | None,
+        Field(
+            description=(
+                "Optional independent controls for recompute, input "
+                "reference binding, continuation confirmation, or stopping "
+                "pending late delivery."
+            )
+        ),
     ] = None
 
 
@@ -843,6 +903,20 @@ AGENT_TOOL_DEFINITIONS: tuple[
 )
 
 
+def public_tool_schema(model: type[BaseModel]) -> dict[str, Any]:
+    """Build a public JSON schema verified free of transport-private keys."""
+    schema = model.model_json_schema()
+    leaked = verify_mcp_schema_clean(schema)
+    if leaked:
+        raise GenomeDeliveryContractError("forbidden_private_field", leaked[0])
+    return schema
+
+
+def sanitize_mcp_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Strip transport-private fields before emitting an MCP response."""
+    return strip_transport_private_fields(payload)
+
+
 def agent_openai_tool_specs() -> list[dict[str, Any]]:
     """Return the dispatchable agents as OpenAI function-tool dicts.
 
@@ -860,7 +934,7 @@ def agent_openai_tool_specs() -> list[dict[str, Any]]:
             "function": {
                 "name": name.value,
                 "description": description.value,
-                "parameters": model.model_json_schema(),
+                "parameters": public_tool_schema(model),
             },
         }
         for name, description, model in AGENT_TOOL_DEFINITIONS

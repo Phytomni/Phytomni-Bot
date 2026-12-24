@@ -19,6 +19,14 @@ from ...agents.expert.router import (
 )
 from ...agents.research.input_contracts import ResearchInputFailure
 from ...config.defaults import ServerConfig
+from ...contracts.genome_delivery import (
+    Actor,
+    ControlIntent,
+    RunView,
+    parse_control_request,
+    project,
+    sanitize_public_delivery_payload,
+)
 from ...runtime.conversation_context.adapters import ContextAgentInvocation
 from ...runtime.conversation_context.models import (
     ContextDelta,
@@ -360,7 +368,25 @@ __all__ = [
     "confirm_pending_continuation_bridge",
     "execute_context_expert",
     "get_pending_continuations_view",
+    "project_expert_delivery_view",
+    "resolve_expert_delivery_intents",
 ]
+
+
+def project_expert_delivery_view(
+    view: RunView,
+    actor: Actor,
+) -> dict[str, Any]:
+    """Project an Expert delivery view gated on actor and negotiation."""
+    return project(view, actor).to_wire_dict()
+
+
+def resolve_expert_delivery_intents(
+    payload_arguments: Mapping[str, Any] | None,
+    query: str,
+) -> tuple[ControlIntent, ...]:
+    """Parse independent Expert control semantics from params and query."""
+    return parse_control_request(payload_arguments, query=query)
 
 
 def get_pending_continuations_view(
@@ -371,10 +397,12 @@ def get_pending_continuations_view(
 ) -> dict[str, Any]:
     """Return safe owner-scoped pending continuations without leakage."""
     rows = list_pending_for_conversation(tx, owner_id, conversation_id)
-    return {
-        "owner_id": owner_id,
-        "items": [project_pending_summary(row) for row in rows],
-    }
+    return sanitize_public_delivery_payload(
+        {
+            "owner_id": owner_id,
+            "items": [project_pending_summary(row) for row in rows],
+        }
+    )
 
 
 def confirm_pending_continuation_bridge(
@@ -401,31 +429,35 @@ def confirm_pending_continuation_bridge(
     code = 200 if res.accepted else (409 if res.conflict else 422)
     if "unauthorized_actor" in res.rejection_reasons:
         code = 403
-    return {
-        "accepted": res.accepted,
-        "status_code": code,
-        "status": res.status,
-        "replayed": res.replayed,
-        "conflict": res.conflict,
-        "linked_tasks": res.linked_tasks,
-        "linked_task_id": res.linked_task_id,
-        "dispatch_required": res.dispatch_required,
-        "first_publications": res.first_publications,
-        "usable_as_input": res.usable_as_input,
-        "ready_made_input": res.ready_made_input,
-        "auto_rerun": res.auto_rerun,
-        "held_processes": res.held_processes,
-        "protection_days": res.protection_days,
-        "protection_expires_at": res.protection_expires_at,
-        "protection_expired": res.protection_expired,
-        "continued_after_expiry": res.continued_after_expiry,
-        "selection_status": res.selection_status,
-        "affected_materials": [m._asdict() for m in res.affected_materials],
-        "unaffected_materials": list(res.unaffected_materials),
-        "clarify_only_affected": res.clarify_only_affected,
-        "unaffected_choices_preserved": res.unaffected_choices_preserved,
-        "rejection_reasons": list(res.rejection_reasons),
-    }
+    return sanitize_public_delivery_payload(
+        {
+            "accepted": res.accepted,
+            "status_code": code,
+            "status": res.status,
+            "replayed": res.replayed,
+            "conflict": res.conflict,
+            "linked_tasks": res.linked_tasks,
+            "linked_task_id": res.linked_task_id,
+            "dispatch_required": res.dispatch_required,
+            "first_publications": res.first_publications,
+            "usable_as_input": res.usable_as_input,
+            "ready_made_input": res.ready_made_input,
+            "auto_rerun": res.auto_rerun,
+            "held_processes": res.held_processes,
+            "protection_days": res.protection_days,
+            "protection_expires_at": res.protection_expires_at,
+            "protection_expired": res.protection_expired,
+            "continued_after_expiry": res.continued_after_expiry,
+            "selection_status": res.selection_status,
+            "affected_materials": [
+                m._asdict() for m in res.affected_materials
+            ],
+            "unaffected_materials": list(res.unaffected_materials),
+            "clarify_only_affected": res.clarify_only_affected,
+            "unaffected_choices_preserved": res.unaffected_choices_preserved,
+            "rejection_reasons": list(res.rejection_reasons),
+        }
+    )
 
 
 async def execute_context_expert(

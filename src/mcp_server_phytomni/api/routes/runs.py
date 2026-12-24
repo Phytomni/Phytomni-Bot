@@ -16,6 +16,10 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from ...contracts.genome_delivery import (
+    sanitize_public_delivery_payload,
+    sanitize_stream_event_payload,
+)
 from ...mcp.result_formatting import resolve_debug, strip_agent_result
 from ...runtime.execution_event_limits import DEFAULT_EXECUTION_EVENT_LIMITS
 from ...runtime.execution_events import ExecutionEventV1, RunEventProjectionV1
@@ -325,7 +329,10 @@ def _register_event_read_routes(
                 "schema_version": 1,
                 "execution_id": execution_id,
                 "run_id": run_id,
-                "items": [item.to_public_dict() for item in page.items],
+                "items": [
+                    sanitize_stream_event_payload(item.to_public_dict())
+                    for item in page.items
+                ],
                 "next_after_seq": page.next_after_seq,
                 "has_more": page.has_more,
             }
@@ -382,7 +389,10 @@ def _register_event_read_routes(
             {
                 "schema_version": 1,
                 "run_id": run_id,
-                "items": [item.to_public_dict() for item in page.items],
+                "items": [
+                    sanitize_stream_event_payload(item.to_public_dict())
+                    for item in page.items
+                ],
                 "next_after_seq": page.next_after_seq,
                 "has_more": page.has_more,
             }
@@ -492,7 +502,9 @@ def _register_run_event_stream_route(
                         current = item.seq
                         yield _sse_frame(
                             event="execution_event",
-                            data=item.to_public_dict(),
+                            data=sanitize_stream_event_payload(
+                                item.to_public_dict()
+                            ),
                             event_id=item.seq,
                         )
                     continue
@@ -666,7 +678,9 @@ def _register_execution_event_stream_route(
                         current = item.seq
                         yield _sse_frame(
                             event="execution_event",
-                            data=item.to_public_dict(),
+                            data=sanitize_stream_event_payload(
+                                item.to_public_dict()
+                            ),
                             event_id=item.seq,
                         )
                     continue
@@ -730,6 +744,7 @@ def _register_run_detail_routes(
     @app.get("/v1/runs/{run_id}")
     async def get_run(
         run_id: str,
+        request: Request,
         principal: ApiPrincipal = Depends(dependencies.auth.require_agents),
         debug: bool = False,
     ) -> JSONResponse:
@@ -742,22 +757,28 @@ def _register_run_detail_routes(
         record = await dependencies.projection.fetch_owner_run(
             run_id, debug=resolve_debug(debug)
         )
-        if not resolve_debug(debug) and isinstance(record.get("result"), dict):
-            record = {
-                **record,
-                "result": strip_agent_result(record["result"]),
-            }
+        if not resolve_debug(debug):
+            if isinstance(record.get("result"), dict):
+                record = {
+                    **record,
+                    "result": strip_agent_result(record["result"]),
+                }
+            record = sanitize_public_delivery_payload(
+                record, headers=request.headers
+            )
         return JSONResponse(record)
 
     @app.post("/v1/runs/{run_id}/delivery/retry")
     async def retry_run_delivery(
         run_id: str,
+        request: Request,
         principal: ApiPrincipal = Depends(dependencies.auth.require_agents),
     ) -> JSONResponse:
         """Begin one owner-scoped archive delivery retry."""
         del principal
+        body = await dependencies.projection.retry_owner_delivery(run_id)
         return JSONResponse(
-            await dependencies.projection.retry_owner_delivery(run_id)
+            sanitize_public_delivery_payload(body, headers=request.headers)
         )
 
     @app.post("/v1/runs/{run_id}/cancel")

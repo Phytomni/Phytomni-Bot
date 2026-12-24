@@ -809,7 +809,7 @@ def _envelope_payload(envelope: ToolResultEnvelope) -> dict[str, Any]:
     }
     if resolve_debug(None):
         payload["raw"] = envelope.raw
-    return payload
+    return _schemas.sanitize_mcp_payload(payload)
 
 
 async def _stdio_terminal_payload(
@@ -966,7 +966,7 @@ async def serve() -> None:
             Tool(
                 name=name,
                 description=description,
-                inputSchema=model.model_json_schema(),
+                inputSchema=_schemas.public_tool_schema(model),
             )
             for name, description, model in AGENT_TOOL_DEFINITIONS
         ]
@@ -974,7 +974,7 @@ async def serve() -> None:
             Tool(
                 name=PhytomniAgents.GET_TASK_STATUS,
                 description=PhytomniAgents.GET_TASK_STATUS_DESCRIPTION,
-                inputSchema=GetTaskStatus.model_json_schema(),
+                inputSchema=_schemas.public_tool_schema(GetTaskStatus),
             )
         )
         return tools

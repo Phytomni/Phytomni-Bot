@@ -20,6 +20,11 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any, NoReturn, cast
 
+from mcp_server_phytomni.contracts.genome_delivery import (
+    build_consumer_negotiation,
+    build_control_params_payload,
+)
+
 from .call_output import render_call_output, render_verification_summary
 from .claim_reader import (
     AnswerIdentity,
@@ -78,6 +83,9 @@ async def _main(argv: Sequence[str] | None = None) -> int:
 
         if args.command == "call":
             parsed_args = _json_object(args.arguments)
+            controls = _build_delivery_controls(args, parsed_args)
+            if controls is not None:
+                parsed_args = {**parsed_args, "delivery_controls": controls}
             verification = _build_verification_request(args, parsed_args)
             call_kwargs: dict[str, Any] = {}
             if verification is not None:
@@ -120,6 +128,17 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="HTTP API base URL (defaults to PHYTOMNI_API_URL).",
     )
+    parser.add_argument(
+        "--delivery-contract-version",
+        default=None,
+        help="Optional explicit delivery contract version for HTTP calls.",
+    )
+    parser.add_argument(
+        "--confirm-delivery-contract",
+        action="store_true",
+        default=False,
+        help="Explicitly confirm compatibility with the delivery contract.",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("list-tools", help="List available MCP tools.")
 
@@ -132,6 +151,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="JSON object containing tool arguments (omit for recheck).",
     )
     _add_verification_args(call_parser)
+    _add_delivery_control_args(call_parser)
 
     submit_parser = subparsers.add_parser(
         "submit", help="Submit an asynchronous HTTP agent run."
@@ -144,6 +164,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="JSON object containing agent arguments (omit for recheck).",
     )
     _add_verification_args(submit_parser)
+    _add_delivery_control_args(submit_parser)
 
     status_parser = subparsers.add_parser(
         "status", help="Read one asynchronous HTTP run snapshot."
@@ -218,6 +239,53 @@ def _add_verification_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_delivery_control_args(parser: argparse.ArgumentParser) -> None:
+    """Attach independent recompute, reference, confirm, and stop flags."""
+    parser.add_argument(
+        "--recompute",
+        action="store_true",
+        default=False,
+        help="Request full recomputation without skipping replay dedup.",
+    )
+    parser.add_argument(
+        "--reference-id",
+        action="append",
+        default=None,
+        help="Bind an exact authorized delivered artifact id as input.",
+    )
+    parser.add_argument(
+        "--confirm-id",
+        default=None,
+        help="Confirm one pending continuation id without recomputing.",
+    )
+    parser.add_argument(
+        "--stop-pending-late-delivery",
+        action="store_true",
+        default=False,
+        help="Stop remaining pending late-delivery grants independently.",
+    )
+
+
+def _build_delivery_controls(
+    args: argparse.Namespace, arguments: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Build independent ``delivery_controls`` dict or reject conflicts."""
+    controls = build_control_params_payload(
+        recompute=bool(getattr(args, "recompute", False)),
+        reference_ids=tuple(getattr(args, "reference_id", None) or ()),
+        confirmation_id=getattr(args, "confirm_id", None),
+        stop_pending_late_delivery=bool(
+            getattr(args, "stop_pending_late_delivery", False)
+        ),
+    )
+    if controls is None:
+        return None
+    embedded = arguments.get("delivery_controls")
+    if embedded is not None and embedded != controls:
+        raise ValueError("conflicting delivery_controls options")
+    return controls
+
+
 def _build_verification_request(
     args: argparse.Namespace, arguments: dict[str, Any]
 ) -> dict[str, Any] | None:
@@ -274,6 +342,19 @@ def _json_object(raw_value: str) -> dict[str, Any]:
     return value
 
 
+def _http_client_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    """Build optional HTTP client kwargs when delivery flags are set."""
+    contract_ver = getattr(args, "delivery_contract_version", None)
+    if contract_ver is None:
+        return {}
+    confirmed = bool(getattr(args, "confirm_delivery_contract", False))
+    return {
+        "delivery_contract": build_consumer_negotiation(
+            "phytomni-cli", contract_ver, confirmed=confirmed
+        )
+    }
+
+
 async def _run_http_command(args: argparse.Namespace) -> int:
     """Dispatch one HTTP command without opening the stdio transport."""
     try:
@@ -283,9 +364,17 @@ async def _run_http_command(args: argparse.Namespace) -> int:
             or not _positive_number(args.wait_timeout)
         ):
             raise ValueError("poll interval and wait timeout must be positive")
-        async with PhytomniHttpClient(api_url, api_key) as client:
+        async with PhytomniHttpClient(
+            api_url, api_key, **_http_client_kwargs(args)
+        ) as client:
             if args.command == "submit":
                 parsed_args = _json_object(args.arguments)
+                controls = _build_delivery_controls(args, parsed_args)
+                if controls is not None:
+                    parsed_args = {
+                        **parsed_args,
+                        "delivery_controls": controls,
+                    }
                 verification = _build_verification_request(args, parsed_args)
                 if (
                     verification is not None
@@ -576,6 +665,15 @@ def _print_snapshot_metadata(
         fields.append(
             f"degraded_reason={_safe_cli_line(snapshot.degraded_reason)}"
         )
+    delivery_view = (
+        getattr(evidence, "delivery_view", None)
+        if evidence is not None
+        else None
+    )
+    if isinstance(delivery_view, dict) or (
+        delivery_view is not None and hasattr(delivery_view, "get")
+    ):
+        fields.extend(_format_delivery_view_fields(delivery_view))
     if evidence is not None and evidence.delivery_state is not None:
         pending_ref = (
             evidence.delivery_state == "reference"
@@ -598,6 +696,36 @@ def _print_snapshot_metadata(
         if ver_line is not None:
             fields.append(_safe_cli_line(ver_line))
     print(" ".join(fields), file=sys.stderr)
+
+
+def _format_delivery_view_fields(view: Any) -> list[str]:
+    """Render separated delivery fields without merging supplements."""
+    out: list[str] = []
+    mode = view.get("contract_mode")
+    if isinstance(mode, str) and mode:
+        out.append(f"delivery_mode={_safe_cli_line(mode)}")
+    missing = view.get("formal_missing")
+    if isinstance(missing, (list, tuple)) and missing:
+        joined = ",".join(_safe_cli_line(str(item)) for item in missing)
+        out.append(f"formal_missing={joined}")
+    supplements = view.get("supplements")
+    if isinstance(supplements, (list, tuple)) and supplements:
+        out.append(f"supplements={len(supplements)}")
+    for key in (
+        "late",
+        "complete",
+        "historical_service",
+        "current_goal_met",
+        "reusable",
+    ):
+        if key in view:
+            val = (
+                str(view[key]).lower()
+                if isinstance(view[key], bool)
+                else str(view[key])
+            )
+            out.append(f"{key}={_safe_cli_line(val)}")
+    return out
 
 
 def _positive_number(value: float) -> bool:

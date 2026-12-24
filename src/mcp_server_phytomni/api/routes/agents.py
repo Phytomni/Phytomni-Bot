@@ -15,6 +15,10 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
 from ...config.defaults import ApiConfig, ServerConfig
+from ...contracts.genome_delivery import (
+    advertised_delivery_contract,
+    sanitize_public_delivery_payload,
+)
 from ...runtime.conversation_context.adapters import ContextAgentInvocation
 from ...runtime.conversation_context.models import (
     ContextDelta,
@@ -549,6 +553,7 @@ def _register_native_routes(
         payload["protocols"] = serialize_protocols(
             research_enabled=lambda: research_ready,
         )
+        payload["delivery_contract"] = advertised_delivery_contract()
         if research_ready:
             payload["research_input_resolution"] = research_descriptor(config)
         return JSONResponse(payload)
@@ -650,7 +655,10 @@ def _register_native_routes(
             attachment_evidence=attachment_context.evidence,
             execution_id=_execution_id_from_request(request),
         )
-        return JSONResponse(body, status_code=status_code)
+        return JSONResponse(
+            sanitize_public_delivery_payload(body, headers=request.headers),
+            status_code=status_code,
+        )
 
     @app.post(
         "/v1/query/route",
@@ -719,7 +727,10 @@ def _register_native_routes(
             idempotency_key=key,
             execution_id=execution_id,
         )
-        return JSONResponse(body, status_code=status_code)
+        return JSONResponse(
+            sanitize_public_delivery_payload(body, headers=request.headers),
+            status_code=status_code,
+        )
 
 
 def _native_context_tool(

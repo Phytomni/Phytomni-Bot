@@ -35,6 +35,9 @@ from mcp_server_phytomni.config.required_env import (
     REQUIRED_OPERATOR_SECRET_FIELDS,
     REQUIRED_OUTBOUND_FIELDS,
 )
+from mcp_server_phytomni.contracts.genome_delivery import (
+    sanitize_mcp_client_payload,
+)
 
 from .claim_reader import (
     DEFAULT_STREAM_CHUNK_BYTES,
@@ -699,7 +702,7 @@ class PhytomniMcpClient:
         raw_text = _result_text(result)
         if result.isError:
             raise ToolCallError(raw_text)
-        raw_payload = parse_tool_payload(raw_text)
+        raw_payload = sanitize_mcp_client_payload(parse_tool_payload(raw_text))
         verified_claims, delivery_error = await self._verify_response_claims(
             raw_payload,
             auto_verify=bool(options["auto_verify_claims"]),

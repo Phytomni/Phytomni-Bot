@@ -36,6 +36,11 @@ from ..agents.research.input_inventory import (
     validate_research_inventory,
 )
 from ..config.defaults import ApiConfig, ServerConfig
+from ..contracts.genome_delivery import (
+    GenomeDeliveryContractError,
+    sanitize_public_delivery_payload,
+    validate_delivery_controls_arg,
+)
 from ..mcp.app import invoke_tool_enveloped, validate_tool_arguments
 from ..mcp.result_formatting import strip_agent_result
 from ..runtime.execution_entrypoint_v2 import (
@@ -255,10 +260,20 @@ async def execute_native_research_http(**options: Any) -> JSONResponse:
             "dedicated_web" if payload.conversation is not None else "native"
         ),
     )
+    try:
+        validate_delivery_controls_arg(arguments)
+    except GenomeDeliveryContractError as exc:
+        raise SafeApiError(
+            422,
+            exc.code,
+            "Invalid delivery controls.",
+            stage="request_validation",
+            retryable=False,
+        ) from exc
     prepared = {
         key: value
         for key, value in arguments.items()
-        if key not in {"data_list", "obs_file_list"}
+        if key not in {"data_list", "obs_file_list", "delivery_controls"}
     }
     body, status_code = await dependencies.native.invoke_agent_run(
         agent=agent,
@@ -590,7 +605,7 @@ def research_admission_response(
     for field in ("stage", "failure"):
         if field in public:
             body[field] = public[field]
-    return body, 200
+    return sanitize_public_delivery_payload(body), 200
 
 
 def _has_in_request_context_execution(request: Mapping[str, Any]) -> bool:

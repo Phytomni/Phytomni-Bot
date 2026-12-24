@@ -18,6 +18,13 @@ from mcp_server_phytomni.contracts.deep_genome import (
     DeepGenomeReportSnapshot,
     sanitize_nonnegative_int,
 )
+from mcp_server_phytomni.contracts.genome_delivery import (
+    DELIVERY_CONFIRMED_HEADER,
+    DELIVERY_CONTRACT_HEADER,
+    ConsumerNegotiation,
+    assert_no_consumer_conflation,
+    extract_delivery_view_from_payload,
+)
 from mcp_server_phytomni.runtime.locale import SupportedLocale
 
 from .claim_reader import (
@@ -121,6 +128,7 @@ class VerifiedRunEvidence:
     verified_claims: VerifiedContent | None = None
     claim_evidence_ref: EvidenceRef | None = None
     unavailable_reason: str | None = None
+    delivery_view: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -213,12 +221,14 @@ class PhytomniHttpClient:
         *,
         client: httpx.AsyncClient | None = None,
         service_owner: str | None = None,
+        delivery_contract: ConsumerNegotiation | None = None,
     ) -> None:
         self._base_url = _normalize_base_url(base_url)
         if not isinstance(api_key, str) or not api_key.strip():
             raise ValueError("api key is required")
         self._api_key = api_key
         self._service_owner = _normalize_service_owner(service_owner)
+        self._delivery_contract = delivery_contract
         self._client = client
         self._owns_client = client is None
 
@@ -322,8 +332,13 @@ class PhytomniHttpClient:
 
     async def get_run(self, run_id: str) -> RunSnapshot:
         """Read one owner-scoped run snapshot without remote polling."""
-        snapshot, _delivery = await self._get_run_and_delivery(run_id)
+        snapshot, _delivery, _view = await self._get_run_and_delivery(run_id)
         return snapshot
+
+    async def get_delivery_view(self, run_id: str) -> dict[str, Any] | None:
+        """Read and validate one separated delivery view for ``run_id``."""
+        _snapshot, _delivery, view = await self._get_run_and_delivery(run_id)
+        return dict(view) if view is not None else None
 
     def claim_reader(
         self, *, execution_id: str | None = None
@@ -436,13 +451,23 @@ class PhytomniHttpClient:
         options: ReadOptions | None = None,
     ) -> VerifiedRunEvidence:
         """Read one run snapshot and verify any public claim_delivery."""
-        snapshot, delivery = await self._get_run_and_delivery(run_id)
+        snapshot, delivery, view = await self._get_run_and_delivery(run_id)
         if not isinstance(delivery, Mapping):
-            return VerifiedRunEvidence(snapshot=snapshot)
+            return VerifiedRunEvidence(snapshot=snapshot, delivery_view=view)
         ctx = _RunDeliveryContext(
             execution_id=execution_id, mode=mode, options=options
         )
-        return await self._verify_run_delivery(snapshot, delivery, ctx)
+        verified = await self._verify_run_delivery(snapshot, delivery, ctx)
+        if view is None:
+            return verified
+        return VerifiedRunEvidence(
+            snapshot=verified.snapshot,
+            delivery_state=verified.delivery_state,
+            verified_claims=verified.verified_claims,
+            claim_evidence_ref=verified.claim_evidence_ref,
+            unavailable_reason=verified.unavailable_reason,
+            delivery_view=view,
+        )
 
     async def _verify_run_delivery(
         self,
@@ -534,7 +559,9 @@ class PhytomniHttpClient:
 
     async def _get_run_and_delivery(
         self, run_id: str
-    ) -> tuple[RunSnapshot, Mapping[str, Any] | None]:
+    ) -> tuple[
+        RunSnapshot, Mapping[str, Any] | None, Mapping[str, Any] | None
+    ]:
         if not isinstance(run_id, str) or not run_id.strip():
             raise ValueError("run id is required")
         payload = await self._request(
@@ -550,10 +577,11 @@ class PhytomniHttpClient:
         if not isinstance(status, str) or status not in _RUN_STATUSES:
             raise RunProtocolError("run response has an unsupported status")
         result = _optional_mapping(body, "result")
+        delivery_view = _validated_delivery_view(body)
         snapshot = _new_run_snapshot(resolved_run_id, status, result)
         formatted = _optional_mapping(result, "formatted")
         delivery = extract_delivery_from_formatted(formatted)
-        return snapshot, delivery
+        return snapshot, delivery, delivery_view
 
     async def request_claim_json(
         self,
@@ -606,6 +634,15 @@ class PhytomniHttpClient:
         """Issue one request and return decoded JSON without echoing data."""
         client = self._get_client()
         headers = {"Authorization": f"Bearer {self._api_key}"}
+        if self._delivery_contract is not None:
+            headers[DELIVERY_CONTRACT_HEADER] = (
+                self._delivery_contract.contract_version
+            )
+            headers[DELIVERY_CONFIRMED_HEADER] = (
+                "true"
+                if self._delivery_contract.confirmed_compatible
+                else "false"
+            )
         if extra_headers:
             headers.update(extra_headers)
         try:
@@ -657,6 +694,21 @@ def _check_claim_response_status(status_code: int) -> None:
         raise ClaimTransportError("redirect_rejected")
     if status_code != 200:
         raise ClaimTransportError(f"http_status_{status_code}")
+
+
+def _validated_delivery_view(
+    body: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Extract and reject merged or conflated delivery projections."""
+    view = extract_delivery_view_from_payload(body)
+    if view is None:
+        return None
+    violations = assert_no_consumer_conflation(view)
+    if violations:
+        raise RunProtocolError(
+            f"delivery view violates contract: {violations[0]}"
+        )
+    return view
 
 
 def _new_run_snapshot(
