@@ -13,8 +13,6 @@ separate supplemental storage, and immutable invalidation lineage hooks.
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Mapping
-from types import MappingProxyType
 from typing import NamedTuple
 
 from ._result_revision_sql import (
@@ -22,11 +20,14 @@ from ._result_revision_sql import (
     emit_revision_event,
     require_revision_write_mode,
 )
+from ._work_reports_attribution import (
+    decide_attribution,
+    validate_attribution_binding,
+)
 from ._work_reports_merge import (
     MergeOutcome,
     MergeState,
     canonical_delta_digest,
-    decide_attribution,
     derive_dependencies,
     evaluate_readiness,
     merge_delta,
@@ -70,8 +71,8 @@ from ._work_reports_queries import (
     HeadRow,
     StoredAttempt,
     fetch_attempt_by_key,
-    fetch_head_row,
     fetch_revision_row,
+    fetch_work_meta,
     fetch_work_owner,
     list_conflict_rows,
     list_dependent_rows,
@@ -81,12 +82,22 @@ from ._work_reports_queries import (
     list_validity_map,
     list_work_keys,
 )
+from ._work_reports_queries import (
+    CurrentSnapshot as _CurrentSnapshot,
+)
+from ._work_reports_queries import (
+    load_snapshot_conn as _load_snapshot_conn,
+)
+from ._work_reports_queries import (
+    overlay_validity as _overlay_validity,
+)
 from ._work_reports_sql import (
     AttemptWrite,
     RevisionWrite,
     SupplementalWrite,
     ValidityUpdate,
     bump_head_dep_generation,
+    carry_forward_dependencies,
     ensure_work_reports_schema,
     insert_attempt_row,
     insert_conflict_rows,
@@ -153,15 +164,6 @@ __all__ = [
 ]
 
 
-class _CurrentSnapshot(NamedTuple):
-    head: HeadRow | None
-    items: Mapping[str, ReportItem]
-    gaps: tuple[str, ...]
-    validity_map: dict[str, tuple[str, str | None, str | None]]
-    stale_items: tuple[str, ...]
-    supplementals: tuple[SupplementalOutput, ...]
-
-
 class _SnapshotMeta(NamedTuple):
     attempt_id: str
     base: int
@@ -178,42 +180,6 @@ class _ReviseCtx(NamedTuple):
     attempt_id: str
     snap: _CurrentSnapshot
     now: int
-
-
-def _overlay_validity(
-    items: Mapping[str, ReportItem],
-    validity_map: Mapping[str, tuple[str, str | None, str | None]],
-) -> tuple[Mapping[str, ReportItem], tuple[str, ...]]:
-    overlaid: dict[str, ReportItem] = {}
-    stale: list[str] = []
-    for key in sorted(items):
-        item = items[key]
-        state = validity_map.get(key)
-        if state is not None and state[0] != VALIDITY_VALID:
-            overlaid[key] = item._replace(
-                validity=state[0],
-                stale_reason=state[1],
-                correction_ref=state[2],
-            )
-            stale.append(key)
-        else:
-            overlaid[key] = item
-    return MappingProxyType(overlaid), tuple(stale)
-
-
-def _load_snapshot_conn(
-    conn: sqlite3.Connection, work: WorkKey
-) -> _CurrentSnapshot:
-    head = fetch_head_row(conn, work)
-    validity_map = list_validity_map(conn, work)
-    supps = list_supplemental_rows(conn, work)
-    if head is None:
-        return _CurrentSnapshot(None, MappingProxyType({}), (), {}, (), supps)
-    rev = fetch_revision_row(conn, work, head.current_revision_number)
-    if rev is None:
-        raise WorkReportError("head_revision_missing", work.work_id)
-    items, stale = _overlay_validity(rev.items, validity_map)
-    return _CurrentSnapshot(head, items, rev.gaps, validity_map, stale, supps)
 
 
 def _snapshot_revision(
@@ -372,12 +338,27 @@ def _persist_non_published(
 
 
 def _check_work_owner(conn: sqlite3.Connection, work: WorkKey) -> None:
-    existing_owner = fetch_work_owner(conn, work.work_id)
-    if existing_owner is not None and existing_owner != work.owner_id:
+    meta = fetch_work_meta(conn, work.work_id)
+    if meta is None:
+        return
+    if meta[0] != work.owner_id:
         raise WorkReportError(
             "work_owner_mismatch",
             f"{work.work_id} belongs to another owner",
         )
+    if meta[1] != work.conversation_id:
+        raise WorkReportError(
+            "work_conversation_mismatch",
+            f"{work.work_id} belongs to another conversation",
+        )
+
+
+def _check_linked_owner(
+    conn: sqlite3.Connection, owner_id: str, work_id: str
+) -> None:
+    existing = fetch_work_owner(conn, work_id)
+    if existing is not None and existing != owner_id:
+        raise WorkReportError("work_owner_mismatch", work_id)
 
 
 def resolve_work_attribution(
@@ -398,9 +379,8 @@ def record_source_link(tx: Tx, spec: SourceLinkSpec) -> WorkSourceLink:
     require_revision_write_mode(conn)
     ensure_work_reports_schema(conn)
     clean_owner = require_non_empty_text(spec.owner_id, "owner_id")
-    src_owner = fetch_work_owner(conn, spec.source_work_id)
-    if src_owner is not None and src_owner != clean_owner:
-        raise WorkReportError("work_owner_mismatch", spec.source_work_id)
+    _check_linked_owner(conn, clean_owner, spec.source_work_id)
+    _check_linked_owner(conn, clean_owner, spec.target_work_id)
     link = WorkSourceLink(
         owner_id=clean_owner,
         source_work_id=require_non_empty_text(
@@ -422,14 +402,15 @@ def record_source_link(tx: Tx, spec: SourceLinkSpec) -> WorkSourceLink:
 def _enforce_attribution(
     tx: Tx, ctx: _ReviseCtx
 ) -> tuple[AttributionDecision | None, Revision | None]:
-    if ctx.delta.attribution is None:
+    attr = ctx.delta.attribution
+    if attr is None:
         return None, None
-    decision = resolve_work_attribution(tx, ctx.delta.attribution)
-    if decision.link_only:
-        raise WorkReportError(
-            "attribution_link_only",
-            "reference intent cannot revise a work report",
-        )
+    decision = resolve_work_attribution(tx, attr)
+    validate_attribution_binding(
+        ctx.work, attr, decision, work_exists=ctx.snap.head is not None
+    )
+    for src_work_id, _rel in decision.source_links:
+        _check_linked_owner(tx.conn, ctx.work.owner_id, src_work_id)
     if decision.needs_choice:
         flags = AttemptFlags(
             body_ready=ctx.delta.body_ready,
@@ -494,6 +475,16 @@ def _publish_revision(
             source_run_id=ctx.delta.source_run_id,
             created_at=ctx.now,
         ),
+    )
+    carried_keys = tuple(
+        sorted(
+            key
+            for key in outcome.items
+            if key not in {item.key for item in ctx.delta.items}
+        )
+    )
+    carry_forward_dependencies(
+        conn, ctx.work, (cur_rev, next_rev), carried_keys, ctx.now
     )
     insert_dependency_rows(
         conn, ctx.work, next_rev, derive_dependencies(ctx.delta), ctx.now
@@ -637,17 +628,27 @@ def _evaluate_and_merge(
             reason=readiness.reason,
         )
         return _persist_non_published(tx, ctx, "held", flags)
+    cur_rev = ctx.snap.head.current_revision_number if ctx.snap.head else 0
+    base_rev = (
+        fetch_revision_row(tx.conn, ctx.work, ctx.base)
+        if 0 < ctx.base < cur_rev
+        else None
+    )
+    base_items = (
+        base_rev.items
+        if base_rev is not None
+        else ({} if ctx.base == 0 and cur_rev > 0 else None)
+    )
     outcome = merge_delta(
         MergeState(
-            current_revision=(
-                ctx.snap.head.current_revision_number if ctx.snap.head else 0
-            ),
+            current_revision=cur_rev,
             current_dep_generation=(
                 ctx.snap.head.dep_generation if ctx.snap.head else 0
             ),
             current_items=ctx.snap.items,
             current_gaps=ctx.snap.gaps,
             validity_map=ctx.snap.validity_map,
+            base_items=base_items,
         ),
         ctx.base,
         ctx.delta,

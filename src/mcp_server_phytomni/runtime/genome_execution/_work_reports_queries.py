@@ -14,6 +14,7 @@ from typing import Any, NamedTuple
 
 from ._work_reports_merge import pick_stronger_validity
 from ._work_reports_models import (
+    VALIDITY_VALID,
     ConflictDetail,
     EvidenceRef,
     ReportItem,
@@ -23,12 +24,14 @@ from ._work_reports_models import (
     WorkDependencyRecord,
     WorkHistoryEntry,
     WorkKey,
+    WorkReportError,
     WorkSourceLink,
 )
 from .exit_obligations import table_exists
 
 __all__ = [
     "AttemptFlags",
+    "CurrentSnapshot",
     "HeadRow",
     "StoredAttempt",
     "decode_conflicts",
@@ -36,6 +39,7 @@ __all__ = [
     "fetch_attempt_by_key",
     "fetch_head_row",
     "fetch_revision_row",
+    "fetch_work_meta",
     "fetch_work_owner",
     "list_conflict_rows",
     "list_dependent_rows",
@@ -44,6 +48,8 @@ __all__ = [
     "list_supplemental_rows",
     "list_validity_map",
     "list_work_keys",
+    "load_snapshot_conn",
+    "overlay_validity",
 ]
 
 
@@ -137,15 +143,24 @@ def decode_conflicts(raw_json: str) -> tuple[ConflictDetail, ...]:
     )
 
 
-def fetch_work_owner(conn: sqlite3.Connection, work_id: str) -> str | None:
-    """Return the owner_id registered for ``work_id``, if any."""
+def fetch_work_meta(
+    conn: sqlite3.Connection, work_id: str
+) -> tuple[str, str] | None:
+    """Return ``(owner_id, conversation_id)`` registered for ``work_id``."""
     if not table_exists(conn, "ge_research_works"):
         return None
     row = conn.execute(
-        "SELECT owner_id FROM ge_research_works WHERE work_id = ? LIMIT 1",
+        "SELECT owner_id, conversation_id FROM ge_research_works "
+        "WHERE work_id = ? LIMIT 1",
         (work_id,),
     ).fetchone()
-    return str(row[0]) if row is not None else None
+    return (str(row[0]), str(row[1])) if row is not None else None
+
+
+def fetch_work_owner(conn: sqlite3.Connection, work_id: str) -> str | None:
+    """Return the owner_id registered for ``work_id``, if any."""
+    meta = fetch_work_meta(conn, work_id)
+    return meta[0] if meta is not None else None
 
 
 def fetch_head_row(conn: sqlite3.Connection, work: WorkKey) -> HeadRow | None:
@@ -180,8 +195,9 @@ def fetch_attempt_by_key(
         "current_revision_number, body_ready, manifest_ready, "
         "evidence_ready, needs_choice, reason, conflicts_json "
         "FROM ge_work_report_attempts "
-        "WHERE owner_id = ? AND work_id = ? AND delta_key = ?",
-        (work.owner_id, work.work_id, delta_key),
+        "WHERE owner_id = ? AND work_id = ? AND conversation_id = ? "
+        "AND delta_key = ?",
+        (work.owner_id, work.work_id, work.conversation_id, delta_key),
     ).fetchone()
     if row is None:
         return None
@@ -251,14 +267,17 @@ def fetch_revision_row(
 def list_validity_map(
     conn: sqlite3.Connection, work: WorkKey
 ) -> dict[str, tuple[str, str | None, str | None]]:
-    """Return strongest current validity state per conclusion key."""
+    """Return strongest validity state for the current head revision only."""
     if not table_exists(conn, "ge_work_report_dependencies"):
+        return {}
+    head = fetch_head_row(conn, work)
+    if head is None:
         return {}
     rows = conn.execute(
         "SELECT subject_key, validity, stale_reason, correction_ref "
         "FROM ge_work_report_dependencies "
-        "WHERE owner_id = ? AND work_id = ?",
-        (work.owner_id, work.work_id),
+        "WHERE owner_id = ? AND work_id = ? AND revision_number = ?",
+        (work.owner_id, work.work_id, head.current_revision_number),
     ).fetchall()
     result: dict[str, tuple[str, str | None, str | None]] = {}
     for key, validity, stale_reason, corr_ref in rows:
@@ -277,11 +296,15 @@ def list_supplemental_rows(
     if not table_exists(conn, "ge_work_report_supplementals"):
         return ()
     rows = conn.execute(
-        "SELECT group_id, source_task_id, source_run_id, source, summary, "
-        "items_json, digest, compatibility_note "
-        "FROM ge_work_report_supplementals "
-        "WHERE owner_id = ? AND work_id = ? ORDER BY group_id ASC",
-        (work.owner_id, work.work_id),
+        "SELECT s.group_id, s.source_task_id, s.source_run_id, s.source, "
+        "s.summary, s.items_json, s.digest, s.compatibility_note "
+        "FROM ge_work_report_supplementals s "
+        "WHERE s.owner_id = ? AND s.work_id = ? "
+        "AND EXISTS (SELECT 1 FROM ge_research_works w "
+        "WHERE w.owner_id = s.owner_id AND w.work_id = s.work_id "
+        "AND w.conversation_id = ?) "
+        "ORDER BY s.group_id ASC",
+        (work.owner_id, work.work_id, work.conversation_id),
     ).fetchall()
     return tuple(
         SupplementalOutput(
@@ -340,15 +363,19 @@ def list_conflict_rows(
     """List conflict records preserved for ``work``."""
     if not table_exists(conn, "ge_work_report_conflicts"):
         return ()
-    clause = " AND resolved_at IS NULL" if unresolved_only else ""
+    clause = " AND c.resolved_at IS NULL" if unresolved_only else ""
     rows = conn.execute(
-        "SELECT conflict_id, attempt_id, delta_key, item_key, reason, "
-        "existing_digest, incoming_digest, existing_summary_json, "
-        "incoming_summary_json, resolved_at, resolution_choice, created_at "
-        "FROM ge_work_report_conflicts WHERE owner_id = ? AND work_id = ?"
+        "SELECT c.conflict_id, c.attempt_id, c.delta_key, c.item_key, "
+        "c.reason, c.existing_digest, c.incoming_digest, "
+        "c.existing_summary_json, c.incoming_summary_json, c.resolved_at, "
+        "c.resolution_choice, c.created_at "
+        "FROM ge_work_report_conflicts c "
+        "WHERE c.owner_id = ? AND c.work_id = ? "
+        "AND EXISTS (SELECT 1 FROM ge_work_report_attempts a "
+        "WHERE a.attempt_id = c.attempt_id AND a.conversation_id = ?)"
         + clause
-        + " ORDER BY created_at ASC, conflict_id ASC",
-        (work.owner_id, work.work_id),
+        + " ORDER BY c.created_at ASC, c.conflict_id ASC",
+        (work.owner_id, work.work_id, work.conversation_id),
     ).fetchall()
     return tuple(
         WorkConflictRecord(
@@ -461,3 +488,52 @@ def list_dependent_rows(
         )
         for r in rows
     )
+
+
+class CurrentSnapshot(NamedTuple):
+    """Current published snapshot, live validity map, and supplementals."""
+
+    head: HeadRow | None
+    items: Mapping[str, ReportItem]
+    gaps: tuple[str, ...]
+    validity_map: dict[str, tuple[str, str | None, str | None]]
+    stale_items: tuple[str, ...]
+    supplementals: tuple[SupplementalOutput, ...]
+
+
+def overlay_validity(
+    items: Mapping[str, ReportItem],
+    validity_map: Mapping[str, tuple[str, str | None, str | None]],
+) -> tuple[Mapping[str, ReportItem], tuple[str, ...]]:
+    """Overlay live validity flags onto formal items without altering rows."""
+    overlaid: dict[str, ReportItem] = {}
+    stale: list[str] = []
+    for key in sorted(items):
+        item = items[key]
+        state = validity_map.get(key)
+        if state is not None and state[0] != VALIDITY_VALID:
+            overlaid[key] = item._replace(
+                validity=state[0],
+                stale_reason=state[1],
+                correction_ref=state[2],
+            )
+            stale.append(key)
+        else:
+            overlaid[key] = item
+    return MappingProxyType(overlaid), tuple(stale)
+
+
+def load_snapshot_conn(
+    conn: sqlite3.Connection, work: WorkKey
+) -> CurrentSnapshot:
+    """Load the head snapshot, validity map, and supplementals for ``work``."""
+    head = fetch_head_row(conn, work)
+    validity_map = list_validity_map(conn, work)
+    supps = list_supplemental_rows(conn, work)
+    if head is None:
+        return CurrentSnapshot(None, MappingProxyType({}), (), {}, (), supps)
+    rev = fetch_revision_row(conn, work, head.current_revision_number)
+    if rev is None:
+        raise WorkReportError("head_revision_missing", work.work_id)
+    items, stale = overlay_validity(rev.items, validity_map)
+    return CurrentSnapshot(head, items, rev.gaps, validity_map, stale, supps)

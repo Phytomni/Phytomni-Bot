@@ -30,6 +30,7 @@ __all__ = [
     "SupplementalWrite",
     "ValidityUpdate",
     "bump_head_dep_generation",
+    "carry_forward_dependencies",
     "ensure_work_reports_schema",
     "insert_attempt_row",
     "insert_conflict_rows",
@@ -311,6 +312,11 @@ def upsert_research_work(
             ),
         )
         return
+    if str(existing[0]) != work.conversation_id:
+        raise WorkReportError(
+            "work_conversation_mismatch",
+            f"{work.work_id} belongs to another conversation",
+        )
     conn.execute(
         "UPDATE ge_research_works SET updated_at = ? "
         "WHERE owner_id = ? AND work_id = ?",
@@ -382,8 +388,8 @@ def upsert_head_cas(
         "UPDATE ge_work_report_heads SET "
         "current_revision_id = ?, current_revision_number = ?, "
         "dep_generation = ?, current_digest = ?, updated_at = ? "
-        "WHERE owner_id = ? AND work_id = ? AND current_revision_number = ? "
-        "AND dep_generation = ?",
+        "WHERE owner_id = ? AND work_id = ? AND conversation_id = ? "
+        "AND current_revision_number = ? AND dep_generation = ?",
         (
             new_head.current_revision_id,
             new_head.current_revision_number,
@@ -392,6 +398,7 @@ def upsert_head_cas(
             now,
             work.owner_id,
             work.work_id,
+            work.conversation_id,
             expected.current_revision_number,
             expected.dep_generation,
         ),
@@ -564,13 +571,42 @@ def insert_dependency_rows(
         )
 
 
+def carry_forward_dependencies(
+    conn: sqlite3.Connection,
+    work: WorkKey,
+    revisions: tuple[int, int],
+    subject_keys: tuple[str, ...],
+    now: int,
+) -> None:
+    """Copy unchanged items' dependencies and live validity to ``next_rev``."""
+    prev_rev, next_rev = revisions
+    if prev_rev < 1 or not subject_keys:
+        return
+    placeholders = ", ".join("?" for _ in subject_keys)
+    conn.execute(
+        "INSERT OR IGNORE INTO ge_work_report_dependencies "
+        "(owner_id, work_id, revision_number, subject_key, artifact_id, "
+        "logical_version, file_version, content_digest, source_work_id, "
+        "dep_generation, direct, upstream_conclusion_key, source_kind, "
+        "validity, stale_reason, correction_ref, updated_at) "
+        "SELECT owner_id, work_id, ?, subject_key, artifact_id, "
+        "logical_version, file_version, content_digest, source_work_id, "
+        "dep_generation, direct, upstream_conclusion_key, source_kind, "
+        "validity, stale_reason, correction_ref, ? "
+        "FROM ge_work_report_dependencies "
+        "WHERE owner_id = ? AND work_id = ? AND revision_number = ? "
+        "AND subject_key IN (" + placeholders + ")",
+        (next_rev, now, work.owner_id, work.work_id, prev_rev, *subject_keys),
+    )
+
+
 def update_dependencies_validity(
     conn: sqlite3.Connection,
     work: WorkKey,
     subject_keys: tuple[str, ...],
     update: ValidityUpdate,
 ) -> int:
-    """Update validity flags on dependency rows without altering history."""
+    """Update validity flags on the current head revision only."""
     if not subject_keys or not table_exists(
         conn, "ge_work_report_dependencies"
     ):
@@ -579,9 +615,11 @@ def update_dependencies_validity(
     cursor = conn.execute(
         "UPDATE ge_work_report_dependencies SET "
         "validity = ?, stale_reason = ?, correction_ref = ?, updated_at = ? "
-        "WHERE owner_id = ? AND work_id = ? AND subject_key IN ("
-        + placeholders
-        + ")",
+        "WHERE owner_id = ? AND work_id = ? "
+        "AND revision_number = ("
+        "SELECT current_revision_number FROM ge_work_report_heads "
+        "WHERE owner_id = ? AND work_id = ? AND conversation_id = ?"
+        ") AND subject_key IN (" + placeholders + ")",
         (
             update.validity,
             update.reason,
@@ -589,6 +627,9 @@ def update_dependencies_validity(
             update.updated_at,
             work.owner_id,
             work.work_id,
+            work.owner_id,
+            work.work_id,
+            work.conversation_id,
             *subject_keys,
         ),
     )

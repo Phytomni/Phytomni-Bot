@@ -920,15 +920,15 @@ def revise_work_report_from_run(
     single_run_report_revision: int | None = None,
 ) -> Revision:
     """Apply an opt-in work-report revision without mutating run state."""
-    revision = revise_work_report(tx, work, base, delta)
-    if single_run_report_revision is None:
-        return revision
-    if (
+    if single_run_report_revision is not None and (
         isinstance(single_run_report_revision, bool)
         or not isinstance(single_run_report_revision, int)
         or single_run_report_revision < 0
     ):
         raise ValueError("single_run_report_revision must be int >= 0")
+    revision = revise_work_report(tx, work, base, delta)
+    if single_run_report_revision is None:
+        return revision
     return revision._replace(
         single_run_report_revision=single_run_report_revision
     )

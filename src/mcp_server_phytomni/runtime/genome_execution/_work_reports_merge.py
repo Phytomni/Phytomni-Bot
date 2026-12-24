@@ -18,8 +18,8 @@ from ...contracts.canonical_json import (
 from ...contracts.canonical_json import (
     canonical_json_bytes as _canonical_bytes,
 )
+from ._work_reports_attribution import attribution_to_dict
 from ._work_reports_models import (
-    ATTRIBUTION_KINDS,
     SOURCE_KIND_FORMAL,
     SOURCE_KIND_SUPPLEMENTAL,
     VALIDITY_INVALIDATED,
@@ -27,8 +27,6 @@ from ._work_reports_models import (
     VALIDITY_STALE_EVIDENCE,
     VALIDITY_UNVERIFIED,
     VALIDITY_VALID,
-    AttributionDecision,
-    AttributionRequest,
     ConflictDetail,
     Delta,
     EvidenceRef,
@@ -52,7 +50,6 @@ __all__ = [
     "ReadinessResult",
     "canonical_delta_digest",
     "compute_revision_digest",
-    "decide_attribution",
     "derive_dependencies",
     "evaluate_readiness",
     "item_to_dict",
@@ -91,6 +88,7 @@ class MergeState(NamedTuple):
     current_items: Mapping[str, ReportItem]
     current_gaps: tuple[str, ...]
     validity_map: Mapping[str, tuple[str, str | None, str | None]]
+    base_items: Mapping[str, ReportItem] | None = None
 
 
 class MergeOutcome(NamedTuple):
@@ -422,6 +420,7 @@ def canonical_delta_digest(base: int, delta: Delta) -> str:
     """Compute the idempotency digest covering ``base`` and ``delta``."""
     return canonical_sha256(
         {
+            "attribution": attribution_to_dict(delta.attribution),
             "base": base,
             "body_ready": delta.body_ready,
             "data_digest": delta.data_digest,
@@ -522,24 +521,48 @@ def _merge_single_item(
     merged: dict[str, ReportItem],
     item: ReportItem,
     state: MergeState,
+    *,
+    base: int,
     incoming_dep_gen: int,
 ) -> ConflictDetail | None:
-    existing = merged.get(item.key)
+    existing = state.current_items.get(item.key)
     if existing is None:
+        if (
+            base < state.current_revision
+            and state.base_items is not None
+            and item.key in state.base_items
+        ):
+            return _conflict(
+                item.key,
+                "update_after_retract",
+                {"retracted": True},
+                _item_semantic_payload(item),
+            )
         return None
     ex_validity = state.validity_map.get(
         item.key, (existing.validity, None, None)
     )[0]
-    if ex_validity in {VALIDITY_INVALIDATED, VALIDITY_STALE_EVIDENCE} and (
-        item.dep_generation <= existing.dep_generation
-        or item.dep_generation < state.current_dep_generation
-    ):
-        return _conflict(
-            item.key,
-            "stale_conclusion_cannot_restore",
-            {"validity": ex_validity, **_item_semantic_payload(existing)},
-            _item_semantic_payload(item),
-        )
+    if ex_validity in {VALIDITY_INVALIDATED, VALIDITY_STALE_EVIDENCE}:
+        if (
+            item.dep_generation <= existing.dep_generation
+            or item.dep_generation < state.current_dep_generation
+        ):
+            return _conflict(
+                item.key,
+                "stale_conclusion_cannot_restore",
+                {"validity": ex_validity, **_item_semantic_payload(existing)},
+                _item_semantic_payload(item),
+            )
+        if (
+            base == state.current_revision
+            and incoming_dep_gen >= state.current_dep_generation
+        ):
+            merged[item.key] = item._replace(
+                validity=VALIDITY_VALID,
+                stale_reason=None,
+                correction_ref=None,
+            )
+            return None
     if _item_semantic_payload(existing) == _item_semantic_payload(item):
         refs = tuple(
             sorted(
@@ -557,18 +580,57 @@ def _merge_single_item(
     if item.dep_generation < existing.dep_generation or (
         incoming_dep_gen < state.current_dep_generation
     ):
-        return _conflict(
-            item.key,
-            "stale_dependency_generation",
-            _item_semantic_payload(existing),
-            _item_semantic_payload(item),
-        )
+        conflict_reason = "stale_dependency_generation"
+    else:
+        conflict_reason = "substantive_item_conflict"
     return _conflict(
         item.key,
-        "substantive_item_conflict",
+        conflict_reason,
         _item_semantic_payload(existing),
         _item_semantic_payload(item),
     )
+
+
+def _apply_retractions(
+    merged: dict[str, ReportItem],
+    retract_keys: tuple[str, ...],
+    state: MergeState,
+    base: int,
+) -> tuple[list[ConflictDetail], set[str]]:
+    conflicts: list[ConflictDetail] = []
+    retracted_gaps: set[str] = set()
+    concurrent = base < state.current_revision and state.base_items is not None
+    for retract_key in retract_keys:
+        if not concurrent or state.base_items is None:
+            merged.pop(retract_key, None)
+            retracted_gaps.add(retract_key)
+            continue
+        at_base = state.base_items.get(retract_key)
+        at_cur = state.current_items.get(retract_key)
+        if at_base is None and at_cur is not None:
+            conflicts.append(
+                _conflict(
+                    retract_key,
+                    "retract_target_changed",
+                    _item_semantic_payload(at_cur),
+                    {"retracted": True},
+                )
+            )
+            continue
+        if at_base is not None and at_cur is not None and at_base != at_cur:
+            conflicts.append(
+                _conflict(
+                    retract_key,
+                    "retract_target_modified",
+                    _item_semantic_payload(at_cur),
+                    {"retracted": True},
+                )
+            )
+            continue
+        if at_base is not None and at_cur is not None:
+            merged.pop(retract_key, None)
+            retracted_gaps.add(retract_key)
+    return conflicts, retracted_gaps
 
 
 def merge_delta(state: MergeState, base: int, delta: Delta) -> MergeOutcome:
@@ -577,6 +639,13 @@ def merge_delta(state: MergeState, base: int, delta: Delta) -> MergeOutcome:
         raise WorkReportError(
             "future_base_revision",
             f"base {base} exceeds current {state.current_revision}",
+        )
+    item_keys = {item.key for item in delta.items}
+    overlap = sorted(item_keys & set(delta.retract_keys))
+    if overlap:
+        raise WorkReportError(
+            "retract_item_overlap",
+            f"delta cannot both retract and set keys: {', '.join(overlap)}",
         )
     conflicts: list[ConflictDetail] = []
     if state.current_revision > 0 and (
@@ -607,11 +676,17 @@ def merge_delta(state: MergeState, base: int, delta: Delta) -> MergeOutcome:
         )
 
     merged = dict(state.current_items)
-    for retract_key in delta.retract_keys:
-        merged.pop(retract_key, None)
+    retract_conflicts, retracted_gaps = _apply_retractions(
+        merged, delta.retract_keys, state, base
+    )
+    conflicts.extend(retract_conflicts)
     for item in delta.items:
         conflict = _merge_single_item(
-            merged, item, state, delta.dep_generation
+            merged,
+            item,
+            state,
+            base=base,
+            incoming_dep_gen=delta.dep_generation,
         )
         if conflict is not None:
             conflicts.append(conflict)
@@ -619,9 +694,7 @@ def merge_delta(state: MergeState, base: int, delta: Delta) -> MergeOutcome:
         if item.key not in merged:
             merged[item.key] = item
     sorted_items = MappingProxyType(dict(sorted(merged.items())))
-    gap_pool = (set(state.current_gaps) | set(delta.gaps)) | set(
-        delta.retract_keys
-    )
+    gap_pool = (set(state.current_gaps) | set(delta.gaps)) | retracted_gaps
     gaps = tuple(sorted(gap_pool - set(sorted_items)))
     next_gen = max(state.current_dep_generation, delta.dep_generation)
     return MergeOutcome(
@@ -676,189 +749,4 @@ def derive_dependencies(delta: Delta) -> tuple[WorkDependency, ...]:
                 d.upstream_conclusion_key or "",
             ),
         )
-    )
-
-
-def _new_work_id(req: AttributionRequest) -> str:
-    if req.new_work_id is not None:
-        return _wrap_text(req.new_work_id, "new_work_id")
-    return deterministic_id(
-        "work",
-        {
-            "conversation_id": req.conversation_id,
-            "dataset_id": req.dataset_id,
-            "intent_kind": req.intent_kind,
-            "owner_id": req.owner_id,
-            "sources": sorted(req.source_work_ids),
-            "task_id": req.task_id,
-        },
-    )
-
-
-def _decide_targeted(
-    req: AttributionRequest,
-    explicit_owner: str | None,
-    sources: tuple[str, ...],
-) -> AttributionDecision:
-    if req.explicit_work_id is None:
-        return AttributionDecision(
-            intent_kind=req.intent_kind,
-            action="needs_clarification",
-            target_work_id=None,
-            updates_existing=False,
-            creates_new_work=False,
-            link_only=False,
-            source_links=(),
-            dataset_id=req.dataset_id,
-            needs_choice=True,
-            reason="ambiguous_or_missing_work_attribution",
-        )
-    if explicit_owner is None:
-        return AttributionDecision(
-            intent_kind=req.intent_kind,
-            action="needs_clarification",
-            target_work_id=None,
-            updates_existing=False,
-            creates_new_work=False,
-            link_only=False,
-            source_links=(),
-            dataset_id=req.dataset_id,
-            needs_choice=True,
-            reason="explicit_work_not_found",
-        )
-    return AttributionDecision(
-        intent_kind=req.intent_kind,
-        action="update_existing",
-        target_work_id=req.explicit_work_id,
-        updates_existing=True,
-        creates_new_work=False,
-        link_only=False,
-        source_links=tuple((src, req.intent_kind) for src in sources),
-        dataset_id=req.dataset_id,
-        needs_choice=False,
-        reason="explicit_work_attribution",
-    )
-
-
-def _decide_recompute(
-    req: AttributionRequest,
-    explicit_owner: str | None,
-    sources: tuple[str, ...],
-) -> AttributionDecision:
-    if req.replace_existing and req.explicit_work_id is not None:
-        if explicit_owner is None:
-            return AttributionDecision(
-                intent_kind="recompute",
-                action="needs_clarification",
-                target_work_id=None,
-                updates_existing=False,
-                creates_new_work=False,
-                link_only=False,
-                source_links=(),
-                dataset_id=req.dataset_id,
-                needs_choice=True,
-                reason="explicit_work_not_found",
-            )
-        return AttributionDecision(
-            intent_kind="recompute",
-            action="update_existing",
-            target_work_id=req.explicit_work_id,
-            updates_existing=True,
-            creates_new_work=False,
-            link_only=False,
-            source_links=tuple((src, "recomputed_from") for src in sources),
-            dataset_id=req.dataset_id,
-            needs_choice=False,
-            reason="explicit_recompute_replace",
-        )
-    link_sources = tuple(
-        sorted(
-            {
-                *sources,
-                *(
-                    (req.explicit_work_id,)
-                    if req.explicit_work_id is not None
-                    else ()
-                ),
-            }
-        )
-    )
-    return AttributionDecision(
-        intent_kind="recompute",
-        action="create_new",
-        target_work_id=_new_work_id(req),
-        updates_existing=False,
-        creates_new_work=True,
-        link_only=False,
-        source_links=tuple((src, "recomputed_from") for src in link_sources),
-        dataset_id=req.dataset_id,
-        needs_choice=False,
-        reason="recompute_defaults_to_new_work",
-    )
-
-
-def decide_attribution(
-    req: AttributionRequest,
-    *,
-    explicit_owner: str | None,
-) -> AttributionDecision:
-    """Apply pure D63/D64 attribution semantics for one validated request."""
-    if req.intent_kind not in ATTRIBUTION_KINDS:
-        raise WorkReportError("invalid_intent_kind", req.intent_kind)
-    sources = tuple(sorted(set(req.source_work_ids)))
-    if (
-        req.explicit_work_id is not None
-        and explicit_owner is not None
-        and explicit_owner != req.owner_id
-    ):
-        raise WorkReportError(
-            "work_owner_mismatch",
-            f"{req.explicit_work_id} belongs to another owner",
-        )
-    if req.intent_kind in {"continuation", "supplement", "correction"}:
-        return _decide_targeted(req, explicit_owner, sources)
-    if req.intent_kind == "recompute":
-        return _decide_recompute(req, explicit_owner, sources)
-    if req.intent_kind == "reference":
-        return AttributionDecision(
-            intent_kind="reference",
-            action="link_only",
-            target_work_id=None,
-            updates_existing=False,
-            creates_new_work=False,
-            link_only=True,
-            source_links=tuple((src, "references") for src in sources),
-            dataset_id=req.dataset_id,
-            needs_choice=False,
-            reason="reference_creates_link_only",
-        )
-    if req.intent_kind == "migration":
-        if not req.dataset_id or req.dataset_id != req.dataset_id.strip():
-            raise WorkReportError(
-                "missing_dataset_id",
-                "migration attribution requires dataset_id",
-            )
-        return AttributionDecision(
-            intent_kind="migration",
-            action="create_new",
-            target_work_id=_new_work_id(req),
-            updates_existing=False,
-            creates_new_work=True,
-            link_only=False,
-            source_links=tuple((src, "migrated_from") for src in sources),
-            dataset_id=req.dataset_id,
-            needs_choice=False,
-            reason="migration_binds_new_dataset_work",
-        )
-    return AttributionDecision(
-        intent_kind="joint",
-        action="create_new",
-        target_work_id=_new_work_id(req),
-        updates_existing=False,
-        creates_new_work=True,
-        link_only=False,
-        source_links=tuple((src, "joint_input") for src in sources),
-        dataset_id=req.dataset_id,
-        needs_choice=False,
-        reason="joint_analysis_defaults_to_new_work",
     )
