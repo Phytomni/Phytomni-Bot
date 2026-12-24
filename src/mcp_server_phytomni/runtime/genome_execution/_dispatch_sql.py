@@ -11,6 +11,7 @@ import sqlite3
 from typing import Final, NamedTuple, Unpack
 
 from ...storage.path_policy import PathPolicyError, StartKey
+from ._capacity_models import CapacityProof, Demand
 from ._ledger_sql import read_write_mode
 from .admission import Permit
 from .admission_record import Parent
@@ -143,6 +144,8 @@ class DispatchClaimOptions(NamedTuple):
     expected_generation: int | None = None
     parent_deadline_utc: int | None = None
     workspace_root: str | None = None
+    capacity_demand: Demand | None = None
+    capacity_proof: CapacityProof | None = None
 
 
 class Dispatch(NamedTuple):

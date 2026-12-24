@@ -47,6 +47,10 @@ from ._dispatch_sql import (
 )
 from .admission import Permit
 from .admission_record import Parent, get_parent, require_manifest_locked
+from .capacity import (
+    check_capacity_fault_for_dispatch,
+    reserve_dispatch_capacity,
+)
 from .exit_obligations import (
     OBLIGATION_STATE_ACCEPTED,
     OBLIGATION_STATE_CANCELLING,
@@ -317,6 +321,11 @@ def _validate_claim(
     reasons: list[str] = []
     start_key = opts.start_key or permit.start
     parent = _check_claim_basics(tx, ticket, permit, start_key, reasons)
+    cap_err = check_capacity_fault_for_dispatch(
+        tx, ticket.owner_id, ticket.parent_id
+    )
+    if cap_err is not None:
+        reasons.append(cap_err)
     if parent is not None:
         eff_deadline = (
             min(parent.deadline, opts.parent_deadline_utc)
@@ -401,13 +410,25 @@ def _record_dispatch_event(
         )
 
 
-def _persist_claim(tx: Tx, ctx: ClaimContext) -> Dispatch:
+def _persist_claim(
+    tx: Tx, ctx: ClaimContext, opts: DispatchClaimOptions
+) -> Dispatch:
     conn = tx.require_writable()
     assert ctx.parent is not None and ctx.start_key is not None
     assert ctx.controller_mode is not None and ctx.ws_root is not None
     assert ctx.ticket.ticket_id is not None
     assert ctx.ticket.attempt_seq is not None
     assert ctx.permit.permit_id is not None and ctx.permit.digest is not None
+    if opts.capacity_demand is not None:
+        cap_err = reserve_dispatch_capacity(
+            tx,
+            opts.capacity_demand,
+            opts.capacity_proof,
+            expected_owner=ctx.ticket.owner_id,
+            expected_parent=ctx.parent.id,
+        )
+        if cap_err is not None:
+            return reject_dispatch(ctx.ticket, ctx.start_key, [cap_err])
     start = ctx.start_key
     payload_digest = canonical_sha256(
         {
@@ -564,7 +585,7 @@ def claim(
         return reject_dispatch(
             ticket, ctx.start_key, ["dispatch_identity_conflict"]
         )
-    return _persist_claim(tx, ctx)
+    return _persist_claim(tx, ctx, opts)
 
 
 def _require_dispatch_row(

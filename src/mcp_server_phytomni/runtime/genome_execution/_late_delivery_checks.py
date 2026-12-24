@@ -47,6 +47,7 @@ from ._publication_sql import (
 )
 from ._qualification_checks import normalize_bare_digest
 from ._result_revision_sql import check_group_row_conflict
+from .capacity import quota_input_fact_from_capacity
 from .dispatch import is_workspace_writable
 from .exit_obligations import (
     OBLIGATION_STATE_RELEASED_UNSTARTED,
@@ -61,6 +62,7 @@ __all__ = [
     "check_containment_and_deps",
     "check_disallowed_actions",
     "check_per_file_finalization",
+    "check_live_quota_seam",
     "check_publication_and_cancel_guards",
     "check_quota_seam",
     "check_revision_and_group",
@@ -212,12 +214,37 @@ def check_quota_seam(
             "quota_limit_unproven",
         ),
         (
+            quota.status == "reconcile_required",
+            "capacity_reconcile_required",
+        ),
+        (
             not quota.reserved_ok or quota.status == "exhausted",
             "quota_exhausted",
         ),
         (quota.status != "ok", "quota_unavailable"),
     )
     return next((code for bad, code in checks if bad), None)
+
+
+def check_live_quota_seam(
+    tx: Tx,
+    key: DeliveryKey,
+    ctx: LateDeliveryContext | None,
+    parent_quota_enabled: bool | None,
+) -> str | None:
+    """Evaluate persisted capacity health before falling back to ``ctx``."""
+    live = quota_input_fact_from_capacity(tx, key.owner_id, key.parent_id)
+    if live is not None and live.status != "ok":
+        return check_quota_seam(
+            LateDeliveryContext(quota=live), parent_quota_enabled
+        )
+    if ctx is not None and ctx.quota is not None:
+        return check_quota_seam(ctx, parent_quota_enabled)
+    if live is not None:
+        return check_quota_seam(
+            LateDeliveryContext(quota=live), parent_quota_enabled
+        )
+    return check_quota_seam(ctx, parent_quota_enabled)
 
 
 def _check_hard_block_guards(

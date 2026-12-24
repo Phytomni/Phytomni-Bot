@@ -34,6 +34,7 @@ from .admission_record import (
     lock_manifest,
     require_manifest_locked,
 )
+from .capacity import Allocation, Demand, allocate
 from .continuation import Continuation, Decision, confirm
 from .dispatch import (
     CONTROLLER_BOT,
@@ -420,6 +421,9 @@ from .workspace import (
 __all__ = [
     "ACCESS_COPY_NEEDED",
     "ACCESS_READ_ONLY",
+    "Allocation",
+    "Demand",
+    "allocate",
     "ACCEPTABLE_STORAGE_ENFORCEMENT_MODES",
     "ADMISSION_SCHEMA_VERSION",
     "ADMISSION_TABLE_NAMES",

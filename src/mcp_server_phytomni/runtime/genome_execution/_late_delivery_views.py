@@ -12,9 +12,9 @@ from ._groups_models import GROUP_CATEGORY_FORMAL
 from ._late_delivery_checks import (
     check_containment_and_deps,
     check_disallowed_actions,
+    check_live_quota_seam,
     check_per_file_finalization,
     check_publication_and_cancel_guards,
-    check_quota_seam,
     check_revision_and_group,
     resolve_policy_bounds,
     resolve_pub_row,
@@ -54,6 +54,11 @@ from ._late_delivery_sql import (
 from ._publication_checks import NON_CANCEL_TERMINALS
 from ._publication_models import REF_VISIBILITY_VISIBLE, RunKey
 from ._publication_sql import RefWrite, upsert_publication_ref
+from .capacity import (
+    Allocation,
+    release_allocation,
+    reserve_late_delivery_capacity,
+)
 from .exit_obligations import table_exists
 from .records import Tx, require_non_empty_text
 from .result_revision import list_readback_evidence
@@ -72,8 +77,10 @@ __all__ = [
     "grant_from_row",
     "make_grant",
     "remaining_for",
+    "release_grant_capacity",
     "require_grant_and_bounds",
     "require_writable_setup",
+    "reserve_grant_capacity",
     "revision_readback_ok",
     "run_pre_debit_guards",
     "scope_from_key",
@@ -389,14 +396,57 @@ def check_existing_delivery_or_grant(
 
 
 def _pre_gate_error(
-    bounds: PolicyBounds, now: int, ctx: LateDeliveryContext | None
+    tx: Tx,
+    key: DeliveryKey,
+    bounds: PolicyBounds,
+    now: int,
+    ctx: LateDeliveryContext | None,
 ) -> str | None:
     bad_action = check_disallowed_actions(ctx)
     if bad_action is not None:
         return bad_action
     if now >= bounds.cutoff_utc:
         return "window_expired"
-    return check_quota_seam(ctx, bounds.quota_enabled)
+    return check_live_quota_seam(tx, key, ctx, bounds.quota_enabled)
+
+
+def reserve_grant_capacity(
+    tx: Tx,
+    key: DeliveryKey,
+    ctx: LateDeliveryContext | None,
+) -> tuple[Allocation | None, str | None, int]:
+    """Reserve delivery space before debiting the shared attempt budget."""
+    current = fetch_budget_row(tx.conn, scope_from_key(key))
+    seq = (current.used_attempts + 1) if current is not None else 1
+    rem = current.remaining_attempts if current is not None else 0
+    delivery_bytes = ctx.delivery_bytes if ctx is not None else 0
+    demand_key = f"ld:{key.parent_id}:s{seq}:{key.target}:{key.group_id}"
+    alloc = reserve_late_delivery_capacity(
+        tx,
+        (key.owner_id, key.parent_id, key.child_id),
+        demand_key,
+        delivery_bytes,
+    )
+    if alloc is None or alloc.allowed:
+        return alloc, None, rem
+    raw = (
+        alloc.rejection_reasons[0]
+        if alloc.rejection_reasons
+        else "quota_exhausted"
+    )
+    passthrough = {
+        "quota_disconnected",
+        "quota_limit_unproven",
+        "capacity_reconcile_required",
+        "emergency_limit_exceeded",
+    }
+    return alloc, raw if raw in passthrough else "quota_exhausted", rem
+
+
+def release_grant_capacity(tx: Tx, alloc: Allocation | None) -> None:
+    """Release an unused delivery reservation when budget CAS fails."""
+    if alloc is not None and alloc.allocation_id is not None:
+        release_allocation(tx, alloc.allocation_id)
 
 
 def run_pre_debit_guards(
@@ -407,7 +457,7 @@ def run_pre_debit_guards(
     ctx: LateDeliveryContext | None,
 ) -> tuple[str | None, int, int | None, int | None]:
     """Run every fail-closed eligibility and guard check before debiting."""
-    pre_err = _pre_gate_error(bounds, now, ctx)
+    pre_err = _pre_gate_error(tx, key, bounds, now, ctx)
     if pre_err is not None:
         return pre_err, 1, None, None
     pub_row = resolve_pub_row(tx, key)

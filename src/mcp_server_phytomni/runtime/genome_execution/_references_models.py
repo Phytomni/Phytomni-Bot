@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import posixpath
 import re
-from typing import Final, NamedTuple
+from typing import Final, NamedTuple, TypedDict
 
 from ...contracts.canonical_json import (
     canonical_json_bytes,
@@ -47,6 +47,8 @@ __all__ = [
     "PinRow",
     "RefQuery",
     "CopyNeed",
+    "CopyOutcome",
+    "CopyReserveOptions",
     "SafeCandidateSummary",
     "Pins",
     "ResolutionResult",
@@ -228,6 +230,29 @@ class CopyNeed(NamedTuple):
     source_immutable: bool
     copy_written: bool
     capacity_check_pending: bool
+
+
+class CopyReserveOptions(TypedDict, total=False):
+    """Keyword options for reserving copy capacity on a ``CopyNeed``."""
+
+    copy_bytes: int
+    copy_slot_key: str
+    demand_key: str
+    access_mode: str
+    proof: object
+
+
+class CopyOutcome(NamedTuple):
+    """Atomic copy reservation or settlement result backed by capacity."""
+
+    allowed: bool
+    written: bool
+    copy_writers: int
+    allocation_id: str | None
+    actual: int
+    reserved: int
+    reconcile_required: bool
+    rejection_reasons: tuple[str, ...] = ()
 
 
 class Pins(NamedTuple):

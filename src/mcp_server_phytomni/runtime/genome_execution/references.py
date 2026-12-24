@@ -13,7 +13,7 @@ ordering without resurrection or cascade, and containment-hold precedence.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import NamedTuple
+from typing import NamedTuple, Unpack
 
 from ...contracts.genome_execution import CONTRACT_GENERATION
 from ._references_models import (
@@ -34,6 +34,8 @@ from ._references_models import (
     BindOptions,
     CleanupEligibility,
     CopyNeed,
+    CopyOutcome,
+    CopyReserveOptions,
     DeletionResult,
     PinAccessStatus,
     PinBuildContext,
@@ -73,8 +75,11 @@ from ._references_sql import (
     mark_artifact_deleted,
     next_pin_group_seq,
     release_pin_rows,
+    reserve_copy_need_in_tx,
+    settle_copy_need_in_tx,
 )
 from .admission_record import Parent, get_parent
+from .capacity import CapacityProof
 from .exit_obligations import table_exists
 from .ledger import get_aggregate_version, record
 from .records import (
@@ -95,6 +100,8 @@ __all__ = [
     "check_pin_access",
     "release_pins",
     "can_physically_clean",
+    "reserve_copy_need",
+    "settle_copy_need",
     "is_ordinary_access_allowed",
     "register_artifact_version",
     "ensure_references_schema",
@@ -107,6 +114,7 @@ __all__ = [
     "Pins",
     "PinnedRef",
     "CopyNeed",
+    "CopyOutcome",
     "DeletionResult",
     "PinAccessStatus",
     "CleanupEligibility",
@@ -713,4 +721,49 @@ def is_ordinary_access_allowed(
         artifact_id=row.artifact_id,
         content_digest=row.content_digest,
         owner_id=row.owner_id,
+    )
+
+
+def reserve_copy_need(
+    tx: Tx,
+    parent: Parent,
+    copy_need: CopyNeed,
+    **options: Unpack[CopyReserveOptions],
+) -> CopyOutcome:
+    """Reserve copy capacity atomically before writing a reference copy."""
+    raw_proof = options.get("proof")
+    proof = raw_proof if isinstance(raw_proof, CapacityProof) else None
+    return reserve_copy_need_in_tx(
+        tx,
+        parent,
+        copy_need,
+        (
+            require_strict_non_neg_int(
+                options.get("copy_bytes"), "copy_bytes"
+            ),
+            require_non_empty_text(
+                options.get("copy_slot_key"), "copy_slot_key"
+            ),
+            require_non_empty_text(options.get("demand_key"), "demand_key"),
+            str(options.get("access_mode", ACCESS_COPY_NEEDED)),
+        ),
+        proof,
+    )
+
+
+def settle_copy_need(
+    tx: Tx,
+    allocation_id: str,
+    *,
+    actual_written: int | None,
+    succeeded: bool,
+    reason: str = "copy_failed",
+) -> CopyOutcome:
+    """Realize a succeeded copy or settle a failed copy by actual bytes."""
+    return settle_copy_need_in_tx(
+        tx,
+        allocation_id,
+        actual_written=actual_written,
+        succeeded=succeeded,
+        reason=reason,
     )

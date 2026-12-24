@@ -84,9 +84,11 @@ from ._late_delivery_views import (
     effective_delivery_grant,
     expire_grant,
     grant_from_row,
+    release_grant_capacity,
     remaining_for,
     require_grant_and_bounds,
     require_writable_setup,
+    reserve_grant_capacity,
     revision_readback_ok,
     run_pre_debit_guards,
     sync_late_publication_ref,
@@ -176,8 +178,14 @@ def _persist_debited_grant(
     ctx: LateDeliveryContext | None,
 ) -> Grant:
     insert_budget_if_absent(tx.conn, key, bounds, meta.now)
+    cap_alloc, cap_err, rem = reserve_grant_capacity(tx, key, ctx)
+    if cap_err is not None:
+        return denied_grant(
+            key, bounds, rem, cap_err, auth_generation=meta.auth_gen
+        )
     ok, budget = cas_debit_budget(tx.conn, key, meta.now)
     if not ok:
+        release_grant_capacity(tx, cap_alloc)
         return denied_grant(
             key,
             bounds,

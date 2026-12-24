@@ -221,6 +221,7 @@ class LateDeliveryContext(NamedTuple):
     extend_deadline_requested: bool = False
     regroup_requested: bool = False
     require_owner_readback: bool = False
+    delivery_bytes: int = 0
 
 
 class Grant(NamedTuple):

@@ -14,11 +14,23 @@ from ._references_models import (
     PIN_STATE_RELEASED,
     ArtifactRow,
     ArtifactVersion,
+    CopyNeed,
+    CopyOutcome,
     PinnedRef,
     PinRow,
     Ref,
     artifact_insert_params,
     decode_str_tuple,
+)
+from .admission_record import Parent
+from .capacity import (
+    Allocation,
+    CapacityProof,
+    Demand,
+    allocate,
+    ensure_capacity_schema,
+    realize,
+    settle_failed_copy,
 )
 from .exit_obligations import table_exists
 from .incidents import is_artifact_frozen, is_evidence_preserved
@@ -40,6 +52,9 @@ __all__ = [
     "release_pin_rows",
     "is_artifact_frozen_safe",
     "is_evidence_preserved_safe",
+    "check_copy_artifact_state",
+    "reserve_copy_need_in_tx",
+    "settle_copy_need_in_tx",
 ]
 
 _REFERENCES_SCHEMA_DDL: Final[tuple[str, ...]] = (
@@ -484,3 +499,94 @@ def is_evidence_preserved_safe(
     return is_evidence_preserved(
         tx, artifact_id=artifact_id, owner_id=owner_id
     )
+
+
+def check_copy_artifact_state(
+    tx: Tx, artifact_id: str, logical_version: int, file_version: int
+) -> str | None:
+    """Return a rejection code if an existing artifact cannot be copied."""
+    art = fetch_artifact_row(
+        tx.conn, artifact_id, logical_version, file_version
+    )
+    if art is None:
+        return None
+    if art.contaminated:
+        return "artifact_contaminated"
+    if is_artifact_frozen_safe(
+        tx,
+        artifact_id=art.artifact_id,
+        content_digest=art.content_digest,
+        owner_id=art.owner_id,
+    ):
+        return "artifact_frozen_by_hold"
+    return None
+
+
+def _to_copy_outcome(alloc: Allocation) -> CopyOutcome:
+    return CopyOutcome(
+        alloc.allowed,
+        alloc.written,
+        alloc.copy_writers,
+        alloc.allocation_id,
+        alloc.actual,
+        alloc.reserved,
+        alloc.reconcile_required,
+        alloc.rejection_reasons,
+    )
+
+
+def reserve_copy_need_in_tx(
+    tx: Tx,
+    parent: Parent,
+    copy_need: CopyNeed,
+    spec: tuple[int, str, str, str],
+    proof: CapacityProof | None,
+) -> CopyOutcome:
+    """Validate artifact state and atomically reserve copy capacity."""
+    copy_bytes, copy_slot_key, demand_key, access_mode = spec
+    conn = tx.require_writable()
+    ensure_references_schema(conn)
+    ensure_capacity_schema(conn)
+    if access_mode not in {"read_only", "copy_needed"}:
+        return CopyOutcome(
+            False, False, 0, None, 0, 0, False, ("invalid_access_mode",)
+        )
+    if access_mode == "copy_needed":
+        err = check_copy_artifact_state(
+            tx,
+            copy_need.artifact_id,
+            copy_need.logical_version,
+            copy_need.file_version,
+        )
+        if err is not None:
+            return CopyOutcome(False, False, 0, None, 0, 0, False, (err,))
+    is_ro = access_mode == "read_only"
+    demand = Demand(
+        parent.owner_id,
+        parent.id,
+        demand_key,
+        "copy",
+        0 if is_ro else copy_bytes,
+        copy_slot_key=copy_slot_key,
+        read_only=is_ro,
+    )
+    return _to_copy_outcome(allocate(tx, demand, proof or CapacityProof()))
+
+
+def settle_copy_need_in_tx(
+    tx: Tx,
+    allocation_id: str,
+    *,
+    actual_written: int | None,
+    succeeded: bool,
+    reason: str,
+) -> CopyOutcome:
+    """Realize a succeeded copy or settle a failed copy by actual bytes."""
+    alloc = (
+        realize(tx, allocation_id, actual_general=actual_written)
+        if succeeded
+        else settle_failed_copy(
+            tx, allocation_id, actual_written=actual_written, reason=reason
+        )
+    )
+    return _to_copy_outcome(alloc)
