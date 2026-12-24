@@ -22,6 +22,9 @@ from ...runtime.execution_events import ExecutionEventV1, RunEventProjectionV1
 from ...runtime.execution_v1_projection_v2 import (
     V1ExecutionCompatibilityReader,
 )
+from ...runtime.genome_execution.publication import (
+    resolve_publication_cancel_conflict,
+)
 from ...runtime.run_registry import RunRegistry
 from .. import run_lifecycle
 from ..a2ui_limits import (
@@ -771,11 +774,17 @@ def _register_run_detail_routes(
         )
         callback = dependencies.projection.cancel_research_run
         if callback is None:
+            db_path = _tasks_db_path()
+            conflict = resolve_publication_cancel_conflict(
+                db_path, run_id, owner
+            )
+            if conflict is not None:
+                return JSONResponse(conflict, status_code=409)
             body = await run_lifecycle.cancel_research_run(
                 run_id,
                 owner=owner,
                 expected_revision=expected_revision,
-                db_path=_tasks_db_path(),
+                db_path=db_path,
             )
         else:
             body = await callback(

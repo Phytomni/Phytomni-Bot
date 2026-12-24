@@ -53,6 +53,7 @@ __all__ = [
     "load_private_inventory",
     "mark_degraded_delivery_failure",
     "attach_public_delivery",
+    "attach_publication_verdict",
     "carry_execution_tasks",
     "carry_required_delivery",
     "failed_child_ids_from_result",
@@ -946,3 +947,28 @@ def mark_degraded_delivery_failure(
         }
     )
     execution["warnings"] = values
+
+
+def attach_publication_verdict(
+    result: Mapping[str, Any], verdict: Any
+) -> dict[str, Any]:
+    """Attach a publication verdict projection without mutating input."""
+    updated = dict(result)
+    execution = updated.get("execution")
+    next_execution = dict(execution) if isinstance(execution, Mapping) else {}
+    next_execution["publication"] = {
+        "terminal_status": verdict.terminal_status,
+        "cancel_state": verdict.cancel_state,
+        "cancel_conflict": bool(verdict.cancel_conflict),
+        "prepared": bool(verdict.prepared),
+        "visible": bool(verdict.visible),
+        "downloadable": bool(verdict.downloadable),
+        "auth_generation": int(verdict.auth_generation),
+        "revision_id": verdict.revision_id,
+        "revision_number": verdict.revision_number,
+        "formal_group_ids": list(verdict.formal_group_ids),
+        "supplemental_group_ids": list(verdict.supplemental_group_ids),
+        "partial_deliverable": bool(verdict.partial_deliverable),
+    }
+    updated["execution"] = next_execution
+    return updated

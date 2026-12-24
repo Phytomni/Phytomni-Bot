@@ -24,10 +24,8 @@ from .execution_event_producers import (
 )
 from .execution_store_support_v2 import validate_provider_join_lease_token
 from .genome_execution.ledger import GenomeLedger
-from .live_tasks import (
-    is_live_running,
-    register_live_task,
-)
+from .genome_execution.publication import RunKey, Verdict, settle
+from .live_tasks import is_live_running, register_live_task
 from .research_input_store_support import queue_grants
 from .run_registry_delivery import (
     DeliveryFailure,
@@ -83,24 +81,16 @@ from .run_registry_reports import legacy_terminal_payload as _terminal_payload
 from .run_registry_support import (
     bind_settle_run_request as _bind_settle_run_request,
 )
-from .run_registry_support import (
-    expires_at_for as _expires_at_for,
-)
+from .run_registry_support import expires_at_for as _expires_at_for
 from .run_registry_support import (
     initialize_run_registry,
     purge_run_children,
 )
-from .run_registry_support import (
-    pending_delivery as _pending_delivery,
-)
-from .run_registry_support import (
-    private_delivery as _private_delivery,
-)
+from .run_registry_support import pending_delivery as _pending_delivery
+from .run_registry_support import private_delivery as _private_delivery
 from .run_registry_views import RunRegistryViewsMixin
 from .sqlite import sqlite_transaction
-from .task_manager import (
-    resolve_tasks_db_path,
-)
+from .task_manager import resolve_tasks_db_path
 from .task_reconcile import reconcile_task
 from .terminal_answer import TerminalAnswerContext, synthesize_terminal_answer
 from .terminal_artifacts import (
@@ -142,6 +132,7 @@ __all__ = [
 if TYPE_CHECKING:
     from contextlib import AbstractContextManager
 
+    from .genome_execution.groups import Group
     from .genome_execution.records import Tx
     from .run_registry_protocols import RecordReservedSubmissionsCallable
 
@@ -980,6 +971,13 @@ class RunRegistry(RunRegistryViewsMixin):
     ) -> AbstractContextManager[Tx]:
         """Open a ``BEGIN IMMEDIATE`` transaction shared with ``runs``."""
         return self.genome_ledger(writer_id=writer_id).transaction()
+
+    def settle_publication(
+        self, run: RunKey, ready: tuple[Group, ...], *, now: int | None = None
+    ) -> Verdict:
+        """Settle parent terminal state and bound publication in one Tx."""
+        with self.genome_ledger().transaction(now=now) as tx:
+            return settle(tx, run, ready)
 
     def _provider_join_fence(self) -> tuple[str, tuple[str, ...]]:
         """Return the optional domain-CAS clause for one join attempt."""

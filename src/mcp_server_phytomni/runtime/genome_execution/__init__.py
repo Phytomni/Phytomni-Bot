@@ -181,6 +181,13 @@ from .platform import (
     verify_prebind_proof,
     verify_relay_prebind_request,
 )
+from .publication import (
+    RunKey,
+    Verdict,
+    confirm_cancel,
+    request_cancel,
+    settle,
+)
 from .qualification import (
     ALLOWED_DELIVERABLE_PURPOSES,
     DISPOSITION_PENDING,
@@ -609,6 +616,7 @@ __all__ = [
     "RelayVerifyContext",
     "RelayPrebindContext",
     "Request",
+    "RunKey",
     "ReserveOptions",
     "ResourceTierSelection",
     "ResourceTierSpec",
@@ -645,6 +653,7 @@ __all__ = [
     "Tx",
     "UserChoiceDecision",
     "ValidationOptions",
+    "Verdict",
     "View",
     "WorkspacePolicyError",
     "WriterLease",
@@ -656,6 +665,7 @@ __all__ = [
     "authorize_historical_retry",
     "bind",
     "can_physically_clean",
+    "confirm_cancel",
     "cancel_dispatch",
     "cancel_dispatch_in_conn",
     "candidate_from_nomination",
@@ -740,6 +750,7 @@ __all__ = [
     "release_pins",
     "release_unstarted",
     "reopen_service",
+    "request_cancel",
     "request_cancel_obligations",
     "require_manifest_locked",
     "require_non_empty_text",
@@ -752,6 +763,7 @@ __all__ = [
     "run_prebound_stage",
     "seal",
     "select",
+    "settle",
     "select_initial_tier",
     "select_time_tier",
     "settle_dispatch_exit",

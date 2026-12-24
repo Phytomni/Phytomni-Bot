@@ -15,11 +15,11 @@ import logging
 import math
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import Executor, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from markitdown import MarkItDown
 
@@ -46,6 +46,8 @@ _DEFAULT_CONVERT_TIMEOUT_SECONDS = 300.0
 
 __all__ = [
     "ConvertedDocumentText",
+    "DownloadAuthorizationError",
+    "DownloadVisibilityStatus",
     "ObsDownloadOptions",
     "ObsTransferContext",
     "ResolvedObsFile",
@@ -57,7 +59,69 @@ __all__ = [
     "download_obs_list",
     "download_obs_source",
     "download_upload_context",
+    "issue_download_url",
+    "require_downloadable_visibility",
 ]
+
+
+class DownloadAuthorizationError(PermissionError):
+    """Raised when a staged, cancelled, deleted, or held file is requested."""
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        message = f"{reason}: {detail}" if detail else reason
+        super().__init__(message)
+        self.code = "download_not_authorized"
+        self.reason = reason
+
+
+class DownloadVisibilityStatus(NamedTuple):
+    """Publication visibility gate evaluated before issuing download URLs."""
+
+    allowed: bool
+    visible: bool
+    prepared: bool = False
+    cancelled: bool = False
+    deleted: bool = False
+    held: bool = False
+    reason: str = "not_visible"
+    revision_id: str | None = None
+
+
+def require_downloadable_visibility(
+    visibility: DownloadVisibilityStatus | Mapping[str, Any] | None,
+) -> None:
+    """Block staged, prepared, hidden, cancelled, deleted, or held refs."""
+    if visibility is None:
+        return
+    if isinstance(visibility, DownloadVisibilityStatus):
+        allowed = visibility.allowed
+        visible = visibility.visible
+        prepared = visibility.prepared
+        cancelled = visibility.cancelled
+        deleted = visibility.deleted
+        held = visibility.held
+        reason = visibility.reason
+    else:
+        allowed = bool(visibility.get("allowed", False))
+        visible = bool(visibility.get("visible", False))
+        prepared = bool(visibility.get("prepared", False))
+        cancelled = bool(visibility.get("cancelled", False))
+        deleted = bool(visibility.get("deleted", False))
+        held = bool(visibility.get("held", False))
+        reason = str(visibility.get("reason") or "not_visible")
+    if any((not allowed, not visible, prepared, cancelled, deleted, held)):
+        raise DownloadAuthorizationError(reason)
+
+
+def issue_download_url(
+    target_ref: str,
+    *,
+    visibility: DownloadVisibilityStatus | Mapping[str, Any] | None = None,
+    url_builder: Callable[[str], str],
+) -> str:
+    """Issue a downloadable URL only when visibility checks pass."""
+    require_downloadable_visibility(visibility)
+    return url_builder(target_ref)
 
 
 @dataclass(frozen=True)
@@ -147,6 +211,7 @@ async def download_obs_source(
     **kwargs: Any,
 ) -> ResolvedObsFile:
     """Resolve one OBS object to a local file without loading it into RAM."""
+    require_downloadable_visibility(kwargs.get("visibility"))
     context = _obs_transfer_context(server_dir, kwargs)
     return await _resolve_obs_file(obs_file, context)
 
