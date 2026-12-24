@@ -19,6 +19,7 @@ from mcp_server_phytomni.runtime.genome_execution import (
     LedgerOptions,
     Proof,
     SupervisionStatus,
+    pause_for_upstream_correction,
     start_key_digest,
 )
 from mcp_server_phytomni.runtime.genome_execution.incidents import (
@@ -26,8 +27,10 @@ from mcp_server_phytomni.runtime.genome_execution.incidents import (
     ContainmentOptions,
     Hold,
     contain,
+    ensure_incidents_schema,
     get_child_violation_state,
     get_recovery_state,
+    release_false_positive,
     reopen_service,
 )
 from mcp_server_phytomni.runtime.genome_execution.records import Event, Tx
@@ -715,3 +718,123 @@ def test_supervision_disconnect_enters_suspect_when_safety_unproven(
         )
         assert safe_hold.classification == "none"
         assert safe_hold.stopped is False
+
+
+def test_fp_restore_preserves_tier1_cutoff_and_clears_parent_controls(
+    tmp_path: Path,
+) -> None:
+    """FP release keeps 3rd-Tier-1 cutoff and lifts matching pause flags."""
+    _db_path, clock, ledger = make_ledger(tmp_path)
+    now = clock.now_epoch()
+    proof = make_proof(child_id="child-t1fp", now=now)
+    assert proof.prebind is not None
+    exec_id = start_key_digest(proof.prebind.start)
+    with ledger.transaction() as tx:
+        ensure_incidents_schema(tx.conn)
+        tx.conn.execute(
+            "CREATE TABLE IF NOT EXISTS ge_dispatch_controls ("
+            "owner_id TEXT NOT NULL, parent_id TEXT NOT NULL, "
+            "child_id TEXT NOT NULL, active_generation INTEGER NOT NULL, "
+            "cancelled INTEGER NOT NULL, "
+            "upstream_correction_paused INTEGER NOT NULL, "
+            "active_controller TEXT, updated_at INTEGER NOT NULL, "
+            "PRIMARY KEY (owner_id, parent_id, child_id))"
+        )
+        t1_holds = [
+            contain(
+                tx,
+                blocked_event(
+                    BlockedEventSpec(
+                        f"ev-t1fp-{seq}",
+                        f"op-t1fp-{seq}",
+                        seq,
+                        parent_id="p-orig",
+                        child_id="child-t1fp",
+                        actual_execution_id=exec_id,
+                        recorded_at=now + seq,
+                    )
+                ),
+                proof,
+            )
+            for seq in (1, 2, 3)
+        ]
+        before = get_child_violation_state(
+            tx, "owner-a", "p-orig", "child-t1fp"
+        )
+        assert before.hold_id == t1_holds[2].hold_id
+        assert before.stopped_at == now + 3
+        assert before.stop_execution_id == exec_id
+        assert before.stop_decision_seq == 3
+
+        # Localized Tier 2 FP over child-t1fp and parent p-alt (mismatched).
+        tx.conn.execute(
+            "INSERT INTO ge_dispatch_controls VALUES "
+            "('owner-a', 'p-alt', 'child-t1fp', 2, 0, 1, 'bot', ?), "
+            "('owner-a', 'p-alt', 'child-ponly', 2, 0, 1, 'bot', ?), "
+            "('owner-a', 'p-corr', 'child-corr', 2, 0, 0, 'bot', ?)",
+            (now, now, now),
+        )
+        pause_for_upstream_correction(
+            tx, "owner-a", "p-corr", child_id="child-corr"
+        )
+        fp = contain(
+            tx,
+            incident_event(
+                "ev-fp-mixed",
+                "suspected_breach",
+                child_id="child-t1fp",
+                recorded_at=now + 10,
+                extra={
+                    "parent_id": "p-orig",
+                    "affected_parents": ["p-alt", "p-corr"],
+                },
+            ),
+            proof,
+            options=ContainmentOptions(
+                blast_radius=BlastRadiusGraph(
+                    scope_known=True,
+                    children=frozenset({"child-t1fp", "child-corr"}),
+                    parents=frozenset({"p-alt", "p-corr"}),
+                    child_to_parent={
+                        "child-t1fp": "p-orig",
+                        "child-corr": "p-corr",
+                    },
+                )
+            ),
+        )
+        assert fp.hold_id is not None
+        release_false_positive(
+            tx,
+            fp.hold_id,
+            evidence_digest=digest("fp-mixed"),
+            note="Benign alert",
+            verified=True,
+            is_false_positive_confirmed=True,
+        )
+        after = get_child_violation_state(
+            tx, "owner-a", "p-orig", "child-t1fp"
+        )
+        assert after.stopped is True and after.retry is False
+        assert after.classification == "blocked_proven"
+        assert after.stopped_at == before.stopped_at
+        assert after.stop_execution_id == before.stop_execution_id
+        assert after.stop_decision_seq == before.stop_decision_seq
+        assert after.hold_id == before.hold_id
+        p_alt_row = tx.conn.execute(
+            "SELECT upstream_correction_paused FROM ge_dispatch_controls "
+            "WHERE owner_id = 'owner-a' AND parent_id = 'p-alt' "
+            "AND child_id = 'child-t1fp'"
+        ).fetchone()
+        p_only_row = tx.conn.execute(
+            "SELECT upstream_correction_paused FROM ge_dispatch_controls "
+            "WHERE owner_id = 'owner-a' AND parent_id = 'p-alt' "
+            "AND child_id = 'child-ponly'"
+        ).fetchone()
+        p_corr_row = tx.conn.execute(
+            "SELECT upstream_correction_paused FROM ge_dispatch_controls "
+            "WHERE owner_id = 'owner-a' AND parent_id = 'p-corr' "
+            "AND child_id = 'child-corr'"
+        ).fetchone()
+        assert p_alt_row is not None and int(p_alt_row[0]) == 0
+        assert p_only_row is not None and int(p_only_row[0]) == 0
+        assert p_corr_row is not None and int(p_corr_row[0]) == 1

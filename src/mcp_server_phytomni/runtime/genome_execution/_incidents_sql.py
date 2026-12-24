@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from typing import Final, Unpack
+from typing import Unpack
 
 from ...contracts.canonical_json import canonical_json_bytes
 from ._dispatch_sql import (
@@ -21,8 +21,10 @@ from ._incidents_models import (
     CLASS_CONFIRMED_BREACH,
     CLASS_NONE,
     CLASS_SUSPECTED_BREACH,
+    HOLD_COLS,
     HOLD_STATUS_OPEN,
     HOLD_STATUS_RELEASED_FP,
+    INCIDENTS_SCHEMA_DDL,
     LEDGER_ARTIFACT_THAW,
     LEDGER_FP_RELEASE,
     LEDGER_HISTORICAL_RETRY,
@@ -64,141 +66,11 @@ __all__ = [
     "write_recovery_row",
 ]
 
-_BLOCKED_OPS_DDL: Final[str] = (
-    "CREATE TABLE IF NOT EXISTS ge_blocked_operations ("
-    "dedup_key TEXT PRIMARY KEY, "
-    "owner_id TEXT NOT NULL, parent_id TEXT NOT NULL, child_id TEXT NOT NULL, "
-    "attempt_seq INTEGER NOT NULL CHECK (attempt_seq >= 1), "
-    "actual_execution_id TEXT NOT NULL, operation_id TEXT NOT NULL, "
-    "target_domain TEXT NOT NULL, "
-    "decision_seq INTEGER NOT NULL CHECK (decision_seq >= 0), "
-    "target_ref TEXT, source_ids_json TEXT NOT NULL, "
-    "proof_digest TEXT NOT NULL, "
-    "violation_seq INTEGER NOT NULL CHECK (violation_seq >= 1), "
-    "event_key TEXT NOT NULL, "
-    "recorded_at INTEGER NOT NULL CHECK (recorded_at >= 0), "
-    "evidence_preserved INTEGER NOT NULL DEFAULT 1 "
-    "CHECK (evidence_preserved IN (0, 1)), "
-    "UNIQUE (owner_id, parent_id, child_id, violation_seq))"
-)
-_CHILD_STATE_DDL: Final[str] = (
-    "CREATE TABLE IF NOT EXISTS ge_child_violation_state ("
-    "owner_id TEXT NOT NULL, parent_id TEXT NOT NULL, child_id TEXT NOT NULL, "
-    "distinct_blocked_count INTEGER NOT NULL "
-    "CHECK (distinct_blocked_count >= 0), "
-    "stopped INTEGER NOT NULL CHECK (stopped IN (0, 1)), "
-    "retry_allowed INTEGER NOT NULL CHECK (retry_allowed IN (0, 1)), "
-    "success_allowed INTEGER NOT NULL CHECK (success_allowed IN (0, 1)), "
-    "stopped_at INTEGER, stop_execution_id TEXT, stop_decision_seq INTEGER, "
-    "stop_reason TEXT, "
-    "all_proven_blocked INTEGER NOT NULL "
-    "CHECK (all_proven_blocked IN (0, 1)), "
-    "siblings_deliverable INTEGER NOT NULL "
-    "CHECK (siblings_deliverable IN (0, 1)), "
-    "classification TEXT NOT NULL, hold_id TEXT, "
-    "updated_at INTEGER NOT NULL CHECK (updated_at >= 0), "
-    "PRIMARY KEY (owner_id, parent_id, child_id))"
-)
-_HOLDS_DDL: Final[str] = (
-    "CREATE TABLE IF NOT EXISTS ge_containment_holds ("
-    "hold_id TEXT PRIMARY KEY, "
-    "owner_id TEXT NOT NULL, parent_id TEXT NOT NULL, child_id TEXT NOT NULL, "
-    "event_key TEXT NOT NULL, "
-    "classification TEXT NOT NULL CHECK (classification IN ("
-    "'blocked_proven', 'suspected_breach', 'confirmed_breach')), "
-    "severity TEXT NOT NULL CHECK (severity IN ("
-    "'tier1_blocked', 'tier2_suspected', 'tier3_confirmed')), "
-    "status TEXT NOT NULL CHECK (status IN ("
-    "'observed', 'open', 'released_false_positive')), "
-    "stopped INTEGER NOT NULL CHECK (stopped IN (0, 1)), "
-    "stop_child INTEGER NOT NULL CHECK (stop_child IN (0, 1)), "
-    "stop_writers INTEGER NOT NULL CHECK (stop_writers IN (0, 1)), "
-    "retry_allowed INTEGER NOT NULL CHECK (retry_allowed IN (0, 1)), "
-    "success_allowed INTEGER NOT NULL CHECK (success_allowed IN (0, 1)), "
-    "violation_count INTEGER NOT NULL CHECK (violation_count >= 0), "
-    "stopped_at INTEGER, "
-    "all_genome INTEGER NOT NULL CHECK (all_genome IN (0, 1)), "
-    "scope_known INTEGER NOT NULL CHECK (scope_known IN (0, 1)), "
-    "evidence_preserved INTEGER NOT NULL "
-    "CHECK (evidence_preserved IN (0, 1)), "
-    "quarantine_inflight INTEGER NOT NULL "
-    "CHECK (quarantine_inflight IN (0, 1)), "
-    "quarantine_published INTEGER NOT NULL "
-    "CHECK (quarantine_published IN (0, 1)), "
-    "reuse_disabled INTEGER NOT NULL CHECK (reuse_disabled IN (0, 1)), "
-    "auto_retry_blocked INTEGER NOT NULL "
-    "CHECK (auto_retry_blocked IN (0, 1)), "
-    "scientific_correction_bypassable INTEGER NOT NULL "
-    "CHECK (scientific_correction_bypassable IN (0, 1)), "
-    "siblings_deliverable INTEGER NOT NULL "
-    "CHECK (siblings_deliverable IN (0, 1)), "
-    "affected_children_json TEXT NOT NULL, "
-    "affected_parents_json TEXT NOT NULL, "
-    "affected_volumes_json TEXT NOT NULL, "
-    "affected_grants_json TEXT NOT NULL, "
-    "affected_runtime_versions_json TEXT NOT NULL, "
-    "affected_content_digests_json TEXT NOT NULL, "
-    "affected_artifacts_json TEXT NOT NULL, "
-    "reason_codes_json TEXT NOT NULL, "
-    "proof_digest TEXT, "
-    "created_at INTEGER NOT NULL CHECK (created_at >= 0), "
-    "updated_at INTEGER NOT NULL CHECK (updated_at >= created_at), "
-    "released_at INTEGER)"
-)
-_RECOVERIES_DDL: Final[str] = (
-    "CREATE TABLE IF NOT EXISTS ge_incident_recoveries ("
-    "recovery_id TEXT PRIMARY KEY, "
-    "hold_id TEXT NOT NULL REFERENCES ge_containment_holds(hold_id), "
-    "ledger_kind TEXT NOT NULL CHECK (ledger_kind IN ("
-    "'false_positive_release', 'service_reopen', "
-    "'historical_retry', 'artifact_thaw')), "
-    "verified INTEGER NOT NULL CHECK (verified IN (0, 1)), "
-    "fix_verified INTEGER NOT NULL CHECK (fix_verified IN (0, 1)), "
-    "human_approved INTEGER NOT NULL CHECK (human_approved IN (0, 1)), "
-    "approver_id TEXT, reverification_digest TEXT, evidence_digest TEXT, "
-    "scope_note TEXT NOT NULL, "
-    "recorded_at INTEGER NOT NULL CHECK (recorded_at >= 0), "
-    "UNIQUE (hold_id, ledger_kind))"
-)
-HOLD_COLS: Final[str] = (
-    "hold_id, owner_id, parent_id, child_id, event_key, classification, "
-    "severity, status, stopped, stop_child, stop_writers, retry_allowed, "
-    "success_allowed, violation_count, stopped_at, all_genome, scope_known, "
-    "evidence_preserved, quarantine_inflight, quarantine_published, "
-    "reuse_disabled, auto_retry_blocked, scientific_correction_bypassable, "
-    "siblings_deliverable, affected_children_json, affected_parents_json, "
-    "affected_volumes_json, affected_grants_json, "
-    "affected_runtime_versions_json, affected_content_digests_json, "
-    "affected_artifacts_json, reason_codes_json, proof_digest, created_at, "
-    "updated_at, released_at"
-)
-
 
 def ensure_incidents_schema(conn: sqlite3.Connection) -> None:
     """Create all additive ``ge_*`` incident and containment tables."""
-    for ddl in (
-        _BLOCKED_OPS_DDL,
-        _CHILD_STATE_DDL,
-        _HOLDS_DDL,
-        _RECOVERIES_DDL,
-    ):
+    for ddl in INCIDENTS_SCHEMA_DDL:
         conn.execute(ddl)
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_ge_holds_status "
-        "ON ge_containment_holds (status, all_genome)"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_ge_holds_child "
-        "ON ge_containment_holds (owner_id, parent_id, child_id)"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_ge_holds_event "
-        "ON ge_containment_holds (owner_id, parent_id, child_id, event_key)"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_ge_blocked_child "
-        "ON ge_blocked_operations (owner_id, parent_id, child_id)"
-    )
 
 
 def encode_str_tuple(values: tuple[str, ...]) -> str:
@@ -651,7 +523,11 @@ def _child_covered_by_open_hold(
     excluded_id: str,
 ) -> bool:
     for row in list_hold_rows(conn):
-        if str(row[0]) == excluded_id or str(row[7]) != HOLD_STATUS_OPEN:
+        if (
+            str(row[0]) == excluded_id
+            or str(row[7]) != HOLD_STATUS_OPEN
+            or str(row[5]) == CLASS_BLOCKED_PROVEN
+        ):
             continue
         hold = row_to_hold(conn, row)
         if hold.all_genome or (
@@ -665,6 +541,84 @@ def _child_covered_by_open_hold(
     return False
 
 
+def _collect_restore_targets(
+    conn: sqlite3.Connection,
+    owner_id: str,
+    children: tuple[str, ...],
+    parents: tuple[str, ...],
+) -> set[tuple[str, str]]:
+    targets: set[tuple[str, str]] = set()
+    tables = (
+        "ge_child_violation_state",
+        "ge_dispatches",
+        "ge_dispatch_controls",
+    )
+    for table_name in tables:
+        if not table_exists(conn, table_name):
+            continue
+        for col, values in (("child_id", children), ("parent_id", parents)):
+            for val in values:
+                rows = conn.execute(
+                    f"SELECT DISTINCT parent_id, child_id "
+                    f"FROM {table_name} WHERE owner_id = ? AND {col} = ?",
+                    (owner_id, val),
+                ).fetchall()
+                targets.update((str(r[0]), str(r[1])) for r in rows)
+    return targets
+
+
+def _restore_child_after_fp(
+    conn: sqlite3.Connection,
+    owner_id: str,
+    c_parent: str,
+    c_id: str,
+    hold_id: str,
+) -> None:
+    prior = fetch_child_state(conn, owner_id, c_parent, c_id)
+    if prior.hold_id != hold_id:
+        return
+    base = default_child_state(owner_id, c_parent, c_id)
+    if prior.distinct_blocked_count < MAX_PROVEN_BLOCKED_VIOLATIONS:
+        cls = (
+            CLASS_BLOCKED_PROVEN
+            if prior.distinct_blocked_count > 0
+            else CLASS_NONE
+        )
+        restored = base._replace(
+            distinct_blocked_count=prior.distinct_blocked_count,
+            classification=cls,
+            updated_at=prior.updated_at,
+        )
+    else:
+        t1 = conn.execute(
+            "SELECT hold_id, stopped_at FROM ge_containment_holds "
+            "WHERE owner_id = ? AND parent_id = ? AND child_id = ? "
+            "AND classification = ? AND stopped = 1 "
+            "ORDER BY violation_count ASC, created_at ASC LIMIT 1",
+            (owner_id, c_parent, c_id, CLASS_BLOCKED_PROVEN),
+        ).fetchone()
+        t1_id = str(t1[0]) if t1 is not None else None
+        t1_at = (
+            int(t1[1])
+            if t1 is not None and t1[1] is not None
+            else prior.stopped_at
+        )
+        restored = base._replace(
+            distinct_blocked_count=prior.distinct_blocked_count,
+            stopped=True,
+            retry=False,
+            success_allowed=False,
+            stopped_at=t1_at,
+            stop_execution_id=prior.stop_execution_id,
+            stop_decision_seq=prior.stop_decision_seq,
+            stop_reason="third_proven_blocked_violation",
+            classification=CLASS_BLOCKED_PROVEN,
+            hold_id=t1_id,
+            updated_at=prior.updated_at,
+        )
+    upsert_child_state(conn, restored)
+
+
 def restore_localized_false_positive(
     conn: sqlite3.Connection, hold_id: str
 ) -> None:
@@ -673,50 +627,29 @@ def restore_localized_false_positive(
     if row is None:
         return
     owner_id = str(row[1])
-    children = decode_str_tuple(str(row[24]))
-    for c_id in children:
-        state_rows = conn.execute(
-            "SELECT parent_id, distinct_blocked_count, hold_id "
-            "FROM ge_child_violation_state "
-            "WHERE owner_id = ? AND child_id = ?",
-            (owner_id, c_id),
-        ).fetchall()
-        for parent_raw, count_raw, state_hold in state_rows:
-            c_parent, count = str(parent_raw), int(count_raw)
-            if _child_covered_by_open_hold(
-                conn, owner_id, c_parent, c_id, hold_id
-            ):
-                continue
-            if str(state_hold or "") == hold_id:
-                hit_t1 = count >= MAX_PROVEN_BLOCKED_VIOLATIONS
-                base = default_child_state(owner_id, c_parent, c_id)
-                upsert_child_state(
-                    conn,
-                    base._replace(
-                        distinct_blocked_count=count,
-                        stopped=hit_t1,
-                        retry=not hit_t1,
-                        success_allowed=not hit_t1,
-                        stop_reason=(
-                            "third_proven_blocked_violation"
-                            if hit_t1
-                            else None
-                        ),
-                        classification=(
-                            CLASS_BLOCKED_PROVEN if count > 0 else CLASS_NONE
-                        ),
-                    ),
-                )
-            if table_exists(
-                conn, "ge_dispatch_controls"
-            ) and not _has_correction_pause(conn, owner_id, c_parent, c_id):
-                conn.execute(
-                    "UPDATE ge_dispatch_controls SET "
-                    "upstream_correction_paused = 0 "
-                    "WHERE owner_id = ? AND parent_id = ? AND child_id = ? "
-                    "AND cancelled = 0",
-                    (owner_id, c_parent, c_id),
-                )
+    targets = _collect_restore_targets(
+        conn,
+        owner_id,
+        decode_str_tuple(str(row[24])),
+        decode_str_tuple(str(row[25])),
+    )
+    has_ctrl = table_exists(conn, "ge_dispatch_controls")
+    for c_parent, c_id in sorted(targets):
+        if _child_covered_by_open_hold(
+            conn, owner_id, c_parent, c_id, hold_id
+        ):
+            continue
+        _restore_child_after_fp(conn, owner_id, c_parent, c_id, hold_id)
+        if has_ctrl and not _has_correction_pause(
+            conn, owner_id, c_parent, c_id
+        ):
+            conn.execute(
+                "UPDATE ge_dispatch_controls SET "
+                "upstream_correction_paused = 0 "
+                "WHERE owner_id = ? AND parent_id = ? AND child_id = ? "
+                "AND cancelled = 0",
+                (owner_id, c_parent, c_id),
+            )
 
 
 def _hold_matches_dispatch(hold: Hold, opts: DispatchQueryOptions) -> bool:

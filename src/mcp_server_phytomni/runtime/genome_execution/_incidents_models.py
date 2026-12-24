@@ -24,6 +24,8 @@ __all__ = [
     "HOLD_STATUS_OBSERVED",
     "HOLD_STATUS_OPEN",
     "HOLD_STATUS_RELEASED_FP",
+    "HOLD_COLS",
+    "INCIDENTS_SCHEMA_DDL",
     "INCIDENTS_SCHEMA_VERSION",
     "INCIDENTS_TABLE_NAMES",
     "LEDGER_ARTIFACT_THAW",
@@ -79,6 +81,129 @@ LEDGER_FP_RELEASE: Final[str] = "false_positive_release"
 LEDGER_SERVICE_REOPEN: Final[str] = "service_reopen"
 LEDGER_HISTORICAL_RETRY: Final[str] = "historical_retry"
 LEDGER_ARTIFACT_THAW: Final[str] = "artifact_thaw"
+
+_BLOCKED_OPS_DDL: Final[str] = (
+    "CREATE TABLE IF NOT EXISTS ge_blocked_operations ("
+    "dedup_key TEXT PRIMARY KEY, "
+    "owner_id TEXT NOT NULL, parent_id TEXT NOT NULL, child_id TEXT NOT NULL, "
+    "attempt_seq INTEGER NOT NULL CHECK (attempt_seq >= 1), "
+    "actual_execution_id TEXT NOT NULL, operation_id TEXT NOT NULL, "
+    "target_domain TEXT NOT NULL, "
+    "decision_seq INTEGER NOT NULL CHECK (decision_seq >= 0), "
+    "target_ref TEXT, source_ids_json TEXT NOT NULL, "
+    "proof_digest TEXT NOT NULL, "
+    "violation_seq INTEGER NOT NULL CHECK (violation_seq >= 1), "
+    "event_key TEXT NOT NULL, "
+    "recorded_at INTEGER NOT NULL CHECK (recorded_at >= 0), "
+    "evidence_preserved INTEGER NOT NULL DEFAULT 1 "
+    "CHECK (evidence_preserved IN (0, 1)), "
+    "UNIQUE (owner_id, parent_id, child_id, violation_seq))"
+)
+_CHILD_STATE_DDL: Final[str] = (
+    "CREATE TABLE IF NOT EXISTS ge_child_violation_state ("
+    "owner_id TEXT NOT NULL, parent_id TEXT NOT NULL, child_id TEXT NOT NULL, "
+    "distinct_blocked_count INTEGER NOT NULL "
+    "CHECK (distinct_blocked_count >= 0), "
+    "stopped INTEGER NOT NULL CHECK (stopped IN (0, 1)), "
+    "retry_allowed INTEGER NOT NULL CHECK (retry_allowed IN (0, 1)), "
+    "success_allowed INTEGER NOT NULL CHECK (success_allowed IN (0, 1)), "
+    "stopped_at INTEGER, stop_execution_id TEXT, stop_decision_seq INTEGER, "
+    "stop_reason TEXT, "
+    "all_proven_blocked INTEGER NOT NULL "
+    "CHECK (all_proven_blocked IN (0, 1)), "
+    "siblings_deliverable INTEGER NOT NULL "
+    "CHECK (siblings_deliverable IN (0, 1)), "
+    "classification TEXT NOT NULL, hold_id TEXT, "
+    "updated_at INTEGER NOT NULL CHECK (updated_at >= 0), "
+    "PRIMARY KEY (owner_id, parent_id, child_id))"
+)
+_HOLDS_DDL: Final[str] = (
+    "CREATE TABLE IF NOT EXISTS ge_containment_holds ("
+    "hold_id TEXT PRIMARY KEY, "
+    "owner_id TEXT NOT NULL, parent_id TEXT NOT NULL, child_id TEXT NOT NULL, "
+    "event_key TEXT NOT NULL, "
+    "classification TEXT NOT NULL CHECK (classification IN ("
+    "'blocked_proven', 'suspected_breach', 'confirmed_breach')), "
+    "severity TEXT NOT NULL CHECK (severity IN ("
+    "'tier1_blocked', 'tier2_suspected', 'tier3_confirmed')), "
+    "status TEXT NOT NULL CHECK (status IN ("
+    "'observed', 'open', 'released_false_positive')), "
+    "stopped INTEGER NOT NULL CHECK (stopped IN (0, 1)), "
+    "stop_child INTEGER NOT NULL CHECK (stop_child IN (0, 1)), "
+    "stop_writers INTEGER NOT NULL CHECK (stop_writers IN (0, 1)), "
+    "retry_allowed INTEGER NOT NULL CHECK (retry_allowed IN (0, 1)), "
+    "success_allowed INTEGER NOT NULL CHECK (success_allowed IN (0, 1)), "
+    "violation_count INTEGER NOT NULL CHECK (violation_count >= 0), "
+    "stopped_at INTEGER, "
+    "all_genome INTEGER NOT NULL CHECK (all_genome IN (0, 1)), "
+    "scope_known INTEGER NOT NULL CHECK (scope_known IN (0, 1)), "
+    "evidence_preserved INTEGER NOT NULL "
+    "CHECK (evidence_preserved IN (0, 1)), "
+    "quarantine_inflight INTEGER NOT NULL "
+    "CHECK (quarantine_inflight IN (0, 1)), "
+    "quarantine_published INTEGER NOT NULL "
+    "CHECK (quarantine_published IN (0, 1)), "
+    "reuse_disabled INTEGER NOT NULL CHECK (reuse_disabled IN (0, 1)), "
+    "auto_retry_blocked INTEGER NOT NULL "
+    "CHECK (auto_retry_blocked IN (0, 1)), "
+    "scientific_correction_bypassable INTEGER NOT NULL "
+    "CHECK (scientific_correction_bypassable IN (0, 1)), "
+    "siblings_deliverable INTEGER NOT NULL "
+    "CHECK (siblings_deliverable IN (0, 1)), "
+    "affected_children_json TEXT NOT NULL, "
+    "affected_parents_json TEXT NOT NULL, "
+    "affected_volumes_json TEXT NOT NULL, "
+    "affected_grants_json TEXT NOT NULL, "
+    "affected_runtime_versions_json TEXT NOT NULL, "
+    "affected_content_digests_json TEXT NOT NULL, "
+    "affected_artifacts_json TEXT NOT NULL, "
+    "reason_codes_json TEXT NOT NULL, "
+    "proof_digest TEXT, "
+    "created_at INTEGER NOT NULL CHECK (created_at >= 0), "
+    "updated_at INTEGER NOT NULL CHECK (updated_at >= created_at), "
+    "released_at INTEGER)"
+)
+_RECOVERIES_DDL: Final[str] = (
+    "CREATE TABLE IF NOT EXISTS ge_incident_recoveries ("
+    "recovery_id TEXT PRIMARY KEY, "
+    "hold_id TEXT NOT NULL REFERENCES ge_containment_holds(hold_id), "
+    "ledger_kind TEXT NOT NULL CHECK (ledger_kind IN ("
+    "'false_positive_release', 'service_reopen', "
+    "'historical_retry', 'artifact_thaw')), "
+    "verified INTEGER NOT NULL CHECK (verified IN (0, 1)), "
+    "fix_verified INTEGER NOT NULL CHECK (fix_verified IN (0, 1)), "
+    "human_approved INTEGER NOT NULL CHECK (human_approved IN (0, 1)), "
+    "approver_id TEXT, reverification_digest TEXT, evidence_digest TEXT, "
+    "scope_note TEXT NOT NULL, "
+    "recorded_at INTEGER NOT NULL CHECK (recorded_at >= 0), "
+    "UNIQUE (hold_id, ledger_kind))"
+)
+INCIDENTS_SCHEMA_DDL: Final[tuple[str, ...]] = (
+    _BLOCKED_OPS_DDL,
+    _CHILD_STATE_DDL,
+    _HOLDS_DDL,
+    _RECOVERIES_DDL,
+    "CREATE INDEX IF NOT EXISTS idx_ge_holds_status "
+    "ON ge_containment_holds (status, all_genome)",
+    "CREATE INDEX IF NOT EXISTS idx_ge_holds_child "
+    "ON ge_containment_holds (owner_id, parent_id, child_id)",
+    "CREATE INDEX IF NOT EXISTS idx_ge_holds_event "
+    "ON ge_containment_holds (owner_id, parent_id, child_id, event_key)",
+    "CREATE INDEX IF NOT EXISTS idx_ge_blocked_child "
+    "ON ge_blocked_operations (owner_id, parent_id, child_id)",
+)
+HOLD_COLS: Final[str] = (
+    "hold_id, owner_id, parent_id, child_id, event_key, classification, "
+    "severity, status, stopped, stop_child, stop_writers, retry_allowed, "
+    "success_allowed, violation_count, stopped_at, all_genome, scope_known, "
+    "evidence_preserved, quarantine_inflight, quarantine_published, "
+    "reuse_disabled, auto_retry_blocked, scientific_correction_bypassable, "
+    "siblings_deliverable, affected_children_json, affected_parents_json, "
+    "affected_volumes_json, affected_grants_json, "
+    "affected_runtime_versions_json, affected_content_digests_json, "
+    "affected_artifacts_json, reason_codes_json, proof_digest, created_at, "
+    "updated_at, released_at"
+)
 
 
 class BlastRadiusGraph(NamedTuple):
