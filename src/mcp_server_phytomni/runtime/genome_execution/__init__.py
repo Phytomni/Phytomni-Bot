@@ -190,6 +190,9 @@ from .resources import (
     summarize_calibration,
     validate_upgrade_evidence,
 )
+from .resources import (
+    TierSelection as ResourceTierSelection,
+)
 from .snapshot_evidence import (
     SNAPSHOT_EVIDENCE_SCHEMA_VERSION,
     DeliveryEvidence,
@@ -396,6 +399,7 @@ __all__ = [
     "RelayPrebindContext",
     "Request",
     "ReserveOptions",
+    "ResourceTierSelection",
     "ResourceTierSpec",
     "ScaleBucketSummary",
     "SchemaMigrationCheck",

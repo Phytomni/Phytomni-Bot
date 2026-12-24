@@ -632,16 +632,19 @@ def check_d05_controller(
     """Enforce D05 single-controller and native-auto-retry-off guards."""
     barrier = proof.barrier if isinstance(proof, Proof) else None
     if cause.trigger_source == TRIGGER_NATIVE_RECREATE:
-        if (
-            barrier is not None
-            and barrier.actual_retry_controller
+        if barrier is None:
+            reasons.append("missing_startup_barrier")
+        elif (
+            barrier.actual_retry_controller
             != RetryController.PLATFORM_CONTROLLED.value
         ):
             reasons.append("native_recreate_controller_invalid")
         return
     if cause.category == CATEGORY_INITIAL:
         return
-    if cause.previous_terminated is False:
+    if barrier is None:
+        reasons.append("missing_startup_barrier")
+    if cause.previous_terminated is not True:
         reasons.append("previous_execution_not_terminated")
     if cause.native_auto_retry_disabled is False:
         reasons.append("native_auto_retry_not_disabled")
@@ -707,9 +710,15 @@ def validate_category_rules(
             )
             reasons.extend(up_reasons)
         if opts.catalog and target is not None:
+            allowed_names = (
+                frozenset(opts.policy.authorized_tiers)
+                if opts.policy is not None
+                else None
+            )
             has_higher = any(
                 item.authorized
                 and item.exists_on_platform
+                and (allowed_names is None or item.tier_name in allowed_names)
                 and has_higher_capacity(item, target)
                 for item in opts.catalog
             )

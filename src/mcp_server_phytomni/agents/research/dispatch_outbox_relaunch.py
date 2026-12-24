@@ -55,6 +55,25 @@ class IsolatedRelaunchContext(NamedTuple):
     target_tier: ResourceTierSpec | None = None
 
 
+def _validate_gate_ticket(
+    ticket: Any,
+    current_tier: ResourceTierSpec,
+    evidence: BottleneckEvidence,
+) -> tuple[bool, str | None, tuple[str, ...]]:
+    if not getattr(ticket, "allowed", False):
+        raw_reasons = getattr(ticket, "rejection_reasons", ())
+        return False, None, tuple(str(item) for item in raw_reasons)
+    requested = getattr(ticket, "requested_tier", None)
+    if requested is None:
+        return False, None, ("missing_gate_tier",)
+    ok_gate, gate_reasons = can_upgrade_with_evidence(
+        current_tier, requested, evidence
+    )
+    if not ok_gate:
+        return False, None, gate_reasons
+    return True, str(requested.tier_name), ()
+
+
 def check_isolated_relaunch_budget(
     record: Any,
     status_payload: object,
@@ -68,26 +87,20 @@ def check_isolated_relaunch_budget(
     next_tier = next_compute_resource(current)
     if next_tier is None:
         return False, None, ("no_next_tier",)
+    if isolated.current_tier is None or isolated.target_tier is None:
+        return False, None, ("missing_tier_specs",)
     evidence = classify_bottleneck_evidence(
         status_payload,
         log_payload,
         verified_evidence=isolated.bottleneck,
     )
-    if isolated.current_tier is not None and isolated.target_tier is not None:
-        ok_ev, ev_reasons = can_upgrade_with_evidence(
-            isolated.current_tier, isolated.target_tier, evidence
-        )
-        if not ok_ev:
-            return False, None, ev_reasons
-    ticket = isolated.gate(record, evidence, next_tier)
-    if not getattr(ticket, "allowed", False):
-        raw_reasons = getattr(ticket, "rejection_reasons", ())
-        return False, None, tuple(str(item) for item in raw_reasons)
-    requested = getattr(ticket, "requested_tier", None)
-    resolved_tier = (
-        str(requested.tier_name) if requested is not None else next_tier
+    ok_ev, ev_reasons = can_upgrade_with_evidence(
+        isolated.current_tier, isolated.target_tier, evidence
     )
-    return True, resolved_tier, ()
+    if not ok_ev:
+        return False, None, ev_reasons
+    ticket = isolated.gate(record, evidence, next_tier)
+    return _validate_gate_ticket(ticket, isolated.current_tier, evidence)
 
 
 async def _execute_relaunch(
@@ -95,8 +108,10 @@ async def _execute_relaunch(
     dispatch_id: str,
     record: Any,
     timestamp: datetime,
+    *,
+    target_resource: str | None = None,
 ) -> Any:
-    submit_record = _relaunch_submit_record(record)
+    submit_record = _relaunch_submit_record(record, target_resource)
     task_id = await _submit_relaunch(outbox, submit_record)
     if not task_id:
         return _existing_disposition(dispatch_id, record)
@@ -158,12 +173,18 @@ async def relaunch_memory_exhausted_isolated(
             outbox.store.db_path, record, _iso(timestamp), _CANCEL_OPTIONS
         )
         return _cancelled(dispatch_id)
-    allowed, _tier, _reasons = check_isolated_relaunch_budget(
+    allowed, resolved_tier, _reasons = check_isolated_relaunch_budget(
         record, failure[0], failure[1], isolated
     )
-    if not allowed:
+    if not allowed or not resolved_tier:
         return _existing_disposition(dispatch_id, record)
-    return await _execute_relaunch(outbox, dispatch_id, record, timestamp)
+    return await _execute_relaunch(
+        outbox,
+        dispatch_id,
+        record,
+        timestamp,
+        target_resource=resolved_tier,
+    )
 
 
 async def recover_dispatch_outbox(
@@ -248,12 +269,18 @@ def _relaunch_blocked(
     return None
 
 
-def _relaunch_submit_record(record: Any) -> Any:
-    """Copy one child payload and bump compute resource by one tier."""
+def _relaunch_submit_record(
+    record: Any, target_resource: str | None = None
+) -> Any:
+    """Copy one child payload and bump compute resource to target tier."""
     payload = dict(record.payload)
     current = str(payload.get("compute_resource") or START_COMPUTE_RESOURCE)
-    nxt = next_compute_resource(current)
-    if nxt is None:
+    nxt = (
+        target_resource
+        if target_resource is not None
+        else next_compute_resource(current)
+    )
+    if not nxt or nxt == current:
         return record
     payload["compute_resource"] = nxt
     payload["compute_resource_generation"] = _payload_generation(payload) + 1

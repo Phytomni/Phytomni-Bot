@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import math
+import sqlite3
 from collections import Counter, defaultdict
 from typing import Final
 
@@ -19,6 +20,7 @@ from ._resources_models import (
     OUTCOME_INCOMPLETE,
     OUTCOME_UNKNOWN,
     OUTCOMES,
+    TICKET_STATUS_RELEASED_UNSTARTED,
     CalibrationObservation,
     CalibrationRecord,
     CalibrationSummary,
@@ -108,19 +110,47 @@ def _eligible_catalog(
     return eligible
 
 
+def _failed_tiers(same_bucket: list[CalibrationRecord]) -> frozenset[str]:
+    totals: Counter[str] = Counter()
+    failed: Counter[str] = Counter()
+    completed: Counter[str] = Counter()
+    for rec in same_bucket:
+        totals[rec.tier_name] += 1
+        if rec.outcome in (OUTCOME_FAILED, OUTCOME_INCOMPLETE):
+            failed[rec.tier_name] += 1
+        elif rec.outcome == OUTCOME_COMPLETED:
+            completed[rec.tier_name] += 1
+    return frozenset(
+        name
+        for name, count in totals.items()
+        if failed[name] >= 1
+        and (completed[name] == 0 or failed[name] * 2 >= count)
+    )
+
+
 def _estimate_peaks(
     features: InputScaleFeatures,
     bucket: str,
     history: tuple[CalibrationRecord, ...],
-) -> tuple[float | None, float | None, str, int]:
-    matching = [
+) -> tuple[float | None, float | None, str, int, frozenset[str]]:
+    same_bucket = [
         rec
         for rec in history
         if rec.environment_version == features.environment_version
         and rec.task_type == features.task_type
         and rec.scale_bucket == bucket
-        and rec.observed_peak_memory_gib is not None
+    ]
+    mem_peaks = [
+        float(rec.observed_peak_memory_gib)
+        for rec in same_bucket
+        if rec.observed_peak_memory_gib is not None
         and rec.observed_peak_memory_gib > 0.0
+    ]
+    disk_peaks = [
+        float(rec.observed_peak_disk_gib)
+        for rec in same_bucket
+        if rec.observed_peak_disk_gib is not None
+        and rec.observed_peak_disk_gib > 0.0
     ]
     incomplete = (
         (
@@ -144,21 +174,24 @@ def _estimate_peaks(
     if features.record_or_matrix_dim is not None:
         dim_gib = (features.record_or_matrix_dim / 1_000_000.0) * amp * 0.5
         est_mem = max(est_mem or 1.0, dim_gib)
-    if matching:
-        peaks = [
-            float(rec.observed_peak_memory_gib)
-            for rec in matching
-            if rec.observed_peak_memory_gib is not None
-        ]
-        est_mem = max(est_mem or 0.0, _p90(peaks) * _HISTORY_HEADROOM)
+    if mem_peaks:
+        est_mem = max(est_mem or 0.0, _p90(mem_peaks) * _HISTORY_HEADROOM)
     est_disk = est_mem * 2.0 if est_mem is not None else None
-    if incomplete or not matching:
+    if disk_peaks:
+        est_disk = max(est_disk or 0.0, _p90(disk_peaks) * _HISTORY_HEADROOM)
+    if incomplete or not mem_peaks:
         confidence = "low"
-    elif len(matching) >= 3:
+    elif len(mem_peaks) >= 3:
         confidence = "high"
     else:
         confidence = "medium"
-    return est_mem, est_disk, confidence, len(matching)
+    return (
+        est_mem,
+        est_disk,
+        confidence,
+        len(mem_peaks),
+        _failed_tiers(same_bucket),
+    )
 
 
 def _pick_conservative(
@@ -223,6 +256,59 @@ def _low_confidence_selection(
     )
 
 
+def _apply_failure_filter(
+    eligible: list[ResourceTierSpec],
+    failed_names: frozenset[str],
+    bucket: str,
+    task_type: str,
+) -> tuple[list[ResourceTierSpec], str | None]:
+    if not failed_names:
+        return eligible, None
+    survivors = [
+        tier for tier in eligible if tier.tier_name not in failed_names
+    ]
+    if survivors:
+        return survivors, None
+    largest = eligible[-1]
+    return (
+        [largest],
+        f"resource_gap: all authorized tiers up to {largest.tier_name} "
+        f"failed for {task_type} in bucket={bucket}",
+    )
+
+
+def _match_tier_with_floor(
+    candidates: list[ResourceTierSpec],
+    est_mem: float,
+    est_disk: float,
+    features: InputScaleFeatures,
+    floor: ResourceTierSpec | None,
+) -> tuple[ResourceTierSpec, str | None]:
+    chosen, gap_note = _match_tier_to_estimate(
+        candidates, est_mem, est_disk, features
+    )
+    if floor is not None and tier_sort_key(chosen) < tier_sort_key(floor):
+        chosen = floor
+    return chosen, gap_note
+
+
+def _selection_reason(
+    bucket: str,
+    meta: tuple[str, int, float | None],
+    features: InputScaleFeatures,
+    tier_name: str,
+) -> str:
+    confidence, sample_count, est_mem = meta
+    if est_mem is None:
+        return f"confidence={confidence} tier={tier_name}"
+    lock_note = "method_locked_preserved " if features.method_locked else ""
+    return (
+        f"scale_bucket={bucket} confidence={confidence} "
+        f"samples={sample_count} est_mem_gib={est_mem:.2f} "
+        f"{lock_note}tier={tier_name}"
+    )
+
+
 def select_initial_tier(
     features: InputScaleFeatures,
     catalog: tuple[ResourceTierSpec, ...],
@@ -247,37 +333,41 @@ def select_initial_tier(
             features.model_self_report_tier is not None,
             False,
         )
-    est_mem, est_disk, confidence, sample_count = _estimate_peaks(
-        features, bucket, history
-    )
+    est = _estimate_peaks(features, bucket, history)
     if (
-        confidence == "low"
+        est[2] == "low"
         and features.uncompressed_bytes is None
         and features.record_or_matrix_dim is None
+        and not est[4]
     ):
         return _low_confidence_selection(
-            eligible, features, bucket, sample_count, conservative_tier_by_task
+            eligible, features, bucket, est[3], conservative_tier_by_task
         )
-    chosen, gap_note = _match_tier_to_estimate(
-        eligible, est_mem or 1.0, est_disk or 2.0, features
+    candidates, fail_gap = _apply_failure_filter(
+        eligible, est[4], bucket, features.task_type
     )
-    lock_note = "method_locked_preserved " if features.method_locked else ""
-    reason = (
-        f"scale_bucket={bucket} confidence={confidence} "
-        f"samples={sample_count} est_mem_gib={est_mem:.2f} "
-        f"{lock_note}tier={chosen.tier_name}"
-        if est_mem is not None
-        else f"confidence={confidence} tier={chosen.tier_name}"
+    chosen, est_gap = _match_tier_with_floor(
+        candidates,
+        est[0] or 1.0,
+        est[1] or 2.0,
+        features,
+        (
+            _pick_conservative(candidates, features, conservative_tier_by_task)
+            if est[2] == "low"
+            else None
+        ),
     )
     return TierSelection(
         chosen,
-        confidence,
-        est_mem,
-        est_disk,
+        est[2],
+        est[0],
+        est[1],
         bucket,
         features.method_locked,
-        reason,
-        gap_note,
+        _selection_reason(
+            bucket, (est[2], est[3], est[0]), features, chosen.tier_name
+        ),
+        est_gap or fail_gap,
         features.model_self_report_tier is not None,
         any(has_higher_capacity(item, chosen) for item in eligible),
     )
@@ -293,6 +383,11 @@ def record_observation(tx: Tx, obs: CalibrationObservation) -> str:
     if row is None:
         raise LedgerError(
             "ticket_not_found", f"unknown ticket: {clean_ticket}"
+        )
+    if row.status == TICKET_STATUS_RELEASED_UNSTARTED:
+        raise LedgerError(
+            "ticket_already_released",
+            f"released ticket {clean_ticket} cannot record observations",
         )
     if (row.owner_id, row.parent_id, row.child_id) != (
         obs.owner_id,
@@ -328,36 +423,42 @@ def record_observation(tx: Tx, obs: CalibrationObservation) -> str:
             "ticket_id": obs.ticket_id,
         },
     )
-    insert_observation_row(
-        conn,
-        (
-            obs_id,
-            obs.owner_id,
-            obs.parent_id,
-            obs.child_id,
-            obs.ticket_id,
-            obs.environment_version,
-            obs.task_type,
-            obs.scale_bucket,
-            row.requested_tier_name,
-            row.requested_cpu_cores,
-            row.requested_memory_gib,
-            row.requested_ephemeral_disk_gib,
-            row.actual_cpu_cores,
-            row.actual_memory_gib,
-            row.actual_ephemeral_disk_gib,
-            row.actual_instance_spec,
-            est_mem,
-            obs_mem,
-            obs_disk,
-            row.attempt_seq,
-            1 if row.category == CATEGORY_UPGRADE else 0,
-            obs.outcome,
-            1 if obs.within_deadline else 0,
-            1 if obs.wasted_run else 0,
-            tx.now,
-        ),
-    )
+    try:
+        insert_observation_row(
+            conn,
+            (
+                obs_id,
+                obs.owner_id,
+                obs.parent_id,
+                obs.child_id,
+                obs.ticket_id,
+                obs.environment_version,
+                obs.task_type,
+                obs.scale_bucket,
+                row.requested_tier_name,
+                row.requested_cpu_cores,
+                row.requested_memory_gib,
+                row.requested_ephemeral_disk_gib,
+                row.actual_cpu_cores,
+                row.actual_memory_gib,
+                row.actual_ephemeral_disk_gib,
+                row.actual_instance_spec,
+                est_mem,
+                obs_mem,
+                obs_disk,
+                row.attempt_seq,
+                1 if row.category == CATEGORY_UPGRADE else 0,
+                obs.outcome,
+                1 if obs.within_deadline else 0,
+                1 if obs.wasted_run else 0,
+                tx.now,
+            ),
+        )
+    except sqlite3.IntegrityError as exc:
+        raise LedgerError(
+            "duplicate_observation",
+            f"observation already exists for ticket {obs.ticket_id}",
+        ) from exc
     return obs_id
 
 

@@ -102,6 +102,7 @@ _APP_IDS = {
     "small-alias": "app-small-v1",
     "cpu-only": "app-cpu-v1",
     "medium": "app-medium-v1",
+    "medium-alias": "app-medium-v1",
     "large": "app-large-v1",
     "xlarge": "app-xlarge-v1",
 }
@@ -302,6 +303,13 @@ def _res(
         if cause.trigger_source == TRIGGER_NATIVE_RECREATE
         else RetryController.BOT_EXCLUSIVE_NATIVE_OFF.value
     )
+    eff_cause = (
+        cause._replace(previous_terminated=True)
+        if cause.trigger_source == TRIGGER_BOT
+        and cause.category != CATEGORY_INITIAL
+        and cause.previous_terminated is None
+        else cause
+    )
     args = _ProofArgs(
         env.run_id,
         child.child_id,
@@ -312,7 +320,7 @@ def _res(
         native_auto_retry_disabled=cause.native_auto_retry_disabled
         is not False,
     )
-    return reserve(tx, child, cause, _proof(args), options=opts)
+    return reserve(tx, child, eff_cause, _proof(args), options=opts)
 
 
 def test_resources_boundary(tmp_path: Path) -> None:
@@ -775,9 +783,9 @@ def test_calibration_summary_retains_failed_and_incomplete_samples(
             tx,
             reserve(
                 tx,
-                _child(env.parent_id, "child-c", "small", 1),
+                _child(env.parent_id, "child-c", "medium", 1),
                 Cause(CATEGORY_INITIAL, "kc-1"),
-                _proof(_ProofArgs(env.run_id, "child-c", "small", 1, tx.now)),
+                _proof(_ProofArgs(env.run_id, "child-c", "medium", 1, tx.now)),
                 options=ReserveOptions(
                     catalog=_CATALOG,
                     features=InputScaleFeatures(
@@ -931,7 +939,14 @@ def _verify_gate_outcomes(
             return reserve(
                 tx,
                 _child(env.parent_id, "child-r", "small", 1),
-                Cause(CATEGORY_UPGRADE, "kr-deny", _ALIAS, _SMALL, ev),
+                Cause(
+                    CATEGORY_UPGRADE,
+                    "kr-deny",
+                    _ALIAS,
+                    _SMALL,
+                    ev,
+                    previous_terminated=True,
+                ),
                 _proof(_ProofArgs(env.run_id, "child-r", nxt, 1, tx.now)),
             )
 
@@ -964,7 +979,14 @@ def _allow_gate(env: _FixtureEnv) -> Any:
             return reserve(
                 tx,
                 c._replace(generation=2),
-                Cause(CATEGORY_UPGRADE, "kr-1", _MEDIUM, _SMALL, ev),
+                Cause(
+                    CATEGORY_UPGRADE,
+                    "kr-1",
+                    _MEDIUM,
+                    _SMALL,
+                    ev,
+                    previous_terminated=True,
+                ),
                 _proof(_ProofArgs(env.run_id, "child-ok", nxt, 2, tx.now)),
             )
 

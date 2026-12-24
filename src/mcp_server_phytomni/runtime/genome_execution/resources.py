@@ -16,7 +16,12 @@ from __future__ import annotations
 import sqlite3
 from typing import NamedTuple
 
-from ...contracts.genome_execution import CONTRACT_GENERATION, TimeUnit
+from ...contracts.genome_execution import (
+    CONTRACT_GENERATION,
+    Policy,
+    TimeUnit,
+    validate_policy,
+)
 from ._resources_calibration import (
     load_calibration_records,
     record_observation,
@@ -62,6 +67,7 @@ from ._resources_models import (
     Ticket,
     TicketRow,
     TierSelection,
+    capacity_tuple,
     check_category_budget,
     check_d05_controller,
     classify_bottleneck,
@@ -198,7 +204,24 @@ def _counts(budget: BudgetRow | None) -> tuple[int, int, int, int]:
     )
 
 
-def _resolve_parent_and_deadline(
+def _validate_policy_for_parent(
+    parent: Parent, opts: ReserveOptions, reasons: list[str]
+) -> bool:
+    if opts.policy is None:
+        return True
+    if not isinstance(opts.policy, Policy) or validate_policy(opts.policy):
+        reasons.append("invalid_policy")
+        return False
+    if (
+        opts.policy.policy_version != parent.policy_version
+        or opts.policy.policy_digest != parent.policy_digest
+    ):
+        reasons.append("policy_mismatch")
+        return False
+    return True
+
+
+def _resolve_parent_and_policy(
     tx: Tx, child: Child, opts: ReserveOptions, reasons: list[str]
 ) -> Parent | None:
     try:
@@ -210,11 +233,20 @@ def _resolve_parent_and_deadline(
     except (LedgerError, LedgerValidationError) as exc:
         reasons.append(exc.code)
         return None
+    _validate_policy_for_parent(parent, opts, reasons)
+    return parent
+
+
+def _check_deadline_projection(
+    tx: Tx, parent: Parent, opts: ReserveOptions, reasons: list[str]
+) -> None:
     decision = evaluate_deadline(DeadlineCheck(parent.deadline, tx.now, False))
     if not decision.allow_new_dispatch:
         reasons.append("parent_deadline_exceeded")
-        return parent
+        return
     if opts.platform_config is not None and opts.policy is not None:
+        if any(r in ("invalid_policy", "policy_mismatch") for r in reasons):
+            return
         try:
             unit, cap = resolve_platform_timeout_policy(opts.platform_config)
             proj = project_remote_timeout(
@@ -232,10 +264,9 @@ def _resolve_parent_and_deadline(
             )
         except TimeBudgetError as exc:
             reasons.append(exc.code)
-            return parent
+            return
         if proj is None:
             reasons.append("remaining_budget_below_min_dispatch")
-    return parent
 
 
 def _verify_proof_for_child(
@@ -274,11 +305,17 @@ def _resolve_base_spec(
     cause: Cause,
     latest: TicketRow | None,
     catalog: tuple[ResourceTierSpec, ...],
+    reasons: list[str],
 ) -> ResourceTierSpec | None:
+    if latest is not None:
+        persisted = spec_from_row(latest)
+        if cause.current_tier_spec is not None and capacity_tuple(
+            cause.current_tier_spec
+        ) != capacity_tuple(persisted):
+            reasons.append("current_tier_spec_conflict")
+        return persisted
     if cause.current_tier_spec is not None:
         return cause.current_tier_spec
-    if latest is not None:
-        return spec_from_row(latest)
     for tier in catalog:
         if tier.tier_name == child.current_tier:
             return tier
@@ -345,6 +382,40 @@ def _check_native_identity_args(cause: Cause, reasons: list[str]) -> bool:
     return has_job and has_inst
 
 
+def _replay_ticket_outcome(
+    existing: TicketRow,
+    counts: tuple[int, int, int, int],
+) -> Ticket:
+    base = ticket_from_row(existing, counts, True)
+    if existing.status == TICKET_STATUS_RELEASED_UNSTARTED:
+        return base._replace(
+            allowed=False, rejection_reasons=("ticket_already_released",)
+        )
+    return base
+
+
+def _check_instance_replay(
+    existing: TicketRow,
+    child: Child,
+    cause: Cause,
+    counts: tuple[int, int, int, int],
+) -> Ticket:
+    conflict = (
+        existing.category != cause.category
+        or existing.trigger_source != cause.trigger_source
+        or (
+            cause.target_tier is not None
+            and existing.request_digest
+            != request_digest(child, cause, cause.target_tier)
+        )
+    )
+    if conflict:
+        return reject_ticket(
+            child, cause, counts, RejectDetails(["instance_replay_conflict"])
+        )
+    return _replay_ticket_outcome(existing, counts)
+
+
 def _check_replays(
     conn: sqlite3.Connection,
     child: Child,
@@ -358,7 +429,7 @@ def _check_replays(
             (cause.platform_job_id, cause.instance_id),
         )
         if existing_inst is not None:
-            return ticket_from_row(existing_inst, counts, True)
+            return _check_instance_replay(existing_inst, child, cause, counts)
     existing_key = fetch_ticket_by_request_key(
         conn,
         child.owner_id,
@@ -368,20 +439,28 @@ def _check_replays(
     )
     if existing_key is None:
         return None
-    if cause.target_tier is not None:
-        wanted = request_digest(child, cause, cause.target_tier)
-        if existing_key.request_digest != wanted:
-            return reject_ticket(
-                child, cause, counts, RejectDetails(["request_key_conflict"])
-            )
-    elif (
+    bad_job = (
+        cause.platform_job_id is not None
+        and existing_key.platform_job_id != cause.platform_job_id
+    )
+    bad_inst = (
+        cause.instance_id is not None
+        and existing_key.instance_id != cause.instance_id
+    )
+    bad_meta = (
         existing_key.category != cause.category
         or existing_key.trigger_source != cause.trigger_source
-    ):
+    )
+    bad_tier = (
+        cause.target_tier is not None
+        and existing_key.request_digest
+        != request_digest(child, cause, cause.target_tier)
+    )
+    if bad_job or bad_inst or bad_meta or bad_tier:
         return reject_ticket(
             child, cause, counts, RejectDetails(["request_key_conflict"])
         )
-    return ticket_from_row(existing_key, counts, True)
+    return _replay_ticket_outcome(existing_key, counts)
 
 
 def _persist_reserved_ticket(tx: Tx, req: _PersistPayload) -> Ticket:
@@ -491,7 +570,9 @@ def _evaluate_tier_and_rules(
     latest = fetch_latest_active_ticket(
         tx.conn, ctx.child.owner_id, ctx.child.parent_id, ctx.child.child_id
     )
-    base_spec = _resolve_base_spec(ctx.child, cause, latest, ctx.opts.catalog)
+    base_spec = _resolve_base_spec(
+        ctx.child, cause, latest, ctx.opts.catalog, reasons
+    )
     target, sel_reason, sel_gap = _select_target_tier(
         cause, base_spec, ctx.opts, reasons
     )
@@ -520,9 +601,12 @@ def _evaluate_reservation(
         tx.conn, ctx.child.owner_id, ctx.child.parent_id, ctx.child.child_id
     ):
         reasons.append("unresolved_ticket_held")
-    parent = _resolve_parent_and_deadline(tx, ctx.child, ctx.opts, reasons)
-    prebind_digest = _verify_proof_for_child(
-        tx, _ReserveContext(ctx.child, parent, ctx.opts), proof, reasons
+    if ctx.parent is not None:
+        _check_deadline_projection(tx, ctx.parent, ctx.opts, reasons)
+    prebind_digest = (
+        proof.prebind.digest()
+        if proof.ok and proof.prebind is not None
+        else ""
     )
     check_d05_controller(cause, proof, reasons)
     check_category_budget(cause, counts, reasons)
@@ -565,11 +649,17 @@ def reserve(
     counts = _counts(
         fetch_budget_row(conn, child.owner_id, child.parent_id, child.child_id)
     )
+    auth_reasons: list[str] = []
+    parent = _resolve_parent_and_policy(tx, child, opts, auth_reasons)
+    ctx = _ReserveContext(child, parent, opts)
+    _verify_proof_for_child(tx, ctx, proof, auth_reasons)
+    if auth_reasons:
+        return reject_ticket(child, cause, counts, RejectDetails(auth_reasons))
     replayed = _check_replays(conn, child, cause, counts)
     if replayed is not None:
         return replayed
     validated, details, is_native = _evaluate_reservation(
-        tx, _ReserveContext(child, None, opts), cause, proof, counts
+        tx, ctx, cause, proof, counts
     )
     if validated is None:
         return reject_ticket(child, cause, counts, details)
