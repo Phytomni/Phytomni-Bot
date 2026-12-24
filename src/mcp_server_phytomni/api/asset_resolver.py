@@ -25,6 +25,17 @@ from ..runtime.attachment_assets import (
     ResolvedAsset,
     ResolvedAttachmentBundle,
 )
+from ..runtime.genome_execution.admission_record import Parent
+from ..runtime.genome_execution.records import Tx
+from ..runtime.genome_execution.references import (
+    BindOptions,
+    Pins,
+    Ref,
+    RefQuery,
+    ResolutionResult,
+    bind,
+    resolve_references,
+)
 from ..runtime.resumable_uploads import AssetRecord, ResumableUploadRegistry
 from ..runtime.upload_registry import UploadMetadata, UploadRegistry
 from ..storage.multipart import (
@@ -39,8 +50,10 @@ from .schemas import AssetDescriptor, AttachmentAsset
 __all__ = [
     "AssetResolver",
     "bind_research_asset_resolver",
+    "bind_versioned_references",
     "normalize_asset_attachments",
     "resolve_managed_research_assets",
+    "resolve_versioned_references",
 ]
 
 
@@ -189,6 +202,19 @@ class AssetResolver:
         bundle = self.resolve_bundle(({"asset_id": asset_id},), owner)
         return bundle.all_assets[0].reference
 
+    def resolve_pinned_references(
+        self,
+        *,
+        tx: Tx,
+        owner: str,
+        conversation_id: str,
+        query: RefQuery,
+    ) -> ResolutionResult:
+        """Resolve versioned authorized refs without leaking candidates."""
+        return resolve_versioned_references(
+            tx, owner=owner, conversation_id=conversation_id, query=query
+        )
+
     def _completed_asset(self, asset_id: str, owner: str) -> AssetRecord:
         """Load one completed asset while failing closed on ownership."""
         if (
@@ -239,6 +265,30 @@ class AssetResolver:
                 raise _asset_error(
                     "upload_state_conflict", status_code=409
                 ) from None
+
+
+def resolve_versioned_references(
+    tx: Tx,
+    *,
+    owner: str,
+    conversation_id: str,
+    query: RefQuery,
+) -> ResolutionResult:
+    """Resolve owner- or delegate-authorized refs with zero leakage."""
+    if not isinstance(owner, str) or not owner.strip():
+        return ResolutionResult((), False, (), ("invalid_owner",))
+    return resolve_references(tx, owner, conversation_id, query)
+
+
+def bind_versioned_references(
+    tx: Tx,
+    *,
+    parent: Parent,
+    refs: tuple[Ref, ...],
+    options: BindOptions | None = None,
+) -> Pins:
+    """Atomically bind exact versioned refs while preserving run ownership."""
+    return bind(tx, parent, refs, options=options)
 
 
 def resolve_managed_research_assets(

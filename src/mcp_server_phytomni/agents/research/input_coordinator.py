@@ -11,6 +11,14 @@ from typing import Any, NamedTuple
 
 from ...api.agent_capabilities import agent_supports_attachment_channels
 from ...mcp.schemas import InSilicoResearchAgent
+from ...runtime.genome_execution.admission_record import Parent
+from ...runtime.genome_execution.records import Tx
+from ...runtime.genome_execution.references import (
+    BindOptions,
+    Pins,
+    Ref,
+    bind,
+)
 from .dispatch_outbox import ResearchDispatchOutbox, persist_plan_and_outbox
 from .dispatch_runtime import build_research_dispatch_runtime
 from .input_contracts import (
@@ -184,6 +192,32 @@ class ResearchInputCoordinator:
             raise ValueError("expected_revision must be non-negative")
         if self.plan_builder is not None and not callable(self.plan_builder):
             raise TypeError("plan_builder must be callable")
+
+    def bind_isolated_references(
+        self,
+        tx: Tx,
+        parent: Parent,
+        refs: tuple[Ref, ...],
+        *,
+        options: BindOptions | None = None,
+    ) -> Pins:
+        """Atomically bind exact refs for this run without changing owner."""
+        if (
+            isinstance(self.request, ResearchCoordinatorRequest)
+            and self.request.run_id != parent.run_id
+        ):
+            return Pins(
+                False,
+                None,
+                parent.owner_id,
+                parent.id,
+                (),
+                (),
+                False,
+                ("run_id_mismatch",),
+                0,
+            )
+        return bind(tx, parent, refs, options=options)
 
     async def run(self, run_id: str, lease_owner: str) -> None:
         """Prepare, validate, and durably hand off one Research input.
