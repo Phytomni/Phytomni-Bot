@@ -47,6 +47,7 @@ class _RevisionCheck(NamedTuple):
     max_delivery_index: int | None
     intercepted_at: int | None
     reasons: tuple[str, ...]
+    readback_conflict: bool = False
 
 
 class _EvalFlags(NamedTuple):
@@ -94,11 +95,7 @@ def _check_revision_scope(
 
 
 def _effective_ts(readback: TargetReadback) -> int | None:
-    return (
-        readback.effective_at
-        if readback.effective_at is not None
-        else readback.recorded_at
-    )
+    return readback.effective_at
 
 
 def _check_rb_identity(
@@ -150,11 +147,15 @@ def _check_rb_state(
     elif eff_at > cutoff:
         err = "after_cutoff"
     elif (
-        closed_as_of_cutoff
-        and facts.closed_at is not None
-        and facts.closed_at <= eff_at
+        facts.late_delivery_cutoff_utc is not None
+        and eff_at >= facts.late_delivery_cutoff_utc
     ):
-        err, intr_at = "intercepted_by_close", eff_at
+        err = "timed_out"
+    elif closed_as_of_cutoff:
+        if facts.closed_at is None:
+            err = "ordering_unknown"
+        elif facts.closed_at <= eff_at:
+            err, intr_at = "intercepted_by_close", eff_at
     return err, intr_at
 
 
@@ -205,6 +206,34 @@ def _accumulate_readback(
         verified_req.update(entry.covered_required)
 
 
+def _detect_readback_conflicts(
+    facts: DeliveryFacts, rev: ResultRevision
+) -> set[tuple[str, str, str, str, int]]:
+    seen: dict[
+        tuple[str, str, str, str, int], tuple[bool, bool, str, int | None]
+    ] = {}
+    conflicts: set[tuple[str, str, str, str, int]] = set()
+    for rb in facts.readbacks:
+        if _check_rb_identity(facts, rev, rb) is not None:
+            continue
+        if rb.delivery_index is None or rb.delivery_index < 1:
+            continue
+        key = (
+            rb.revision_id,
+            rb.child_id,
+            rb.group_id,
+            rb.target,
+            rb.delivery_index,
+        )
+        sig = (rb.saved, rb.owner_readable, rb.receipt_digest, rb.effective_at)
+        prev = seen.get(key)
+        if prev is None:
+            seen[key] = sig
+        elif prev != sig:
+            conflicts.add(key)
+    return conflicts
+
+
 class _RevScanCtx(NamedTuple):
     """Immutable revision context shared across readback checks."""
 
@@ -214,6 +243,7 @@ class _RevScanCtx(NamedTuple):
     cutoff: int
     closed_now: bool
     blocked: bool
+    conflicts: set[tuple[str, str, str, str, int]]
 
 
 class _RevScanState(NamedTuple):
@@ -234,6 +264,20 @@ def _scan_one_readback(
 ) -> None:
     tag = f"{rb.revision_id}:{rb.child_id}:{rb.target}"
     err = _check_rb_identity(ctx.facts, ctx.rev, rb)
+    if (
+        err is None
+        and rb.delivery_index is not None
+        and (
+            rb.revision_id,
+            rb.child_id,
+            rb.group_id,
+            rb.target,
+            rb.delivery_index,
+        )
+        in ctx.conflicts
+    ):
+        state.ignored.append(f"{tag}:readback_conflict")
+        return
     intr_at: int | None = None
     if err is None:
         err, intr_at = _check_rb_state(
@@ -292,7 +336,11 @@ def _evaluate_revision(
         cutoff,
         closed_as_of_cutoff,
         bool(scope_err) or spliced,
+        _detect_readback_conflicts(facts, rev),
     )
+    if ctx.conflicts:
+        reasons.append("readback_conflict")
+    ctx = ctx._replace(blocked=ctx.blocked or bool(ctx.conflicts))
     state = _RevScanState(
         frozenset(facts.optional_items), set(), set(), [], [], [], [], []
     )
@@ -304,6 +352,7 @@ def _evaluate_revision(
     complete = (
         scope_err is None
         and not spliced
+        and not ctx.conflicts
         and not facts.target_ordering_unknown
         and not missing_req
     )
@@ -319,6 +368,7 @@ def _evaluate_revision(
         ),
         intercepted_at=max(state.intr_times) if state.intr_times else None,
         reasons=tuple(reasons),
+        readback_conflict=bool(ctx.conflicts),
     )
 
 
@@ -330,6 +380,13 @@ def _linked_late_summary(
     notes: list[str] = []
     for item in facts.linked_late_deliveries:
         if item.delivered_at > cutoff:
+            continue
+        if item.target != facts.target:
+            notes.append(
+                "bot_cannot_impersonate_web"
+                if facts.target == TARGET_WEB and item.target == TARGET_BOT
+                else "linked_late_target_mismatch"
+            )
             continue
         if not item.proven_non_effective_before_link:
             notes.append("linked_late_requires_non_effective_proof")
@@ -521,15 +578,12 @@ def _resolve_incomplete_spec(
 def _has_terminal_conflict(
     facts: DeliveryFacts, flags: _EvalFlags, complete: bool
 ) -> bool:
+    term_failed = flags.failed_term_now or flags.timeout_term_now
     return (
         facts.conflicting_terminals
-        or (flags.cancel_now and flags.failed_term_now)
+        or (flags.cancel_now and term_failed)
         or (flags.cancel_now and complete and not facts.cancel_after_effective)
-        or (
-            flags.failed_term_now
-            and complete
-            and not facts.failure_after_effective
-        )
+        or (term_failed and complete and not facts.failure_after_effective)
     )
 
 
@@ -576,13 +630,19 @@ def classify(facts: DeliveryFacts, cutoff: int) -> Outcome:
         facts, effective_required, checked_cutoff, flags.closed_now
     )
     reasons = list(rev_check.reasons) + linked_notes
-    if facts.target_ordering_unknown:
-        reasons.append("ordering_unknown")
+    if facts.target_ordering_unknown or rev_check.readback_conflict:
+        unk_reason = (
+            "readback_conflict"
+            if rev_check.readback_conflict
+            else "ordering_unknown"
+        )
+        if not rev_check.readback_conflict:
+            reasons.append("ordering_unknown")
         spec = _OutcomeSpec(
             service=SERVICE_UNKNOWN,
             complete=False,
             timeout=False,
-            failure_reason="ordering_unknown",
+            failure_reason=unk_reason,
             delivery_phase=PHASE_RECONCILIATION_REQUIRED,
             late=False,
             late_delivery_at=flags.linked_at,

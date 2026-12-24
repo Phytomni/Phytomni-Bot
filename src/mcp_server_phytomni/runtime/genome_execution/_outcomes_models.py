@@ -410,9 +410,12 @@ class CutoffSnapshot(NamedTuple):
 
 
 class SnapshotTransition(NamedTuple):
-    """Difference for one submission between two independent snapshots."""
+    """Difference for one submission attempt between two snapshots."""
 
     submission_id: str
+    business_attempt: int
+    parent_id: str
+    owner_id: str
     before_service: str | None
     after_service: str | None
     before_phase: str | None

@@ -10,7 +10,7 @@ import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from typing import Any
+from typing import Any, Required, TypedDict, Unpack
 
 import pytest
 from scripts.export_provenance_cutoff import main as export_cli_main
@@ -490,8 +490,12 @@ def test_classify_validation_and_edge_guards() -> None:
             "rev-e", CHILD_B, "grp-b1", submission_id="wrong", effective_at=90
         ),
         _readback("rev-e", CHILD_B, "grp-wrong", effective_at=90),
-        _readback("rev-e", CHILD_B, "grp-b1", effective_at=None),
-        _readback("rev-e", CHILD_B, "grp-b1", effective_at=150),
+        _readback(
+            "rev-e", CHILD_B, "grp-b1", delivery_index=2, effective_at=None
+        ),
+        _readback(
+            "rev-e", CHILD_B, "grp-b1", delivery_index=3, effective_at=150
+        ),
     )
     partial = classify(_facts(revision=rev, readbacks=edge_rbs), cutoff=100)
     assert not partial.complete and partial.required_missing == ("item_b",)
@@ -563,6 +567,22 @@ def _seed_sqlite_outcome_db(db_path: Path) -> None:
                     receipt_digest=_dg(lbl),
                     recorded_at=ts,
                 ),
+            )
+            _seed_late_delivery_row(
+                tx.conn,
+                owner_id=parent.owner_id,
+                parent_id=parent.id,
+                attempt=parent.attempt_index,
+                manifest_digest=g_a.manifest_digest,
+                target=tgt,
+                child_id=CHILD_A,
+                group_id=g_a.id,
+                group_digest=g_a.group_digest,
+                revision_id=rev1.id,
+                category="formal",
+                effective_at=ts,
+                closed=0,
+                debit_id=f"open-{tgt}",
             )
         rk = _run_key(parent, rev1.id, requested_status="succeeded")
     with ledger.transaction(now=110) as tx:
@@ -676,3 +696,58 @@ def test_sqlite_bot_isolation_and_cli_errors(
             conn, cutoff=10, target="web", batch_id="leg", party="statistics"
         )
     assert empty_snap.accepted_count == 0 and empty_snap.records == ()
+
+
+class _LateRowSpec(TypedDict):
+    attempt: Required[int]
+    category: Required[str]
+    child_id: Required[str]
+    closed: Required[int]
+    debit_id: Required[str]
+    effective_at: Required[int]
+    group_digest: Required[str]
+    group_id: Required[str]
+    manifest_digest: Required[str]
+    owner_id: Required[str]
+    parent_id: Required[str]
+    revision_id: Required[str]
+    target: Required[str]
+
+
+def _seed_late_delivery_row(
+    conn: sqlite3.Connection,
+    **row: Unpack[_LateRowSpec],
+) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS ge_late_delivery_deliveries ("
+        "owner_id TEXT, parent_id TEXT, business_attempt INTEGER, "
+        "manifest_digest TEXT, target TEXT, child_id TEXT, source INTEGER, "
+        "category TEXT, group_id TEXT, group_revision INTEGER, "
+        "group_digest TEXT, revision_id TEXT, action_kind TEXT, "
+        "classification TEXT, physical_transferred INTEGER, "
+        "effective_at INTEGER, receipt_at INTEGER, receipt_digest TEXT, "
+        "original_delivery_closed INTEGER, delivery_index INTEGER, "
+        "debit_id TEXT, created_at INTEGER, updated_at INTEGER)"
+    )
+    conn.execute(
+        "INSERT INTO ge_late_delivery_deliveries VALUES ("
+        "?, ?, ?, ?, ?, ?, 1, ?, ?, 1, ?, ?, 'publish', 'late', 1, "
+        "?, ?, 'rcpt', ?, 1, ?, 0, ?)",
+        (
+            row["owner_id"],
+            row["parent_id"],
+            row["attempt"],
+            row["manifest_digest"],
+            row["target"],
+            row["child_id"],
+            row["category"],
+            row["group_id"],
+            row["group_digest"],
+            row["revision_id"],
+            row["effective_at"],
+            row["effective_at"],
+            row["closed"],
+            row["debit_id"],
+            row["effective_at"],
+        ),
+    )

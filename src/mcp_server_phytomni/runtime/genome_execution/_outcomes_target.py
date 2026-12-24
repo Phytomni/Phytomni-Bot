@@ -225,12 +225,6 @@ def _check_preconditions(
     static_err = _check_static_rejection(event, expected_key)
     if static_err is not None:
         return _decision(False, ORDER_DECISION_REJECT, static_err)
-    if event.category == GROUP_CATEGORY_SUPPLEMENTAL:
-        return _decision(
-            True,
-            ORDER_DECISION_RECORD_SUPPLEMENTAL,
-            "supplemental_no_formal_index",
-        )
     if event.is_timeout or (
         event.cutoff_utc is not None
         and event.effective_at is not None
@@ -249,6 +243,12 @@ def _check_preconditions(
     ):
         return _decision(
             False, ORDER_DECISION_REJECT, "duplicate_effectiveness"
+        )
+    if event.category == GROUP_CATEGORY_SUPPLEMENTAL:
+        return _decision(
+            True,
+            ORDER_DECISION_RECORD_SUPPLEMENTAL,
+            "supplemental_no_formal_index",
         )
     return None
 
@@ -285,14 +285,9 @@ def _arbitrate_closed_race(
 ) -> TargetOrderingDecision | None:
     if event.closed_at is None:
         return None
-    ref_time = (
-        event.effective_at
-        if event.effective_at is not None
-        else event.received_at
-    )
-    if ref_time is None:
+    if event.effective_at is None:
         return _reconcile_decision()
-    if event.closed_at <= ref_time:
+    if event.closed_at <= event.effective_at:
         return _decision(
             False,
             ORDER_DECISION_INTERCEPT_ORIGINAL,
@@ -300,10 +295,7 @@ def _arbitrate_closed_race(
             original_intercepted=True,
             classification=PHASE_INTERCEPTED,
         )
-    if event.effective_at is not None and event.action in {
-        ORDER_ACTION_RECEIPT,
-        ORDER_ACTION_EFFECTIVE,
-    }:
+    if event.action in {ORDER_ACTION_RECEIPT, ORDER_ACTION_EFFECTIVE}:
         return _supplement_evidence_decision(event)
     return None
 
@@ -319,6 +311,9 @@ def arbitrate_target_delivery(
         return pre
     if event.action == ORDER_ACTION_LINKED_LATE:
         return _arbitrate_linked_late(event)
+    race = _arbitrate_closed_race(event)
+    if race is not None:
+        return race
     missing_pair = (
         event.effective_at is None
         and event.closed_at is None
@@ -332,9 +327,6 @@ def arbitrate_target_delivery(
             if event.effective_at is None
             else _supplement_evidence_decision(event)
         )
-    race = _arbitrate_closed_race(event)
-    if race is not None:
-        return race
     phase = (
         _phase_for_effective(event)
         if event.effective_at is not None

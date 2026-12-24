@@ -231,16 +231,46 @@ def _snapshot_intact(snapshot: CutoffSnapshot) -> bool:
     return expected == snapshot.snapshot_digest
 
 
+_SnapKey = tuple[str, str, str, int]
+
+
+def _index_snapshot_records(
+    snapshot: CutoffSnapshot,
+) -> tuple[dict[_SnapKey, SnapshotEntry], bool]:
+    indexed: dict[_SnapKey, SnapshotEntry] = {}
+    has_dup = False
+    for item in snapshot.records:
+        key: _SnapKey = (
+            item.owner_id,
+            item.parent_id,
+            item.submission_id,
+            item.business_attempt,
+        )
+        if key in indexed:
+            has_dup = True
+            continue
+        indexed[key] = item
+    return indexed, has_dup
+
+
 def compare_cutoff_snapshots(
     before: CutoffSnapshot, after: CutoffSnapshot
 ) -> SnapshotComparison:
     """Compare two independent snapshots while checking frozen immutability."""
-    before_map = {item.submission_id: item for item in before.records}
-    after_map = {item.submission_id: item for item in after.records}
+    before_map, before_dup = _index_snapshot_records(before)
+    after_map, after_dup = _index_snapshot_records(after)
+    if before_dup or after_dup:
+        raise OutcomesError(
+            "duplicate_snapshot_key",
+            f"before={before_dup} after={after_dup}",
+        )
     keys = sorted(set(before_map) | set(after_map))
     transitions = tuple(
         SnapshotTransition(
-            submission_id=key,
+            submission_id=key[2],
+            business_attempt=key[3],
+            parent_id=key[1],
+            owner_id=key[0],
             before_service=(
                 before_map[key].service if key in before_map else None
             ),
@@ -280,6 +310,35 @@ def compare_cutoff_snapshots(
     )
 
 
+def _compare_three_party_rows(
+    web_by: dict[_SnapKey, SnapshotEntry],
+    bot_by: dict[_SnapKey, SnapshotEntry],
+    stats_by: dict[_SnapKey, SnapshotEntry],
+) -> list[str]:
+    reasons: list[str] = []
+    if set(web_by) != set(stats_by) or set(web_by) != set(bot_by):
+        return ["submission_set_mismatch"]
+    for key, web_row in web_by.items():
+        sid = key[2]
+        stats_row = stats_by[key]
+        bot_row = bot_by[key]
+        if web_row.target != TARGET_WEB:
+            reasons.append(f"non_web_target_in_web_snapshot:{sid}")
+        if (
+            web_row.service != stats_row.service
+            or web_row.complete != stats_row.complete
+        ):
+            reasons.append(f"web_stats_verdict_mismatch:{sid}")
+        if (
+            bot_row.target == TARGET_BOT
+            and bot_row.complete
+            and not web_row.complete
+            and stats_row.complete
+        ):
+            reasons.append(f"bot_impersonated_web:{sid}")
+    return reasons
+
+
 def verify_three_party_snapshots(
     web_snap: CutoffSnapshot,
     bot_snap: CutoffSnapshot,
@@ -290,8 +349,7 @@ def verify_three_party_snapshots(
     for snap in (web_snap, bot_snap, stats_snap):
         if not _snapshot_intact(snap):
             reasons.append(f"digest_mismatch:{snap.party}")
-    cutoffs = {web_snap.cutoff, bot_snap.cutoff, stats_snap.cutoff}
-    if len(cutoffs) != 1:
+    if len({web_snap.cutoff, bot_snap.cutoff, stats_snap.cutoff}) != 1:
         reasons.append("cutoff_mismatch")
     if not (
         web_snap.accepted_count
@@ -299,29 +357,17 @@ def verify_three_party_snapshots(
         == stats_snap.accepted_count
     ):
         reasons.append("accepted_count_mismatch")
-    web_by = {r.submission_id: r for r in web_snap.records}
-    bot_by = {r.submission_id: r for r in bot_snap.records}
-    stats_by = {r.submission_id: r for r in stats_snap.records}
-    if set(web_by) != set(stats_by) or set(web_by) != set(bot_by):
-        reasons.append("submission_set_mismatch")
-    else:
-        for sid, web_row in web_by.items():
-            stats_row = stats_by[sid]
-            bot_row = bot_by[sid]
-            if web_row.target != TARGET_WEB:
-                reasons.append(f"non_web_target_in_web_snapshot:{sid}")
-            if (
-                web_row.service != stats_row.service
-                or web_row.complete != stats_row.complete
-            ):
-                reasons.append(f"web_stats_verdict_mismatch:{sid}")
-            if (
-                bot_row.target == TARGET_BOT
-                and bot_row.complete
-                and not web_row.complete
-                and stats_row.complete
-            ):
-                reasons.append(f"bot_impersonated_web:{sid}")
+    web_by, web_dup = _index_snapshot_records(web_snap)
+    bot_by, bot_dup = _index_snapshot_records(bot_snap)
+    stats_by, stats_dup = _index_snapshot_records(stats_snap)
+    if web_dup:
+        reasons.append(f"duplicate_snapshot_key:{web_snap.party}")
+    if bot_dup:
+        reasons.append(f"duplicate_snapshot_key:{bot_snap.party}")
+    if stats_dup:
+        reasons.append(f"duplicate_snapshot_key:{stats_snap.party}")
+    if not (web_dup or bot_dup or stats_dup):
+        reasons.extend(_compare_three_party_rows(web_by, bot_by, stats_by))
     return ThreePartyVerification(
         aligned=not reasons,
         cutoff=web_snap.cutoff,
@@ -346,7 +392,10 @@ def snapshot_comparison_to_dict(
         "accepted_delta": comparison.accepted_delta,
         "transitions": [
             {
+                "owner_id": item.owner_id,
+                "parent_id": item.parent_id,
                 "submission_id": item.submission_id,
+                "business_attempt": item.business_attempt,
                 "before_service": item.before_service,
                 "after_service": item.after_service,
                 "before_phase": item.before_phase,
@@ -442,18 +491,28 @@ def _load_revision(
         "base_revision_id, mapping_digest, formal_map_json, entries_json, "
         "sealed_at"
     )
+    scope_sql = (
+        "owner_id = ? AND parent_id = ? AND submission_id = ? "
+        "AND business_attempt = ? AND manifest_digest = ? "
+    )
+    scope_args = (
+        ctx.owner_id,
+        ctx.parent_id,
+        ctx.submission_id,
+        ctx.attempt,
+        ctx.manifest_digest,
+    )
     if revision_id is not None:
         row = ctx.conn.execute(
-            f"SELECT {cols} FROM ge_result_revisions WHERE owner_id = ? "
-            "AND parent_id = ? AND revision_id = ? AND sealed_at <= ?",
-            (ctx.owner_id, ctx.parent_id, revision_id, ctx.cutoff),
+            f"SELECT {cols} FROM ge_result_revisions WHERE {scope_sql}"
+            "AND revision_id = ? AND sealed_at <= ?",
+            (*scope_args, revision_id, ctx.cutoff),
         ).fetchone()
     else:
         row = ctx.conn.execute(
-            f"SELECT {cols} FROM ge_result_revisions WHERE owner_id = ? "
-            "AND parent_id = ? AND sealed_at <= ? "
-            "ORDER BY revision_number DESC LIMIT 1",
-            (ctx.owner_id, ctx.parent_id, ctx.cutoff),
+            f"SELECT {cols} FROM ge_result_revisions WHERE {scope_sql}"
+            "AND sealed_at <= ? ORDER BY revision_number DESC LIMIT 1",
+            (*scope_args, ctx.cutoff),
         ).fetchone()
     if row is None:
         return None
@@ -501,6 +560,29 @@ def _load_revision(
     )
 
 
+def _resolve_effective_at(ctx: _ParentCtx, row: Sequence[Any]) -> int | None:
+    if not table_exists(ctx.conn, "ge_late_delivery_deliveries"):
+        return None
+    eff_rows = ctx.conn.execute(
+        "SELECT DISTINCT effective_at FROM ge_late_delivery_deliveries "
+        "WHERE owner_id = ? AND parent_id = ? AND business_attempt = ? "
+        "AND manifest_digest = ? AND target = ? AND child_id = ? "
+        "AND group_id = ? AND revision_id = ? AND category = 'formal' "
+        "AND original_delivery_closed = 0",
+        (
+            ctx.owner_id,
+            ctx.parent_id,
+            ctx.attempt,
+            ctx.manifest_digest,
+            str(row[5]),
+            str(row[3]),
+            str(row[4]),
+            str(row[2]),
+        ),
+    ).fetchall()
+    return int(eff_rows[0][0]) if len(eff_rows) == 1 else None
+
+
 def _load_readbacks(
     ctx: _ParentCtx, revision_id: str | None
 ) -> tuple[TargetReadback, ...]:
@@ -530,7 +612,7 @@ def _load_readbacks(
             delivery_index=int(r[6]),
             saved=bool(r[7]),
             owner_readable=bool(r[8]),
-            effective_at=int(r[10]),
+            effective_at=_resolve_effective_at(ctx, r),
             recorded_at=int(r[10]),
             receipt_digest=str(r[9]),
         )
@@ -538,20 +620,24 @@ def _load_readbacks(
     )
 
 
-def _load_late_links(ctx: _ParentCtx) -> tuple[LinkedLateDelivery, ...]:
+def _load_late_links(
+    ctx: _ParentCtx, target: str
+) -> tuple[LinkedLateDelivery, ...]:
     if not table_exists(ctx.conn, "ge_late_delivery_deliveries"):
         return ()
     rows = ctx.conn.execute(
         "SELECT group_id, revision_id, effective_at, target, debit_id "
         "FROM ge_late_delivery_deliveries "
         "WHERE owner_id = ? AND parent_id = ? AND business_attempt = ? "
-        "AND manifest_digest = ? AND original_delivery_closed = 1 "
-        "AND effective_at <= ? ORDER BY effective_at, group_id",
+        "AND manifest_digest = ? AND target = ? AND category = 'formal' "
+        "AND original_delivery_closed = 1 AND effective_at <= ? "
+        "ORDER BY effective_at, group_id",
         (
             ctx.owner_id,
             ctx.parent_id,
             ctx.attempt,
             ctx.manifest_digest,
+            target,
             ctx.cutoff,
         ),
     ).fetchall()
@@ -561,7 +647,7 @@ def _load_late_links(ctx: _ParentCtx) -> tuple[LinkedLateDelivery, ...]:
             group_id=str(r[0]),
             revision_id=str(r[1]),
             delivered_at=int(r[2]),
-            proven_non_effective_before_link=True,
+            proven_non_effective_before_link=False,
             target=str(r[3]),
         )
         for r in rows
@@ -644,10 +730,11 @@ def _facts_from_parent_row(
         revision=rev,
         readbacks=readbacks,
         supplemental_group_ids=_load_supplementals(ctx, rev_id),
-        linked_late_deliveries=_load_late_links(ctx),
+        linked_late_deliveries=_load_late_links(ctx, target),
         execution_status=pub[0] or "running",
         cancel_confirmed=is_cancelled,
         cancel_confirmed_at=pub[3] if is_cancelled else None,
+        conflicting_terminals=pub[1] == "conflict",
         original_delivery_closed=is_failed or is_cancelled,
         closed_at=pub[3] if (is_failed or is_cancelled) else None,
         service_failure_terminated=is_failed,
@@ -666,6 +753,7 @@ def _facts_from_parent_row(
             (rb.delivery_index for rb in readbacks if rb.delivery_index),
             default=None,
         ),
+        target_ordering_unknown=pub[1] == "pending",
         frozen_batch_id=batch_id,
     )
 
