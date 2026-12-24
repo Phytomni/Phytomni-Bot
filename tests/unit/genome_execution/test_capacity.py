@@ -636,8 +636,8 @@ def test_unknown_failed_copy_cleanup_guards_and_reconcile_recovery(
             tx,
             OWNER,
             p.id,
-            verified_actual=15,
-            verified_cumulative=15,
+            verified_actual=0,
+            verified_cumulative=0,
             reconcile_key="rec-0",
         )
         assert "unresolved_allocations_remain" in still.rejection_reasons

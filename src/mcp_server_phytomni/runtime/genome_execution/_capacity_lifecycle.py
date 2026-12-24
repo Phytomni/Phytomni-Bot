@@ -40,10 +40,13 @@ from ._capacity_sql import (
     update_copy_slot_state,
 )
 from ._capacity_views import (
+    ReconcileInput,
     ViewFlags,
     build_allocation,
+    parse_reconcile_input,
     require_alloc,
     require_policy,
+    resolve_reconcile_state,
     save_policy,
     split_actual_for_row,
 )
@@ -679,10 +682,10 @@ def _settle_unknown_allocations(
     owner_id: str,
     parent_id: str,
     actuals_map: Mapping[str, int] | None,
-) -> tuple[int, int, int, tuple[str, ...]]:
+) -> tuple[int, int, int, int, tuple[str, ...]]:
     pending = list_reconcile_allocations(tx.conn, owner_id, parent_id)
     unresolved: list[str] = []
-    rel_gen = rel_snap = rel_deliv = 0
+    rel_gen = rel_snap = rel_deliv = settled_actual = 0
     for row in pending:
         if actuals_map is None or row.allocation_id not in actuals_map:
             unresolved.append(row.allocation_id)
@@ -708,94 +711,47 @@ def _settle_unknown_allocations(
         rel_gen += row.general_bytes
         rel_snap += row.snapshot_bytes
         rel_deliv += row.delivery_bytes
-    return rel_gen, rel_snap, rel_deliv, tuple(unresolved)
+        settled_actual += written
+    return rel_gen, rel_snap, rel_deliv, settled_actual, tuple(unresolved)
 
 
-def _resolve_reconcile_state(
-    has_unresolved: bool,
-    over_em: bool,
-    connected: bool,
-    trusted: bool,
-) -> tuple[str, bool, tuple[str, ...]]:
-    still_reconcile = has_unresolved or not (connected and trusted) or over_em
-    if not trusted:
-        state = FAULT_STATE_LIMIT_UNPROVEN
-    elif not connected:
-        state = FAULT_STATE_DISCONNECTED
-    elif has_unresolved or over_em:
-        state = FAULT_STATE_RECONCILE_REQUIRED
-    else:
-        state = FAULT_STATE_HEALTHY
-    reasons = (
-        ("unresolved_allocations_remain",)
-        if has_unresolved
-        else (("emergency_limit_exceeded",) if over_em else ())
+def _compute_reconcile_post(
+    policy: CapacityPolicy,
+    parsed: ReconcileInput,
+    settled: tuple[int, int, int, int, tuple[str, ...]],
+) -> tuple[tuple[int, int, int], int, bool, str, bool, tuple[str, ...]]:
+    reserved = (
+        max(0, policy.reserved_general - settled[0]),
+        max(0, policy.reserved_snapshot - settled[1]),
+        max(0, policy.reserved_delivery - settled[2]),
     )
-    return state, still_reconcile, reasons
-
-
-class _ReconcileInput(NamedTuple):
-    owner_id: str
-    parent_id: str
-    reconcile_key: str
-    verified: tuple[int, int, int]
-    trusted: bool
-    connected: bool
-    raw_cum: int | None
-    actuals_map: Mapping[str, int] | None
-
-
-def _parse_reconcile_input(
-    owner_id: str, parent_id: str, options: ReconcileKwargs
-) -> _ReconcileInput:
-    verified = (
-        require_strict_non_neg_int(
-            options.get("verified_actual"), "verified_actual"
-        ),
-        require_strict_non_neg_int(
-            options.get("verified_snapshot", 0), "verified_snapshot"
-        ),
-        require_strict_non_neg_int(
-            options.get("verified_delivery", 0), "verified_delivery"
-        ),
+    cum = max(policy.cumulative_actual + settled[3], parsed.raw_cum or 0)
+    total_post = sum(parsed.verified) + sum(reserved)
+    over_em = (
+        policy.emergency_limit is not None
+        and total_post > policy.emergency_limit
     )
-    raw_cum = options.get("verified_cumulative")
-    clean_cum = (
-        None
-        if raw_cum is None
-        else require_strict_non_neg_int(raw_cum, "verified_cumulative")
+    over_lim = policy.quota_enabled and (
+        total_post > policy.effective_limit
+        or cum + sum(reserved) > policy.cumulative_limit
     )
-    return _ReconcileInput(
-        require_non_empty_text(owner_id, "owner_id"),
-        require_non_empty_text(parent_id, "parent_id"),
-        require_non_empty_text(options.get("reconcile_key"), "reconcile_key"),
-        verified,
-        bool(options.get("hard_limit_trusted", True)),
-        bool(options.get("connected", True)),
-        clean_cum,
-        options.get("allocation_actuals"),
+    has_unresolved = bool(settled[4])
+    keep_em = has_unresolved or not (parsed.connected and parsed.trusted)
+    next_em = (policy.emergency_triggered or over_em) if keep_em else over_em
+    state, still, reasons = resolve_reconcile_state(
+        (has_unresolved, next_em, over_lim, parsed.connected, parsed.trusted)
     )
+    return reserved, cum, next_em, state, still, reasons
 
 
 def _commit_reconcile(
     tx: Tx,
     policy: CapacityPolicy,
-    parsed: _ReconcileInput,
-    settled: tuple[int, int, int, tuple[str, ...]],
+    parsed: ReconcileInput,
+    settled: tuple[int, int, int, int, tuple[str, ...]],
 ) -> Allocation:
-    rel_gen, rel_snap, rel_deliv, unresolved = settled
-    reserved = (
-        max(0, policy.reserved_general - rel_gen),
-        max(0, policy.reserved_snapshot - rel_snap),
-        max(0, policy.reserved_delivery - rel_deliv),
-    )
-    cum = max(policy.cumulative_actual, parsed.raw_cum or 0)
-    over_em = (
-        policy.emergency_limit is not None
-        and sum(parsed.verified) + sum(reserved) > policy.emergency_limit
-    )
-    next_state, still_reconcile, reasons = _resolve_reconcile_state(
-        bool(unresolved), over_em, parsed.connected, parsed.trusted
+    reserved, cum, next_em, next_state, still_reconcile, reasons = (
+        _compute_reconcile_post(policy, parsed, settled)
     )
     updated = save_policy(
         tx,
@@ -810,7 +766,7 @@ def _commit_reconcile(
         fault_state=next_state,
         hard_limit_trusted=parsed.trusted,
         reconcile_required=still_reconcile,
-        emergency_triggered=over_em,
+        emergency_triggered=next_em,
     )
     emit_capacity_event(
         tx,
@@ -821,11 +777,16 @@ def _commit_reconcile(
             "capacity_reconciled",
             {
                 "fault_state": next_state,
-                "unresolved_count": len(unresolved),
+                "unresolved_count": len(settled[4]),
                 "verified_actual": parsed.verified[0],
                 "verified_cumulative": cum,
             },
         ),
+    )
+    may_write = (
+        parsed.trusted
+        and not next_em
+        and next_state in {FAULT_STATE_HEALTHY, FAULT_STATE_DISCONNECTED}
     )
     return build_allocation(
         updated,
@@ -835,7 +796,7 @@ def _commit_reconcile(
             not still_reconcile,
             next_state,
             not still_reconcile,
-            parsed.trusted and not over_em,
+            may_write,
             False,
             count_parent_copy_writers(
                 tx.conn, parsed.owner_id, parsed.parent_id
@@ -853,7 +814,7 @@ def reconcile_capacity(
 ) -> Allocation:
     """Reconcile actual usage and clear fault only when proven healthy."""
     require_capacity_write_mode(tx.require_writable())
-    parsed = _parse_reconcile_input(owner_id, parent_id, options)
+    parsed = parse_reconcile_input(owner_id, parent_id, options)
     policy = require_policy(tx, parsed.owner_id, parsed.parent_id)
     settled = _settle_unknown_allocations(
         tx, parsed.owner_id, parsed.parent_id, parsed.actuals_map

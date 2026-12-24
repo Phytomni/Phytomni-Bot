@@ -6,10 +6,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import NamedTuple
 
 from ._capacity_models import (
     ALLOC_STATUS_DENIED,
+    ALLOC_STATUS_REALIZED,
+    ALLOC_STATUS_RECONCILE_REQUIRED,
+    ALLOC_STATUS_RELEASED,
+    ALLOC_STATUS_RESERVED,
+    ALLOC_STATUS_SETTLED_FAILED,
     FAULT_STATE_DISCONNECTED,
     FAULT_STATE_HEALTHY,
     FAULT_STATE_LIMIT_UNPROVEN,
@@ -32,10 +38,11 @@ from ._capacity_sql import (
     fetch_policy_row,
     update_policy_row,
 )
-from .records import Tx, require_non_empty_text
+from .records import Tx, require_non_empty_text, require_strict_non_neg_int
 
 __all__ = [
     "DenyFlags",
+    "ReconcileInput",
     "ViewFlags",
     "active_writers_for_demand",
     "build_allocation",
@@ -44,15 +51,102 @@ __all__ = [
     "check_fault_gates",
     "deny",
     "handle_existing_demand",
+    "parse_reconcile_input",
     "policy_spec_matches",
     "require_alloc",
     "require_policy",
+    "resolve_reconcile_state",
     "save_policy",
     "split_actual_for_row",
     "synthetic_policy",
     "try_auto_expand",
     "view_for_demand",
 ]
+
+
+class ReconcileInput(NamedTuple):
+    """Validated inputs for :func:`reconcile_capacity`."""
+
+    owner_id: str
+    parent_id: str
+    reconcile_key: str
+    verified: tuple[int, int, int]
+    trusted: bool
+    connected: bool
+    raw_cum: int | None
+    actuals_map: Mapping[str, int] | None
+
+
+def parse_reconcile_input(
+    owner_id: str, parent_id: str, options: Mapping[str, object]
+) -> ReconcileInput:
+    """Strictly parse reconciliation options without loose bool coercion."""
+    trusted = options.get("hard_limit_trusted", True)
+    connected = options.get("connected", True)
+    if not isinstance(trusted, bool):
+        raise CapacityError(
+            "invalid_bool", "hard_limit_trusted must be a bool"
+        )
+    if not isinstance(connected, bool):
+        raise CapacityError("invalid_bool", "connected must be a bool")
+    verified = (
+        require_strict_non_neg_int(
+            options.get("verified_actual"), "verified_actual"
+        ),
+        require_strict_non_neg_int(
+            options.get("verified_snapshot", 0), "verified_snapshot"
+        ),
+        require_strict_non_neg_int(
+            options.get("verified_delivery", 0), "verified_delivery"
+        ),
+    )
+    raw_cum = options.get("verified_cumulative")
+    clean_cum = (
+        None
+        if raw_cum is None
+        else require_strict_non_neg_int(raw_cum, "verified_cumulative")
+    )
+    raw_map = options.get("allocation_actuals")
+    actuals_map: Mapping[str, int] | None = (
+        raw_map if isinstance(raw_map, Mapping) else None
+    )
+    return ReconcileInput(
+        require_non_empty_text(owner_id, "owner_id"),
+        require_non_empty_text(parent_id, "parent_id"),
+        require_non_empty_text(options.get("reconcile_key"), "reconcile_key"),
+        verified,
+        trusted,
+        connected,
+        clean_cum,
+        actuals_map,
+    )
+
+
+def resolve_reconcile_state(
+    flags: tuple[bool, bool, bool, bool, bool],
+) -> tuple[str, bool, tuple[str, ...]]:
+    """Compute post-reconciliation fault state, flag, and reason tuple."""
+    has_unresolved, over_em, over_lim, connected, trusted = flags
+    still = (
+        has_unresolved or not (connected and trusted) or over_em or over_lim
+    )
+    if not trusted:
+        state = FAULT_STATE_LIMIT_UNPROVEN
+    elif not connected:
+        state = FAULT_STATE_DISCONNECTED
+    elif has_unresolved or over_em or over_lim:
+        state = FAULT_STATE_RECONCILE_REQUIRED
+    else:
+        state = FAULT_STATE_HEALTHY
+    if has_unresolved:
+        reasons: tuple[str, ...] = ("unresolved_allocations_remain",)
+    elif over_em:
+        reasons = ("emergency_limit_exceeded",)
+    elif over_lim:
+        reasons = ("capacity_limit_exceeded",)
+    else:
+        reasons = ()
+    return state, still, reasons
 
 
 class DenyFlags(NamedTuple):
@@ -309,7 +403,14 @@ def check_emergency(
     buckets: tuple[int, int, int],
     proof: CapacityProof,
 ) -> tuple[CapacityPolicy, Allocation | None]:
-    """Enforce physical emergency limit regardless of user quota toggle."""
+    """Enforce sticky physical emergency limit regardless of quota toggle."""
+    if policy.emergency_triggered:
+        return policy, deny(
+            policy,
+            demand,
+            "emergency_limit_exceeded",
+            DenyFlags(may_write=False, new_space=False),
+        )
     if policy.emergency_limit is None:
         return policy, None
     projected = policy.total_actual + policy.total_reserved + sum(buckets)
@@ -329,12 +430,72 @@ def check_emergency(
     return policy, None
 
 
+def _disconnected_outcome(
+    tx: Tx,
+    updated: CapacityPolicy,
+    demand: Demand,
+    existing_pair: tuple[AllocationRow | None, str],
+) -> Allocation:
+    existing_alloc, digest = existing_pair
+    active = {ALLOC_STATUS_RESERVED, ALLOC_STATUS_REALIZED}
+    if (
+        not demand.is_new_space
+        and existing_alloc is not None
+        and existing_alloc.request_digest == digest
+        and existing_alloc.status in active
+        and not updated.emergency_triggered
+    ):
+        flags = ViewFlags(
+            True,
+            existing_alloc.status,
+            False,
+            True,
+            existing_alloc.written,
+            count_parent_copy_writers(
+                tx.conn, demand.owner_id, demand.parent_id
+            ),
+            allocation_id=existing_alloc.allocation_id,
+            replayed=True,
+        )
+        return view_for_demand(updated, demand, flags)
+    inactive = (
+        not demand.is_new_space
+        and existing_alloc is not None
+        and existing_alloc.status not in active
+    )
+    if (
+        not demand.is_new_space
+        and existing_alloc is not None
+        and existing_alloc.request_digest != digest
+    ):
+        reason = "demand_key_conflict"
+    elif updated.emergency_triggered:
+        reason = "emergency_limit_exceeded"
+    elif inactive and existing_alloc is not None:
+        reason = f"allocation_{existing_alloc.status}"
+    else:
+        reason = "quota_disconnected"
+    return deny(
+        updated,
+        demand,
+        reason,
+        DenyFlags(
+            may_write=(
+                updated.hard_limit_trusted
+                and not updated.emergency_triggered
+                and not inactive
+            ),
+            new_space=False,
+        ),
+    )
+
+
 def check_fault_gates(
     tx: Tx,
     policy: CapacityPolicy,
     demand: Demand,
     proof: CapacityProof,
-    existing_alloc: AllocationRow | None,
+    existing_pair: tuple[AllocationRow | None, str],
 ) -> tuple[CapacityPolicy, Allocation | None]:
     """Enforce D31 fail-closed disconnection and unproven-limit gating."""
     if not policy.quota_enabled:
@@ -362,29 +523,8 @@ def check_fault_gates(
             and proof.hard_limit_trusted,
             reconcile_required=True,
         )
-        if not demand.is_new_space and existing_alloc is not None:
-            return updated, build_allocation(
-                updated,
-                demand.demand_key,
-                demand.kind,
-                ViewFlags(
-                    allowed=True,
-                    status=existing_alloc.status,
-                    new_space=False,
-                    may_write=True,
-                    written=existing_alloc.written,
-                    copy_writers=count_parent_copy_writers(
-                        tx.conn, demand.owner_id, demand.parent_id
-                    ),
-                    allocation_id=existing_alloc.allocation_id,
-                    replayed=True,
-                ),
-            )
-        return updated, deny(
-            updated,
-            demand,
-            "quota_disconnected",
-            DenyFlags(may_write=updated.hard_limit_trusted, new_space=False),
+        return updated, _disconnected_outcome(
+            tx, updated, demand, existing_pair
         )
     if policy.reconcile_required:
         return policy, deny(
@@ -395,6 +535,7 @@ def check_fault_gates(
                 may_write=(
                     policy.fault_state != FAULT_STATE_RECONCILE_REQUIRED
                     and policy.hard_limit_trusted
+                    and not policy.emergency_triggered
                 ),
                 new_space=False,
             ),
@@ -409,17 +550,33 @@ def handle_existing_demand(
     digest: str,
     existing: AllocationRow,
 ) -> Allocation:
-    """Replay matching idempotent demands or reject payload conflicts."""
+    """Replay matching active demands; reject conflicts and inactive rows."""
+    can_write = (
+        policy.hard_limit_trusted
+        and not policy.emergency_triggered
+        and policy.fault_state != FAULT_STATE_RECONCILE_REQUIRED
+    )
+    can_new = not policy.reconcile_required and not policy.emergency_triggered
     if existing.request_digest != digest:
         return deny(
             policy,
             demand,
             "demand_key_conflict",
-            DenyFlags(
-                may_write=policy.hard_limit_trusted
-                and not policy.emergency_triggered,
-                new_space=not policy.reconcile_required,
-            ),
+            DenyFlags(may_write=can_write, new_space=can_new),
+        )
+    if existing.status == ALLOC_STATUS_RECONCILE_REQUIRED:
+        return deny(
+            policy,
+            demand,
+            "capacity_reconcile_required",
+            DenyFlags(may_write=False, new_space=False),
+        )
+    if existing.status in {ALLOC_STATUS_RELEASED, ALLOC_STATUS_SETTLED_FAILED}:
+        return deny(
+            policy,
+            demand,
+            f"allocation_{existing.status}",
+            DenyFlags(may_write=False, new_space=can_new),
         )
     return view_for_demand(
         policy,
@@ -427,9 +584,8 @@ def handle_existing_demand(
         ViewFlags(
             allowed=True,
             status=existing.status,
-            new_space=not policy.reconcile_required,
-            may_write=policy.hard_limit_trusted
-            and not policy.emergency_triggered,
+            new_space=can_new,
+            may_write=can_write,
             written=existing.written,
             copy_writers=active_writers_for_demand(tx, demand),
             allocation_id=existing.allocation_id,

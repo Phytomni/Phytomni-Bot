@@ -112,9 +112,8 @@ _CREATE_GRANTS_DDL: Final[str] = (
     "CHECK (retransfer_required IN (0, 1)), "
     "original_delivery_closed INTEGER NOT NULL DEFAULT 0 "
     "CHECK (original_delivery_closed IN (0, 1)), "
-    "delivery_index INTEGER, "
-    "effective_at INTEGER, "
-    "failure_reason TEXT, "
+    "delivery_index INTEGER, effective_at INTEGER, failure_reason TEXT, "
+    "capacity_allocation_id TEXT, "
     "created_at INTEGER NOT NULL CHECK (created_at >= 0), "
     "updated_at INTEGER NOT NULL CHECK (updated_at >= created_at), "
     "UNIQUE (owner_id, parent_id, business_attempt, manifest_digest, "
@@ -190,7 +189,7 @@ _GRANT_COLS: Final[str] = (
     "debit_seq, status, auth_generation, finalized_at, evidence_verified_at, "
     "send_count, resend_count, retransfer_required, "
     "original_delivery_closed, delivery_index, effective_at, failure_reason, "
-    "created_at, updated_at"
+    "capacity_allocation_id, created_at, updated_at"
 )
 
 
@@ -226,6 +225,7 @@ class GrantRow(NamedTuple):
     failure_reason: str | None
     created_at: int
     updated_at: int
+    capacity_allocation_id: str | None = None
 
 
 class GrantInsert(NamedTuple):
@@ -242,6 +242,7 @@ class GrantInsert(NamedTuple):
     original_delivery_closed: bool
     delivery_index: int | None
     now: int
+    capacity_allocation_id: str | None = None
 
 
 class GrantUpdate(NamedTuple):
@@ -368,8 +369,9 @@ def _row_to_grant(row: tuple[object, ...]) -> GrantRow:
         delivery_index=int(str(row[26])) if row[26] is not None else None,
         effective_at=int(str(row[27])) if row[27] is not None else None,
         failure_reason=str(row[28]) if row[28] is not None else None,
-        created_at=int(str(row[29])),
-        updated_at=int(str(row[30])),
+        created_at=int(str(row[30])),
+        updated_at=int(str(row[31])),
+        capacity_allocation_id=None if row[29] is None else str(row[29]),
     )
 
 
@@ -482,7 +484,7 @@ def insert_grant_row(conn: sqlite3.Connection, spec: GrantInsert) -> None:
     k = spec.key
     conn.execute(
         f"INSERT INTO ge_late_delivery_grants ({_GRANT_COLS}) VALUES ("
-        + ", ".join("?" for _ in range(31))
+        + ", ".join("?" for _ in range(32))
         + ")",
         (
             spec.debit_id,
@@ -514,6 +516,7 @@ def insert_grant_row(conn: sqlite3.Connection, spec: GrantInsert) -> None:
             spec.delivery_index,
             None,
             None,
+            spec.capacity_allocation_id,
             spec.now,
             spec.now,
         ),

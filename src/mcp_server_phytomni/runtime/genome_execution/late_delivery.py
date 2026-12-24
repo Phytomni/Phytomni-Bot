@@ -60,7 +60,6 @@ from ._late_delivery_sql import (
     cas_debit_budget,
     emit_late_delivery_event,
     ensure_late_delivery_schema,
-    expire_overdue_grant_rows,
     fetch_budget_row,
     fetch_delivery_row,
     fetch_grant_by_id,
@@ -82,9 +81,13 @@ from ._late_delivery_views import (
     check_live_grant_guards,
     denied_grant,
     effective_delivery_grant,
+    ensure_grant_capacity_column,
+    expire_and_release_overdue_grants,
     expire_grant,
     grant_from_row,
+    realize_grant_capacity_id,
     release_grant_capacity,
+    release_grant_capacity_id,
     remaining_for,
     require_grant_and_bounds,
     require_writable_setup,
@@ -155,6 +158,7 @@ class _EffectiveCommit(NamedTuple):
 def _setup(tx: Tx, now: object) -> int:
     clean_now = require_writable_setup(tx, now)
     ensure_late_delivery_schema(tx.conn)
+    ensure_grant_capacity_column(tx)
     return clean_now
 
 
@@ -222,6 +226,9 @@ def _persist_debited_grant(
             ),
             delivery_index=ctx.delivery_index if ctx is not None else None,
             now=meta.now,
+            capacity_allocation_id=(
+                cap_alloc.allocation_id if cap_alloc is not None else None
+            ),
         ),
     )
     emit_late_delivery_event(
@@ -271,7 +278,7 @@ def debit(
     remaining = remaining_for(tx, key, bounds)
     if mismatch is not None:
         return denied_grant(key, bounds, remaining, mismatch)
-    expire_overdue_grant_rows(tx.conn, scope_from_key(key), clean_now)
+    expire_and_release_overdue_grants(tx, scope_from_key(key), clean_now)
     existing = check_existing_delivery_or_grant(
         tx, key, bounds, remaining, clean_now
     )
@@ -415,6 +422,7 @@ def settle_grant_failed(
             clean_now,
         ),
     )
+    release_grant_capacity_id(tx, row.capacity_allocation_id)
     updated = row._replace(
         status=GRANT_STATUS_FAILED_SETTLED, failure_reason=clean_reason
     )
@@ -447,6 +455,7 @@ def _commit_effective(
             spec.clean_now,
         ),
     )
+    realize_grant_capacity_id(tx, row.capacity_allocation_id)
     upsert_delivery_row(
         tx.conn,
         DeliveryRecord(
@@ -754,7 +763,7 @@ def reconcile_late_delivery(
 def expire_overdue_grants(tx: Tx, scope: ParentScope, now: int) -> int:
     """Expire all un-effective grants once ``now`` reaches ``cutoff_utc``."""
     clean_now = _setup(tx, now)
-    return expire_overdue_grant_rows(tx.conn, scope, clean_now)
+    return expire_and_release_overdue_grants(tx, scope, clean_now)
 
 
 def scan_unsent_deliveries(
@@ -762,7 +771,7 @@ def scan_unsent_deliveries(
 ) -> tuple[Grant, ...]:
     """Expire overdue grants and return prioritized persisted grant views."""
     clean_now = _setup(tx, now)
-    expire_overdue_grant_rows(tx.conn, scope, clean_now)
+    expire_and_release_overdue_grants(tx, scope, clean_now)
     budget = fetch_budget_row(tx.conn, scope)
     if budget is None:
         return ()

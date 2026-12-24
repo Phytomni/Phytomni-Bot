@@ -9,7 +9,9 @@ from __future__ import annotations
 import sqlite3
 from typing import Final, NamedTuple
 
+from ._capacity_models import validate_proof
 from ._references_models import (
+    DEFAULT_DELEGATION_SCOPES,
     PIN_STATE_ACTIVE,
     PIN_STATE_RELEASED,
     ArtifactRow,
@@ -21,6 +23,7 @@ from ._references_models import (
     Ref,
     artifact_insert_params,
     decode_str_tuple,
+    is_authorized_for_row,
 )
 from .admission_record import Parent
 from .capacity import (
@@ -501,25 +504,72 @@ def is_evidence_preserved_safe(
     )
 
 
-def check_copy_artifact_state(
-    tx: Tx, artifact_id: str, logical_version: int, file_version: int
+def _has_active_parent_pin(
+    conn: sqlite3.Connection, parent: Parent, art: ArtifactRow
+) -> bool:
+    if not table_exists(conn, "ge_reference_pins"):
+        return False
+    row = conn.execute(
+        "SELECT 1 FROM ge_reference_pins "
+        "WHERE owner_id = ? AND parent_id = ? AND artifact_id = ? "
+        "AND logical_version = ? AND file_version = ? AND state = ? LIMIT 1",
+        (
+            parent.owner_id,
+            parent.id,
+            art.artifact_id,
+            art.logical_version,
+            art.file_version,
+            PIN_STATE_ACTIVE,
+        ),
+    ).fetchone()
+    return row is not None
+
+
+def _check_artifact_access(
+    tx: Tx, parent: Parent, art: ArtifactRow
 ) -> str | None:
-    """Return a rejection code if an existing artifact cannot be copied."""
+    pinned = _has_active_parent_pin(tx.conn, parent, art)
+    auth = pinned or is_authorized_for_row(
+        art,
+        parent.owner_id,
+        include_delegated=True,
+        allowed_scopes=DEFAULT_DELEGATION_SCOPES,
+    )
+    checks = (
+        (not auth, "unauthorized_ref"),
+        (not pinned and art.deleted_at is not None, "artifact_deleted"),
+        (not pinned and not art.available, "artifact_unavailable"),
+        (art.contaminated, "artifact_contaminated"),
+        (
+            is_artifact_frozen_safe(
+                tx,
+                artifact_id=art.artifact_id,
+                content_digest=art.content_digest,
+                owner_id=art.owner_id,
+            ),
+            "artifact_frozen_by_hold",
+        ),
+    )
+    return next((code for bad, code in checks if bad), None)
+
+
+def check_copy_artifact_state(
+    tx: Tx, parent: Parent, copy_need: CopyNeed
+) -> str | None:
+    """Verify parent acceptance, artifact auth, digest, deletion, and holds."""
+    if not parent.accepted or not parent.owner_id or not parent.id:
+        return "parent_not_accepted"
     art = fetch_artifact_row(
-        tx.conn, artifact_id, logical_version, file_version
+        tx.conn,
+        copy_need.artifact_id,
+        copy_need.logical_version,
+        copy_need.file_version,
     )
     if art is None:
-        return None
-    if art.contaminated:
-        return "artifact_contaminated"
-    if is_artifact_frozen_safe(
-        tx,
-        artifact_id=art.artifact_id,
-        content_digest=art.content_digest,
-        owner_id=art.owner_id,
-    ):
-        return "artifact_frozen_by_hold"
-    return None
+        return "artifact_version_not_found"
+    if art.content_digest != copy_need.content_digest:
+        return "content_digest_mismatch"
+    return _check_artifact_access(tx, parent, art)
 
 
 def _to_copy_outcome(alloc: Allocation) -> CopyOutcome:
@@ -540,26 +590,21 @@ def reserve_copy_need_in_tx(
     parent: Parent,
     copy_need: CopyNeed,
     spec: tuple[int, str, str, str],
-    proof: CapacityProof | None,
+    proof: object,
 ) -> CopyOutcome:
-    """Validate artifact state and atomically reserve copy capacity."""
+    """Validate proof and artifact state, then reserve copy capacity."""
     copy_bytes, copy_slot_key, demand_key, access_mode = spec
     conn = tx.require_writable()
     ensure_references_schema(conn)
     ensure_capacity_schema(conn)
+    checked_proof = validate_proof(CapacityProof() if proof is None else proof)
     if access_mode not in {"read_only", "copy_needed"}:
         return CopyOutcome(
             False, False, 0, None, 0, 0, False, ("invalid_access_mode",)
         )
-    if access_mode == "copy_needed":
-        err = check_copy_artifact_state(
-            tx,
-            copy_need.artifact_id,
-            copy_need.logical_version,
-            copy_need.file_version,
-        )
-        if err is not None:
-            return CopyOutcome(False, False, 0, None, 0, 0, False, (err,))
+    err = check_copy_artifact_state(tx, parent, copy_need)
+    if err is not None:
+        return CopyOutcome(False, False, 0, None, 0, 0, False, (err,))
     is_ro = access_mode == "read_only"
     demand = Demand(
         parent.owner_id,
@@ -570,7 +615,7 @@ def reserve_copy_need_in_tx(
         copy_slot_key=copy_slot_key,
         read_only=is_ro,
     )
-    return _to_copy_outcome(allocate(tx, demand, proof or CapacityProof()))
+    return _to_copy_outcome(allocate(tx, demand, checked_proof))
 
 
 def settle_copy_need_in_tx(

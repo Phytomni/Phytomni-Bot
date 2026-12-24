@@ -79,7 +79,6 @@ from ._references_sql import (
     settle_copy_need_in_tx,
 )
 from .admission_record import Parent, get_parent
-from .capacity import CapacityProof
 from .exit_obligations import table_exists
 from .ledger import get_aggregate_version, record
 from .records import (
@@ -731,8 +730,6 @@ def reserve_copy_need(
     **options: Unpack[CopyReserveOptions],
 ) -> CopyOutcome:
     """Reserve copy capacity atomically before writing a reference copy."""
-    raw_proof = options.get("proof")
-    proof = raw_proof if isinstance(raw_proof, CapacityProof) else None
     return reserve_copy_need_in_tx(
         tx,
         parent,
@@ -747,7 +744,7 @@ def reserve_copy_need(
             require_non_empty_text(options.get("demand_key"), "demand_key"),
             str(options.get("access_mode", ACCESS_COPY_NEEDED)),
         ),
-        proof,
+        options.get("proof"),
     )
 
 

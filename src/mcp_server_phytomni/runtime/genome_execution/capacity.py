@@ -526,7 +526,7 @@ def allocate(tx: Tx, demand: Demand, proof: CapacityProof) -> Allocation:
             else _persist_allocation(tx, policy, clean_demand, buckets, None)
         )
     policy, fault_reply = check_fault_gates(
-        tx, policy, clean_demand, clean_proof, existing
+        tx, policy, clean_demand, clean_proof, (existing, digest)
     )
     if fault_reply is not None:
         return fault_reply

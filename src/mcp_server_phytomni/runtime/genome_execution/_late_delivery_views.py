@@ -35,6 +35,7 @@ from ._late_delivery_models import (
     Grant,
     LateDeliveryContext,
     LateDeliveryError,
+    ParentScope,
     delivery_priority,
     scope_from_key,
     validate_now,
@@ -43,6 +44,7 @@ from ._late_delivery_sql import (
     GrantRow,
     GrantUpdate,
     PolicyBounds,
+    expire_overdue_grant_rows,
     fetch_budget_row,
     fetch_delivery_row,
     fetch_grant_by_id,
@@ -56,11 +58,12 @@ from ._publication_models import REF_VISIBILITY_VISIBLE, RunKey
 from ._publication_sql import RefWrite, upsert_publication_ref
 from .capacity import (
     Allocation,
+    realize,
     release_allocation,
     reserve_late_delivery_capacity,
 )
 from .exit_obligations import table_exists
-from .records import Tx, require_non_empty_text
+from .records import Tx, deterministic_id, require_non_empty_text
 from .result_revision import list_readback_evidence
 
 __all__ = [
@@ -72,12 +75,16 @@ __all__ = [
     "check_existing_delivery_or_grant",
     "check_live_grant_guards",
     "denied_grant",
+    "ensure_grant_capacity_column",
     "effective_delivery_grant",
+    "expire_and_release_overdue_grants",
     "expire_grant",
     "grant_from_row",
     "make_grant",
+    "realize_grant_capacity_id",
     "remaining_for",
     "release_grant_capacity",
+    "release_grant_capacity_id",
     "require_grant_and_bounds",
     "require_writable_setup",
     "reserve_grant_capacity",
@@ -349,6 +356,7 @@ def cancel_or_expire_grant(
         row.debit_id,
         GrantUpdate(status, row.send_count, None, reason, now),
     )
+    release_grant_capacity_id(tx, row.capacity_allocation_id)
     updated = row._replace(status=status, failure_reason=reason)
     return grant_from_row(
         updated,
@@ -410,21 +418,61 @@ def _pre_gate_error(
     return check_live_quota_seam(tx, key, ctx, bounds.quota_enabled)
 
 
+def ensure_grant_capacity_column(tx: Tx) -> None:
+    """Add ``capacity_allocation_id`` to pre-existing grant tables safely."""
+    if not table_exists(tx.conn, "ge_late_delivery_grants"):
+        return
+    cols = {
+        str(row[1])
+        for row in tx.conn.execute(
+            "PRAGMA table_info(ge_late_delivery_grants)"
+        ).fetchall()
+    }
+    if "capacity_allocation_id" not in cols:
+        tx.conn.execute(
+            "ALTER TABLE ge_late_delivery_grants "
+            "ADD COLUMN capacity_allocation_id TEXT"
+        )
+
+
+def _capacity_demand_key(key: DeliveryKey, seq: int) -> str:
+    return deterministic_id(
+        "ldc",
+        {
+            "action_kind": key.action_kind,
+            "business_attempt": key.business_attempt,
+            "category": key.category,
+            "child_id": key.child_id,
+            "debit_seq": seq,
+            "group_digest": key.group_digest,
+            "group_id": key.group_id,
+            "group_revision": key.group_revision,
+            "manifest_digest": key.manifest_digest,
+            "owner_id": key.owner_id,
+            "parent_id": key.parent_id,
+            "revision_id": key.revision_id or "",
+            "source": key.source,
+            "target": key.target,
+        },
+    )
+
+
 def reserve_grant_capacity(
     tx: Tx,
     key: DeliveryKey,
     ctx: LateDeliveryContext | None,
 ) -> tuple[Allocation | None, str | None, int]:
-    """Reserve delivery space before debiting the shared attempt budget."""
+    """Reserve delivery space only when budget remains under its cap."""
     current = fetch_budget_row(tx.conn, scope_from_key(key))
+    if current is not None and current.used_attempts >= current.max_attempts:
+        return None, "budget_exhausted", current.remaining_attempts
     seq = (current.used_attempts + 1) if current is not None else 1
     rem = current.remaining_attempts if current is not None else 0
     delivery_bytes = ctx.delivery_bytes if ctx is not None else 0
-    demand_key = f"ld:{key.parent_id}:s{seq}:{key.target}:{key.group_id}"
     alloc = reserve_late_delivery_capacity(
         tx,
         (key.owner_id, key.parent_id, key.child_id),
-        demand_key,
+        _capacity_demand_key(key, seq),
         delivery_bytes,
     )
     if alloc is None or alloc.allowed:
@@ -447,6 +495,50 @@ def release_grant_capacity(tx: Tx, alloc: Allocation | None) -> None:
     """Release an unused delivery reservation when budget CAS fails."""
     if alloc is not None and alloc.allocation_id is not None:
         release_allocation(tx, alloc.allocation_id)
+
+
+def release_grant_capacity_id(tx: Tx, allocation_id: str | None) -> None:
+    """Release a persisted grant's reserved delivery allocation if present."""
+    if allocation_id is not None and table_exists(
+        tx.conn, "ge_capacity_allocations"
+    ):
+        release_allocation(tx, allocation_id)
+
+
+def realize_grant_capacity_id(tx: Tx, allocation_id: str | None) -> None:
+    """Realize a persisted grant's reserved delivery allocation once."""
+    if allocation_id is not None and table_exists(
+        tx.conn, "ge_capacity_allocations"
+    ):
+        realize(tx, allocation_id)
+
+
+def expire_and_release_overdue_grants(
+    tx: Tx, scope: ParentScope, now: int
+) -> int:
+    """Expire overdue grants and release all linked capacity reservations."""
+    budget = fetch_budget_row(tx.conn, scope)
+    alloc_ids: list[str] = []
+    if (
+        budget is not None
+        and now >= budget.cutoff_utc
+        and table_exists(tx.conn, "ge_late_delivery_grants")
+    ):
+        rows = tx.conn.execute(
+            "SELECT capacity_allocation_id FROM ge_late_delivery_grants "
+            "WHERE owner_id = ? AND parent_id = ? AND business_attempt = ? "
+            "AND manifest_digest = ? AND status IN (?, ?, ?) "
+            "AND capacity_allocation_id IS NOT NULL",
+            (
+                *scope,
+                *sorted(UNRESOLVED_GRANT_STATUSES),
+            ),
+        ).fetchall()
+        alloc_ids = [str(r[0]) for r in rows]
+    count = expire_overdue_grant_rows(tx.conn, scope, now)
+    for alloc_id in alloc_ids:
+        release_grant_capacity_id(tx, alloc_id)
+    return count
 
 
 def run_pre_debit_guards(
