@@ -32,6 +32,7 @@ from .deep_genome_store import (
     snapshot_to_public_dict,
 )
 from .fingerprint_jobs import mark_job_terminal
+from .genome_execution.recovery import check_command_eligibility_if_initialized
 from .live_tasks import is_live_running
 from .sqlite import sqlite_transaction
 from .task_manager import TaskManager, resolve_tasks_db_path
@@ -357,6 +358,23 @@ def _task_input_fingerprint(db_path: str, task_id: str) -> str | None:
     return row[0].strip()
 
 
+def _task_owner_and_run_id(db_path: str, task_id: str) -> tuple[str, str]:
+    """Return persisted ``(user_id, run_id)`` for eligibility gating."""
+    try:
+        with sqlite_transaction(db_path) as connection:
+            row = connection.execute(
+                "SELECT user_id, run_id FROM tasks WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+    except sqlite3.Error:
+        return "", ""
+    if row is None:
+        return "", ""
+    owner = row[0].strip() if isinstance(row[0], str) else ""
+    run_id = row[1].strip() if isinstance(row[1], str) else ""
+    return owner, run_id
+
+
 async def _fetch_live_task_log(probe_id: str, config: AnalystConfig) -> object:
     """Fetch one task log best-effort; a miss is not a hard failure."""
     try:
@@ -404,6 +422,26 @@ async def _relaunch_research_memory(
         )
 
 
+def _memory_relaunch_blocked(db_path: str, task_key: str) -> bool:
+    """Return True when the unified eligibility gate blocks relaunch."""
+    owner_ref, run_id = _task_owner_and_run_id(db_path, task_key)
+    elig = check_command_eligibility_if_initialized(
+        db_path,
+        owner_ref=owner_ref,
+        execution_id=task_key,
+        command_kind="delayed_message",
+        run_id=run_id,
+    )
+    if elig.ok:
+        return False
+    logger.warning(
+        "reconcile: memory-class relaunch blocked for %s reason=%s",
+        task_key,
+        elig.reason,
+    )
+    return True
+
+
 async def _hide_memory_class_failure(request: _HideRequest) -> bool:
     """Hide a memory-class FAILED live status for Analyst/Research.
 
@@ -431,6 +469,10 @@ async def _hide_memory_class_failure(request: _HideRequest) -> bool:
     if next_compute_resource(current_tier) is None:
         return False
     if not is_memory_class_failure(live, log_payload):
+        return False
+    if _memory_relaunch_blocked(
+        manager.db_path, str(result.get("task_id") or probe_id)
+    ):
         return False
     _mark_fingerprint_from_live(
         manager.db_path,

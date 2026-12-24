@@ -245,6 +245,13 @@ from .records import (
     validate_event,
     validate_intent,
 )
+from .recovery import (
+    Event as RecoveryEvent,
+)
+from .recovery import (
+    Receipt as RecoveryReceipt,
+)
+from .recovery import reconcile
 from .references import (
     ACCESS_COPY_NEEDED,
     ACCESS_READ_ONLY,
@@ -633,7 +640,9 @@ __all__ = [
     "QualificationProof",
     "QuarantineEntry",
     "Receipt",
+    "RecoveryEvent",
     "RecoveryPlan",
+    "RecoveryReceipt",
     "RecoveryState",
     "RenameRequest",
     "Restore",
@@ -776,6 +785,7 @@ __all__ = [
     "prebind",
     "project_remote_timeout",
     "qualify",
+    "reconcile",
     "record",
     "record_accepted_instance",
     "record_observation",

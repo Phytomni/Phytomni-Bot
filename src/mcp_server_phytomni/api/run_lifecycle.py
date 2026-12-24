@@ -37,6 +37,15 @@ from ..runtime.conversation_context.store import ConversationContextStore
 from ..runtime.deep_genome_store import DeepGenomeStore
 from ..runtime.deep_genome_store_projection import snapshot_to_canonical_result
 from ..runtime.execution_event_producers import emit_run_settlement
+from ..runtime.genome_execution.exit_obligations import ExitObligation
+from ..runtime.genome_execution.recovery import (
+    Receipt as GenomeRecoveryReceipt,
+)
+from ..runtime.genome_execution.recovery import (
+    check_command_eligibility_if_initialized,
+    sweep_pending_exits_if_initialized,
+    sweep_target_recovery_if_initialized,
+)
 from ..runtime.genome_execution.retention import (
     Cleanup as GenomeRetentionCleanup,
 )
@@ -80,7 +89,9 @@ __all__ = [
     "run_record_to_dict",
     "schedule_run_gc",
     "stamp_remote_request_info",
+    "sweep_genome_pending_exits_best_effort",
     "sweep_genome_retention_best_effort",
+    "sweep_genome_target_recovery_best_effort",
 ]
 
 
@@ -311,6 +322,8 @@ def purge_expired_runs_best_effort(
             "conversation context TTL purge failed: %s",
             exc.__class__.__name__,
         )
+    sweep_genome_pending_exits_best_effort(db_path=path, logger=logger)
+    sweep_genome_target_recovery_best_effort(db_path=path, logger=logger)
 
 
 async def purge_expired_runs_best_effort_async(
@@ -370,6 +383,54 @@ def sweep_genome_retention_best_effort(
     except _RUN_GC_CAUGHT as exc:
         logger.warning(
             "genome retention sweep failed: %s", exc.__class__.__name__
+        )
+        return ()
+
+
+def sweep_genome_pending_exits_best_effort(
+    *,
+    db_path: str | None = None,
+    now: int | None = None,
+    probe_instances: Callable[[ExitObligation], tuple[str, ...]] | None = None,
+    stop_callback: (
+        Callable[[ExitObligation, tuple[str, ...]], bool] | None
+    ) = None,
+    logger: logging.Logger = _LOGGER,
+) -> tuple[GenomeRecoveryReceipt, ...]:
+    """Sweep durable exit obligations independently of parent or outbox."""
+    ts = int(datetime.now(UTC).timestamp()) if now is None else now
+    try:
+        return sweep_pending_exits_if_initialized(
+            _database_path(db_path),
+            now=ts,
+            probe_instances=probe_instances,
+            stop_callback=stop_callback,
+        )
+    except _RUN_GC_CAUGHT as exc:
+        logger.warning("genome exit sweep failed: %s", exc.__class__.__name__)
+        return ()
+
+
+def sweep_genome_target_recovery_best_effort(
+    *,
+    db_path: str | None = None,
+    now: int | None = None,
+    worker_id: str = "recovery-lifecycle",
+    generation: int = 1,
+    logger: logging.Logger = _LOGGER,
+) -> tuple[GenomeRecoveryReceipt, ...]:
+    """Sweep unresolved target publications and overdue late deliveries."""
+    ts = int(datetime.now(UTC).timestamp()) if now is None else now
+    try:
+        return sweep_target_recovery_if_initialized(
+            _database_path(db_path),
+            now=ts,
+            worker_id=worker_id,
+            generation=generation,
+        )
+    except _RUN_GC_CAUGHT as exc:
+        logger.warning(
+            "genome target recovery sweep failed: %s", exc.__class__.__name__
         )
         return ()
 
@@ -665,6 +726,16 @@ async def retry_owner_delivery(
     if delivery.status == "pending":
         return _public_result_delivery(delivery)
     if delivery.status != "failed":
+        raise HTTPException(status_code=409, detail="delivery retry conflict")
+    elig = check_command_eligibility_if_initialized(
+        _database_path(db_path),
+        owner_ref=owner,
+        execution_id=run_id,
+        run_id=run_id,
+        command_kind="manual_retry",
+        now=int(datetime.now(UTC).timestamp()),
+    )
+    if not elig.ok:
         raise HTTPException(status_code=409, detail="delivery retry conflict")
 
     if not delivery.retryable:

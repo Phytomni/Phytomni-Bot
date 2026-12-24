@@ -36,6 +36,11 @@ from .execution_runtime_contracts import (
     DriverOutcome,
     ExecutionCommand,
 )
+from .genome_execution.recovery import (
+    gate_command_dispatch,
+    sweep_pending_exits_if_initialized,
+    sweep_target_recovery_if_initialized,
+)
 from .sqlite import sqlite_transaction
 
 _LOGGER = logging.getLogger(__name__)
@@ -477,6 +482,18 @@ async def _reconcile_provably_unstarted(
             now=now,
         )
     if fenced.provably_unstarted:
+        blocked = await asyncio.to_thread(
+            gate_command_dispatch,
+            db_path,
+            (claim.owner_ref, claim.execution_id),
+            claim.command,
+            "delayed_message",
+            now=int(now.timestamp()),
+        )
+        if blocked is not None:
+            return await _defer_ambiguous_reconcile(
+                queue, claim, db_path, code=blocked
+            )
         assert fenced.conversation_key is not None
         assert fenced.turn_id is not None
         redispatched = await asyncio.to_thread(
@@ -503,20 +520,38 @@ async def _defer_ambiguous_reconcile(
     queue: SQLiteExecutionCommandQueueV2,
     claim: ClaimedReconcileCommand,
     db_path: str,
+    code: str = "reconcile_ambiguous",
 ) -> ReconcileDisposition:
     await asyncio.to_thread(
         _mark_reconcile_degraded,
         db_path,
         claim,
-        "reconcile_ambiguous",
+        code,
     )
     await asyncio.to_thread(
         queue.reschedule_reconcile,
         claim,
-        code="reconcile_ambiguous",
+        code=code,
         delay_seconds=_backoff(claim.reconcile_attempt),
     )
     return ReconcileDisposition.DEFERRED
+
+
+def _run_background_sweeps(db_path: str) -> None:
+    """Independently sweep durable exits and target recovery records."""
+    now_ts = int(datetime.now(UTC).timestamp())
+    try:
+        sweep_pending_exits_if_initialized(db_path, now=now_ts)
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        _LOGGER.warning(
+            "Pending exit sweep failed error_type=%s", type(exc).__name__
+        )
+    try:
+        sweep_target_recovery_if_initialized(db_path, now=now_ts)
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        _LOGGER.warning(
+            "Target recovery sweep failed error_type=%s", type(exc).__name__
+        )
 
 
 async def run_execution_command_reconciler(
@@ -529,6 +564,7 @@ async def run_execution_command_reconciler(
     SQLiteExecutionReservationRepository(db_path)
     queue = SQLiteExecutionCommandQueueV2(db_path)
     worker_id = IdFactory().new_id("worker", "reconcile")
+    await asyncio.to_thread(_run_background_sweeps, db_path)
     while not stop.is_set():
         disposition = await reconcile_one_execution_command(
             queue=queue,
@@ -536,6 +572,7 @@ async def run_execution_command_reconciler(
             db_path=db_path,
         )
         if disposition is ReconcileDisposition.IDLE:
+            await asyncio.to_thread(_run_background_sweeps, db_path)
             with suppress(TimeoutError):
                 await asyncio.wait_for(stop.wait(), timeout=poll_seconds)
 

@@ -42,6 +42,7 @@ from .execution_runtime_contracts import (
     DriverOutcome,
     ExecutionCommand,
 )
+from .genome_execution.recovery import gate_command_dispatch
 from .request_context import request_context
 from .sqlite import sqlite_transaction
 
@@ -782,18 +783,19 @@ async def _reject_invalid_command(
     queue: SQLiteExecutionCommandQueueV2,
     claim: ClaimedExecutionCommand,
     db_path: str,
+    code: str = "invalid_command",
 ) -> None:
     settled = await asyncio.to_thread(
         _terminalize_admitted_dispatch_failure,
         db_path=db_path,
         claim=claim,
-        code="invalid_command",
+        code=code,
     )
     if settled:
         await asyncio.to_thread(
             queue.reject,
             claim,
-            code="invalid_command",
+            code=code,
             boundary_state=InvocationBoundary.NOT_ENTERED,
         )
         return
@@ -916,6 +918,19 @@ async def dispatch_one_execution_command(
             queue=queue,
             claim=claim,
             db_path=db_path,
+        )
+        return True
+    owner_exec = (claim.owner_ref, claim.execution_id)
+    blocked = await asyncio.to_thread(
+        gate_command_dispatch,
+        db_path,
+        owner_exec,
+        claim.command,
+        now=int(datetime.now(UTC).timestamp()),
+    )
+    if blocked is not None:
+        await _reject_invalid_command(
+            queue=queue, claim=claim, db_path=db_path, code=blocked
         )
         return True
     try:
