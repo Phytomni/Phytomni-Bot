@@ -100,10 +100,10 @@ def _make_parent(ledger: GenomeLedger, **opts: Any) -> Parent:
     req = Request(
         owner_id=str(opts.get("owner_id", "owner-a")),
         request_key=str(opts.get("request_key", "req-qual-1")),
-        submission_id="sub-1",
+        submission_id=str(opts.get("submission_id", "sub-1")),
         attempt_index=0,
         execution_id=str(opts.get("execution_id", "exec-parent-1")),
-        run_id="run-1",
+        run_id=str(opts.get("run_id", "run-1")),
         request_kind="initial_submission",
         intent_summary="analyze gene expression",
         intent_rule_version="intent-1.0.0",

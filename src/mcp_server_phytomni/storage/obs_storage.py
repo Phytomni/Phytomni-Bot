@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple, TypedDict, Unpack
@@ -402,28 +403,41 @@ def read_verified_object_snapshot(
     )
 
 
-def _stream_copy_fd(source: Path, tmp_path: Path) -> tuple[int, str]:
-    src_fd = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+def _stream_copy_fd(
+    source: Path,
+    dst_fd: int,
+    expected_phys: str,
+    *,
+    allow_symlink: bool,
+    allow_hardlink: bool,
+) -> tuple[int, str]:
+    flags = (
+        os.O_RDONLY
+        | (0 if allow_symlink else getattr(os, "O_NOFOLLOW", 0))
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    src_fd = os.open(source, flags)
     try:
-        dst_fd = os.open(
-            tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
-        )
-        try:
-            digest = hashlib.sha256()
-            written = 0
-            while chunk := os.read(src_fd, _HASH_CHUNK_SIZE):
-                view = memoryview(chunk)
-                while view:
-                    step = os.write(dst_fd, view)
-                    if step <= 0:
-                        raise VerifiedReadError("write_failed", source.name)
-                    view = view[step:]
-                digest.update(chunk)
-                written += len(chunk)
-            os.fsync(dst_fd)
-            return written, f"sha256:{digest.hexdigest()}"
-        finally:
-            os.close(dst_fd)
+        fst = os.fstat(src_fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise VerifiedReadError("not_regular_file", source.name)
+        if not allow_hardlink and fst.st_nlink > 1:
+            raise VerifiedReadError("hardlink_forbidden", source.name)
+        if f"fs:{fst.st_dev}:{fst.st_ino}" != expected_phys:
+            raise VerifiedReadError("unstable_read", source.name)
+        digest = hashlib.sha256()
+        written = 0
+        while chunk := os.read(src_fd, _HASH_CHUNK_SIZE):
+            view = memoryview(chunk)
+            while view:
+                step = os.write(dst_fd, view)
+                if step <= 0:
+                    raise VerifiedReadError("write_failed", source.name)
+                view = view[step:]
+            digest.update(chunk)
+            written += len(chunk)
+        os.fsync(dst_fd)
+        return written, f"sha256:{digest.hexdigest()}"
     finally:
         os.close(src_fd)
 
@@ -431,33 +445,51 @@ def _stream_copy_fd(source: Path, tmp_path: Path) -> tuple[int, str]:
 def _copy_to_immutable_target(
     source: Path,
     dest_dir: Path,
-    expected_digest: str,
-    expected_size: int,
+    src_snap: VerifiedObjectSnapshot,
+    *,
+    allow_symlink: bool,
+    allow_hardlink: bool,
 ) -> Path:
     dest_dir.mkdir(parents=True, exist_ok=True)
-    hex_digest = expected_digest.removeprefix("sha256:")
+    hex_digest = src_snap.sha256.removeprefix("sha256:")
     final_path = dest_dir / f"{hex_digest}.frozen"
-    tmp_path = dest_dir / f".{hex_digest}.{os.getpid()}.tmp"
-    written, got_digest = _stream_copy_fd(source, tmp_path)
-    if written != expected_size or got_digest != expected_digest:
-        tmp_path.unlink(missing_ok=True)
-        raise VerifiedReadError("unstable_read", source.name)
-    os.chmod(tmp_path, 0o444)
-    if final_path.exists():
-        tmp_path.unlink(missing_ok=True)
-        existing = read_verified_object_snapshot(
-            final_path, authorized_root=dest_dir, read_twice=False
-        )
-        if (
-            existing.sha256 != expected_digest
-            or existing.size_bytes != expected_size
-        ):
-            raise VerifiedReadError(
-                "immutable_target_conflict", final_path.name
+    dst_fd, tmp_name = tempfile.mkstemp(
+        dir=dest_dir, prefix=f".{hex_digest}.", suffix=".tmp"
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            written, got_digest = _stream_copy_fd(
+                source,
+                dst_fd,
+                src_snap.physical_object_id,
+                allow_symlink=allow_symlink,
+                allow_hardlink=allow_hardlink,
             )
+        finally:
+            os.close(dst_fd)
+        if written != src_snap.size_bytes or got_digest != src_snap.sha256:
+            raise VerifiedReadError("unstable_read", source.name)
+        os.chmod(tmp_path, 0o444)
+        try:
+            os.link(tmp_path, final_path)
+        except FileExistsError:
+            existing = read_verified_object_snapshot(
+                final_path,
+                authorized_root=dest_dir,
+                allow_hardlink=True,
+                read_twice=False,
+            )
+            if (
+                existing.sha256 != src_snap.sha256
+                or existing.size_bytes != src_snap.size_bytes
+            ):
+                raise VerifiedReadError(
+                    "immutable_target_conflict", final_path.name
+                ) from None
         return final_path
-    os.replace(tmp_path, final_path)
-    return final_path
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def freeze_verified_file(
@@ -476,7 +508,11 @@ def freeze_verified_file(
         expected_sha256=options.get("expected_sha256"),
     )
     frozen_path = _copy_to_immutable_target(
-        Path(source), Path(dest_dir), src_snap.sha256, src_snap.size_bytes
+        Path(source),
+        Path(dest_dir),
+        src_snap,
+        allow_symlink=bool(options.get("allow_symlink", False)),
+        allow_hardlink=bool(options.get("allow_hardlink", False)),
     )
     frozen_snap = read_verified_object_snapshot(
         frozen_path, authorized_root=dest_dir, read_twice=False

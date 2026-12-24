@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,7 +41,12 @@ from mcp_server_phytomni.runtime.genome_execution import (
 from mcp_server_phytomni.runtime.genome_execution import (
     qualification as qual_mod,
 )
-from mcp_server_phytomni.runtime.genome_execution.incidents import contain
+from mcp_server_phytomni.runtime.genome_execution.incidents import (
+    BlastRadiusGraph,
+    ContainmentOptions,
+    contain,
+    ensure_incidents_schema,
+)
 from mcp_server_phytomni.runtime.genome_execution.qualification import (
     CutoffEvidence,
     QualificationContext,
@@ -623,7 +629,7 @@ def _check_purpose_mismatches(c_t: Any, p_t: Any, parent: Any) -> None:
         (
             c_t._replace(declared_purpose=None),
             p_t._replace(authorized_purpose=None),
-            "missing_purpose",
+            "missing_independent_purpose",
         ),
         (
             c_t._replace(declared_purpose="scientific_data"),
@@ -707,3 +713,214 @@ def test_qualification_checks_exclusions_purpose_and_toctou_edges(
     assert "history_excluded" in qualify(c_in_h, None, parent).reason_codes
     _check_purpose_mismatches(c_t, p_t, parent)
     _check_fallbacks_and_toctou(out_root, c_t, p_t, parent, monkeypatch)
+
+
+def _check_prefixed_contaminated_pin(
+    tmp_path: Path, out_root: Path, phys: str, bare_hex: str
+) -> None:
+    _, clock2, ledger2 = make_ledger(tmp_path / "digest_pin")
+    parent2 = _make_parent(ledger2, now=clock2.now_epoch())
+    c_pin = _cand(
+        out_root,
+        "dup.tsv",
+        parent=parent2,
+        input_pins=(f"sha256:{bare_hex}",),
+        declared_dependencies=(),
+    )
+    p_pin = _signed_proof(
+        c_pin, parent2, VALID_TABLE, phys, finalized_at=clock2.now_epoch() + 5
+    )
+    with ledger2.transaction() as tx:
+        register_artifact_version(
+            tx,
+            ArtifactVersion(
+                artifact_id="art-contam-dig",
+                logical_version=1,
+                file_version=1,
+                content_digest=bare_hex,
+                physical_object_id="phys-c-1",
+                owner_id=parent2.owner_id,
+                source_kind=SOURCE_UPLOAD,
+                display_name="bad.tsv",
+                conversation_id="conv-1",
+                contaminated=True,
+            ),
+        )
+        res_pin = qualify(
+            c_pin, p_pin, parent2, context=QualificationContext(tx=tx)
+        )
+        assert not res_pin.allowed
+        assert "contaminated_input_dependency" in res_pin.reason_codes
+
+
+def test_bare_digest_hold_and_prefixed_contaminated_pin(
+    tmp_path: Path,
+) -> None:
+    """Match bare Task 12 digest holds and Task 13 contaminated digests."""
+    _, clock, ledger = make_ledger(tmp_path / "digest_norm")
+    parent = _make_parent(ledger, now=clock.now_epoch())
+    out_root = tmp_path / "w" / "out"
+    phys, _, _ = _write_file(out_root / "dup.tsv", VALID_TABLE)
+    bare_hex = hashlib.sha256(VALID_TABLE).hexdigest()
+    cand = _cand(out_root, "dup.tsv", parent=parent, child_id="child-clean")
+    proof = _signed_proof(
+        cand, parent, VALID_TABLE, phys, finalized_at=clock.now_epoch() + 5
+    )
+    with ledger.transaction() as tx:
+        contain(
+            tx,
+            incident_event(
+                "ev-dig-hold",
+                "suspected_breach",
+                child_id="child-other",
+                recorded_at=clock.now_epoch() + 10,
+                extra={"parent_id": "parent-other"},
+            ),
+            make_proof(
+                run_id="run-other",
+                child_id="child-other",
+                owner_id="owner-b",
+                now=clock.now_epoch(),
+            ),
+            options=ContainmentOptions(
+                blast_radius=BlastRadiusGraph(
+                    scope_known=True,
+                    children=frozenset({"child-other"}),
+                    content_digests=frozenset({bare_hex}),
+                )
+            ),
+        )
+        res_hold = qualify(
+            cand, proof, parent, context=QualificationContext(tx=tx)
+        )
+        assert not res_hold.allowed
+        assert "artifact_frozen_by_hold" in res_hold.reason_codes
+    _check_prefixed_contaminated_pin(tmp_path, out_root, phys, bare_hex)
+
+
+def test_manifested_requires_independent_purpose_and_item(
+    tmp_path: Path,
+) -> None:
+    """Manifested candidates fail when proof omits purpose or item."""
+    _, clock, ledger = make_ledger(tmp_path / "indep_meta")
+    parent = _make_parent(ledger, now=clock.now_epoch())
+    out_root = tmp_path / "w" / "out"
+    phys, _, _ = _write_file(out_root / "t.tsv", VALID_TABLE)
+    cand = _cand(out_root, "t.tsv", parent=parent, from_manifest=True)
+    no_purpose = _signed_proof(
+        cand, parent, VALID_TABLE, phys, purpose=None, item="table"
+    )
+    r_np = qualify(cand, no_purpose, parent)
+    assert not r_np.allowed
+    assert "missing_independent_purpose" in r_np.reason_codes
+
+    no_item = _signed_proof(
+        cand, parent, VALID_TABLE, phys, purpose="scientific_table", item=None
+    )
+    r_ni = qualify(cand, no_item, parent)
+    assert not r_ni.allowed
+    assert "missing_independent_item" in r_ni.reason_codes
+
+
+def _assert_foreign_pins(
+    ledger: Any, p_a: Any, p_other: Any, args: tuple[Any, Any, int]
+) -> None:
+    cand, proof, now = args
+    with ledger.transaction() as tx:
+        art = register_artifact_version(
+            tx,
+            ArtifactVersion(
+                f"art-{p_other.id}",
+                1,
+                1,
+                "c" * 64,
+                f"phys-{p_other.id}",
+                p_other.owner_id,
+                SOURCE_UPLOAD,
+                "b.tsv",
+                conversation_id="conv-b",
+            ),
+        )
+        pins = bind(
+            tx,
+            p_other,
+            (Ref(art.artifact_id, 1, 1, art.content_digest, "b.tsv"),),
+        )
+        assert pins.allowed and pins.pin_group_id is not None
+        res = qualify(
+            cand,
+            proof,
+            p_a,
+            context=QualificationContext(
+                tx=tx, pin_group_id=pins.pin_group_id
+            ),
+        )
+        assert not res.allowed and "input_pin_blocked" in res.reason_codes
+        if p_other.owner_id == p_a.owner_id:
+            assert "pin_parent_mismatch" in res.reason_codes
+        del now
+
+
+def test_pin_group_scoping_and_stopped_child_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Reject foreign pin groups and unexpected stopped child states."""
+    _, clock, ledger = make_ledger(tmp_path / "pin_scope")
+    now = clock.now_epoch()
+    p_a = _make_parent(ledger, now=now, owner_id="owner-a")
+    p_b = _make_parent(
+        ledger,
+        now=now,
+        owner_id="owner-b",
+        request_key="req-b",
+        execution_id="exec-b",
+    )
+    p_a2 = _make_parent(
+        ledger,
+        now=now,
+        owner_id="owner-a",
+        request_key="req-a2",
+        submission_id="sub-a2",
+        execution_id="exec-a2",
+        run_id="run-a2",
+    )
+    out_root = tmp_path / "w" / "out"
+    phys, _, _ = _write_file(out_root / "t.tsv", VALID_TABLE)
+    cand = _cand(out_root, "t.tsv", parent=p_a, child_id="child-s")
+    proof = _signed_proof(cand, p_a, VALID_TABLE, phys, finalized_at=now + 5)
+    _assert_foreign_pins(ledger, p_a, p_b, (cand, proof, now))
+    _assert_foreign_pins(ledger, p_a, p_a2, (cand, proof, now))
+    with ledger.transaction() as tx:
+        ensure_incidents_schema(tx.conn)
+        tx.conn.execute(
+            "INSERT INTO ge_child_violation_state VALUES ("
+            "?, ?, ?, 1, 1, 0, 0, ?, NULL, NULL, 'other', 0, 0, "
+            "'unknown_stop', NULL, ?)",
+            (p_a.owner_id, p_a.id, "child-s", now, now),
+        )
+        r_stop = qualify(cand, proof, p_a, context=QualificationContext(tx=tx))
+        assert not r_stop.allowed
+        assert "containment_breach_active" in r_stop.reason_codes
+
+
+def test_freeze_concurrent_threads_and_src_swap_guard(tmp_path: Path) -> None:
+    """Concurrent freezes avoid temp collisions and reject swapped FIFOs."""
+    auth, freeze_dir = tmp_path / "auth", tmp_path / "freeze"
+    auth.mkdir()
+    src = auth / "t.tsv"
+    src.write_bytes(VALID_TABLE)
+
+    def _run_freeze(_idx: int) -> str:
+        snap = freeze_verified_file(src, freeze_dir, authorized_root=auth)
+        assert snap.frozen_path is not None
+        return snap.frozen_path
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        paths = list(pool.map(_run_freeze, range(16)))
+    assert len(set(paths)) == 1 and not list(freeze_dir.glob("*.tmp"))
+    assert os.lstat(paths[0]).st_nlink == 1
+    fifo = auth / "pipe.tsv"
+    os.mkfifo(fifo)
+    with pytest.raises(VerifiedReadError) as fifo_err:
+        freeze_verified_file(fifo, freeze_dir, authorized_root=auth)
+    assert fifo_err.value.code == "not_regular_file"

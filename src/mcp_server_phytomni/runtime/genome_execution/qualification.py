@@ -22,11 +22,14 @@ from ...storage.obs_storage import (
     read_verified_object_snapshot,
 )
 from ._qualification_checks import (
+    check_d08_and_d38,
     check_exclusion_and_paths,
     check_format_and_readability,
     check_purpose_and_item,
     check_redaction,
+    expand_digest_refs,
     is_sha256_prefixed,
+    normalize_bare_digest,
     read_checked_bytes,
     record_check,
     validate_pinned_version,
@@ -276,7 +279,7 @@ def _check_live_containment(
     ) and is_artifact_frozen(
         ctx.tx,
         artifact_id=file.artifact_id,
-        content_digest=proof.content_digest,
+        content_digest=normalize_bare_digest(proof.content_digest),
         owner_id=parent.owner_id,
         child_id=file.child_id,
         is_historical=True,
@@ -308,12 +311,16 @@ def _check_live_containment(
             eligible = (
                 _apply_cutoff_record(proof, live_cut, state) and eligible
             )
+        elif st.stopped:
+            state.hard.add("containment_breach_active")
+            eligible = False
     return eligible
 
 
 def _check_dependencies_and_contamination(
     file: Candidate,
     proof: QualificationProof,
+    parent: Parent,
     ctx: QualificationContext,
     state: _EvalState,
 ) -> bool:
@@ -325,12 +332,13 @@ def _check_dependencies_and_contamination(
     ):
         state.hard.add("violation_or_contamination_related")
         clean = False
-    flagged = set(ctx.contaminated_inputs)
+    raw_flagged = set(ctx.contaminated_inputs)
     if proof.cutoff_evidence is not None:
-        flagged.update(proof.cutoff_evidence.contaminated_inputs)
+        raw_flagged.update(proof.cutoff_evidence.contaminated_inputs)
     if ctx.cutoff is not None:
-        flagged.update(ctx.cutoff.contaminated_inputs)
-    refs = (
+        raw_flagged.update(ctx.cutoff.contaminated_inputs)
+    flagged = expand_digest_refs(raw_flagged)
+    refs = expand_digest_refs(
         set(file.input_pins)
         | set(proof.input_pin_digests)
         | set(file.declared_dependencies)
@@ -339,9 +347,13 @@ def _check_dependencies_and_contamination(
         state.hard.add("contaminated_input_dependency")
         clean = False
     if ctx.tx is not None and ctx.pin_group_id is not None:
-        status = check_pin_access(ctx.tx, ctx.pin_group_id)
-        if not status.can_finish:
+        status = check_pin_access(
+            ctx.tx, ctx.pin_group_id, owner_id=parent.owner_id
+        )
+        if not status.can_finish or status.parent_id != parent.id:
             state.hard.add("input_pin_blocked")
+            if status.parent_id and status.parent_id != parent.id:
+                state.hard.add("pin_parent_mismatch")
             state.hard.update(status.rejection_reasons)
             clean = False
     if (
@@ -368,53 +380,6 @@ def _check_dependencies_and_contamination(
         None if clean else "contaminated_input_dependency",
     )
     return clean
-
-
-def _check_d08_and_d38(
-    file: Candidate,
-    proof: QualificationProof,
-    ctx: QualificationContext,
-    state: _EvalState,
-) -> tuple[bool, bool]:
-    degraded = False
-    if (
-        proof.cross_domain_detected
-        or proof.unexplained_writes
-        or not proof.isolation_verified
-    ):
-        state.hard.add("isolation_incident_escalated")
-        record_check(
-            state.checks, "isolation", "fail", "isolation_incident_escalated"
-        )
-    elif proof.snapshot_index_corrupt:
-        if file.is_snapshot_artifact or ctx.snapshot_promised:
-            state.hard.add("promised_snapshot_unavailable")
-            record_check(
-                state.checks,
-                "snapshot_index",
-                "fail",
-                "promised_snapshot_unavailable",
-            )
-        else:
-            degraded = True
-            state.warnings.append(
-                "latest_snapshot_index_corrupt: non-snapshot delivery allowed"
-            )
-            record_check(state.checks, "snapshot_index", "pass")
-    repro_ok = bool(proof.repro_bundle_complete)
-    if not repro_ok:
-        if file.repro_promised or ctx.repro_promised:
-            state.hard.add("promised_repro_material_missing")
-            record_check(
-                state.checks,
-                "repro_materials",
-                "fail",
-                "promised_repro_material_missing",
-            )
-        else:
-            state.warnings.append("repro_material_missing")
-            record_check(state.checks, "repro_materials", "pass")
-    return degraded, repro_ok
 
 
 def _check_report_grounding(
@@ -728,8 +693,12 @@ def _eval_gate_flags(
     for cut in (proof.cutoff_evidence, ctx.cutoff):
         if cut is not None:
             cutoff_ok = _apply_cutoff_record(proof, cut, state) and cutoff_ok
-    clean_deps = _check_dependencies_and_contamination(file, proof, ctx, state)
-    degraded, repro_ok = _check_d08_and_d38(file, proof, ctx, state)
+    clean_deps = _check_dependencies_and_contamination(
+        file, proof, parent, ctx, state
+    )
+    degraded, repro_ok = check_d08_and_d38(
+        file, proof, ctx, (state.checks, state.hard, state.warnings)
+    )
     return (
         before_deadline,
         cutoff_ok,

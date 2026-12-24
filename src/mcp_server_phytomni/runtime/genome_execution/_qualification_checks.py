@@ -14,6 +14,7 @@ import os
 import posixpath
 import re
 import stat
+from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 from typing import Final
 from xml.etree import ElementTree
@@ -30,15 +31,19 @@ from ._qualification_models import (
     ALLOWED_DELIVERABLE_PURPOSES,
     Candidate,
     CheckResult,
+    QualificationContext,
     QualificationProof,
 )
 
 __all__ = [
+    "check_d08_and_d38",
     "check_exclusion_and_paths",
     "check_format_and_readability",
     "check_purpose_and_item",
     "check_redaction",
+    "expand_digest_refs",
     "is_sha256_prefixed",
+    "normalize_bare_digest",
     "read_checked_bytes",
     "record_check",
     "resolve_effective_format",
@@ -141,6 +146,21 @@ def record_check(
 def is_sha256_prefixed(value: object) -> bool:
     """Return True iff ``value`` matches ``sha256:<64-lowercase-hex>``."""
     return isinstance(value, str) and bool(_SHA256_RE.fullmatch(value))
+
+
+def normalize_bare_digest(value: str) -> str:
+    """Strip an optional ``sha256:`` prefix for Task 12/13 digest lookups."""
+    return value.removeprefix("sha256:")
+
+
+def expand_digest_refs(values: Iterable[str]) -> set[str]:
+    """Include both raw and bare-hex forms for ``sha256:``-prefixed refs."""
+    expanded: set[str] = set()
+    for item in values:
+        expanded.add(item)
+        if item.startswith("sha256:"):
+            expanded.add(item.removeprefix("sha256:"))
+    return expanded
 
 
 def validate_pinned_version(value: object) -> bool:
@@ -309,29 +329,30 @@ def _resolve_purpose_error(
         )
         err = next((code for bad, code in checks if bad), None)
         return (None, err) if err else (proof.authorized_purpose, None)
-    purpose = file.declared_purpose or proof.authorized_purpose
     man_checks = (
-        (not purpose, "missing_purpose"),
+        (not proof.authorized_purpose, "missing_independent_purpose"),
         (
             bool(
                 file.declared_purpose
-                and proof.authorized_purpose
                 and file.declared_purpose != proof.authorized_purpose
             ),
             "purpose_mismatch",
         ),
         (
+            bool(file.declared_item and not proof.deliverable_item),
+            "missing_independent_item",
+        ),
+        (
             bool(
                 file.declared_item
-                and proof.deliverable_item
-                and file.declared_item != proof.deliverable_item
+                and proof.deliverable_item != file.declared_item
             ),
             "deliverable_item_mismatch",
         ),
         (not proof.delivery_permitted, "delivery_not_permitted"),
     )
     err = next((code for bad, code in man_checks if bad), None)
-    return (None, err) if err else (purpose, None)
+    return (None, err) if err else (proof.authorized_purpose, None)
 
 
 def check_purpose_and_item(
@@ -349,7 +370,7 @@ def check_purpose_and_item(
         _fail_code(checks, hard_reasons, "purpose", err)
         return None, None, unmanifested
     record_check(checks, "purpose", "pass")
-    return purpose, proof.deliverable_item or file.declared_item, unmanifested
+    return purpose, proof.deliverable_item, unmanifested
 
 
 def resolve_effective_format(file: Candidate, purpose: str | None) -> str:
@@ -560,3 +581,44 @@ def read_checked_bytes(path: Path) -> bytes | None:
         return b"".join(chunks)
     finally:
         os.close(fd)
+
+
+def check_d08_and_d38(
+    file: Candidate,
+    proof: QualificationProof,
+    ctx: QualificationContext,
+    buckets: tuple[list[CheckResult], set[str], list[str]],
+) -> tuple[bool, bool]:
+    """Evaluate D08 snapshot-index degradation and D38 repro obligations."""
+    checks, hard, warnings = buckets
+    degraded = False
+    if (
+        proof.cross_domain_detected
+        or proof.unexplained_writes
+        or not proof.isolation_verified
+    ):
+        _fail_code(checks, hard, "isolation", "isolation_incident_escalated")
+    elif proof.snapshot_index_corrupt:
+        if file.is_snapshot_artifact or ctx.snapshot_promised:
+            _fail_code(
+                checks, hard, "snapshot_index", "promised_snapshot_unavailable"
+            )
+        else:
+            degraded = True
+            warnings.append(
+                "latest_snapshot_index_corrupt: non-snapshot delivery allowed"
+            )
+            record_check(checks, "snapshot_index", "pass")
+    repro_ok = bool(proof.repro_bundle_complete)
+    if not repro_ok:
+        if file.repro_promised or ctx.repro_promised:
+            _fail_code(
+                checks,
+                hard,
+                "repro_materials",
+                "promised_repro_material_missing",
+            )
+        else:
+            warnings.append("repro_material_missing")
+            record_check(checks, "repro_materials", "pass")
+    return degraded, repro_ok
