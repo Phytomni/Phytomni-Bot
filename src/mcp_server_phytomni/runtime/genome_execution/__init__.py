@@ -82,6 +82,7 @@ from .exit_obligations import (
     register_exit_obligation,
     request_cancel_obligations,
 )
+from .groups import Group, GroupError, freeze
 from .incidents import (
     INCIDENTS_SCHEMA_VERSION,
     INCIDENTS_TABLE_NAMES,
@@ -316,6 +317,7 @@ from .resources import (
 from .resources import (
     TierSelection as ResourceTierSelection,
 )
+from .result_revision import ResultRevision, ResultRevisionError, seal
 from .selection import (
     SELECTION_SCHEMA_VERSION,
     SELECTION_TABLE_NAMES,
@@ -577,12 +579,16 @@ __all__ = [
     "Permit",
     "PinAccessStatus",
     "PinnedConstraint",
+    "Group",
+    "GroupError",
     "PinnedRef",
     "Pins",
     "Proof",
     "Ref",
     "RefQuery",
     "ResolutionResult",
+    "ResultRevision",
+    "ResultRevisionError",
     "SafeCandidateSummary",
     "PlatformPrebindError",
     "PrebindOptions",
@@ -684,6 +690,7 @@ __all__ = [
     "evaluate_material_egress",
     "evaluate_supervision",
     "extract_relay_prebind_token",
+    "freeze",
     "freeze_checked",
     "get_aggregate_version",
     "get_child_violation_state",
@@ -743,6 +750,7 @@ __all__ = [
     "resolve_platform_timeout_policy",
     "resolve_references",
     "run_prebound_stage",
+    "seal",
     "select",
     "select_initial_tier",
     "select_time_tier",

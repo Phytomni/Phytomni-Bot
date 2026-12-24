@@ -12,7 +12,11 @@ import sqlite3
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .genome_execution.groups import Group
+    from .genome_execution.result_revision import ResultRevision
 
 from ..agents.chat.service import _cached_chat_app
 from ..common.responses import message_content
@@ -42,6 +46,7 @@ __all__ = [
     "build_fallback_report",
     "is_terminal_report_agent",
     "persist_terminal_report",
+    "project_result_revision_report",
     "read_obs_text_artifact",
     "read_text_artifact_snippets",
     "select_text_artifact_paths",
@@ -940,3 +945,41 @@ def persist_terminal_report(
             task_id,
             exc,
         )
+
+
+def project_result_revision_report(
+    revision: ResultRevision,
+    groups: Iterable[Group],
+    *,
+    supplemental_groups: Iterable[Group] = (),
+) -> dict[str, Any]:
+    """Project atomically visible formal groups bound to ``revision``."""
+    by_id = {g.id: g for g in groups if g.category == "formal"}
+    visible_formal: dict[str, str] = {}
+    hidden_ids: list[str] = []
+    missing_by_child: dict[str, list[str]] = {}
+    for entry in revision.entries:
+        missing_by_child[entry.child_id] = list(entry.missing_items)
+        grp = by_id.get(entry.group_id)
+        if grp and grp.ready and grp.transfer_complete and grp.visible:
+            visible_formal[entry.child_id] = grp.id
+        else:
+            hidden_ids.append(entry.group_id)
+    supp_ids = sorted(
+        {
+            g.id
+            for g in supplemental_groups
+            if g.category == "supplemental"
+            and g.ready
+            and g.transfer_complete
+            and g.visible
+        }
+    )
+    return {
+        "revision_id": revision.id,
+        "revision_number": revision.revision_number,
+        "formal": visible_formal,
+        "missing_by_child": missing_by_child,
+        "supplemental": supp_ids,
+        "hidden_group_ids": sorted(hidden_ids),
+    }
