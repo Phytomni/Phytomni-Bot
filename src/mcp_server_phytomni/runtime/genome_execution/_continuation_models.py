@@ -9,7 +9,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Final, NamedTuple
 
-from ...contracts.canonical_json import canonical_sha256
 from ...contracts.genome_execution import (
     CONTRACT_GENERATION,
     FORBIDDEN_VERSION_TOKENS,
@@ -62,8 +61,6 @@ __all__ = [
     "normalize_material_digest",
     "validate_decision",
     "validate_pending_spec",
-    "decision_request_digest",
-    "spec_digest",
     "project_pending_summary",
     "sanitize_pending_payload",
     "rejected_continuation",
@@ -641,54 +638,6 @@ def validate_decision(decision: Decision, now: int) -> tuple[Decision, int]:
             candidate_group_id=cand_group,
         ),
         clean_now,
-    )
-
-
-def spec_digest(spec: PendingContinuationSpec) -> str:
-    """Compute canonical digest of immutable pending continuation fields."""
-    return canonical_sha256(
-        {
-            "owner_id": spec.owner_id,
-            "conversation_id": spec.conversation_id,
-            "parent_id": spec.parent_id,
-            "child_id": spec.child_id,
-            "work_id": spec.work_id,
-            "intent_kind": spec.intent_kind,
-            "options": [opt._asdict() for opt in spec.options],
-            "impact_summary": spec.impact_summary,
-            "auth_generation": spec.auth_generation,
-            "evidence_generation": spec.evidence_generation,
-            "materials": [mat._asdict() for mat in spec.materials],
-            "parent_deadline_utc": spec.parent_deadline_utc,
-            "late_delivery_cutoff_utc": spec.late_delivery_cutoff_utc,
-            "manifest_digest": spec.manifest_digest,
-            "contract_version": spec.contract_version,
-            "selection_base_revision": spec.selection_base_revision,
-            "reproducibility_promised": spec.reproducibility_promised,
-            "baseline_digest": spec.baseline_digest,
-        }
-    )
-
-
-def decision_request_digest(decision: Decision) -> str:
-    """Compute canonical SHA-256 digest of a confirmation decision."""
-    return canonical_sha256(
-        {
-            "pending_id": decision.pending_id,
-            "actor_id": decision.actor_id,
-            "option_id": decision.option_id,
-            "expected_auth_generation": decision.expected_auth_generation,
-            "expected_evidence_generation": (
-                decision.expected_evidence_generation
-            ),
-            "candidate_group_id": decision.candidate_group_id,
-            "acknowledge_substantive_change": (
-                decision.acknowledge_substantive_change
-            ),
-            "acknowledge_incomplete_evidence": (
-                decision.acknowledge_incomplete_evidence
-            ),
-        }
     )
 
 

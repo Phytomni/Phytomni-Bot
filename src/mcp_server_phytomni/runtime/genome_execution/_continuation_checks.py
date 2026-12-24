@@ -21,13 +21,19 @@ from ._continuation_models import (
     MethodCheckResult,
     MigrationCandidate,
     PendingContinuation,
+    PendingContinuationSpec,
     PendingOption,
     is_pinned_version,
     material_key,
     normalize_material_digest,
 )
 from ._qualification_checks import normalize_bare_digest
+from ._references_models import (
+    DEFAULT_DELEGATION_SCOPES,
+    is_authorized_for_row,
+)
 from ._references_sql import fetch_artifact_row
+from ._reuse_sql import fetch_source_publication_block
 from ._selection_models import SelectionError, UserChoiceDecision
 from ._selection_sql import fetch_selection
 from .exit_obligations import table_exists
@@ -41,7 +47,9 @@ __all__ = [
     "check_actor_and_auth",
     "check_bound_materials",
     "check_method_confirmation_gate",
+    "decision_request_digest",
     "evaluate_late_source_selection",
+    "spec_digest",
     "validate_method_rerun_or_migration",
 ]
 
@@ -67,6 +75,122 @@ class LateSelectionOutcome(NamedTuple):
 
 def _canonical_params_digest(params: Mapping[str, Any]) -> str:
     return canonical_sha256(dict(params))
+
+
+def _canonical_method_check(
+    check: MethodCheckResult | None,
+) -> dict[str, Any] | None:
+    if check is None:
+        return None
+    return {
+        "mode": check.mode,
+        "classification": check.classification,
+        "method_evidence_sufficient": check.method_evidence_sufficient,
+        "reproducibility_promised": check.reproducibility_promised,
+        "full_env_reproducible": check.full_env_reproducible,
+        "auto_adapt_permitted": check.auto_adapt_permitted,
+        "requires_confirmation": check.requires_confirmation,
+        "substantive_changes": list(check.substantive_changes),
+        "non_substantive_adaptations": list(check.non_substantive_adaptations),
+        "reason_codes": list(check.reason_codes),
+        "warnings": list(check.warnings),
+        "new_data_digest": check.new_data_digest,
+        "baseline_digest": check.baseline_digest,
+    }
+
+
+def _canonical_baseline_obj(
+    baseline: MethodBaseline | None,
+) -> dict[str, Any] | None:
+    if baseline is None:
+        return None
+    return {
+        "method_id": baseline.method_id,
+        "method_version": baseline.method_version,
+        "primary_parameters": dict(baseline.primary_parameters),
+        "metrics": sorted(set(baseline.metrics)),
+        "assumptions": sorted(set(baseline.assumptions)),
+        "input_schema": dict(baseline.input_schema),
+        "data_provenance_digests": list(baseline.data_provenance_digests),
+        "evidence_complete": baseline.evidence_complete,
+        "environment_digest": baseline.environment_digest,
+        "dynamic_deps_recorded": baseline.dynamic_deps_recorded,
+    }
+
+
+def _canonical_candidate_obj(
+    candidate: MigrationCandidate | None,
+) -> dict[str, Any] | None:
+    if candidate is None:
+        return None
+    return {
+        "mode": candidate.mode,
+        "method_id": candidate.method_id,
+        "method_version": candidate.method_version,
+        "primary_parameters": dict(candidate.primary_parameters),
+        "metrics": sorted(set(candidate.metrics)),
+        "assumptions": sorted(set(candidate.assumptions)),
+        "input_schema": dict(candidate.input_schema),
+        "column_mapping": dict(candidate.column_mapping or {}),
+        "format_adaptation": candidate.format_adaptation,
+        "new_data_digest": candidate.new_data_digest,
+    }
+
+
+def spec_digest(spec: PendingContinuationSpec) -> str:
+    """Compute canonical digest of immutable pending continuation fields."""
+    return canonical_sha256(
+        {
+            "owner_id": spec.owner_id,
+            "conversation_id": spec.conversation_id,
+            "parent_id": spec.parent_id,
+            "child_id": spec.child_id,
+            "work_id": spec.work_id,
+            "intent_kind": spec.intent_kind,
+            "options": [opt._asdict() for opt in spec.options],
+            "impact_summary": spec.impact_summary,
+            "auth_generation": spec.auth_generation,
+            "evidence_generation": spec.evidence_generation,
+            "materials": [mat._asdict() for mat in spec.materials],
+            "parent_deadline_utc": spec.parent_deadline_utc,
+            "late_delivery_cutoff_utc": spec.late_delivery_cutoff_utc,
+            "manifest_digest": spec.manifest_digest,
+            "contract_version": spec.contract_version,
+            "selection_base_revision": spec.selection_base_revision,
+            "reproducibility_promised": spec.reproducibility_promised,
+            "baseline_digest": spec.baseline_digest,
+            "method_check": _canonical_method_check(spec.method_check),
+        }
+    )
+
+
+def decision_request_digest(decision: Decision) -> str:
+    """Compute canonical SHA-256 digest of a confirmation decision."""
+    return canonical_sha256(
+        {
+            "pending_id": decision.pending_id,
+            "actor_id": decision.actor_id,
+            "option_id": decision.option_id,
+            "expected_auth_generation": decision.expected_auth_generation,
+            "expected_evidence_generation": (
+                decision.expected_evidence_generation
+            ),
+            "candidate_group_id": decision.candidate_group_id,
+            "candidate_published": decision.candidate_published,
+            "acknowledge_substantive_change": (
+                decision.acknowledge_substantive_change
+            ),
+            "acknowledge_incomplete_evidence": (
+                decision.acknowledge_incomplete_evidence
+            ),
+            "method_baseline": _canonical_baseline_obj(
+                decision.method_baseline
+            ),
+            "method_candidate": _canonical_candidate_obj(
+                decision.method_candidate
+            ),
+        }
+    )
 
 
 def _baseline_digest(baseline: MethodBaseline) -> str:
@@ -265,13 +389,14 @@ def check_method_confirmation_gate(
 ) -> tuple[MethodCheckResult | None, tuple[str, ...]]:
     """Enforce confirmation over substantive changes and drift."""
     effective = pending.method_check
-    if decision.method_candidate is not None:
-        if decision.method_baseline is not None:
-            effective = validate_method_rerun_or_migration(
-                decision.method_baseline, decision.method_candidate
-            )
-        else:
+    has_candidate = decision.method_candidate is not None
+    if has_candidate:
+        if decision.method_baseline is None:
             return effective, ("missing_method_baseline",)
+        assert decision.method_candidate is not None
+        effective = validate_method_rerun_or_migration(
+            decision.method_baseline, decision.method_candidate
+        )
     if effective is None:
         return None, ()
     reasons: list[str] = []
@@ -279,15 +404,19 @@ def check_method_confirmation_gate(
         if decision.acknowledge_substantive_change is False:
             reasons.append("substantive_change_unconfirmed")
         elif (
-            pending.method_check is not None
-            and set(effective.substantive_changes)
-            - set(pending.method_check.substantive_changes)
-            and decision.acknowledge_substantive_change is not True
-        ):
-            reasons.append("substantive_change_drift")
-    if (
-        not effective.method_evidence_sufficient
-        and decision.acknowledge_incomplete_evidence is False
+            has_candidate or pending.method_check is None
+        ) and decision.acknowledge_substantive_change is not True:
+            reasons.append(
+                "substantive_change_drift"
+                if pending.method_check is not None
+                else "substantive_change_unconfirmed"
+            )
+    if not effective.method_evidence_sufficient and (
+        decision.acknowledge_incomplete_evidence is False
+        or (
+            (has_candidate or pending.method_check is None)
+            and decision.acknowledge_incomplete_evidence is not True
+        )
     ):
         reasons.append("incomplete_evidence_unconfirmed")
     return effective, tuple(dict.fromkeys(reasons))
@@ -305,6 +434,30 @@ def _check_invalidation(tx: Tx, owner_id: str, mat: MaterialRef) -> str | None:
     return "material_invalidated" if row is not None else None
 
 
+def _check_scope_containment(
+    tx: Tx, pending: PendingContinuation
+) -> tuple[str, ...]:
+    reasons: list[str] = []
+    if table_exists(tx.conn, "ge_containment_holds") and is_artifact_frozen(
+        tx,
+        artifact_id=None,
+        content_digest=None,
+        owner_id=pending.owner_id,
+        child_id=pending.child_id,
+        is_historical=True,
+    ):
+        reasons.append("artifact_frozen_by_hold")
+    if pending.child_id is not None and table_exists(
+        tx.conn, "ge_child_violation_state"
+    ):
+        st = get_child_violation_state(
+            tx, pending.owner_id, pending.parent_id, pending.child_id
+        )
+        if st.classification in _BREACH_CLASSES:
+            reasons.append("containment_breach_active")
+    return tuple(reasons)
+
+
 def _check_material_db(
     tx: Tx, pending: PendingContinuation, mat: MaterialRef
 ) -> str | None:
@@ -314,6 +467,16 @@ def _check_material_db(
         )
         checks: tuple[tuple[bool, str], ...] = (
             (row is None, "material_missing"),
+            (
+                row is not None
+                and not is_authorized_for_row(
+                    row,
+                    pending.owner_id,
+                    include_delegated=True,
+                    allowed_scopes=DEFAULT_DELEGATION_SCOPES,
+                ),
+                "material_unauthorized",
+            ),
             (
                 row is not None and row.deleted_at is not None,
                 "material_deleted",
@@ -339,14 +502,6 @@ def _check_material_db(
         is_historical=True,
     ):
         return "material_frozen_by_hold"
-    if pending.child_id is not None and table_exists(
-        tx.conn, "ge_child_violation_state"
-    ):
-        st = get_child_violation_state(
-            tx, pending.owner_id, pending.parent_id, pending.child_id
-        )
-        if st.classification in _BREACH_CLASSES:
-            return "containment_breach_active"
     return _check_invalidation(tx, pending.owner_id, mat)
 
 
@@ -377,7 +532,7 @@ def check_bound_materials(
     """Verify every bound material version without touching unaffected ones."""
     affected: list[MaterialIssue] = []
     unaffected: list[str] = []
-    reasons: list[str] = []
+    reasons: list[str] = list(_check_scope_containment(tx, pending))
     overrides = decision.material_statuses or {}
     for mat in pending.materials:
         mkey = material_key(mat)
@@ -434,39 +589,57 @@ def _authoritative_cutoff(tx: Tx, pending: PendingContinuation) -> int | None:
     return min(cutoffs) if cutoffs else None
 
 
+def _resolve_bound_group_id(
+    option: PendingOption, decision: Decision
+) -> tuple[str | None, str | None]:
+    if (
+        option.target_ref is not None
+        and decision.candidate_group_id is not None
+        and decision.candidate_group_id != option.target_ref
+    ):
+        return None, "candidate_group_mismatch"
+    if option.target_ref is not None:
+        return option.target_ref, None
+    return decision.candidate_group_id, None
+
+
 def _is_group_published(
     tx: Tx,
     owner_id: str,
     group_id: str | None,
     cutoff: int | None,
-    fallback: bool | None,
 ) -> bool:
-    if group_id is not None and table_exists(tx.conn, "ge_publication_refs"):
+    if group_id is None:
+        return False
+    if table_exists(tx.conn, "ge_publication_refs"):
         row = tx.conn.execute(
-            "SELECT visibility, downloadable, staged_only "
-            "FROM ge_publication_refs "
+            "SELECT parent_id FROM ge_publication_refs "
             "WHERE owner_id = ? AND group_id = ? "
-            "ORDER BY updated_at DESC, group_revision DESC LIMIT 1",
+            "ORDER BY business_attempt DESC, updated_at DESC, "
+            "group_revision DESC LIMIT 1",
             (owner_id, group_id),
         ).fetchone()
         if row is not None:
             return (
-                str(row[0]) == "visible"
-                and int(str(row[1])) == 1
-                and int(str(row[2])) == 0
+                fetch_source_publication_block(
+                    tx.conn, owner_id, str(row[0]), group_id
+                )
+                is None
             )
-    if group_id is not None and table_exists(
-        tx.conn, "ge_late_delivery_deliveries"
-    ):
+    if table_exists(tx.conn, "ge_late_delivery_deliveries"):
         row = tx.conn.execute(
-            "SELECT effective_at FROM ge_late_delivery_deliveries "
+            "SELECT parent_id, effective_at "
+            "FROM ge_late_delivery_deliveries "
             "WHERE owner_id = ? AND group_id = ? "
-            "ORDER BY effective_at DESC LIMIT 1",
+            "AND action_kind = 'publish' "
+            "ORDER BY business_attempt DESC, effective_at DESC LIMIT 1",
             (owner_id, group_id),
         ).fetchone()
-        if row is not None and row[0] is not None:
-            return cutoff is None or int(str(row[0])) < cutoff
-    return bool(fallback)
+        if row is not None and row[1] is not None:
+            return fetch_source_publication_block(
+                tx.conn, owner_id, str(row[0]), group_id
+            ) is None and (cutoff is None or int(str(row[1])) < cutoff)
+    return False
 
 
 def _eval_published_option(
@@ -475,16 +648,11 @@ def _eval_published_option(
     option: PendingOption,
     decision: Decision,
 ) -> LateSelectionOutcome:
-    group_id = decision.candidate_group_id or option.target_ref
+    group_id, err = _resolve_bound_group_id(option, decision)
+    if err is not None:
+        return LateSelectionOutcome(False, None, False, (err,))
     cutoff = _authoritative_cutoff(tx, pending)
-    fallback = (
-        True
-        if decision.candidate_published is None
-        else decision.candidate_published
-    )
-    if not _is_group_published(
-        tx, pending.owner_id, group_id, cutoff, fallback
-    ):
+    if not _is_group_published(tx, pending.owner_id, group_id, cutoff):
         return LateSelectionOutcome(
             False, None, False, ("published_version_not_visible",)
         )
@@ -539,6 +707,18 @@ def _eval_pre_cutoff_selection(
     return LateSelectionOutcome(True, locked.status, False, ())
 
 
+def _eval_post_cutoff_selection(
+    tx: Tx, owner_id: str, group_id: str | None, cutoff: int
+) -> LateSelectionOutcome:
+    if _is_group_published(tx, owner_id, group_id, cutoff):
+        return LateSelectionOutcome(
+            True, "published_version_selected", True, ()
+        )
+    return LateSelectionOutcome(
+        False, None, False, ("late_selection_after_cutoff_unpublished",)
+    )
+
+
 def evaluate_late_source_selection(
     tx: Tx,
     pending: PendingContinuation,
@@ -551,27 +731,16 @@ def evaluate_late_source_selection(
         return _eval_published_option(tx, pending, option, decision)
     if option.kind != OPTION_KIND_SELECT_LATE_SOURCE:
         return LateSelectionOutcome(True, None, False, ())
+    group_id, err = _resolve_bound_group_id(option, decision)
+    if err is not None:
+        return LateSelectionOutcome(False, None, False, (err,))
     cutoff = _authoritative_cutoff(tx, pending)
     if cutoff is None:
         return LateSelectionOutcome(
             False, None, False, ("missing_late_delivery_cutoff",)
         )
     if now >= cutoff:
-        group_id = decision.candidate_group_id or option.target_ref
-        if _is_group_published(
-            tx,
-            pending.owner_id,
-            group_id,
-            cutoff,
-            decision.candidate_published,
-        ):
-            return LateSelectionOutcome(
-                True, "published_version_selected", True, ()
-            )
-        return LateSelectionOutcome(
-            False,
-            None,
-            False,
-            ("late_selection_after_cutoff_unpublished",),
+        return _eval_post_cutoff_selection(
+            tx, pending.owner_id, group_id, cutoff
         )
     return _eval_pre_cutoff_selection(tx, pending, option, decision, now)

@@ -18,7 +18,9 @@ from ._continuation_checks import (
     check_actor_and_auth,
     check_bound_materials,
     check_method_confirmation_gate,
+    decision_request_digest,
     evaluate_late_source_selection,
+    spec_digest,
     validate_method_rerun_or_migration,
 )
 from ._continuation_models import (
@@ -49,11 +51,9 @@ from ._continuation_models import (
     ProtectionHold,
     RejectionMeta,
     build_confirmed_continuation,
-    decision_request_digest,
     project_pending_summary,
     rejected_continuation,
     sanitize_pending_payload,
-    spec_digest,
     validate_decision,
     validate_pending_spec,
 )

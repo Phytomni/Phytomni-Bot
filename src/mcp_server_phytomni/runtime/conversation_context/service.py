@@ -384,7 +384,9 @@ class ConversationContextService:
         self._locks: WeakValueDictionary[str, asyncio.Lock] = (
             WeakValueDictionary()
         )
-        self._pending_continuations: dict[str, dict[str, dict[str, Any]]] = {}
+        self._pending_continuations: dict[
+            tuple[str, str], dict[str, dict[str, Any]]
+        ] = {}
 
     def _lock(self, key: str) -> asyncio.Lock:
         lock = self._locks.get(key)
@@ -835,7 +837,8 @@ class ConversationContextService:
     ) -> dict[str, Any]:
         """Store one sanitized pending continuation summary for lookup."""
         summary = sanitize_pending_payload(pending)
-        bucket = self._pending_continuations.setdefault(conversation_key, {})
+        scope = (summary["owner_id"], conversation_key)
+        bucket = self._pending_continuations.setdefault(scope, {})
         bucket[summary["pending_id"]] = dict(summary)
         return dict(summary)
 
@@ -843,22 +846,17 @@ class ConversationContextService:
         self, conversation_key: str, *, owner_id: str
     ) -> tuple[dict[str, Any], ...]:
         """Return owner-scoped pending continuation summaries safely."""
-        bucket = self._pending_continuations.get(conversation_key, {})
-        return tuple(
-            dict(item)
-            for item in bucket.values()
-            if item.get("owner_id") == owner_id
-        )
+        bucket = self._pending_continuations.get((owner_id, conversation_key))
+        if not bucket:
+            return ()
+        return tuple(dict(item) for item in bucket.values())
 
     def dismiss_pending_continuation(
         self, conversation_key: str, pending_id: str, *, owner_id: str
     ) -> bool:
         """Remove one owner-scoped pending continuation summary if owned."""
-        bucket = self._pending_continuations.get(conversation_key)
-        if not bucket:
-            return False
-        existing = bucket.get(pending_id)
-        if existing is None or existing.get("owner_id") != owner_id:
+        bucket = self._pending_continuations.get((owner_id, conversation_key))
+        if not bucket or pending_id not in bucket:
             return False
         del bucket[pending_id]
         return True

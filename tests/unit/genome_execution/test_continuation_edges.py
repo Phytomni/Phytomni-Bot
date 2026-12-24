@@ -93,6 +93,46 @@ pytestmark = pytest.mark.unit
 EXEC_ID = "exec-1"
 
 
+def seed_parent_pub(
+    tx: Any, run_id: str, attempt: int = 0, *, deleted_at: int | None = None
+) -> RunKey:
+    """Insert one parent publication row with optional deletion marker."""
+    ensure_publication_schema(tx.conn)
+    run = RunKey(
+        OWNER,
+        PARENT,
+        run_id,
+        attempt,
+        MANIFEST_DIGEST,
+        EXEC_ID,
+        f"sub-{run_id}",
+        parent_deadline_utc=DEADLINE,
+        late_delivery_window_seconds=300,
+        late_delivery_max_attempts=2,
+        required_items=("table",),
+    )
+    insert_publication_if_absent(tx.conn, run, BASE_NOW)
+    if deleted_at is not None:
+        tx.conn.execute(
+            "UPDATE ge_parent_publications SET deleted_at = ? "
+            "WHERE owner_id = ? AND parent_id = ? AND business_attempt = ?",
+            (deleted_at, OWNER, PARENT, attempt),
+        )
+    return run
+
+
+def make_table_group(digest_tag: str, group_id: str | None = None) -> Any:
+    """Build one formal table group for publication visibility tests."""
+    grp = build_source_groups(
+        owner_id=OWNER,
+        parent_id=PARENT,
+        exec_id=EXEC_ID,
+        required_items=("table",),
+        digest_tag=digest_tag,
+    )[0]
+    return grp._replace(id=group_id) if group_id is not None else grp
+
+
 def _checked_file(item: str, label: str, *, attempt_seq: int) -> Checked:
     digest = prefixed_digest(label)
     return Checked(
@@ -298,6 +338,21 @@ def test_no_dispatch_for_attribution_and_published_choice(
         assert attr.linked_tasks == 0
         assert attr.linked_task_id is None
 
+        run = seed_parent_pub(tx, "run-pub-choice")
+        pub_grp = make_table_group("pub-choice", "grp-pub-1")
+        upsert_publication_ref(
+            tx.conn,
+            RefWrite(
+                run,
+                pub_grp,
+                "rev-pub-1",
+                "visible",
+                True,
+                False,
+                DEADLINE + 5,
+                "late",
+            ),
+        )
         register_pending(tx, make_spec("pend-pub"), now=BASE_NOW)
         pub = confirm(
             tx,
@@ -306,7 +361,6 @@ def test_no_dispatch_for_attribution_and_published_choice(
                 pending_id="pend-pub",
                 actor_id=OWNER,
                 option_id="opt-pub",
-                candidate_published=True,
             ),
             now=LATE_CUTOFF + 100,
         )
@@ -354,28 +408,8 @@ def test_pre_and_post_cutoff_late_source_selection(tmp_path: Path) -> None:
         assert not pre.parent_deadline_extended
         assert not pre.late_cutoff_extended
 
-        ensure_publication_schema(tx.conn)
-        run = RunKey(
-            OWNER,
-            PARENT,
-            "run-1",
-            0,
-            MANIFEST_DIGEST,
-            EXEC_ID,
-            "sub-1",
-            parent_deadline_utc=DEADLINE,
-            late_delivery_window_seconds=300,
-            late_delivery_max_attempts=2,
-            required_items=("table", "report"),
-        )
-        insert_publication_if_absent(tx.conn, run, BASE_NOW)
-        grp = build_source_groups(
-            owner_id=OWNER,
-            parent_id=PARENT,
-            exec_id=EXEC_ID,
-            required_items=("table",),
-            digest_tag="prep",
-        )[0]
+        run = seed_parent_pub(tx, "run-1")
+        grp = make_table_group("prep")
         prepared_ref = RefWrite(
             run,
             grp,
@@ -544,22 +578,8 @@ def test_live_parent_cancel_and_auth_generation_guard(tmp_path: Path) -> None:
     ledger = make_cont_ledger(tmp_path)
     mat = make_mat()
     with ledger.transaction(now=BASE_NOW) as tx:
-        ensure_publication_schema(tx.conn)
         register_art(tx, mat)
-        run = RunKey(
-            OWNER,
-            PARENT,
-            "run-pub-1",
-            0,
-            MANIFEST_DIGEST,
-            EXEC_ID,
-            "sub-1",
-            parent_deadline_utc=DEADLINE,
-            late_delivery_window_seconds=300,
-            late_delivery_max_attempts=2,
-            required_items=("table",),
-        )
-        insert_publication_if_absent(tx.conn, run, BASE_NOW)
+        seed_parent_pub(tx, "run-pub-1")
         tx.conn.execute(
             "UPDATE ge_parent_publications SET auth_generation = 2, "
             "cancel_state = 'confirmed' WHERE owner_id = ? AND parent_id = ?",
