@@ -34,6 +34,7 @@ from .run_registry_delivery import (
     RunningResultWrite,
     begin_delivery_reconcile,
     begin_delivery_retry,
+    debit_late_delivery_grant,
     default_result_delivery_dependencies,
     delivery_attempts_exhausted,
     delivery_task_key,
@@ -978,6 +979,10 @@ class RunRegistry(RunRegistryViewsMixin):
         """Settle parent terminal state and bound publication in one Tx."""
         with self.genome_ledger().transaction(now=now) as tx:
             return settle(tx, run, ready)
+
+    def debit_late_delivery(self, obj: Any, now: int) -> Any:
+        """Debit one bounded late-delivery attempt in the shared ledger Tx."""
+        return debit_late_delivery_grant(self, obj, now)
 
     def _provider_join_fence(self) -> tuple[str, tuple[str, ...]]:
         """Return the optional domain-CAS clause for one join attempt."""

@@ -105,6 +105,7 @@ from .incidents import (
     reopen_service,
     thaw_historical_artifacts,
 )
+from .late_delivery import DeliveryKey, Grant, debit
 from .ledger import (
     GenomeLedger,
     check_schema_compatibility,
@@ -550,6 +551,7 @@ __all__ = [
     "DeadlineCheck",
     "DeadlineDecision",
     "DeliveryEvidence",
+    "DeliveryKey",
     "DestinationKind",
     "DisabledSupervisionChannel",
     "Dispatch",
@@ -562,6 +564,7 @@ __all__ = [
     "ExitObligation",
     "FileVersion",
     "GenomeLedger",
+    "Grant",
     "HandleSpec",
     "Hold",
     "IndexStatus",
@@ -682,6 +685,7 @@ __all__ = [
     "confirm_start",
     "confirm_user_choice",
     "contain",
+    "debit",
     "decode_relay_prebind_response",
     "detect_force_recompute",
     "deterministic_id",

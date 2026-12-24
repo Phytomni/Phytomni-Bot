@@ -21,6 +21,7 @@ from ..runtime.outbound import current_obs_runtime
 from ..storage.result_archive_storage import (
     load_result_archive_inventory_with_runtime,
 )
+from .genome_execution.late_delivery import DeliveryKey, Grant, debit
 from .live_tasks import deregister_live_task
 from .result_archive import (
     ResultArchiveError,
@@ -52,10 +53,12 @@ __all__ = [
     "initial_pending_delivery",
     "load_private_inventory",
     "mark_degraded_delivery_failure",
+    "attach_late_delivery_grant",
     "attach_public_delivery",
     "attach_publication_verdict",
     "carry_execution_tasks",
     "carry_required_delivery",
+    "debit_late_delivery_grant",
     "failed_child_ids_from_result",
     "private_delivery_from_result",
     "replace_running_result",
@@ -972,3 +975,22 @@ def attach_publication_verdict(
     }
     updated["execution"] = next_execution
     return updated
+
+
+def attach_late_delivery_grant(
+    result: Mapping[str, Any], grant: Grant
+) -> dict[str, Any]:
+    """Attach a late-delivery grant projection without mutating input."""
+    raw = result.get("execution")
+    base = dict(raw) if isinstance(raw, Mapping) else {}
+    keys = ("valid", "debit_id", "status", "remaining", "late", "on_time")
+    proj = {**{k: getattr(grant, k) for k in keys}, "reason": grant.reason}
+    return {**result, "execution": {**base, "late_delivery": proj}}
+
+
+def debit_late_delivery_grant(
+    registry: RunRegistry, obj: DeliveryKey, now: int
+) -> Grant:
+    """Debit one bounded late-delivery attempt in the shared ledger Tx."""
+    with registry.genome_ledger().transaction(now=now) as tx:
+        return debit(tx, obj, now)
