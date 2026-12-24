@@ -498,10 +498,12 @@ async def execute_context_expert(
             status_code=422, detail="expert context requires expert mode"
         )
     selected_args = options.get("selected_arguments")
+    headers = options.get("headers")
     enforce_expert_delivery_controls(
         payload,
         query=envelope.current_message.content,
         selected_arguments=selected_args,
+        headers=headers,
     )
     try:
         resolve_expert_delivery_intents(
@@ -515,7 +517,6 @@ async def execute_context_expert(
             stage="request_validation",
             retryable=False,
         ) from exc
-    headers = options.get("headers")
     resolve_http_locale(
         explicit=envelope.current_message.locale,
         accept_language=None,

@@ -354,6 +354,14 @@ def test_delivery_wiring_helpers_project_and_fail_closed() -> None:
         )
     assert sel_exc.value.code == "unsupported_delivery_control"
     assert "stop_pending_late_delivery" in sel_exc.value.message
+    with pytest.raises(SafeApiError) as hdr_exc:
+        enforce_expert_delivery_controls(
+            empty_payload,
+            query="hi",
+            headers={DELIVERY_CONTRACT_HEADER: "9.9.9"},
+        )
+    assert hdr_exc.value.status_code == 406
+    assert hdr_exc.value.code == "unsupported_delivery_contract"
 
     assert sanitize_event_response({"ok": 1, "owner_subject": "drop"}) == {
         "ok": 1
@@ -485,3 +493,113 @@ async def test_route_query_standalone_replay_and_research_admission_headers(
     data = resp.json()
     assert "service_token" not in data
     assert data["delivery_view"]["contract_mode"] == "legacy_readonly"
+
+
+async def test_unsupported_delivery_contract_rejected_before_dispatch(
+    api_client: httpx.AsyncClient,
+    issued_api_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject unsupported contract headers with 406 before any dispatch."""
+    calls: dict[str, int] = {
+        "research": 0,
+        "invoke": 0,
+        "standalone": 0,
+        "route": 0,
+        "retry": 0,
+    }
+
+    async def _spy_research(*_args: Any, **_kwargs: Any) -> tuple[Any, int]:
+        calls["research"] += 1
+        return {"run_id": "should-not-run"}, 200
+
+    async def _spy_invoke(*_args: Any, **_kwargs: Any) -> tuple[Any, int]:
+        calls["invoke"] += 1
+        return {"run_id": "should-not-run"}, 200
+
+    async def _spy_standalone(*_args: Any, **_kwargs: Any) -> JSONResponse:
+        calls["standalone"] += 1
+        return JSONResponse({"run_id": "should-not-run"})
+
+    async def _spy_route(*_args: Any, **_kwargs: Any) -> tuple[Any, int]:
+        calls["route"] += 1
+        return {"run_id": "should-not-run"}, 200
+
+    async def _spy_retry(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        calls["retry"] += 1
+        return {"run_id": "should-not-run"}
+
+    monkeypatch.setattr(
+        "mcp_server_phytomni.api.agent_runs."
+        "invoke_research_http_run_via_runtime",
+        _spy_research,
+    )
+    monkeypatch.setattr(
+        "mcp_server_phytomni.api.app._invoke_agent_run", _spy_invoke
+    )
+    monkeypatch.setattr(
+        "mcp_server_phytomni.api.app._route_expert_query", _spy_route
+    )
+    monkeypatch.setattr(
+        "mcp_server_phytomni.api.app._retry_owner_delivery", _spy_retry
+    )
+    monkeypatch.setattr(
+        "mcp_server_phytomni.api.routes.agents.ExpertResearchReplay."
+        "for_payload",
+        classmethod(
+            lambda *_a, **_k: SimpleNamespace(standalone=_spy_standalone)
+        ),
+    )
+    bad_headers = {
+        "Authorization": f"Bearer {issued_api_key}",
+        DELIVERY_CONTRACT_HEADER: "9.9.9",
+    }
+
+    r_research = await api_client.post(
+        "/v1/agents/research/runs",
+        headers={**bad_headers, "Idempotency-Key": "bad-ver-res-1"},
+        json={"arguments": {"user_query": "run check"}},
+    )
+    assert r_research.status_code == 406
+    assert r_research.json()["error"]["code"] == (
+        "unsupported_delivery_contract"
+    )
+    assert calls["research"] == 0
+
+    r_analyst = await api_client.post(
+        "/v1/agents/analyst/runs",
+        headers=bad_headers,
+        json={
+            "arguments": {
+                "goal_description": "analyze",
+                "data_list": {},
+                "obs_file_list": [],
+            }
+        },
+    )
+    assert r_analyst.status_code == 406
+    assert r_analyst.json()["error"]["code"] == (
+        "unsupported_delivery_contract"
+    )
+    assert calls["invoke"] == 0
+
+    r_route = await api_client.post(
+        "/v1/query/route",
+        headers={**bad_headers, "Idempotency-Key": "bad-ver-route-1"},
+        json={
+            "user_query": "hello research",
+            "allowed_tools": ["InSilicoResearchAgent"],
+        },
+    )
+    assert r_route.status_code == 406
+    assert r_route.json()["error"]["code"] == ("unsupported_delivery_contract")
+    assert calls["standalone"] == 0
+    assert calls["route"] == 0
+
+    r_retry = await api_client.post(
+        "/v1/runs/run-bad-ver-retry-1/delivery/retry",
+        headers=bad_headers,
+    )
+    assert r_retry.status_code == 406
+    assert r_retry.json()["error"]["code"] == ("unsupported_delivery_contract")
+    assert calls["retry"] == 0

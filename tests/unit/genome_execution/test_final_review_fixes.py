@@ -126,6 +126,7 @@ from mcp_server_phytomni.runtime.genome_execution.admission_record import (
     accept as accept_admission,
 )
 from mcp_server_phytomni.runtime.genome_execution.continuation import (
+    PROTECTION_SECONDS,
     Decision,
     register_pending,
 )
@@ -155,6 +156,10 @@ from mcp_server_phytomni.runtime.genome_execution.records import (
 from mcp_server_phytomni.runtime.genome_execution.recovery import (
     gate_command_dispatch,
     maybe_release_retention,
+)
+from mcp_server_phytomni.runtime.genome_execution.references import (
+    Ref,
+    bind,
 )
 from mcp_server_phytomni.runtime.genome_execution.result_revision import (
     list_result_revisions,
@@ -659,12 +664,18 @@ def _assert_rejected_settle_rolls_back(
 def test_retention_cont_active_seals_artifact_availability(
     tmp_path: Path,
 ) -> None:
-    """Keep ge_artifact_versions.available=0 consistent when sealed."""
+    """Seal available=0 for new binds while allowing protected confirm()."""
     db_path = tmp_path / "ret-cont.sqlite"
     ledger = GenomeLedger(
         str(db_path),
         options=LedgerOptions(clock=FakeClock(BASE_NOW).now_epoch),
     )
+    delete_calls: list[object] = []
+
+    def _record_delete(target: object) -> bool:
+        delete_calls.append(target)
+        return True
+
     with ledger.transaction(now=BASE_NOW) as tx:
         mat = make_mat(artifact_id="art-ret-cont", label="ret-cont")
         register_art(tx, mat)
@@ -681,13 +692,137 @@ def test_retention_cont_active_seals_artifact_availability(
             physical_object_id=mat.physical_object_id,
             terminated_at=BASE_NOW,
         )
-        res = release(tx, ver, BASE_NOW + 86400 * 2, deleter=lambda _t: True)
+        res = release(
+            tx,
+            ver,
+            BASE_NOW + 86400 * 2,
+            deleter=_record_delete,
+        )
+        assert not delete_calls
         assert not res.open_for_new_refs and not res.deleted
+        ret_row = tx.conn.execute(
+            "SELECT open_for_new_refs FROM ge_retention_versions "
+            "WHERE object_id = 'ws/ret-cont' AND version_id = 'v1'"
+        ).fetchone()
+        assert ret_row is not None and int(ret_row[0]) == 0
         row = tx.conn.execute(
             "SELECT available FROM ge_artifact_versions "
             "WHERE artifact_id = 'art-ret-cont'"
         ).fetchone()
         assert row is not None and int(row[0]) == 0
+
+        unrelated = _accept_parent(
+            tx,
+            submission_id="sub-ret-bind",
+            execution_id="exec-ret-bind",
+            run_id="run-ret-bind",
+        )
+        late_bind = bind(
+            tx,
+            unrelated,
+            (
+                Ref(
+                    artifact_id=mat.artifact_id,
+                    logical_version=mat.logical_version,
+                    file_version=mat.file_version,
+                    content_digest=mat.content_digest,
+                    display_name="art-ret-cont.tsv",
+                ),
+            ),
+        )
+        assert not late_bind.allowed
+        assert "artifact_unavailable" in late_bind.rejection_reasons
+
+        confirmed = confirm(
+            tx,
+            Decision(
+                confirmation_key="ck-ret-ok",
+                pending_id="pend-ret-cont",
+                actor_id=OWNER,
+                option_id="opt-rerun",
+                expected_auth_generation=1,
+                expected_evidence_generation=1,
+            ),
+            now=BASE_NOW + 86400 * 2,
+        )
+        assert confirmed.accepted
+        assert confirmed.status == "confirmed"
+        assert "material_unavailable" not in confirmed.rejection_reasons
+
+
+@pytest.mark.parametrize(
+    ("case", "confirm_now", "expected_reason"),
+    [
+        ("expired", BASE_NOW + PROTECTION_SECONDS, "material_unavailable"),
+        ("deleted", BASE_NOW + 86400 * 2, "material_deleted"),
+        ("contaminated", BASE_NOW + 86400 * 2, "material_contaminated"),
+        ("user_deleted", BASE_NOW + 86400 * 2, "material_unavailable"),
+    ],
+)
+def test_sealed_continuation_material_fails_closed_after_hold_invalidated(
+    tmp_path: Path,
+    case: str,
+    confirm_now: int,
+    expected_reason: str,
+) -> None:
+    """Reject available=0 when hold expired, deleted, or contaminated."""
+    db_path = tmp_path / f"ret-cont-{case}.sqlite"
+    ledger = GenomeLedger(
+        str(db_path),
+        options=LedgerOptions(clock=FakeClock(BASE_NOW).now_epoch),
+    )
+    with ledger.transaction(now=BASE_NOW) as tx:
+        mat = make_mat(artifact_id=f"art-rc-{case}", label=f"rc-{case}")
+        register_art(tx, mat)
+        register_pending(
+            tx,
+            make_cont_spec(f"pend-rc-{case}", materials=(mat,)),
+            now=BASE_NOW,
+        )
+        ver = _make_workspace_version(
+            f"ws/rc-{case}",
+            "v1",
+            parent_id=f"p-rc-{case}",
+            artifact_id=mat.artifact_id,
+            physical_object_id=mat.physical_object_id,
+            terminated_at=BASE_NOW,
+        )
+        release(tx, ver, BASE_NOW + 86400 * 2, deleter=lambda _t: False)
+        if case == "deleted":
+            tx.conn.execute(
+                "UPDATE ge_artifact_versions SET deleted_at = ? "
+                "WHERE artifact_id = ?",
+                (BASE_NOW + 100, mat.artifact_id),
+            )
+        elif case == "contaminated":
+            tx.conn.execute(
+                "UPDATE ge_artifact_versions SET contaminated = 1 "
+                "WHERE artifact_id = ?",
+                (mat.artifact_id,),
+            )
+        elif case == "user_deleted":
+            tx.conn.execute(
+                "UPDATE ge_retention_versions SET user_deleted = 1 "
+                "WHERE artifact_id = ?",
+                (mat.artifact_id,),
+            )
+        outcome = confirm(
+            tx,
+            Decision(
+                confirmation_key=f"ck-rc-{case}",
+                pending_id=f"pend-rc-{case}",
+                actor_id=OWNER,
+                option_id="opt-rerun",
+                expected_auth_generation=1,
+                expected_evidence_generation=1,
+            ),
+            now=confirm_now,
+        )
+        assert not outcome.accepted
+        assert outcome.status == "clarification_required"
+        assert expected_reason in outcome.rejection_reasons
+        if case == "expired":
+            assert outcome.protection_expired
 
 
 def test_outcomes_epoch_zero_and_maybe_release_retention_none(

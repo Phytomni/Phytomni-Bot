@@ -458,8 +458,55 @@ def _check_scope_containment(
     return tuple(reasons)
 
 
+def _has_active_material_hold(
+    tx: Tx,
+    pending: PendingContinuation,
+    mat: MaterialRef,
+    now: int | None,
+) -> bool:
+    if now is None or now >= pending.protection_expires_at:
+        return False
+    if not table_exists(
+        tx.conn, "ge_continuation_materials"
+    ) or not table_exists(tx.conn, "ge_pending_continuations"):
+        return False
+    if table_exists(tx.conn, "ge_retention_versions"):
+        reaped = tx.conn.execute(
+            "SELECT 1 FROM ge_retention_versions "
+            "WHERE artifact_id = ? AND logical_version = ? "
+            "AND file_version = ? AND (deleted = 1 OR user_deleted = 1) "
+            "LIMIT 1",
+            (mat.artifact_id, mat.logical_version, mat.file_version),
+        ).fetchone()
+        if reaped is not None:
+            return False
+    held = tx.conn.execute(
+        "SELECT 1 FROM ge_continuation_materials m "
+        "JOIN ge_pending_continuations p ON p.pending_id = m.pending_id "
+        "WHERE m.pending_id = ? AND m.owner_id = ? AND p.owner_id = ? "
+        "AND p.status = 'pending' AND m.released_at IS NULL "
+        "AND m.protection_expires_at > ? AND m.artifact_id = ? "
+        "AND m.logical_version = ? AND m.file_version = ? "
+        "AND m.content_digest = ? LIMIT 1",
+        (
+            pending.pending_id,
+            pending.owner_id,
+            pending.owner_id,
+            now,
+            mat.artifact_id,
+            mat.logical_version,
+            mat.file_version,
+            mat.content_digest,
+        ),
+    ).fetchone()
+    return held is not None
+
+
 def _check_material_db(
-    tx: Tx, pending: PendingContinuation, mat: MaterialRef
+    tx: Tx,
+    pending: PendingContinuation,
+    mat: MaterialRef,
+    now: int | None = None,
 ) -> str | None:
     if table_exists(tx.conn, "ge_artifact_versions"):
         row = fetch_artifact_row(
@@ -481,8 +528,13 @@ def _check_material_db(
                 row is not None and row.deleted_at is not None,
                 "material_deleted",
             ),
-            (row is not None and not row.available, "material_unavailable"),
             (row is not None and row.contaminated, "material_contaminated"),
+            (
+                row is not None
+                and not row.available
+                and not _has_active_material_hold(tx, pending, mat, now),
+                "material_unavailable",
+            ),
             (
                 row is not None
                 and normalize_bare_digest(row.content_digest)
@@ -527,7 +579,11 @@ def _check_material_override(
 
 
 def check_bound_materials(
-    tx: Tx, pending: PendingContinuation, decision: Decision
+    tx: Tx,
+    pending: PendingContinuation,
+    decision: Decision,
+    *,
+    now: int | None = None,
 ) -> MaterialCheckOutcome:
     """Verify every bound material version without touching unaffected ones."""
     affected: list[MaterialIssue] = []
@@ -536,7 +592,7 @@ def check_bound_materials(
     overrides = decision.material_statuses or {}
     for mat in pending.materials:
         mkey = material_key(mat)
-        reason = _check_material_db(tx, pending, mat)
+        reason = _check_material_db(tx, pending, mat, now=now)
         if reason is None:
             override = overrides.get(mkey) or overrides.get(mat.artifact_id)
             reason = _check_material_override(mat, override)

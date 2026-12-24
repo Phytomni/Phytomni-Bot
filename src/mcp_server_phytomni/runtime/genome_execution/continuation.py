@@ -510,7 +510,7 @@ def _verify_confirm_preconditions(
                 method_check=method_check,
             ),
         )
-    mat_check = check_bound_materials(tx, pending, decision)
+    mat_check = check_bound_materials(tx, pending, decision, now=now)
     if mat_check.affected or mat_check.reasons:
         return rejected_continuation(
             decision,

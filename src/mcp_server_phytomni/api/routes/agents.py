@@ -604,7 +604,7 @@ def _register_native_routes(
                 latest_user_query=_latest_argument_query(payload.arguments),
             )
         arguments = enforce_delivery_controls(
-            dict(payload.arguments), drop_keys=()
+            dict(payload.arguments), drop_keys=(), headers=request.headers
         )
         arguments["locale"] = locale
         attach_verification_argument(agent, arguments, payload.verification)

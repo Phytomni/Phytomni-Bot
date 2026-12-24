@@ -54,6 +54,7 @@ def bind_delivery_headers(
     headers: Mapping[str, str] | None,
 ) -> Iterator[None]:
     """Bind request delivery negotiation headers for the active call scope."""
+    _require_supported_contract_headers(headers)
     token = _DELIVERY_HEADERS_VAR.set(headers)
     try:
         yield
@@ -96,8 +97,11 @@ def enforce_delivery_controls(
     *,
     drop_keys: tuple[str, ...] = ("delivery_controls",),
     query: str | None = None,
+    headers: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Validate delivery controls and fail closed on unwired active actions."""
+    if headers is not None:
+        _require_supported_contract_headers(headers)
     raw_controls = arguments.get("delivery_controls")
     if raw_controls is not None:
         try:
@@ -134,8 +138,11 @@ def enforce_expert_delivery_controls(
     *,
     query: str,
     selected_arguments: Mapping[str, Any] | None = None,
+    headers: Mapping[str, str] | None = None,
 ) -> None:
     """Reject unsupported, ambiguous, or forbidden Expert delivery controls."""
+    if headers is not None:
+        _require_supported_contract_headers(headers)
     raw_controls = getattr(payload, "delivery_controls", None)
     if raw_controls is None:
         raw_args = getattr(payload, "arguments", None)

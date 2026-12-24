@@ -28,6 +28,7 @@ from ...runtime.genome_execution.publication import (
 from ...runtime.run_registry import RunRegistry
 from .. import run_lifecycle
 from .._delivery_wiring import (
+    bind_delivery_headers,
     project_http_record_delivery,
     sanitize_event_response,
 )
@@ -777,7 +778,8 @@ def _register_run_detail_routes(
     ) -> JSONResponse:
         """Begin one owner-scoped archive delivery retry."""
         owner = _req_owner(principal, dependencies)
-        body = await dependencies.projection.retry_owner_delivery(run_id)
+        with bind_delivery_headers(request.headers):
+            body = await dependencies.projection.retry_owner_delivery(run_id)
         return JSONResponse(
             project_http_record_delivery(
                 body, owner=owner, headers=request.headers
