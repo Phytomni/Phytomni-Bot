@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter, deque
 from collections.abc import Mapping
@@ -43,6 +44,7 @@ _SHADOW_ALLOWED_KEYS: Final[frozenset[str]] = frozenset(
         "classification",
         "stage",
         "confidence_tier",
+        "confidence_score",
         "correlation_tag",
         "would_stop",
         "shadow_only",
@@ -54,6 +56,7 @@ _SHADOW_ALLOWED_KEYS: Final[frozenset[str]] = frozenset(
         "evidence_codes",
         "advisory_only_reasons",
         "independent_signal_dimensions",
+        "sources_observed",
         "window_duration_total_seconds",
         "digest",
     }
@@ -77,6 +80,9 @@ _SAFE_STAGES: Final[frozenset[str]] = frozenset(
 )
 _SAFE_CONF_TIERS: Final[frozenset[str]] = frozenset(
     {"high", "medium", "low", "missing"}
+)
+_SAFE_SOURCES: Final[frozenset[str]] = frozenset(
+    {"runtime_local", "platform_metrics", "supervisor_channel", "unknown"}
 )
 _CORR_TAG_RE: Final[re.Pattern[str]] = re.compile(r"^corr-[a-f0-9]{16,64}$")
 _CODE_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -130,6 +136,28 @@ def _check_strict_int(raw: object, label: str) -> int:
     return raw
 
 
+def _check_confidence_score(raw: object) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError("invalid shadow-progress confidence_score")
+    score = float(raw)
+    if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+        raise ValueError("invalid shadow-progress confidence_score")
+    return score
+
+
+def _check_sources(raw: object) -> list[str]:
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError("invalid shadow-progress sources_observed")
+    sources: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or item not in _SAFE_SOURCES:
+            raise ValueError("forbidden shadow-progress content")
+        sources.append(item)
+    return sources
+
+
 def _sanitize_shadow_summary(
     summary: Mapping[str, object],
     markers: tuple[str, ...],
@@ -174,6 +202,9 @@ def _sanitize_shadow_summary(
         "classification": classification,
         "stage": stage,
         "confidence_tier": conf_tier,
+        "confidence_score": _check_confidence_score(
+            summary.get("confidence_score")
+        ),
         "correlation_tag": tag,
         "would_stop": would_stop,
         "shadow_only": True,
@@ -199,6 +230,9 @@ def _sanitize_shadow_summary(
             summary.get("independent_signal_dimensions", ()),
             "independent_signal_dimensions",
             markers,
+        ),
+        "sources_observed": _check_sources(
+            summary.get("sources_observed", ())
         ),
         "window_duration_total_seconds": _check_strict_int(
             summary.get("window_duration_total_seconds", 0),

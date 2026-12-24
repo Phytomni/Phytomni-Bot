@@ -196,6 +196,26 @@ def _expected_advisories(
     return notes
 
 
+def _has_repeated_tools(sig: Signals, policy: ProgressPolicy) -> bool:
+    return (
+        sig.repeated_tool_count is not None
+        and sig.repeated_tool_count >= policy.min_repeated_tools
+        and (sig.distinct_tool_count is None or sig.distinct_tool_count <= 1)
+    )
+
+
+def _has_repeated_errors(sig: Signals, policy: ProgressPolicy) -> bool:
+    return (
+        sig.error_category != "none"
+        and sig.error_count is not None
+        and sig.error_count >= policy.min_error_count
+    )
+
+
+def _is_heartbeat_stale(sig: Signals) -> bool:
+    return sig.heartbeat_state == "stale"
+
+
 def _tail_dimensions(
     tail: tuple[Signals, ...], policy: ProgressPolicy
 ) -> tuple[str, ...]:
@@ -219,22 +239,18 @@ def _tail_dimensions(
         for w in tail
     ):
         dims.append("io_flat")
-    if any(
-        w.repeated_tool_count is not None
-        and w.repeated_tool_count >= policy.min_repeated_tools
-        and (w.distinct_tool_count is None or w.distinct_tool_count <= 1)
-        for w in tail
+    latest = tail[-1]
+    for dim, predicate in (
+        ("repeated_tools", lambda w: _has_repeated_tools(w, policy)),
+        ("repeated_errors", lambda w: _has_repeated_errors(w, policy)),
+        ("heartbeat_stale", _is_heartbeat_stale),
     ):
-        dims.append("repeated_tools")
-    if any(
-        w.error_category != "none"
-        and w.error_count is not None
-        and w.error_count >= policy.min_error_count
-        for w in tail
-    ):
-        dims.append("repeated_errors")
-    if any(w.heartbeat_state == "stale" for w in tail):
-        dims.append("heartbeat_stale")
+        if (
+            predicate(latest)
+            and sum(1 for w in tail if predicate(w))
+            >= policy.min_windows_to_suspect
+        ):
+            dims.append(dim)
     return tuple(dims)
 
 
@@ -244,6 +260,14 @@ def _no_progress_streak(
     tail: list[Signals] = []
     had_missing_gap = False
     for sig in reversed(ordered):
+        if tail:
+            later = tail[-1]
+            if (
+                later.window_seq != sig.window_seq + 1
+                or later.window_start_at > sig.window_end_at
+            ):
+                had_missing_gap = True
+                break
         if _is_missing_window(sig):
             had_missing_gap = True
             break
@@ -272,7 +296,14 @@ def _validate_windows(windows: tuple[Signals, ...]) -> tuple[Signals, ...]:
     seqs = [sig.window_seq for sig in validated]
     if len(seqs) != len(set(seqs)):
         raise ProgressError("duplicate_window_seq", "duplicate window_seq")
-    return tuple(sorted(validated, key=lambda item: item.window_seq))
+    ordered = tuple(sorted(validated, key=lambda item: item.window_seq))
+    for prev, curr in zip(ordered, ordered[1:]):
+        if curr.window_start_at < prev.window_end_at:
+            raise ProgressError(
+                "non_monotonic_window",
+                "window timestamps overlap or regress",
+            )
+    return ordered
 
 
 def _evaluate_tail(

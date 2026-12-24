@@ -65,7 +65,7 @@ _ERROR_CATS: Final[frozenset[str]] = frozenset(
         "transient_io",
         "timeout_retry",
         "tool_error",
-        "syntax_or_code",
+        "code_error",
         "resource_pressure",
         "permission_denied",
         "dependency_error",

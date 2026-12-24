@@ -637,7 +637,11 @@ def test_multi_window_phases_and_non_stall_protections() -> None:
     trailing_missing = observe(
         (
             *_stall_windows(count=2),
-            _missing_window(TAG_A)._replace(window_seq=2),
+            _missing_window(TAG_A)._replace(
+                window_seq=2,
+                window_start_at=BASE_TS + 120,
+                window_end_at=BASE_TS + 180,
+            ),
         )
     )
     assert trailing_missing.unknown and not trailing_missing.would_stop
@@ -765,6 +769,11 @@ def test_reconcile_outcomes_and_observability_bridge() -> None:
     assert counts["shadow_would_stop"] == 1
     assert counts["shadow_long_call_protected"] == 1
     assert counts["shadow_unknown"] == 1
+    assert counts["shadow_dropped_forbidden"] == 0
+    clean_snap = observe_shadow_progress(export_shadow_assessment(tp))
+    assert clean_snap["dropped_forbidden_count"] == 0
+    assert clean_snap["confidence_score"] == tp.confidence_score
+    assert clean_snap["sources_observed"] == list(tp.sources_observed)
 
     with pytest.raises(ValueError, match="forbidden shadow-progress"):
         observe_shadow_progress(
@@ -778,3 +787,126 @@ def test_reconcile_outcomes_and_observability_bridge() -> None:
         observe_shadow_progress(
             {**export_shadow_assessment(tp), "shadow_only": False}
         )
+
+
+def test_all_feature_enums_roundtrip_to_signals() -> None:
+    """Round-trip every member of all nine feature enums across boundaries."""
+    enum_fields = (
+        ("stage", ExecutionStage),
+        ("activity_state", ActivityState),
+        ("cpu_bucket", LoadBucket),
+        ("memory_bucket", LoadBucket),
+        ("io_read_bucket", DeltaBucket),
+        ("io_write_bucket", DeltaBucket),
+        ("error_category", ErrorCategory),
+        ("snapshot_progress", SnapshotProgress),
+        ("heartbeat_state", HeartbeatState),
+        ("source", SignalSource),
+        ("confidence_tier", ConfidenceTier),
+    )
+    for field_name, enum_cls in enum_fields:
+        for member in enum_cls:
+            overrides: dict[str, Any] = {field_name: member.value}
+            if field_name == "confidence_tier":
+                overrides["confidence_score"] = (
+                    None if member is ConfidenceTier.MISSING else 0.8
+                )
+            feat = extract_features(_raw_window(0, overrides=overrides))
+            sig = parse_signals_bytes(feat.to_json_bytes())
+            assert getattr(sig, field_name) == member.value
+
+
+def test_non_monotonic_overlap_and_sequence_gaps() -> None:
+    """Reject duplicate/reversed timestamps and break streaks on gaps."""
+    s0 = _signal_from_raw(_raw_window(0))[0]
+    dup_ts = tuple(
+        _signal_from_raw(
+            _raw_window(
+                seq,
+                overrides={
+                    "window_start_at": BASE_TS,
+                    "window_end_at": BASE_TS + 60,
+                },
+            )
+        )[0]
+        for seq in (0, 1, 2)
+    )
+    with pytest.raises(ProgressError, match="non_monotonic_window"):
+        observe(dup_ts)
+
+    reversed_ts = (
+        s0._replace(
+            window_seq=0,
+            window_start_at=BASE_TS + 120,
+            window_end_at=BASE_TS + 180,
+        ),
+        s0._replace(
+            window_seq=1,
+            window_start_at=BASE_TS,
+            window_end_at=BASE_TS + 60,
+        ),
+    )
+    with pytest.raises(ProgressError, match="non_monotonic_window"):
+        observe(reversed_ts)
+
+    seq_gap = (
+        _signal_from_raw(_raw_window(0))[0],
+        _signal_from_raw(_raw_window(2))[0],
+        _signal_from_raw(_raw_window(3))[0],
+    )
+    gap_res = observe(seq_gap)
+    assert not gap_res.would_stop
+    assert gap_res.consecutive_no_progress_windows == 2
+    assert "missing_window_gap" in gap_res.advisory_only_reasons
+
+    time_gap = (
+        _signal_from_raw(
+            _raw_window(
+                0,
+                overrides={
+                    "window_start_at": BASE_TS,
+                    "window_end_at": BASE_TS + 60,
+                },
+            )
+        )[0],
+        _signal_from_raw(_raw_window(2))[0]._replace(window_seq=1),
+        _signal_from_raw(_raw_window(3))[0]._replace(window_seq=2),
+    )
+    tgap_res = observe(time_gap)
+    assert not tgap_res.would_stop
+    assert tgap_res.consecutive_no_progress_windows == 2
+    assert "missing_window_gap" in tgap_res.advisory_only_reasons
+
+
+def test_transient_secondary_spike_does_not_confirm_after_recovery() -> None:
+    """Cleared one-shot spikes must not confirm a stall after recovery."""
+    spike = _signal_from_raw(_raw_window(0))[0]
+    recovered_tail = tuple(
+        _signal_from_raw(
+            _raw_window(
+                seq,
+                overrides={
+                    "activity_state": ActivityState.ACTIVE.value,
+                    "cpu_bucket": LoadBucket.MODERATE.value,
+                    "memory_bucket": LoadBucket.MODERATE.value,
+                    "io_read_bucket": DeltaBucket.SMALL.value,
+                    "io_write_bucket": DeltaBucket.SMALL.value,
+                    "progress_units_delta": 0,
+                    "repeated_tool_count": 0,
+                    "error_category": ErrorCategory.NONE.value,
+                    "error_count": 0,
+                    "snapshot_progress": SnapshotProgress.NONE.value,
+                    "snapshot_round_delta": 0,
+                    "heartbeat_state": HeartbeatState.FRESH.value,
+                    "heartbeat_age_seconds": 5,
+                },
+            )
+        )[0]
+        for seq in (1, 2)
+    )
+    res = observe((spike, *recovered_tail))
+    assert res.phase == "suspecting"
+    assert not res.would_stop
+    assert "heartbeat_stale" not in res.independent_signal_dimensions
+    assert "repeated_tools" not in res.independent_signal_dimensions
+    assert "repeated_errors" not in res.independent_signal_dimensions
