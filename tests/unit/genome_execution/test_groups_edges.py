@@ -29,7 +29,14 @@ from mcp_server_phytomni.runtime.genome_execution import (
     freeze,
     seal,
 )
+from mcp_server_phytomni.runtime.genome_execution._groups_models import (
+    compute_group_digest,
+)
+from mcp_server_phytomni.runtime.genome_execution._result_revision_sql import (
+    group_digest_input,
+)
 from mcp_server_phytomni.runtime.genome_execution.groups import (
+    Group,
     MemberTransfer,
     publish_group_atomically,
     summarize_groups,
@@ -37,6 +44,7 @@ from mcp_server_phytomni.runtime.genome_execution.groups import (
 from mcp_server_phytomni.runtime.genome_execution.result_revision import (
     attach_supplemental_groups,
     get_current_result_revision,
+    list_group_collapsed_provenance,
     list_supplemental_groups,
     record_readback_evidence,
 )
@@ -74,6 +82,18 @@ def test_late_equivalent_duplicate_keeps_formal_digest_stable(
         v1 = seal(tx, _make_parent(), (f1,))
         v2 = seal(tx, _make_parent(), (f2,))
         assert v2.id == v1.id and v2.revision_number == 1
+        prov_rows = list_group_collapsed_provenance(
+            tx, OWNER, PARENT_ID, f1.id
+        )
+        assert len(prov_rows) == 1
+        assert prov_rows[0]["attempt_seq"] == 1
+        assert prov_rows[0]["digest"] == tbl_1_eq.digest
+        raw_row = tx.conn.execute(
+            "SELECT collapsed_sources_json FROM ge_groups "
+            "WHERE group_id = ?",
+            (f1.id,),
+        ).fetchone()
+        assert raw_row is not None and str(raw_row[0]) == "[]"
 
 
 def test_two_equivalent_supplementals_collapse_with_full_provenance() -> None:
@@ -212,3 +232,106 @@ def test_seal_conflict_and_readback_cross_revision_guards(
             tx, OWNER, PARENT_ID, parent.attempt_index, MANIFEST_DIGEST
         )
         assert head is not None and head.id == v2.id
+
+
+def _rehash_group(group: Group) -> Group:
+    digests = tuple(
+        sorted(
+            (m.relative_path, m.content_version, m.digest)
+            for m in group.members
+        )
+    )
+    return group._replace(
+        member_digests=digests,
+        group_digest=compute_group_digest(group_digest_input(group)),
+    )
+
+
+def test_seal_rejects_formal_group_shrink_on_higher_revision(
+    tmp_path: Path,
+) -> None:
+    """Authoritative seal() blocks shrunk members even at higher rev."""
+    b1, b2 = _make_child_b_pair("b2-shrink")
+    shrunk = _rehash_group(b1._replace(id="b3-shrunk", group_revision=3))
+    parent = _make_parent()
+    with _open_ledger(tmp_path).transaction() as tx:
+        seal(tx, parent, (b2,))
+        with pytest.raises(
+            ResultRevisionError, match="group_shrink_forbidden"
+        ):
+            seal(tx, parent, (shrunk,))
+
+
+def test_upsert_group_id_conflict_across_category_and_tenant(
+    tmp_path: Path,
+) -> None:
+    """Reusing a stored group_id with altered category or owner fails."""
+    a_tbl = _make_checked("table", 2, child_id="child_a")
+    ca = _make_locked_choice("child_a", 2, ("table",), (a_tbl.digest,))
+    a1 = summarize_groups(freeze(ca, (a_tbl,))).formal
+    assert a1 is not None
+    parent = _make_parent()
+    parent_b = _make_parent(owner_id="owner-b")
+    with _open_ledger(tmp_path).transaction() as tx:
+        v1 = seal(tx, parent, (a1,))
+        forged_supp = a1._replace(category="supplemental")
+        with pytest.raises(ResultRevisionError, match="group_id_conflict"):
+            attach_supplemental_groups(tx, parent, v1.id, (forged_supp,))
+        cross_tenant = a1._replace(owner_id="owner-b")
+        with pytest.raises(ResultRevisionError, match="group_id_conflict"):
+            seal(tx, parent_b, (cross_tenant,))
+
+
+def test_seal_validates_unseen_group_digest_source_and_coverage(
+    tmp_path: Path,
+) -> None:
+    """Unseen groups fail closed on forged digest, members, source, gaps."""
+    a_tbl = _make_checked("table", 2, child_id="child_a")
+    rpt_3 = _make_supp_report(3, child_id="child_a")
+    ca = _make_locked_choice("child_a", 2, ("table",), (a_tbl.digest,))
+    ga = freeze(ca, (a_tbl, rpt_3))
+    a1 = summarize_groups(ga).formal
+    s3 = summarize_groups(ga).supplemental[0]
+    assert a1 is not None
+    parent = _make_parent()
+    with _open_ledger(tmp_path).transaction() as tx:
+        with pytest.raises(ResultRevisionError, match="group_digest_mismatch"):
+            seal(tx, parent, (a1._replace(group_digest=_digest("bad")),))
+        with pytest.raises(
+            ResultRevisionError, match="group_member_digests_mismatch"
+        ):
+            seal(
+                tx,
+                parent,
+                (a1._replace(member_digests=(("out/x.dat", "v1", "d"),)),),
+            )
+        mixed = _rehash_group(
+            a1._replace(
+                id="a1-mixed",
+                members=(*a1.members, *s3.members),
+            )
+        )
+        with pytest.raises(
+            ResultRevisionError, match="multi_source_formal_group"
+        ):
+            seal(tx, parent, (mixed,))
+        forged_cov = _rehash_group(
+            a1._replace(
+                id="a1-forged-cov",
+                covered_required=("figure", "report", "table"),
+                missing=frozenset(),
+                covered=3,
+            )
+        )
+        with pytest.raises(
+            ResultRevisionError, match="group_coverage_mismatch"
+        ):
+            seal(tx, parent, (forged_cov,))
+        v1 = seal(tx, parent, (a1,))
+        with pytest.raises(ResultRevisionError, match="group_digest_mismatch"):
+            attach_supplemental_groups(
+                tx,
+                parent,
+                v1.id,
+                (s3._replace(group_digest=_digest("bad-supp")),),
+            )

@@ -30,8 +30,10 @@ from ._result_revision_sql import (
     RESULT_REVISION_TABLE_NAMES,
     HeadUpdate,
     RevisionEvent,
+    check_group_row_conflict,
     emit_revision_event,
     ensure_result_revision_schema,
+    fetch_group_collapsed_provenance,
     fetch_readback_rows,
     fetch_revision_by_id,
     fetch_revision_head,
@@ -43,6 +45,7 @@ from ._result_revision_sql import (
     require_revision_write_mode,
     upsert_group_row,
     upsert_revision_head_cas,
+    validate_group_integrity,
 )
 from .admission_record import Parent
 from .records import (
@@ -64,6 +67,7 @@ __all__ = [
     "ensure_result_revision_schema",
     "get_current_result_revision",
     "get_result_revision",
+    "list_group_collapsed_provenance",
     "list_readback_evidence",
     "list_result_revisions",
     "list_supplemental_groups",
@@ -333,6 +337,14 @@ def _merge_formal_entries(
                     "group_revision_conflict",
                     f"{child_id}: rev {group.group_revision}",
                 )
+            if not set(prior.member_digests).issubset(
+                set(group.member_digests)
+            ):
+                raise ResultRevisionError(
+                    "group_shrink_forbidden",
+                    f"{child_id}: rev {group.group_revision} shrinks "
+                    f"{prior.group_id}",
+                )
         merged[child_id] = _entry_from_group(group)
     return tuple(merged[cid] for cid in sorted(merged))
 
@@ -349,9 +361,7 @@ def _persist_supplementals(
     for group in sorted(
         supp_groups, key=lambda g: (g.child_id, g.source, g.id)
     ):
-        err = upsert_group_row(tx.conn, group, created_at=now)
-        if err is not None:
-            raise ResultRevisionError(err, group.id)
+        _upsert_group_checked(tx.conn, group, parent, now)
         link_supplemental_row(
             tx.conn, revision_id=revision_id, group=group, attached_at=now
         )
@@ -528,13 +538,27 @@ def _validate_sealed_at(raw_now: int) -> int:
         raise ResultRevisionError("invalid_timestamp", str(exc)) from exc
 
 
+def _upsert_group_checked(
+    conn: Any, group: Group, parent: Parent, recorded_at: int
+) -> None:
+    _exists, conflict_err = check_group_row_conflict(conn, group)
+    if conflict_err is not None:
+        raise ResultRevisionError(conflict_err, group.id)
+    integrity_err = validate_group_integrity(
+        group, parent.required_deliverables
+    )
+    if integrity_err is not None:
+        raise ResultRevisionError(integrity_err, group.id)
+    err = upsert_group_row(conn, group, created_at=recorded_at)
+    if err is not None:
+        raise ResultRevisionError(err, group.id)
+
+
 def _upsert_formal_groups(
-    conn: Any, formal_in: dict[str, Group], sealed_at: int
+    conn: Any, formal_in: dict[str, Group], parent: Parent, sealed_at: int
 ) -> None:
     for group in formal_in.values():
-        err = upsert_group_row(conn, group, created_at=sealed_at)
-        if err is not None:
-            raise ResultRevisionError(err, group.id)
+        _upsert_group_checked(conn, group, parent, sealed_at)
 
 
 def seal(
@@ -571,7 +595,7 @@ def seal(
     current = _load_head_revision(tx, parent, head)
     entries = _merge_formal_entries(current, formal_in)
     mapping_digest = _compute_mapping_digest(entries)
-    _upsert_formal_groups(tx.conn, formal_in, sealed_at)
+    _upsert_formal_groups(tx.conn, formal_in, parent, sealed_at)
     if current is not None and current.mapping_digest == mapping_digest:
         if supp_in:
             _persist_supplementals(
@@ -683,6 +707,17 @@ def list_supplemental_groups(
 ) -> tuple[str, ...]:
     """Return supplemental group IDs attached beside ``revision_id``."""
     return fetch_supplemental_ids(tx.conn, owner_id, parent_id, revision_id)
+
+
+def list_group_collapsed_provenance(
+    tx: Tx, owner_id: str, parent_id: str, group_id: str
+) -> tuple[dict[str, Any], ...]:
+    """Return append-only collapsed provenance rows for ``group_id``."""
+    return tuple(
+        fetch_group_collapsed_provenance(
+            tx.conn, owner_id, parent_id, group_id
+        )
+    )
 
 
 def _validate_readback_claim(claim: ReadbackClaim) -> tuple[str, str, int]:

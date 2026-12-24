@@ -13,7 +13,12 @@ from typing import Any, Final, NamedTuple
 
 from ...contracts.canonical_json import canonical_json_bytes
 from ...contracts.genome_execution import CONTRACT_GENERATION
-from ._groups_models import Group
+from ._groups_models import (
+    GROUP_CATEGORY_FORMAL,
+    Group,
+    GroupDigestInput,
+    compute_group_digest,
+)
 from ._ledger_sql import read_write_mode
 from .exit_obligations import table_exists
 from .ledger import get_aggregate_version, record
@@ -31,24 +36,29 @@ __all__ = [
     "HeadUpdate",
     "RevisionEvent",
     "StoredRevisionHead",
+    "check_group_row_conflict",
     "emit_revision_event",
     "ensure_result_revision_schema",
+    "fetch_group_collapsed_provenance",
     "fetch_readback_rows",
     "fetch_revision_by_id",
     "fetch_revision_head",
     "fetch_revisions_for_key",
     "fetch_supplemental_ids",
+    "group_digest_input",
     "insert_readback_row",
     "insert_revision_row",
     "link_supplemental_row",
     "require_revision_write_mode",
     "upsert_group_row",
     "upsert_revision_head_cas",
+    "validate_group_integrity",
 ]
 
 RESULT_REVISION_SCHEMA_VERSION: Final[int] = 1
 RESULT_REVISION_TABLE_NAMES: Final[tuple[str, ...]] = (
     "ge_groups",
+    "ge_group_collapsed_provenance",
     "ge_result_revisions",
     "ge_result_revision_heads",
     "ge_result_revision_supplementals",
@@ -83,6 +93,24 @@ _CREATE_GROUPS_DDL: Final[str] = (
     "visible INTEGER NOT NULL CHECK (visible IN (0, 1)), "
     "group_digest TEXT NOT NULL, "
     "created_at INTEGER NOT NULL CHECK (created_at >= 0))"
+)
+_CREATE_COLLAPSED_PROV_DDL: Final[str] = (
+    "CREATE TABLE IF NOT EXISTS ge_group_collapsed_provenance ("
+    "owner_id TEXT NOT NULL, "
+    "parent_id TEXT NOT NULL, "
+    "group_id TEXT NOT NULL, "
+    "source INTEGER NOT NULL CHECK (source >= 0), "
+    "attempt_seq INTEGER NOT NULL CHECK (attempt_seq >= 0), "
+    "generation INTEGER NOT NULL CHECK (generation >= 0), "
+    "candidate_id TEXT NOT NULL, "
+    "digest TEXT NOT NULL, "
+    "dispatch_key TEXT NOT NULL, "
+    "relative_path TEXT NOT NULL, "
+    "content_version TEXT NOT NULL, "
+    "equivalency_basis TEXT, "
+    "recorded_at INTEGER NOT NULL CHECK (recorded_at >= 0), "
+    "PRIMARY KEY (owner_id, parent_id, group_id, source, attempt_seq, "
+    "generation, candidate_id, digest))"
 )
 _CREATE_GROUPS_INDEX: Final[str] = (
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_ge_groups_rev "
@@ -199,6 +227,7 @@ def ensure_result_revision_schema(conn: sqlite3.Connection) -> None:
     """Create all additive ``ge_result_*`` and ``ge_groups`` tables."""
     conn.execute(_CREATE_GROUPS_DDL)
     conn.execute(_CREATE_GROUPS_INDEX)
+    conn.execute(_CREATE_COLLAPSED_PROV_DDL)
     conn.execute(_CREATE_REVISIONS_DDL)
     conn.execute(_CREATE_HEADS_DDL)
     conn.execute(_CREATE_SUPP_LINKS_DDL)
@@ -248,17 +277,37 @@ def _members_payload(group: Group) -> list[dict[str, Any]]:
     ]
 
 
-def upsert_group_row(
-    conn: sqlite3.Connection, group: Group, *, created_at: int
-) -> str | None:
-    """Persist one immutable group snapshot; return error code on conflict."""
+def check_group_row_conflict(
+    conn: sqlite3.Connection, group: Group
+) -> tuple[bool, str | None]:
+    """Return ``(exists, error_code)`` checking all 7 binding fields."""
     existing = conn.execute(
-        "SELECT group_digest FROM ge_groups WHERE group_id = ?", (group.id,)
+        "SELECT owner_id, parent_id, child_id, category, source, "
+        "group_revision, group_digest FROM ge_groups WHERE group_id = ?",
+        (group.id,),
     ).fetchone()
     if existing is not None:
-        if str(existing[0]) != group.group_digest:
-            return "group_id_conflict"
-        return None
+        expected = (
+            group.owner_id,
+            group.parent_id,
+            group.child_id,
+            group.category,
+            group.source,
+            group.group_revision,
+            group.group_digest,
+        )
+        stored = (
+            str(existing[0]),
+            str(existing[1]),
+            str(existing[2]),
+            str(existing[3]),
+            int(existing[4]),
+            int(existing[5]),
+            str(existing[6]),
+        )
+        if stored != expected:
+            return True, "group_id_conflict"
+        return True, None
     conflict = conn.execute(
         "SELECT group_id, group_digest FROM ge_groups "
         "WHERE owner_id = ? AND parent_id = ? AND child_id = ? "
@@ -272,12 +321,189 @@ def upsert_group_row(
             group.group_revision,
         ),
     ).fetchone()
-    if conflict is not None:
+    if conflict is not None and (
+        str(conflict[0]) != group.id or str(conflict[1]) != group.group_digest
+    ):
+        return False, "group_revision_conflict"
+    return False, None
+
+
+def _check_group_sources_and_coverage(
+    group: Group, parent_required_items: tuple[str, ...]
+) -> str | None:
+    expected_sources = frozenset({group.source} | set(group.collapsed_sources))
+    if group.category != GROUP_CATEGORY_FORMAL:
+        if group.sources != expected_sources:
+            return "group_sources_mismatch"
         if (
-            str(conflict[0]) != group.id
-            or str(conflict[1]) != group.group_digest
+            group.missing
+            or group.covered_required
+            or group.covered != len(group.members)
         ):
-            return "group_revision_conflict"
+            return "group_coverage_mismatch"
+        return None
+    bad_source = group.sources != expected_sources or any(
+        m.attempt_seq != group.source
+        or m.generation != group.generation
+        or (bool(group.dispatch_key) and m.dispatch_key != group.dispatch_key)
+        for m in group.members
+    )
+    if bad_source:
+        return "multi_source_formal_group"
+    req_set = set(group.required_items)
+    cov_req = tuple(
+        sorted(
+            {
+                m.deliverable_item
+                for m in group.members
+                if m.deliverable_item in req_set
+            }
+        )
+    )
+    if (
+        req_set != set(parent_required_items)
+        or group.covered_required != cov_req
+        or group.missing != frozenset(req_set - set(cov_req))
+        or group.covered != len(cov_req)
+    ):
+        return "group_coverage_mismatch"
+    return None
+
+
+def group_digest_input(group: Group) -> GroupDigestInput:
+    """Extract the immutable digest-covered field view of ``group``."""
+    return GroupDigestInput(
+        category=group.category,
+        group_revision=group.group_revision,
+        manifest_digest=group.manifest_digest,
+        source=group.source,
+        source_id=group.source_id,
+        generation=group.generation,
+        dispatch_key=group.dispatch_key,
+        owner_id=group.owner_id,
+        parent_id=group.parent_id,
+        child_id=group.child_id,
+        execution_id=group.execution_id,
+        required_items=group.required_items,
+        optional_items=group.optional_items,
+        covered_required=group.covered_required,
+        covered_optional=group.covered_optional,
+        missing=group.missing,
+        members=group.members,
+    )
+
+
+def validate_group_integrity(
+    group: Group, parent_required_items: tuple[str, ...]
+) -> str | None:
+    """Verify member digests, group digest, single-source, and coverage."""
+    actual_digests = tuple(
+        sorted(
+            (m.relative_path, m.content_version, m.digest)
+            for m in group.members
+        )
+    )
+    group_scope = (
+        group.owner_id,
+        group.parent_id,
+        group.child_id,
+        group.execution_id,
+    )
+    expected_digest = compute_group_digest(group_digest_input(group))
+    checks = (
+        (
+            group.member_digests != actual_digests,
+            "group_member_digests_mismatch",
+        ),
+        (
+            any(
+                (m.owner_id, m.parent_id, m.child_id, m.execution_id)
+                != group_scope
+                for m in group.members
+            ),
+            "group_member_scope_mismatch",
+        ),
+        (group.group_digest != expected_digest, "group_digest_mismatch"),
+    )
+    for failed, err_code in checks:
+        if failed:
+            return err_code
+    return _check_group_sources_and_coverage(group, parent_required_items)
+
+
+def _persist_collapsed_provenance(
+    conn: sqlite3.Connection, group: Group, *, recorded_at: int
+) -> None:
+    if not group.collapsed_sources:
+        return
+    for member in group.members:
+        for prov in member.provenance:
+            if prov.attempt_seq not in group.collapsed_sources:
+                continue
+            conn.execute(
+                "INSERT OR IGNORE INTO ge_group_collapsed_provenance ("
+                "owner_id, parent_id, group_id, source, attempt_seq, "
+                "generation, candidate_id, digest, dispatch_key, "
+                "relative_path, content_version, equivalency_basis, "
+                "recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    group.owner_id,
+                    group.parent_id,
+                    group.id,
+                    prov.attempt_seq,
+                    prov.attempt_seq,
+                    prov.generation,
+                    prov.candidate_id,
+                    prov.digest,
+                    prov.dispatch_key,
+                    prov.relative_path,
+                    prov.content_version,
+                    prov.equivalency_basis,
+                    recorded_at,
+                ),
+            )
+
+
+def fetch_group_collapsed_provenance(
+    conn: sqlite3.Connection, owner_id: str, parent_id: str, group_id: str
+) -> list[dict[str, Any]]:
+    """Return append-only collapsed provenance rows for ``group_id``."""
+    if not table_exists(conn, "ge_group_collapsed_provenance"):
+        return []
+    rows = conn.execute(
+        "SELECT source, attempt_seq, generation, candidate_id, digest, "
+        "dispatch_key, relative_path, content_version, equivalency_basis, "
+        "recorded_at FROM ge_group_collapsed_provenance "
+        "WHERE owner_id = ? AND parent_id = ? AND group_id = ? "
+        "ORDER BY attempt_seq ASC, generation ASC, candidate_id ASC",
+        (owner_id, parent_id, group_id),
+    ).fetchall()
+    return [
+        {
+            "source": int(row[0]),
+            "attempt_seq": int(row[1]),
+            "generation": int(row[2]),
+            "candidate_id": str(row[3]),
+            "digest": str(row[4]),
+            "dispatch_key": str(row[5]),
+            "relative_path": str(row[6]),
+            "content_version": str(row[7]),
+            "equivalency_basis": str(row[8]) if row[8] is not None else None,
+            "recorded_at": int(row[9]),
+        }
+        for row in rows
+    ]
+
+
+def upsert_group_row(
+    conn: sqlite3.Connection, group: Group, *, created_at: int
+) -> str | None:
+    """Persist one immutable group snapshot and append collapsed notes."""
+    exists, conflict_err = check_group_row_conflict(conn, group)
+    if conflict_err is not None:
+        return conflict_err
+    if exists:
+        _persist_collapsed_provenance(conn, group, recorded_at=created_at)
         return None
     conn.execute(
         "INSERT INTO ge_groups ("
@@ -317,6 +543,7 @@ def upsert_group_row(
             created_at,
         ),
     )
+    _persist_collapsed_provenance(conn, group, recorded_at=created_at)
     return None
 
 
