@@ -37,6 +37,7 @@ from .records import Tx
 __all__ = [
     "collect_blocking_reasons",
     "has_active_continuation_hold",
+    "late_delivery_window_cutoff",
 ]
 
 _TERMINAL_STATES: Final[tuple[str, str]] = (
@@ -91,6 +92,19 @@ def _has_unresolved_rows(
     return False
 
 
+def _has_active_copy_slot(
+    conn: sqlite3.Connection, owner_id: str, parent_id: str
+) -> bool:
+    if not table_exists(conn, "ge_capacity_copy_slots"):
+        return False
+    row = conn.execute(
+        "SELECT 1 FROM ge_capacity_copy_slots "
+        "WHERE owner_id = ? AND parent_id = ? AND state = 'active' LIMIT 1",
+        (owner_id, parent_id),
+    ).fetchone()
+    return row is not None
+
+
 def _collect_writer_blockers(
     conn: sqlite3.Connection,
     version: FileVersion,
@@ -108,13 +122,10 @@ def _collect_writer_blockers(
         conn, "ge_dispatches", version, require_unlocked=False
     ):
         reasons.append("unresolved_dispatch_writer")
-    if (
-        version.parent_id is not None
-        and table_exists(conn, "ge_capacity_copy_slots")
-        and count_parent_copy_writers(
-            conn, version.owner_id, version.parent_id
-        )
+    if version.parent_id is not None and (
+        count_parent_copy_writers(conn, version.owner_id, version.parent_id)
         > 0
+        or _has_active_copy_slot(conn, version.owner_id, version.parent_id)
     ):
         reasons.append("active_copy_writer")
     return reasons
@@ -286,6 +297,24 @@ def _collect_reference_blockers(
     return reasons, artifact_ids, digests
 
 
+def late_delivery_window_cutoff(
+    conn: sqlite3.Connection, version: FileVersion, now: int
+) -> int | None:
+    """Return active late-delivery cutoff if the protection window is open."""
+    if (
+        version.parent_id is None
+        or version.data_class != "late_delivery_material"
+        or not table_exists(conn, "ge_late_delivery_budgets")
+    ):
+        return None
+    row = conn.execute(
+        "SELECT MAX(cutoff_utc) FROM ge_late_delivery_budgets "
+        "WHERE owner_id = ? AND parent_id = ? AND cutoff_utc > ?",
+        (version.owner_id, version.parent_id, now),
+    ).fetchone()
+    return int(str(row[0])) if row is not None and row[0] is not None else None
+
+
 def _collect_late_delivery_blockers(
     conn: sqlite3.Connection, version: FileVersion, now: int
 ) -> list[str]:
@@ -316,16 +345,8 @@ def _collect_late_delivery_blockers(
             ).fetchone()
         if row is not None:
             reasons.append("late_delivery_in_flight")
-    if version.data_class == "late_delivery_material" and table_exists(
-        conn, "ge_late_delivery_budgets"
-    ):
-        row = conn.execute(
-            "SELECT 1 FROM ge_late_delivery_budgets "
-            "WHERE owner_id = ? AND parent_id = ? AND cutoff_utc > ? LIMIT 1",
-            (version.owner_id, version.parent_id, now),
-        ).fetchone()
-        if row is not None:
-            reasons.append("late_delivery_window_open")
+    if late_delivery_window_cutoff(conn, version, now) is not None:
+        reasons.append("late_delivery_window_open")
     return reasons
 
 

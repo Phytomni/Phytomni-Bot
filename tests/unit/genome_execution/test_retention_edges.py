@@ -101,6 +101,38 @@ from .test_retention import (
 pytestmark = pytest.mark.unit
 
 
+def _setup_late_delivery_grant(
+    tx: Tx, request_key: str, now: int
+) -> tuple[str, int, str]:
+    ensure_late_delivery_schema(tx.conn)
+    parent = _accept_parent(tx, request_key=request_key, now=now)
+    items = (
+        _make_checked(
+            "table", 1, parent=parent, child_id="child-1", finalized_at=now
+        ),
+        _make_checked(
+            "figure", 1, parent=parent, child_id="child-1", finalized_at=now
+        ),
+    )
+    group = next(
+        g
+        for g in freeze(
+            _make_choice(parent, items, child_id="child-1"),
+            items,
+            previous=(),
+        )
+        if g.category == "formal"
+    )
+    grant = debit(
+        tx,
+        _key_for(group, run_id=parent.run_id),
+        parent.deadline + 20,
+        ctx=_ctx_for(group, verified_at=parent.deadline + 10),
+    )
+    assert grant.valid and grant.debit_id is not None
+    return parent.id, parent.deadline, grant.debit_id
+
+
 def test_late_delivery_in_flight_blocks_cleanup(
     tmp_path: Path, fake_clock: FakeClock
 ) -> None:
@@ -108,43 +140,23 @@ def test_late_delivery_in_flight_blocks_cleanup(
     t0 = fake_clock.now_epoch()
     ledger = GenomeLedger(tmp_path / "late.db")
     with ledger.transaction(now=t0) as tx:
-        ensure_late_delivery_schema(tx.conn)
-        parent = _accept_parent(tx, request_key="req-late", now=t0)
-        items = (
-            _make_checked(
-                "table", 1, parent=parent, child_id="child-1", finalized_at=t0
-            ),
-            _make_checked(
-                "figure", 1, parent=parent, child_id="child-1", finalized_at=t0
-            ),
+        parent_id, deadline, debit_id = _setup_late_delivery_grant(
+            tx, "req-late", t0
         )
-        group = next(
-            g
-            for g in freeze(
-                _make_choice(parent, items, child_id="child-1"),
-                items,
-                previous=(),
-            )
-            if g.category == "formal"
-        )
-        key = _key_for(group, run_id=parent.run_id)
-        ctx = _ctx_for(group, verified_at=parent.deadline + 10)
-        grant = debit(tx, key, parent.deadline + 20, ctx=ctx)
-        assert grant.valid and grant.debit_id is not None
         late_ver = _make_workspace_version(
             "ws/late",
             "v1",
-            parent_id=parent.id,
+            parent_id=parent_id,
             data_class=DATA_CLASS_LATE_DELIVERY_MATERIAL,
             terminated_at=t0,
         )
-        cutoff_past = parent.deadline + 900
+        cutoff_past = deadline + 900
         blocked = release(tx, late_ver, cutoff_past, deleter=lambda _t: True)
         assert not blocked.deletable
         assert "late_delivery_in_flight" in blocked.blocking_reasons
         mark_effective(
             tx,
-            grant.debit_id,
+            debit_id,
             cutoff_past + 5,
             effective_at=cutoff_past + 5,
             receipt_digest=_digest("rcpt"),
@@ -505,6 +517,14 @@ def test_obs_storage_exact_version_delete_guards(tmp_path: Path) -> None:
             observed_digest=_digest("wrong"),
             deleter=lambda _t: True,
         )
+    with pytest.raises(VerifiedReadError) as mismatch:
+        delete_exact_version(
+            ExactVersionTarget("obj-v1.bin", "v1", _digest("wrong-disk")),
+            authorized_root=root,
+            local_path=old_file,
+        )
+    assert mismatch.value.code == "digest_mismatch"
+    assert old_file.exists()
     outcome = delete_exact_version(
         ExactVersionTarget("obj-v1.bin", "v1", sha),
         authorized_root=root,
@@ -584,3 +604,135 @@ def test_retention_errors_no_deleter_and_drained_mode(
         pytest.raises(LedgerWriteBlockedError),
     ):
         release(tx, ver, t0 + 1)
+
+
+def test_active_copy_writer_blocks_allocations_and_slots(
+    tmp_path: Path, fake_clock: FakeClock
+) -> None:
+    """Verify both reserved copy allocations and active copy slots block."""
+    t0 = fake_clock.now_epoch()
+    t_exp = t0 + TTL_WORKSPACE_SUCCEEDED_SECONDS
+    ledger = GenomeLedger(tmp_path / "copy_writers.db")
+    with ledger.transaction(now=t0) as tx:
+        ensure_capacity_schema(tx.conn)
+        tx.conn.execute(
+            "INSERT INTO ge_capacity_allocations ("
+            "allocation_id, owner_id, parent_id, demand_key, request_digest, "
+            "kind, child_id, copy_slot_key, general_bytes, snapshot_bytes, "
+            "delivery_bytes, actual_general, actual_snapshot, "
+            "actual_delivery, status, written, created_at, updated_at"
+            ") VALUES ("
+            "'alloc-copy', 'owner-a', 'parent-alloc', 'dk-copy', ?, 'copy', "
+            "'child-1', NULL, 10, 0, 0, 0, 0, 0, 'reserved', 0, ?, ?)",
+            (_digest("copy-req"), t0, t0),
+        )
+        tx.conn.execute(
+            "INSERT INTO ge_capacity_copy_slots ("
+            "owner_id, parent_id, copy_slot_key, allocation_id, state, "
+            "created_at, updated_at"
+            ") VALUES ("
+            "'owner-a', 'parent-slot', 'slot-1', 'alloc-other', 'active', "
+            "?, ?)",
+            (t0, t0),
+        )
+        # Exercise both reserved allocation and active copy-slot paths.
+        alloc_ver = _make_workspace_version(
+            "ws/copy/alloc", "v1", parent_id="parent-alloc", terminated_at=t0
+        )
+        slot_ver = _make_workspace_version(
+            "ws/copy/slot", "v1", parent_id="parent-slot", terminated_at=t0
+        )
+        res_slot = release(tx, slot_ver, t_exp, deleter=lambda _t: True)
+        assert not res_slot.deletable and not res_slot.deleted
+        assert "active_copy_writer" in res_slot.blocking_reasons
+        res_alloc = release(tx, alloc_ver, t_exp, deleter=lambda _t: True)
+        assert not res_alloc.deletable and not res_alloc.deleted
+        assert "active_copy_writer" in res_alloc.blocking_reasons
+
+    # Also verify allocations-only DB without ge_capacity_copy_slots table.
+    alloc_only_ledger = GenomeLedger(tmp_path / "alloc_only.db")
+    with alloc_only_ledger.transaction(now=t0) as tx:
+        ensure_capacity_schema(tx.conn)
+        tx.conn.execute(
+            "INSERT INTO ge_capacity_allocations ("
+            "allocation_id, owner_id, parent_id, demand_key, request_digest, "
+            "kind, child_id, copy_slot_key, general_bytes, snapshot_bytes, "
+            "delivery_bytes, actual_general, actual_snapshot, "
+            "actual_delivery, status, written, created_at, updated_at"
+            ") VALUES ("
+            "'alloc-only', 'owner-a', 'parent-only', 'dk-only', ?, 'copy', "
+            "'child-1', NULL, 10, 0, 0, 0, 0, 0, 'reserved', 0, ?, ?)",
+            (_digest("copy-only"), t0, t0),
+        )
+        tx.conn.execute("DROP TABLE ge_capacity_copy_slots")
+        only_ver = _make_workspace_version(
+            "ws/copy/only", "v1", parent_id="parent-only", terminated_at=t0
+        )
+        res_only = release(tx, only_ver, t_exp, deleter=lambda _t: True)
+        assert not res_only.deletable and not res_only.deleted
+        assert "active_copy_writer" in res_only.blocking_reasons
+
+
+def test_late_delivery_window_open_stays_unsealed_until_cutoff(
+    tmp_path: Path, fake_clock: FakeClock
+) -> None:
+    """Verify late-delivery materials stay unsealed before cutoff_utc."""
+    t0 = fake_clock.now_epoch()
+    ledger = GenomeLedger(tmp_path / "late_window.db")
+    with ledger.transaction(now=t0) as tx:
+        parent_id, deadline, debit_id = _setup_late_delivery_grant(
+            tx, "req-late-open", t0
+        )
+        register_artifact_version(
+            tx,
+            ArtifactVersion(
+                artifact_id="art-late-open",
+                logical_version=1,
+                file_version=1,
+                content_digest=_digest("late-open-art"),
+                physical_object_id="phys:late-open",
+                owner_id="owner-a",
+                source_kind="formal_delivery",
+                display_name="late.tsv",
+                conversation_id="conv-1",
+                delivery_entry="/deliveries/late-open",
+                created_at=t0,
+            ),
+        )
+        late_ver = _make_workspace_version(
+            "ws/late-open",
+            "v1",
+            parent_id=parent_id,
+            artifact_id="art-late-open",
+            physical_object_id="phys:late-open",
+            digest_seed="late-open-art",
+            data_class=DATA_CLASS_LATE_DELIVERY_MATERIAL,
+            terminated_at=t0,
+        )
+        open_res = release(
+            tx, late_ver, deadline + 100, deleter=lambda _t: True
+        )
+        assert open_res.open_for_new_refs and not open_res.deleted
+        assert not open_res.deletable
+        assert "late_delivery_window_open" in open_res.blocking_reasons
+        avail_row = tx.conn.execute(
+            "SELECT available FROM ge_artifact_versions "
+            "WHERE artifact_id = 'art-late-open'"
+        ).fetchone()
+        assert avail_row is not None and int(avail_row[0]) == 1
+
+        after_cutoff = deadline + 900
+        inflight = release(tx, late_ver, after_cutoff, deleter=lambda _t: True)
+        assert not inflight.deletable and not inflight.open_for_new_refs
+        assert "late_delivery_in_flight" in inflight.blocking_reasons
+
+        mark_effective(
+            tx,
+            debit_id,
+            after_cutoff + 5,
+            effective_at=after_cutoff + 5,
+            receipt_digest=_digest("late-open-rcpt"),
+        )
+        assert release(
+            tx, late_ver, after_cutoff + 10, deleter=lambda _t: True
+        ).deleted

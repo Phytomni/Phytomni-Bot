@@ -23,7 +23,10 @@ from ...storage.obs_storage import (
     VerifiedReadError,
     delete_exact_version,
 )
-from ._retention_checks import collect_blocking_reasons
+from ._retention_checks import (
+    collect_blocking_reasons,
+    late_delivery_window_cutoff,
+)
 from ._retention_models import (
     AVAIL_AVAILABLE,
     AVAIL_SEALED,
@@ -520,6 +523,25 @@ def release(
     effective_deleted = clean.user_deleted or (
         existing.user_deleted if existing is not None else False
     )
+    if (
+        not effective_deleted
+        and (existing is None or existing.open_for_new_refs)
+        and (
+            open_cutoff := late_delivery_window_cutoff(conn, clean, clean_now)
+        )
+        is not None
+    ):
+        return _persist_unexpired(
+            tx,
+            clean,
+            existing,
+            clean_now,
+            (
+                open_cutoff,
+                "late_delivery_cutoff",
+                ("late_delivery_window_open",),
+            ),
+        )
     due = (
         (existing is not None and not existing.open_for_new_refs)
         or effective_deleted

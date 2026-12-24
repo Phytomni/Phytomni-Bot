@@ -698,11 +698,22 @@ def _unlink_verified_local_file(
     snap = read_verified_object_snapshot(
         path,
         authorized_root=root,
-        read_twice=False,
+        read_twice=True,
+    )
+    _check_expected_digest_and_size(
+        snap.size_bytes,
+        snap.sha256,
+        expected_size_bytes=None,
         expected_sha256=target.digest,
     )
     if snap.is_symlink:
         raise VerifiedReadError("symlink_forbidden", path.name)
+    post = os.lstat(path)
+    if (
+        stat.S_ISLNK(post.st_mode)
+        or f"fs:{post.st_dev}:{post.st_ino}" != snap.physical_object_id
+    ):
+        raise VerifiedReadError("unstable_read", path.name)
     path.unlink()
     return ExactDeleteOutcome(True, *target)
 
