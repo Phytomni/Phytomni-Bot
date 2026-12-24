@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -71,11 +71,17 @@ class _RuntimeBindings:
     analyst_config: Any
     sensitive_config: Any
     metadata_port: ResearchObjectMetadataPort
+    coordinator_runner: (
+        Callable[[ResearchDispatchRecord], Awaitable[Any]] | None
+    ) = None
+    genome_execution_context: Any = None
 
     async def submit(self, row: ResearchDispatchRecord) -> object:
         """Submit one child through the real Analyst graph adapter."""
         if row.state == "cancelled":
             raise RuntimeError("cancelled dispatch cannot be submitted")
+        if self.coordinator_runner is not None:
+            return await self.coordinator_runner(row)
         payload = row.payload
         request = RemoteAnalysisRequest(
             analysis_type="research",
@@ -95,6 +101,11 @@ class _RuntimeBindings:
             parent_run_id=row.run_id,
             obs_file_list=_obs_file_list(payload.get("obs_file_list")),
             output_dir_is_result_child=True,
+            genome_execution_context=(
+                payload.get("genome_execution_context")
+                if payload.get("genome_execution_context") is not None
+                else self.genome_execution_context
+            ),
         )
         return await submit_remote_analysis(
             self.analyst_agent,
@@ -260,6 +271,8 @@ def build_research_dispatch_runtime(
             options.get("metadata_port")
             or build_research_object_metadata_port()
         ),
+        coordinator_runner=options.get("coordinator_runner"),
+        genome_execution_context=options.get("genome_execution_context"),
     )
     clock = options.get("now") or (lambda: datetime.now(UTC))
     outbox = ResearchDispatchOutbox(

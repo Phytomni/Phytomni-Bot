@@ -35,6 +35,11 @@ from ...common.prompts import get_prompt
 from ...common.relay_client import RelayRequestOptions, current_relay_client
 from ...config.relay_mode import relay_mode_enabled
 from ...runtime.artifact_roles import append_artifact_manifest_contract
+from ...runtime.genome_execution.coordinator import (
+    CoordinatorError,
+    PrebindRequiredError,
+    verify_final_binding,
+)
 from ...runtime.genome_execution.time_budget import (
     TIMEOUT_PROJECTION_FIELD,
     TimeBudgetError,
@@ -59,7 +64,7 @@ from ...runtime.result_run_layout import (
 from ...storage.path_policy import RunIdentity, task_tmp_key
 from ..knowledge.retrieval import retrieve
 from ..shared.analysis_storage import ensure_run_output_dir
-from .model_yaml import build_model_yaml
+from .model_yaml import build_isolated_model_yaml, build_model_yaml
 from .storage import upload_analyst_agents_content
 
 _PRIVATE_INPUT_MARKERS = ("/uploads/", "/user_data/")
@@ -185,6 +190,7 @@ class AnalystGraphMixin:
         Raises:
             McpError: If task submission fails after all retries.
         """
+        _enforce_state_prebind(getattr(self, "analyst_config", None), state)
         run_identity = self._submit_run_identity()
         output_dir = await self._submit_output_dir(state, run_identity)
         obs_task_path, obs_model_path = await self._upload_submit_meta(
@@ -207,6 +213,7 @@ class AnalystGraphMixin:
                 job_name,
                 output_dir,
                 research_grant_sidecar=state.get("research_grant_sidecar"),
+                genome_final_binding=state.get("genome_final_binding"),
             ),
             identity_from_result=lambda value: str(value.get("task_id") or ""),
             max_attempts=1,
@@ -225,6 +232,7 @@ class AnalystGraphMixin:
         run_identity: RunIdentity,
     ) -> str:
         """Return an existing or newly created submit output directory."""
+        _enforce_state_prebind(getattr(self, "analyst_config", None), state)
         output_dir = str(state.get("output_dir") or "")
         default = str(getattr(self.analyst_config, "OUTPUT_DIR", "") or "")
         if state.get("output_dir_is_result_child") is True:
@@ -264,6 +272,7 @@ class AnalystGraphMixin:
         Returns:
             Tuple of OBS paths ``(task_yaml_path, model_yaml_path)``.
         """
+        _enforce_state_prebind(getattr(self, "analyst_config", None), state)
         task_object_name = "task.yaml"
         task_path = await upload_analyst_agents_content(
             content=self._submit_payload(state, output_dir),
@@ -276,8 +285,30 @@ class AnalystGraphMixin:
             bucket_name=self.analyst_config.BUCKET_NAME,
         )
         model_object_name = "model.yaml"
+        iso_model = state.get("isolated_model_config")
+        if iso_model is not None or _is_isolated_state(
+            self.analyst_config, state
+        ):
+            refs = (
+                getattr(iso_model, "credential_refs", ())
+                if iso_model is not None
+                else ()
+            )
+            params = (
+                getattr(iso_model, "parameters", None)
+                if iso_model is not None
+                else None
+            )
+            model_content = build_isolated_model_yaml(
+                self.sensitive_config,
+                self.analyst_config,
+                capability_refs=refs,
+                model_params=params,
+            )
+        else:
+            model_content = self._submit_coder_payload()
         model_path = await upload_analyst_agents_content(
-            content=self._submit_coder_payload(),
+            content=model_content,
             object_name=model_object_name,
             object_key=task_tmp_key(
                 run_identity,
@@ -374,6 +405,7 @@ class AnalystGraphMixin:
         timeout_projection: TimeoutProjection | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Build analysis platform job name and payload."""
+        _verify_optional_final_binding(state.get("genome_final_binding"))
         time_stamp = datetime.datetime.now().strftime("%H%M%S-%f")
         job_name = (
             f"{self.analyst_config.TASK_NAME.replace('_', '-')}-{time_stamp}"
@@ -454,6 +486,7 @@ class AnalystGraphMixin:
         has been built; direct platform requests and ordinary relay requests
         therefore retain their historical request bytes.
         """
+        _verify_optional_final_binding(options.get("genome_final_binding"))
         research_grant_sidecar = options.get("research_grant_sidecar")
         if relay_mode_enabled():
             relay_body = _relay_analysis_body(job_data, research_grant_sidecar)
@@ -522,6 +555,51 @@ class AnalystGraphMixin:
             ErrorData(
                 code=INTERNAL_ERROR, message="Submission failed after retries"
             )
+        )
+
+
+def _is_isolated_state(config: Any, state: Mapping[str, Any]) -> bool:
+    """Return True when the submit runs on the isolated execution path."""
+    return bool(
+        state.get("isolated_execution")
+        or state.get("genome_prebind_proof") is not None
+        or state.get("genome_final_binding") is not None
+        or getattr(config, "ISOLATED_EXECUTION", False)
+    )
+
+
+def _enforce_state_prebind(config: Any, state: Mapping[str, Any]) -> None:
+    """Require valid prebind and auth generation before isolated writes."""
+    if not _is_isolated_state(config, state):
+        return
+    if state.get("genome_prebind_proof") is None:
+        raise PrebindRequiredError(
+            "missing_prebind_proof",
+            "isolated submit requires verified prebind proof before writes",
+        )
+    expected_gen = state.get("expected_auth_generation")
+    current_gen = state.get("auth_generation")
+    if (
+        expected_gen is not None
+        and current_gen is not None
+        and int(current_gen) != int(expected_gen)
+    ):
+        raise PrebindRequiredError(
+            "auth_generation_drifted",
+            "authorization generation drifted before submit side effect",
+        )
+
+
+def _verify_optional_final_binding(binding: Any) -> None:
+    """Re-verify final binding when supplied on isolated submissions."""
+    if binding is None:
+        return
+    ok, reasons = verify_final_binding(binding)
+    if not ok:
+        raise CoordinatorError(
+            reasons[0] if reasons else "final_binding_rejected",
+            "final dispatch binding verification failed",
+            status_code=409,
         )
 
 

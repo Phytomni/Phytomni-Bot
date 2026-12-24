@@ -31,6 +31,9 @@ from ...auth.iam import get_token
 from ...common.relay_client import is_opaque_relay_text
 from ...config.defaults import ApiConfig, DeepGenomeConfig
 from ...config.settings import get_sensitive_config
+from ...runtime.genome_execution.coordinator import (
+    verify_relay_final_binding,
+)
 from ...runtime.genome_execution.platform import (
     RELAY_ISOLATED_HEADER,
     RELAY_PREBIND_HEADER,
@@ -398,8 +401,19 @@ def _verify_analysis_prebind(
     context: RelayPrebindContext | None,
     bound_body: bytes,
     principal: ApiPrincipal,
+    *,
+    request: Request | None = None,
 ) -> None:
     """Reject prebound analysis submits if proof or operator app drifted."""
+    owner_scope = f"{principal.user_id}:{principal.key_prefix}"
+    if request is not None:
+        final_check = verify_relay_final_binding(
+            request.headers, owner_scope=owner_scope
+        )
+        if not final_check.allowed:
+            raise HTTPException(
+                status_code=final_check.status_code, detail=final_check.code
+            )
     if context is None:
         return
     try:
@@ -407,7 +421,7 @@ def _verify_analysis_prebind(
             context,
             bound_body,
             RelayVerifyContext(
-                owner_scope=f"{principal.user_id}:{principal.key_prefix}",
+                owner_scope=owner_scope,
                 owner_id=principal.user_id,
                 config=DeepGenomeConfig(),
                 now=_prebind_now_epoch(),
@@ -450,7 +464,7 @@ def _research_analysis_relay_handler(
         body = _unwrap_research_analysis_body(body, principal, grant_store)
         body, prebind_ctx = _extract_analysis_prebind(request, body)
         body = _bind_operator_analysis_app(body)
-        _verify_analysis_prebind(prebind_ctx, body, principal)
+        _verify_analysis_prebind(prebind_ctx, body, principal, request=request)
         body = _validate_analysis_timeout(request, body)
         return await _forward_platform_body(
             request=request,

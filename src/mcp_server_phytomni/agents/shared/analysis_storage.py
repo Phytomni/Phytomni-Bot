@@ -19,6 +19,9 @@ from ...common.prompts import file_cache_fingerprint
 from ...config.data_loaders import load_species_data
 from ...config.defaults import AnalystConfig
 from ...config.relay_mode import relay_mode_enabled
+from ...runtime.genome_execution.coordinator import (
+    PrebindRequiredError,
+)
 from ...runtime.outbound import (
     ObsProfileName,
     current_outbound_runtime,
@@ -159,6 +162,25 @@ def resolve_data_list_key(analysis_type: str) -> str:
     return resolved
 
 
+def _verify_storage_guards(config: Any, kwargs: dict[str, Any]) -> None:
+    """Enforce prebind and auth-generation checks before isolated writes."""
+    isolated = bool(
+        kwargs.get("isolated_execution")
+        or getattr(config, "ISOLATED_EXECUTION", False)
+    )
+    guard = kwargs.get("prebind_guard")
+    if guard is not None:
+        ok, code = guard()
+        if not ok:
+            raise PrebindRequiredError(code or "prebind_guard_rejected")
+        return
+    if isolated and kwargs.get("prebind_proof") is None:
+        raise PrebindRequiredError(
+            "missing_prebind_proof",
+            "isolated storage operation requires verified prebind proof",
+        )
+
+
 async def create_output_dir(user_id: str, task: str, **kwargs: Any) -> str:
     """Create a unique OBS output directory for analysis tasks.
 
@@ -177,6 +199,7 @@ async def create_output_dir(user_id: str, task: str, **kwargs: Any) -> str:
     Raises:
         OSError: If both obsfs creation and OBS SDK fallback fail.
     """
+    _verify_storage_guards(ANALYST_CONFIG, kwargs)
     bucket_name = kwargs.get("bucket_name", ANALYST_CONFIG.BUCKET_NAME)
     obsfs_mount_root = kwargs.get(
         "obsfs_mount_root",
@@ -246,6 +269,7 @@ async def ensure_run_output_dir(
     Raises:
         OSError: If output directory creation fails.
     """
+    _verify_storage_guards(config, kwargs)
     if output_dir:
         return output_dir
     return await create_output_dir(
@@ -255,6 +279,9 @@ async def ensure_run_output_dir(
         run_identity=run_identity,
         fingerprint=kwargs.get("fingerprint"),
         job_id=kwargs.get("job_id"),
+        isolated_execution=kwargs.get("isolated_execution", False),
+        prebind_proof=kwargs.get("prebind_proof"),
+        prebind_guard=kwargs.get("prebind_guard"),
     )
 
 

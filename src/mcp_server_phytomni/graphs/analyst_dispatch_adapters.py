@@ -34,6 +34,7 @@ from ..agents.shared.analysis_requests import (
 )
 from ..agents.shared.options import resolve_agent_locale
 from ..runtime.fingerprint_jobs import try_attach_reuse_claim
+from ..runtime.genome_execution.coordinator import run_coordinator_context
 from ..runtime.langgraph_runner import invoke_graph
 from ..runtime.request_context import current_request_user, current_run_id
 from ..runtime.result_run_layout import result_run_root_from_child
@@ -244,6 +245,9 @@ async def submit_analyst_via_subgraph(
         carries the prior tenant's remote id; the seam persists a
         caller-owned task row so the reuse caller polls a row they own.
     """
+    coordinated = _maybe_coordinated_subgraph(request)
+    if coordinated is not None:
+        return coordinated
     output_dir_is_result_child, fingerprint = _dispatch_identity(request)
     del sensitive_config
     context = await prepare_analyst_dispatch_context(
@@ -270,13 +274,13 @@ async def submit_analyst_via_subgraph(
                 source_task_id=reused["source_task_id"],
             )
             return _stamp_analysis_type(reused, context.analysis_type)
-    enriched_request = {
-        **request,
-        "output_dir": context.output_dir,
-        "output_dir_is_result_child": output_dir_is_result_child,
-    }
     analyst_input = map_send_payload_to_analyst_input(
-        enriched_request, is_polling=is_polling
+        {
+            **request,
+            "output_dir": context.output_dir,
+            "output_dir_is_result_child": output_dir_is_result_child,
+        },
+        is_polling=is_polling,
     )
     runnable_config: RunnableConfig = {
         "configurable": {"thread_id": context.thread_id}
@@ -300,6 +304,49 @@ async def submit_analyst_via_subgraph(
         result.get("task_id"),
     )
     return result
+
+
+def _maybe_coordinated_subgraph(
+    request: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    geo_ctx = request.get("genome_execution_context")
+    if isinstance(geo_ctx, Mapping) and "tx_factory" in geo_ctx:
+        return _submit_coordinated_subgraph(
+            geo_ctx, str(request["analysis_type"])
+        )
+    return None
+
+
+def _submit_coordinated_subgraph(
+    geo_ctx: Mapping[str, Any],
+    analysis_type: str,
+) -> dict[str, Any]:
+    """Route a subgraph submission through the shared execution coordinator."""
+    outcome, reused_hit = run_coordinator_context(
+        geo_ctx, error_message="coordinated subgraph submit rejected"
+    )
+    remote = outcome.remote_result or {}
+    task_id = str(
+        remote.get("id")
+        or remote.get("task_id")
+        or (
+            outcome.reuse_match.new_logical_id
+            if outcome.reuse_match is not None
+            else ""
+        )
+        or ""
+    )
+    return _stamp_analysis_type(
+        {
+            "task_id": task_id,
+            "output_dir": str(remote.get("output_dir") or ""),
+            "plan": None,
+            "tool_usages": None,
+            "task_status": "REUSED" if reused_hit else "PENDING",
+            "coordinator_outcome": outcome,
+        },
+        analysis_type,
+    )
 
 
 def _dispatch_experiment_context(

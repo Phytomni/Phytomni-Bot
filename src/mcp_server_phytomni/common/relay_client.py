@@ -33,6 +33,9 @@ from ..api.research_capabilities import (
 )
 from ..config.defaults import ServerConfig
 from ..config.settings import SensitiveConfig, get_sensitive_config
+from ..runtime.genome_execution.coordinator import (
+    verify_relay_client_final_binding,
+)
 from ..runtime.genome_execution.platform import (
     PlatformPrebindError,
     PrebindProof,
@@ -242,6 +245,9 @@ class RelayClient:
         Raises:
             McpError: If the request fails or returns invalid JSON.
         """
+        verify_relay_client_final_binding(
+            relay_path, json_body, options.extra_headers
+        )
         request = JsonPostRequest(
             url=self.relay_url(relay_path),
             method="POST",

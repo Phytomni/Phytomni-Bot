@@ -453,6 +453,7 @@ class InSilicoResearchAgents:
             ),
             compute_resource=resolve_compute_resource(self.in_silico_config),
             output_dir_is_result_child=True,
+            genome_execution_context=getattr(self, "_coordinator_ctx", None),
         )
         result = await submit_remote_analysis(
             self.analyst_agent,

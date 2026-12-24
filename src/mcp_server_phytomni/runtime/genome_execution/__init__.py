@@ -36,6 +36,7 @@ from .admission_record import (
 )
 from .capacity import Allocation, Demand, allocate
 from .continuation import Continuation, Decision, confirm
+from .coordinator import Intent, authorize
 from .corrections import Affected, Correction, correct
 from .dispatch import (
     CONTROLLER_BOT,
@@ -590,6 +591,7 @@ __all__ = [
     "InputMaterial",
     "InputScaleFeatures",
     "InputScope",
+    "Intent",
     "InvocationRequest",
     "InvocationResult",
     "IsolatedCredentialHandle",
@@ -690,6 +692,7 @@ __all__ = [
     "approve_inputs",
     "assess_snapshot_delivery",
     "assert_distinct_roots",
+    "authorize",
     "authorize_historical_retry",
     "bind",
     "can_physically_clean",

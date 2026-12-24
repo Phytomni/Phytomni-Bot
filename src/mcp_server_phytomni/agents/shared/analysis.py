@@ -27,6 +27,14 @@ from ...runtime.agent_registry import (
 )
 from ...runtime.error_types import RemoteAnalysisSubmissionError
 from ...runtime.genome_execution import Group, Match, Parent, Pins, reuse
+from ...runtime.genome_execution.coordinator import (
+    CoordinatorOptions,
+    CoordinatorOutcome,
+    CoordinatorProof,
+    Intent,
+    authorize_execution,
+)
+from ...runtime.genome_execution.records import Tx
 from ...runtime.genome_execution.reuse import ReuseOptions
 from ...runtime.langgraph_runner import (
     ainvoke_graph,
@@ -78,6 +86,7 @@ __all__ = [
     "AnalysisAgentCacheSpec",
     "AnalysisCaptureSpec",
     "AnalysisStateSpec",
+    "authorize_via_coordinator",
     "base_analysis_state",
     "capture_analysis_result",
     "capture_dispatched_analysis",
@@ -670,6 +679,17 @@ async def run_analysis_graph(
         kwargs.get("thread_id"),
         result_keys,
     )
+
+
+def authorize_via_coordinator(
+    tx: Tx,
+    intent: Intent,
+    proof: CoordinatorProof,
+    *,
+    options: CoordinatorOptions | None = None,
+) -> CoordinatorOutcome:
+    """Delegate shared analysis dispatch arbitration to the coordinator."""
+    return authorize_execution(tx, intent, proof, options=options)
 
 
 def evaluate_versioned_reuse(

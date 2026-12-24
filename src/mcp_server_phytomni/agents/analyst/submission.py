@@ -26,6 +26,7 @@ from ...runtime.agent_registry import (
     agent_fingerprint_values,
     get_cached_agent,
 )
+from ...runtime.genome_execution.coordinator import run_coordinator_context
 from ...storage.path_policy import RunIdentity
 from .core import (
     AnalystAgent,
@@ -147,6 +148,16 @@ async def submit(
         AnalystAgent result payload with task id, output directory, job name,
         and compute resource.
     """
+    geo_ctx = kwargs.get("genome_execution_context")
+    if isinstance(geo_ctx, dict) and "tx_factory" in geo_ctx:
+        outcome, _reused = run_coordinator_context(geo_ctx)
+        remote = outcome.remote_result or {}
+        return {
+            "task_id": str(remote.get("id") or remote.get("task_id") or ""),
+            "task_status": "PENDING",
+            "output_dir": str(remote.get("output_dir") or ""),
+            "coordinator_outcome": outcome,
+        }
     meta = kwargs.get("meta", "")
     enable_auto_select = kwargs.get("enable_auto_select", True)
     meta_meta = kwargs.get("meta_meta")

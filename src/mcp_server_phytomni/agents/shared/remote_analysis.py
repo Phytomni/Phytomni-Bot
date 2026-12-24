@@ -74,6 +74,7 @@ class _RemoteAnalysisOptions:
     dispatch_fingerprint: str | None = None
     research_grants: tuple[ResearchGrantUse, ...] = ()
     parent_run_id: str | None = None
+    genome_execution_context: Any = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,6 +213,8 @@ async def submit_remote_analysis(
         # This name is deliberately private and is consumed only by the
         # Analyst relay wrapper.  It is not part of any MCP request schema.
         payload["research_grant_sidecar"] = sidecar
+    if request.genome_execution_context is not None:
+        payload["genome_execution_context"] = request.genome_execution_context
     result = await submit_analyst_via_subgraph(
         analyst_agent,
         config,
