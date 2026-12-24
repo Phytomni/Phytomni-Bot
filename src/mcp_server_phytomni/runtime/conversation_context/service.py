@@ -18,6 +18,12 @@ from weakref import WeakValueDictionary
 from ...agents.review.conversation import _candidate_thread_id
 from ...config.defaults import ApiConfig
 from ...contracts.conversation_context import CONTEXT_STAGE_FIELDS
+from ..genome_execution.continuation import (
+    list_pending_for_conversation,
+    project_pending_summary,
+    sanitize_pending_payload,
+)
+from ..genome_execution.records import Tx
 from .models import (
     MAX_CONTEXT_ITEMS,
     MAX_CONTEXT_TEXT_CHARS,
@@ -378,6 +384,7 @@ class ConversationContextService:
         self._locks: WeakValueDictionary[str, asyncio.Lock] = (
             WeakValueDictionary()
         )
+        self._pending_continuations: dict[str, dict[str, dict[str, Any]]] = {}
 
     def _lock(self, key: str) -> asyncio.Lock:
         lock = self._locks.get(key)
@@ -822,6 +829,56 @@ class ConversationContextService:
                 raise SettlementMismatchError(
                     "settlement compare-and-swap failed"
                 ) from exc
+
+    def record_pending_continuation(
+        self, conversation_key: str, pending: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Store one sanitized pending continuation summary for lookup."""
+        summary = sanitize_pending_payload(pending)
+        bucket = self._pending_continuations.setdefault(conversation_key, {})
+        bucket[summary["pending_id"]] = dict(summary)
+        return dict(summary)
+
+    def list_pending_continuations(
+        self, conversation_key: str, *, owner_id: str
+    ) -> tuple[dict[str, Any], ...]:
+        """Return owner-scoped pending continuation summaries safely."""
+        bucket = self._pending_continuations.get(conversation_key, {})
+        return tuple(
+            dict(item)
+            for item in bucket.values()
+            if item.get("owner_id") == owner_id
+        )
+
+    def dismiss_pending_continuation(
+        self, conversation_key: str, pending_id: str, *, owner_id: str
+    ) -> bool:
+        """Remove one owner-scoped pending continuation summary if owned."""
+        bucket = self._pending_continuations.get(conversation_key)
+        if not bucket:
+            return False
+        existing = bucket.get(pending_id)
+        if existing is None or existing.get("owner_id") != owner_id:
+            return False
+        del bucket[pending_id]
+        return True
+
+    def pending_continuation_context(
+        self,
+        conversation_key: str,
+        *,
+        owner_id: str,
+        tx: Tx | None = None,
+    ) -> tuple[dict[str, Any], ...]:
+        """Project owner-scoped pending continuations from ledger or cache."""
+        if tx is not None:
+            rows = list_pending_for_conversation(
+                tx, owner_id, conversation_key
+            )
+            return tuple(project_pending_summary(row) for row in rows)
+        return self.list_pending_continuations(
+            conversation_key, owner_id=owner_id
+        )
 
 
 __all__ = [

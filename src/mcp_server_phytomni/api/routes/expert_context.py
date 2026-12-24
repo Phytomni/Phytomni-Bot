@@ -36,6 +36,13 @@ from ...runtime.execution_reservation_v2 import (
     ExecutionReservationConflictError,
 )
 from ...runtime.execution_runtime_contracts import ExecutionCommand
+from ...runtime.genome_execution.continuation import (
+    Decision,
+    confirm,
+    list_pending_for_conversation,
+    project_pending_summary,
+)
+from ...runtime.genome_execution.records import Tx
 from ...runtime.locale import current_effective_locale
 from ...runtime.request_context import current_request_user
 from ...runtime.research_input_store import ResearchAdmissionLookup
@@ -350,8 +357,75 @@ class _ExpertContextCallbacks:
 __all__ = [
     "ExpertContextHelpers",
     "ExpertResearchReplay",
+    "confirm_pending_continuation_bridge",
     "execute_context_expert",
+    "get_pending_continuations_view",
 ]
+
+
+def get_pending_continuations_view(
+    tx: Tx,
+    *,
+    owner_id: str,
+    conversation_id: str | None = None,
+) -> dict[str, Any]:
+    """Return safe owner-scoped pending continuations without leakage."""
+    rows = list_pending_for_conversation(tx, owner_id, conversation_id)
+    return {
+        "owner_id": owner_id,
+        "items": [project_pending_summary(row) for row in rows],
+    }
+
+
+def confirm_pending_continuation_bridge(
+    tx: Tx,
+    *,
+    actor_owner: str,
+    decision: Decision,
+    now: int,
+) -> dict[str, Any]:
+    """Bridge an authenticated Expert confirmation to ``confirm()``."""
+    if actor_owner != decision.actor_id:
+        return {
+            "accepted": False,
+            "status_code": 403,
+            "status": "rejected",
+            "linked_tasks": 0,
+            "dispatch_required": False,
+            "first_publications": 0,
+            "auto_rerun": False,
+            "held_processes": 0,
+            "rejection_reasons": ["unauthorized_actor"],
+        }
+    res = confirm(tx, decision, now)
+    code = 200 if res.accepted else (409 if res.conflict else 422)
+    if "unauthorized_actor" in res.rejection_reasons:
+        code = 403
+    return {
+        "accepted": res.accepted,
+        "status_code": code,
+        "status": res.status,
+        "replayed": res.replayed,
+        "conflict": res.conflict,
+        "linked_tasks": res.linked_tasks,
+        "linked_task_id": res.linked_task_id,
+        "dispatch_required": res.dispatch_required,
+        "first_publications": res.first_publications,
+        "usable_as_input": res.usable_as_input,
+        "ready_made_input": res.ready_made_input,
+        "auto_rerun": res.auto_rerun,
+        "held_processes": res.held_processes,
+        "protection_days": res.protection_days,
+        "protection_expires_at": res.protection_expires_at,
+        "protection_expired": res.protection_expired,
+        "continued_after_expiry": res.continued_after_expiry,
+        "selection_status": res.selection_status,
+        "affected_materials": [m._asdict() for m in res.affected_materials],
+        "unaffected_materials": list(res.unaffected_materials),
+        "clarify_only_affected": res.clarify_only_affected,
+        "unaffected_choices_preserved": res.unaffected_choices_preserved,
+        "rejection_reasons": list(res.rejection_reasons),
+    }
 
 
 async def execute_context_expert(

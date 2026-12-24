@@ -34,6 +34,7 @@ from .admission_record import (
     lock_manifest,
     require_manifest_locked,
 )
+from .continuation import Continuation, Decision, confirm
 from .dispatch import (
     CONTROLLER_BOT,
     CONTROLLER_MODES,
@@ -527,7 +528,9 @@ __all__ = [
     "ChildViolationState",
     "CleanupEligibility",
     "ContainmentOptions",
+    "Continuation",
     "CopyNeed",
+    "Decision",
     "DeletionResult",
     "ApprovedDestination",
     "ApprovedMaterial",
@@ -680,6 +683,7 @@ __all__ = [
     "check_pin_access",
     "check_schema_compatibility",
     "claim",
+    "confirm",
     "classify",
     "classify_bottleneck",
     "classify_queued_correction_race",
