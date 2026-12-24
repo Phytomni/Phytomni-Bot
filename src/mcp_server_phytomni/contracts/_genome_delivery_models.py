@@ -85,6 +85,7 @@ FORBIDDEN_MCP_SCHEMA_FIELDS: Final[frozenset[str]] = (
         {
             "auth_generation",
             "claim_worker_id",
+            "maintenance_generation",
             "owner_subject",
             "service_token",
             "x_phyto_owner",

@@ -66,6 +66,8 @@ from ._c3_channel_hooks import (
     http_c3_verification_scope,
 )
 from ._delivery_wiring import (
+    bind_delivery_headers,
+    current_delivery_headers,
     enforce_delivery_controls,
     sanitize_json_response,
 )
@@ -263,21 +265,22 @@ async def execute_native_research_http(**options: Any) -> JSONResponse:
     prepared = enforce_delivery_controls(
         arguments, drop_keys=("data_list", "obs_file_list")
     )
-    body, status_code = await dependencies.native.invoke_agent_run(
-        agent=agent,
-        arguments=prepared,
-        dialogue_id=payload.dialogue_id,
-        debug=dependencies.chat.projection.resolve_debug(payload.debug),
-        request_json=safe_native_request_json(
+    with bind_delivery_headers(request.headers):
+        body, status_code = await dependencies.native.invoke_agent_run(
+            agent=agent,
+            arguments=prepared,
             dialogue_id=payload.dialogue_id,
-            locale=current_effective_locale(),
-            route=agent,
-        ),
-        attachment_evidence=None,
-        research_http_input=admission,
-        research_attachment_bundle=resolve_bundle,
-        execution_id=options.get("execution_id"),
-    )
+            debug=dependencies.chat.projection.resolve_debug(payload.debug),
+            request_json=safe_native_request_json(
+                dialogue_id=payload.dialogue_id,
+                locale=current_effective_locale(),
+                route=agent,
+            ),
+            attachment_evidence=None,
+            research_http_input=admission,
+            research_attachment_bundle=resolve_bundle,
+            execution_id=options.get("execution_id"),
+        )
     return sanitize_json_response(
         JSONResponse(body, status_code=status_code), request.headers
     )
@@ -565,7 +568,11 @@ def _research_admission_error(exc: ValueError) -> SafeApiError:
 
 
 def research_admission_response(
-    outcome: ResearchAdmissionOutcome, owner: str, db_path: str
+    outcome: ResearchAdmissionOutcome,
+    owner: str,
+    db_path: str,
+    *,
+    headers: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Project a running admission or an owner-checked terminal replay."""
     run_id = outcome.run_id
@@ -595,7 +602,8 @@ def research_admission_response(
     for field in ("stage", "failure"):
         if field in public:
             body[field] = public[field]
-    return sanitize_public_delivery_payload(body), 200
+    eff_headers = current_delivery_headers() if headers is None else headers
+    return sanitize_public_delivery_payload(body, headers=eff_headers), 200
 
 
 def _has_in_request_context_execution(request: Mapping[str, Any]) -> bool:

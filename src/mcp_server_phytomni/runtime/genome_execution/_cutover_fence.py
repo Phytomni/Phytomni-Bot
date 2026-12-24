@@ -2,7 +2,7 @@
 # Chinese Academy of Agricultural Sciences. 2024-2026. All rights reserved.
 # Author: xieshang (xieshang0608@gmail.com)
 #         guxiaofeng (guxiaofeng@caas.cn)
-"""Persisted maintenance-generation fence shared by 08, 27, and 28."""
+"""Persisted maintenance fence for admission, dispatch, and recovery."""
 
 from __future__ import annotations
 

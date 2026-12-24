@@ -554,17 +554,17 @@ def release(
     sealed_row = _seal_version(tx, clean, existing, expiry[:2], clean_now)
 
     # Step 2: check every upstream lock/hold/pin/writer/in-flight grant.
-    blockers, cont_active = collect_blocking_reasons(
+    blockers, _cont_active = collect_blocking_reasons(
         tx,
         clean,
         clean_now,
         unknown_writer=bool(options.get("unknown_writer", False)),
         preserved=bool(options.get("preserved", False)),
     )
-    if not cont_active or effective_deleted:
-        seal_artifact_row_if_present(
-            conn, clean.artifact_id, clean.logical_version, clean.file_version
-        )
+    # Keep ge_artifact_versions.available=0 aligned with open_for_new_refs=0.
+    seal_artifact_row_if_present(
+        conn, clean.artifact_id, clean.logical_version, clean.file_version
+    )
     if blockers:
         sealed_row = _new_row(
             clean,

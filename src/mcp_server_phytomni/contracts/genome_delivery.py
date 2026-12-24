@@ -505,11 +505,12 @@ def _owner_coverage(
     }
     late = any(
         _group_is_late(grp, view.parent_deadline_utc)
-        for grp in (
-            *formal_groups,
-            *supplements,
-            *view.formal_groups,
-            *view.supplemental_groups,
+        for grp in (*formal_groups, *supplements)
+        if any(
+            entry.visible
+            and entry.owner_readable
+            and entry.category == grp.category
+            for entry in grp.files
         )
     )
     return (
@@ -581,6 +582,9 @@ def _project_owner(
     coverage = _owner_coverage(view, formal_groups, supplements)
     verdicts = _owner_verdicts(view, coverage, supplements, blocked)
     all_groups = (*formal_groups, *supplements)
+    allow_control_and_candidates = (
+        not blocked and actor.surface != "download" and meta[1] == "v2"
+    )
     return DeliveryView(
         contract_version=meta[0],
         contract_mode=meta[1],
@@ -595,7 +599,7 @@ def _project_owner(
         supplements=supplements,
         formal_missing=coverage[1],
         optional_missing=coverage[2],
-        candidates=view.candidates,
+        candidates=(view.candidates if allow_control_and_candidates else ()),
         late=coverage[3],
         complete=verdicts[0],
         actual_delivery_times={g.group_id: g.effective_at for g in all_groups},
@@ -613,7 +617,7 @@ def _project_owner(
         late_delivery_eligible=view.late_delivery_eligible,
         legacy_record=view.legacy_record,
         retracted=view.retracted,
-        can_control=True,
+        can_control=allow_control_and_candidates,
         can_download=not blocked
         and any(
             entry.downloadable and not entry.invalidated

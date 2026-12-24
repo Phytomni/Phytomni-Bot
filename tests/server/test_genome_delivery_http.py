@@ -30,10 +30,13 @@ from mcp_server_phytomni.api._delivery_wiring import (
     sanitize_json_response,
     sanitize_response_for_request,
 )
+from mcp_server_phytomni.api.agent_runs import research_admission_response
 from mcp_server_phytomni.api.lifecycle_contract import (
     SafeApiError,
     canonicalize_run_record,
+    empty_agent_result,
 )
+from mcp_server_phytomni.api.research_input import ResearchAdmissionOutcome
 from mcp_server_phytomni.contracts.genome_delivery import (
     DELIVERY_CAPS_HEADER,
     DELIVERY_CONFIRMED_HEADER,
@@ -363,3 +366,122 @@ def test_delivery_wiring_helpers_project_and_fail_closed() -> None:
     stream_resp = StreamingResponse(iter([b"x"]))
     assert sanitize_response_for_request(stream_resp) is stream_resp
     assert isinstance(sanitize_response_for_request(raw_resp), JSONResponse)
+
+
+async def test_get_run_debug_still_sanitizes_and_unsupported_returns_406(
+    api_client: httpx.AsyncClient,
+    issued_api_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """debug=true still sanitizes delivery fields; bad version returns 406."""
+    run_id = "run-del-dbg-1"
+    raw_record = {
+        "id": run_id,
+        "run_id": run_id,
+        "agent": "analyst",
+        "origin": "remote",
+        "user_id": "u1",
+        "status": "failed",
+        "task_ids": [],
+        "result": {
+            "formatted": {"answer": "partial"},
+            "execution": {},
+            "service_token": "must-drop",
+        },
+        "delivery_view": {
+            **_v2_sample_wire(run_id),
+            "owner_secret": "drop-me",
+        },
+    }
+
+    async def _fake_fetch(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return raw_record
+
+    monkeypatch.setattr(
+        "mcp_server_phytomni.api.app._fetch_owner_run", _fake_fetch
+    )
+    dbg = await api_client.get(
+        f"/v1/runs/{run_id}?debug=true",
+        headers={"Authorization": f"Bearer {issued_api_key}"},
+    )
+    assert dbg.status_code == 200
+    body = dbg.json()
+    assert "service_token" not in body["result"]
+    assert "owner_secret" not in body["delivery_view"]
+    assert body["delivery_view"]["contract_mode"] == "legacy_readonly"
+
+    bad = await api_client.get(
+        f"/v1/runs/{run_id}",
+        headers={
+            "Authorization": f"Bearer {issued_api_key}",
+            DELIVERY_CONTRACT_HEADER: "9.9.9",
+        },
+    )
+    assert bad.status_code == 406
+    assert bad.json()["error"]["code"] == "unsupported_delivery_contract"
+
+
+async def test_route_query_standalone_replay_and_research_admission_headers(
+    api_client: httpx.AsyncClient,
+    issued_api_key: str,
+    tasks_db_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Standalone replay sanitizes and admission replay keeps v2 headers."""
+    run_id = "run-adm-hdr-1"
+    RunRegistry(tasks_db_path).create_run(
+        RunSpec(run_id, "u1", "research", "remote"),
+        outcome=RunOutcome(
+            status="succeeded",
+            result={
+                **empty_agent_result(),
+                "delivery_view": _v2_sample_wire(run_id),
+            },
+        ),
+    )
+    adm_body, adm_status = research_admission_response(
+        ResearchAdmissionOutcome(
+            run_id=run_id,
+            replay=True,
+            worker_owner=False,
+            status_code=200,
+            pending=False,
+        ),
+        "u1",
+        tasks_db_path,
+        headers=_FULL_V2_HEADERS,
+    )
+    assert adm_status == 200
+    assert adm_body["result"]["delivery_view"]["contract_mode"] == "v2"
+
+    async def _fake_standalone(*_args: Any, **_kwargs: Any) -> JSONResponse:
+        return JSONResponse(
+            {
+                "run_id": run_id,
+                "service_token": "drop-replay",
+                "delivery_view": _v2_sample_wire(run_id),
+            }
+        )
+
+    monkeypatch.setattr(
+        "mcp_server_phytomni.api.routes.agents.ExpertResearchReplay."
+        "for_payload",
+        classmethod(
+            lambda *_a, **_k: SimpleNamespace(standalone=_fake_standalone)
+        ),
+    )
+    resp = await api_client.post(
+        "/v1/query/route",
+        headers={
+            "Authorization": f"Bearer {issued_api_key}",
+            "Idempotency-Key": "replay-hdr-1",
+        },
+        json={
+            "user_query": "hello research",
+            "allowed_tools": ["InSilicoResearchAgent"],
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "service_token" not in data
+    assert data["delivery_view"]["contract_mode"] == "legacy_readonly"

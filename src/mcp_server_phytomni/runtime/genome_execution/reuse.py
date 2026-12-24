@@ -550,6 +550,8 @@ def _validate_publish_preconditions(
         return match.reasons or ("reuse_match_not_publishable",)
     if parent.owner_id != run.owner_id or parent.id != run.parent_id:
         return ("reuse_parent_run_mismatch",)
+    if not parent.accepted or parent.conflict:
+        return parent.rejection_reasons or ("parent_not_accepted",)
     if not parent.manifest_locked or not parent.required_deliverables:
         return ("manifest_not_locked",)
     if run.manifest_digest != parent_manifest_digest(parent):
@@ -571,31 +573,42 @@ def _commit_reuse_publish(
     derived = build_reused_target_group(
         parent, match.source_group, match.new_logical_id, child_id
     )
-    rev = seal(tx, parent, (derived,))
-    settle_run = run._replace(
-        pure_reuse=True,
-        revision_id=rev.id,
-        required_items=run.required_items or parent.required_deliverables,
-    )
-    verdict = settle(tx, settle_run, (derived,))
-    if verdict.visible:
-        insert_reuse_delivery(
-            tx.conn,
-            ReuseDeliveryRow(
-                new_logical_id=match.new_logical_id,
-                owner_id=parent.owner_id,
-                parent_id=parent.id,
-                source_owner_id=match.source_group.owner_id,
-                source_parent_id=match.source_group.parent_id,
-                source_group_id=match.source_group.id,
-                source_group_digest=match.source_group.group_digest,
-                source_category=match.source_group.category,
-                reuse_fingerprint=match.reuse_fingerprint,
-                revision_id=rev.id,
-                published_at=tx.now,
-            ),
+    conn = tx.require_writable()
+    conn.execute("SAVEPOINT sp_reuse_publish")
+    try:
+        rev = seal(tx, parent, (derived,))
+        settle_run = run._replace(
+            pure_reuse=True,
+            revision_id=rev.id,
+            required_items=run.required_items or parent.required_deliverables,
         )
-    return verdict
+        verdict = settle(tx, settle_run, (derived,))
+        if verdict.visible:
+            insert_reuse_delivery(
+                conn,
+                ReuseDeliveryRow(
+                    new_logical_id=match.new_logical_id,
+                    owner_id=parent.owner_id,
+                    parent_id=parent.id,
+                    source_owner_id=match.source_group.owner_id,
+                    source_parent_id=match.source_group.parent_id,
+                    source_group_id=match.source_group.id,
+                    source_group_digest=match.source_group.group_digest,
+                    source_category=match.source_group.category,
+                    reuse_fingerprint=match.reuse_fingerprint,
+                    revision_id=rev.id,
+                    published_at=tx.now,
+                ),
+            )
+            conn.execute("RELEASE sp_reuse_publish")
+        else:
+            conn.execute("ROLLBACK TO sp_reuse_publish")
+            conn.execute("RELEASE sp_reuse_publish")
+        return verdict
+    except Exception:
+        conn.execute("ROLLBACK TO sp_reuse_publish")
+        conn.execute("RELEASE sp_reuse_publish")
+        raise
 
 
 def publish_reuse(

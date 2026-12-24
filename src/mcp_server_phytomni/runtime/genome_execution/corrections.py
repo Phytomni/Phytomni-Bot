@@ -86,6 +86,7 @@ from ._corrections_sql import (
 )
 from ._incidents_models import BlastRadiusGraph
 from ._incidents_sql import is_artifact_frozen
+from ._ledger_sql import read_write_mode
 from ._references_sql import fetch_artifact_row
 from ._work_reports_models import (
     VALIDITY_STALE_EVIDENCE,
@@ -99,7 +100,12 @@ from .exit_obligations import table_exists
 from .incidents import ContainmentOptions, contain
 from .ledger import get_aggregate_version, record
 from .platform import Proof
-from .records import Event, Tx
+from .records import (
+    WRITE_MODE_ACTIVE,
+    Event,
+    LedgerWriteBlockedError,
+    Tx,
+)
 from .reuse import mark_version_invalidated
 from .work_reports import mark_conclusions_validity
 
@@ -237,7 +243,17 @@ def _persist_inflight_rows(
     return tuple(verdicts), paused_parents, has_pub_inflight
 
 
-def _route_security_to_containment(tx: Tx, corr: Correction) -> Affected:
+def _require_correction_write_mode(conn: sqlite3.Connection) -> None:
+    if read_write_mode(conn) != WRITE_MODE_ACTIVE:
+        raise LedgerWriteBlockedError(
+            "ledger_write_drained",
+            "ledger is drained; correction writes are blocked",
+        )
+
+
+def _route_security_to_containment(
+    tx: Tx, corr: Correction, req_digest: str
+) -> Affected:
     has_evt = corr.physical_incident_event is not None
     has_proof = corr.physical_incident_proof is not None
     if has_evt != has_proof:
@@ -282,12 +298,40 @@ def _route_security_to_containment(tx: Tx, corr: Correction) -> Affected:
     verdicts, _paused, _pub = _persist_inflight_rows(
         tx, corr, is_security=True
     )
-    return inert_affected(
+    result = inert_affected(
         corr,
         "delegated_containment",
         ("routed_to_containment", f"hold:{hold.hold_id}"),
         InertMeta(hold=hold, verdicts=verdicts),
     )
+    exact_id = target_key(corr.target)
+    insert_correction_row(
+        tx.conn,
+        CorrectionRowWrite(
+            corr.correction_id,
+            req_digest,
+            corr.actor_id,
+            corr.actor_owner_id,
+            exact_id,
+            corr.target.artifact_id,
+            corr.target.logical_version,
+            corr.target.file_version,
+            corr.target.content_digest,
+            corr.kind,
+            corr.scope,
+            result.status,
+            corr.publisher_confirmed,
+            corr.publisher_id,
+            1,
+            result.propagation_status,
+            result.propagation_pending,
+            corr.reason,
+            corr.confirmed_at,
+            tx.now,
+            affected_to_json(result),
+        ),
+    )
+    return result
 
 
 def _check_private_scope(
@@ -611,6 +655,7 @@ def _persist_and_build_affected(
 def correct(tx: Tx, correction: Correction) -> Affected:
     """Apply an authorized, exact-version upstream correction inside ``tx``."""
     conn = tx.require_writable()
+    _require_correction_write_mode(conn)
     ensure_corrections_schema(conn)
     corr = validate_correction(correction)
     req_digest = request_digest(corr)
@@ -624,7 +669,7 @@ def correct(tx: Tx, correction: Correction) -> Affected:
             corr, "ignored_not_error", (f"non_error_kind:{corr.kind}",)
         )
     if corr.kind in SECURITY_CORRECTION_KINDS:
-        return _route_security_to_containment(tx, corr)
+        return _route_security_to_containment(tx, corr, req_digest)
     reject_reasons = _check_authorization_and_version(conn, corr)
     if reject_reasons is not None:
         return inert_affected(
@@ -711,6 +756,7 @@ def record_user_correction_decision(
 ) -> CorrectionDecisionOutcome:
     """Record explicit user choice; never auto-retry, recompute, or extend."""
     conn = tx.require_writable()
+    _require_correction_write_mode(conn)
     ensure_corrections_schema(conn)
     clean = validate_decision(decision)
     if clean.extend_deadline:

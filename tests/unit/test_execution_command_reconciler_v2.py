@@ -741,3 +741,35 @@ def test_safe_redispatch_rejects_non_failed_context_turn(
     )
     assert context.load_turn(_CONVERSATION_KEY, _TURN_ID) is not None
     assert _command_row(db_path)[0] == "reconcile"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_defers_transient_and_terminalizes_permanent_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defer transient gate blocks and terminalize permanent ones."""
+    db_path = str(tmp_path / "gate-transient.db")
+    queue = _prepare_reconcile(db_path, failed_turn=True)
+    monkeypatch.setattr(
+        "mcp_server_phytomni.runtime.execution_command_reconciler_v2."
+        "gate_command_dispatch",
+        lambda *_a, **_k: "maintenance_fenced",
+    )
+    transient = await reconcile_one_execution_command(
+        queue=queue, worker_id="reconcile-tr", db_path=db_path
+    )
+    assert transient is ReconcileDisposition.DEFERRED
+    assert _command_row(db_path)[0] == "reconcile"
+
+    db_perm = str(tmp_path / "gate-permanent.db")
+    queue_perm = _prepare_reconcile(db_perm, failed_turn=True)
+    monkeypatch.setattr(
+        "mcp_server_phytomni.runtime.execution_command_reconciler_v2."
+        "gate_command_dispatch",
+        lambda *_a, **_k: "parent_cancelled",
+    )
+    permanent = await reconcile_one_execution_command(
+        queue=queue_perm, worker_id="reconcile-pm", db_path=db_perm
+    )
+    assert permanent is ReconcileDisposition.TERMINALIZED
+    assert _command_row(db_perm)[0] == "acknowledged"

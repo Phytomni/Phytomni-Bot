@@ -31,6 +31,10 @@ from mcp_server_phytomni.common.relay_client import (
     RelayClient,
     RelayRequestOptions,
 )
+from mcp_server_phytomni.runtime.genome_execution.platform import (
+    RelayMintContext,
+    mint_relay_prebind_proof,
+)
 from mcp_server_phytomni.runtime.outbound import OutboundPoolName
 from mcp_server_phytomni.storage.research_objects import (
     ResearchObjectAuthority,
@@ -50,6 +54,11 @@ from tests.support.outbound_pool_contracts import (
     RelayClientWrapper,
 )
 from tests.support.relay_request import relay_request_scope
+from tests.unit.genome_execution._admission_helpers import (
+    BASE_NOW,
+    make_start,
+    prebind_body,
+)
 
 pytestmark = pytest.mark.agent
 
@@ -327,6 +336,18 @@ def _enqueue_wrapper_response(
         payload = _grant_response(snapshot)
     elif case.method == "revoke_research_objects":
         payload = {"revoked": 1}
+    elif case.method == "prebind_analysis":
+        raw = json.dumps(prebind_body(make_start(), "a" * 64)).encode("utf-8")
+        proof = mint_relay_prebind_proof(
+            raw,
+            RelayMintContext(
+                "user-a",
+                "k",
+                SimpleNamespace(APP_ID={"medium": "op-m"}),
+                BASE_NOW,
+            ),
+        )
+        payload = {"prebind_proof": proof.to_dict()}
     elif case.method == "get_obs_object":
         outbound_runtime.transport.enqueue(content=b"object-bytes")
         return
@@ -387,6 +408,8 @@ async def _invoke_wrapper(
                 authority_ids=("grant-1",),
             )
         )
+    elif case.method == "prebind_analysis":
+        await client.prebind_analysis(prebind_body(make_start(), "a" * 64))
     elif case.method == "put_obs_object":
         await client.put_obs_object(
             "/obs/phytomni/result.txt",

@@ -349,7 +349,7 @@ def _assert_recovery_and_switch(
 def test_unified_fence_blocks_admission_dispatch_and_recovery(
     tmp_path: Path, fake_clock: FakeClock
 ) -> None:
-    """Share one persisted maintenance fence across 08, 27, and 28."""
+    """Share one maintenance fence across admission, dispatch, and recovery."""
     db_path = tmp_path / "unified.sqlite"
     ledger_a = GenomeLedger(
         str(db_path), options=LedgerOptions(clock=fake_clock.now_epoch)

@@ -166,6 +166,9 @@ def next_delivery_index(
 
 
 def _phase_for_effective(event: TargetOrderingEvent) -> str:
+    # Effective timestamps strictly after the deadline classify a target
+    # outcome as late; late-delivery eligibility uses ``>=`` to fail closed
+    # on artifacts finalized at or after the deadline boundary.
     if (
         event.parent_deadline_utc is not None
         and event.effective_at is not None
@@ -187,7 +190,18 @@ def _arbitrate_linked_late(
             reconciliation_required=True,
             classification=PHASE_INTERCEPTED,
         )
-    late_at = event.effective_at or event.readback_at or event.received_at
+    late_at = next(
+        (
+            ts
+            for ts in (
+                event.effective_at,
+                event.readback_at,
+                event.received_at,
+            )
+            if ts is not None
+        ),
+        None,
+    )
     return _decision(
         True,
         ORDER_DECISION_RECORD_LINKED_LATE,

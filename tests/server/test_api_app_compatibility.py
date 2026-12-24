@@ -42,12 +42,13 @@ _REAL_ASYNC_REQUEST = httpx.AsyncClient.request
 # routes, the always-on interop capabilities route, and the recheck-only
 # optionality on ChatCompletionRequest/ExpertQueryRequest (enforced by
 # model validators when request_kind != "recheck"). The
-# owner-scoped private execution-target content route is also part of this
+# owner-scoped private execution-target content route and the
+# ``/v1/relay/analysis/prebind`` route are also part of this
 # literal public surface. The
 # ``_normalized_openapi`` helper removes only unstable version/server
 # fields.
 _OPENAPI_HASH = (
-    "7ef66fb439d9573c4c8a4b149a33f33190eb5864a23fa39df6ec4addf6e56a47"
+    "d2e7516db4f207e9556b507a23ea32ffa6b2babe510ad9fc303b2dcd7a061c54"
 )
 
 
@@ -557,6 +558,14 @@ _DEFAULT_ROUTES = (
         200,
         None,
         ("relay:bi", "relay_enabled"),
+        "_handler",
+    ),
+    _route(
+        "/v1/relay/analysis/prebind",
+        ("POST",),
+        200,
+        None,
+        ("relay:analysis", "relay_enabled"),
         "_handler",
     ),
     _route(

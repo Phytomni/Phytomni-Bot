@@ -321,9 +321,10 @@ Every record maps to real pytest node IDs verified programmatically by
 Stop cutover and keep writes fenced (preserving historical read-only access)
 whenever any condition below holds:
 
-1. `validate_offline_index` reports any missing `A01`–`A19`, backfill, or
-   default-off capability node (`supervision_signaling`, `stall_shadow`,
-   `quota_enforcement`).
+1. `validate_offline_index` reports any missing `A01`–`A19`, backfill,
+   default-off `CapabilityName` enum node (`supervision_signaling`,
+   `quota_enforcement`), or shadow-only runtime/acceptance node
+   (`stall_shadow`).
 1. Persisted `maintenance_generation` differs from the expected generation.
 1. Platform automatic backfill or legacy creation cannot be synchronously
    blocked (`platform_backfill_blocked` is `false`).

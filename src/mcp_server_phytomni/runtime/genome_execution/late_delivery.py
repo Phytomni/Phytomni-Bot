@@ -129,6 +129,8 @@ __all__ = [
     "verify_cross_revision_reuse",
 ]
 
+# Finalization fails closed with ``>=`` at the parent deadline (unlike target
+# ordering's post-deadline ``>`` check for already-effective deliveries).
 _INELIGIBLE_REASONS = frozenset(
     {
         "file_still_writing",

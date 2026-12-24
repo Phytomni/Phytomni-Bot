@@ -44,6 +44,7 @@ from .._c3_recheck_hooks import (
     maybe_handle_native_recheck,
 )
 from .._delivery_wiring import (
+    bind_delivery_headers,
     enforce_delivery_controls,
     enforce_expert_delivery_controls,
     sanitize_json_response,
@@ -703,36 +704,37 @@ def _register_native_routes(
         )
         key = request.headers.get("Idempotency-Key")
         execution_id = _execution_id_from_request(request)
-        replay = await ExpertResearchReplay.for_payload(
-            payload,
-            attachment_owner,
-            key,
-            dependencies.tasks_db_path(),
-            execution_id=execution_id,
-        ).standalone(dependencies, execution_id=execution_id)
+        with bind_delivery_headers(request.headers):
+            replay = await ExpertResearchReplay.for_payload(
+                payload,
+                attachment_owner,
+                key,
+                dependencies.tasks_db_path(),
+                execution_id=execution_id,
+            ).standalone(dependencies, execution_id=execution_id)
         if replay is not None:
-            return replay
+            return sanitize_json_response(replay, request.headers)
         resolved_input = resolve_attachment_input(
             payload.attachments,
             attachment_owner=attachment_owner,
             resolver=dependencies.upload.asset_resolver,
         )
         requirement = expert_attachment_requirement(
-            resolved_input,
-            payload.obs_file_list,
+            resolved_input, payload.obs_file_list
         )
         payload = filter_expert_attachment_candidates(payload, requirement)
         if payload.forced_tool:
             resolve_http_verification_plan(
                 payload.forced_tool, payload.user_query, payload.verification
             )
-        body, status_code = await dependencies.native.route_expert_query(
-            payload,
-            debug=dependencies.chat.projection.resolve_debug(None),
-            attachment_input=resolved_input,
-            idempotency_key=key,
-            execution_id=execution_id,
-        )
+        with bind_delivery_headers(request.headers):
+            body, status_code = await dependencies.native.route_expert_query(
+                payload,
+                debug=dependencies.chat.projection.resolve_debug(None),
+                attachment_input=resolved_input,
+                idempotency_key=key,
+                execution_id=execution_id,
+            )
         return sanitize_json_response(
             JSONResponse(body, status_code=status_code), request.headers
         )

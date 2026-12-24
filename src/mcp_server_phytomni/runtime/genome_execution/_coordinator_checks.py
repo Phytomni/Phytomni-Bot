@@ -30,7 +30,11 @@ from ._coordinator_models import (
     RelayBindingCheck,
 )
 from ._corrections_sql import check_dispatch_upstream_correction
-from ._cutover_fence import check_persisted_fence, read_maintenance_fence
+from ._cutover_fence import (
+    check_persisted_fence,
+    lookup_parent_maintenance_generation,
+    read_maintenance_fence,
+)
 from ._dispatch_sql import fetch_control, fetch_dispatch_row
 from ._ledger_sql import read_write_mode
 from ._materials_scope import check_secret_value
@@ -208,7 +212,13 @@ def check_maintenance_generation(
         else (
             intent.parent.maintenance_generation
             if intent.parent is not None
-            else None
+            else (
+                lookup_parent_maintenance_generation(
+                    tx.conn, intent.parent_id, intent.owner_id
+                )
+                if intent.parent_id
+                else None
+            )
         )
     )
     persisted = check_persisted_fence(tx.conn, expected_gen)

@@ -1103,10 +1103,12 @@ a production service.
 Isolated `genome-execution` capabilities remain **opt-in** and are not enabled
 by default in production deployments:
 
-- Elastic storage quota enforcement (`quota_enforcement`), external supervision
-  signaling (`supervision_signaling`), and shadow stall detection
-  (`stall_shadow`) default to off and must pass policy validation and
-  capability negotiation before activation.
+- Elastic storage quota enforcement (`quota_enforcement`) and external
+  supervision signaling (`supervision_signaling`) are default-off
+  `CapabilityName` enum capabilities; shadow stall detection (`stall_shadow`)
+  is a separate shadow-only runtime/acceptance feature that also defaults to
+  off. All three must pass policy validation and capability negotiation before
+  activation.
 - Independent runtime bundles live under `execution_runtime/` outside `src/`
   and are excluded from the Bot Python wheel.
 - Do not enable isolated execution routing in production until live platform

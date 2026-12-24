@@ -759,15 +759,14 @@ def _register_run_detail_routes(
         record = await dependencies.projection.fetch_owner_run(
             run_id, debug=resolve_debug(debug)
         )
-        if not resolve_debug(debug):
-            if isinstance(record.get("result"), dict):
-                record = {
-                    **record,
-                    "result": strip_agent_result(record["result"]),
-                }
-            record = project_http_record_delivery(
-                record, owner=owner, headers=request.headers
-            )
+        if not resolve_debug(debug) and isinstance(record.get("result"), dict):
+            record = {
+                **record,
+                "result": strip_agent_result(record["result"]),
+            }
+        record = project_http_record_delivery(
+            record, owner=owner, headers=request.headers
+        )
         return JSONResponse(record)
 
     @app.post("/v1/runs/{run_id}/delivery/retry")

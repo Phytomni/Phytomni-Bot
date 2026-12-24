@@ -610,7 +610,6 @@ __all__ = [
     "Event",
     "ExitObligation",
     "FileVersion",
-    "FileVersion",
     "GenomeLedger",
     "Grant",
     "HandleSpec",

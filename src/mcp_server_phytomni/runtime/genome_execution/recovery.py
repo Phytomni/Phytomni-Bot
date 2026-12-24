@@ -207,8 +207,12 @@ def _handle_unknown_or_sent(
         reason=event.reason or f"remote_{event.remote_state}_paused",
     )
     debit_id: str | None = None
+    is_late = (
+        event.kind == "late_delivery" or req.phase == "late" or req.linked_late
+    )
     if (
-        event.delivery_key is not None
+        is_late
+        and event.delivery_key is not None
         and event.remote_state == "unknown"
         and event.late_context is not None
     ):

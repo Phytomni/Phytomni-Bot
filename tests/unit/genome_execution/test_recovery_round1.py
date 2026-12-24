@@ -600,7 +600,7 @@ def test_round2_terminal_scan_converges_unknown_pub_and_grant(
         lctx = _aligned_ctx(f, p, finalized_at=80)
     with GenomeLedger(db_path).transaction(now=p.deadline + 1) as tx:
         paused = reconcile(
-            _pub_event("publish", tx, TARGET_WEB, (p, f, r))._replace(
+            _pub_event("late_delivery", tx, TARGET_WEB, (p, f, r))._replace(
                 delivery_key=dk,
                 late_context=lctx,
                 remote_state="unknown",
@@ -629,7 +629,7 @@ def test_round2_terminal_scan_converges_unknown_pub_and_grant(
             now=p.deadline + 3,
         )
         assert scan.ok and not scan.frozen
-        assert scan.status == "reconciled" and scan.materials_released
+        assert scan.status == "reconciled" and not scan.materials_released
         pub_after = get_target_publication(tx, pub_key)
         assert pub_after is not None and pub_after.visible
 

@@ -293,9 +293,12 @@ def _step_pin_inputs(tx: Tx, state: _RunState) -> tuple[str, ...]:
     if parent is None:
         return ()
     if intent.manifest is not None and not parent.manifest_locked:
-        parent = lock_manifest(
-            tx, parent.id, parent.owner_id, parent.version, intent.manifest
-        )
+        try:
+            parent = lock_manifest(
+                tx, parent.id, parent.owner_id, parent.version, intent.manifest
+            )
+        except LedgerWriteBlockedError as exc:
+            return (exc.code,)
         state.adm.parent = parent
     try:
         require_manifest_locked(parent)
@@ -359,7 +362,7 @@ def _recheck_guards(
     state.acct.auth_gen = auth_gen
     bound_intent = (
         state.intent._replace(parent=state.adm.parent)
-        if state.adm.parent is not None and state.intent.parent is None
+        if state.adm.parent is not None
         else state.intent
     )
     maint_gen, maint_errs = check_maintenance_generation(
@@ -708,7 +711,7 @@ def _run_preflight_and_reuse(
     if not errs:
         bound_intent = (
             state.intent._replace(parent=state.adm.parent)
-            if state.adm.parent is not None and state.intent.parent is None
+            if state.adm.parent is not None
             else state.intent
         )
         maint_gen, errs = check_maintenance_generation(

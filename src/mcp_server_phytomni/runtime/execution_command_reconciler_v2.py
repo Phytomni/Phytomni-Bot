@@ -460,6 +460,18 @@ async def _apply_reconcile_evidence(
     return await _defer_ambiguous_reconcile(queue, claim, db_path)
 
 
+_TRANSIENT_DISPATCH_BLOCK_CODES = frozenset(
+    {
+        "correction_propagation_pending",
+        "maintenance_fenced",
+        "obligation_unknown",
+        "parent_cancel_pending",
+        "parent_deadline_pending",
+        "task_lookup_failed",
+    }
+)
+
+
 async def _reconcile_provably_unstarted(
     *,
     queue: SQLiteExecutionCommandQueueV2,
@@ -491,8 +503,16 @@ async def _reconcile_provably_unstarted(
             now=int(now.timestamp()),
         )
         if blocked is not None:
-            return await _defer_ambiguous_reconcile(
-                queue, claim, db_path, code=blocked
+            if blocked in _TRANSIENT_DISPATCH_BLOCK_CODES:
+                return await _defer_ambiguous_reconcile(
+                    queue, claim, db_path, code=blocked
+                )
+            return await _terminalize_deadline(
+                queue=queue,
+                claim=claim,
+                db_path=db_path,
+                now=now,
+                code=blocked,
             )
         assert fenced.conversation_key is not None
         assert fenced.turn_id is not None
@@ -583,6 +603,7 @@ async def _terminalize_deadline(
     claim: ClaimedReconcileCommand,
     db_path: str,
     now: datetime,
+    code: str = "dispatch_unresolved",
 ) -> ReconcileDisposition:
     repository = SQLiteExecutionReservationRepository(db_path)
     record = await asyncio.to_thread(
@@ -601,7 +622,7 @@ async def _terminalize_deadline(
             expected_revision=record.supervisor_revision,
             issued_at=now,
         ),
-        DriverOutcome.failed(code="dispatch_unresolved"),
+        DriverOutcome.failed(code=code),
     )
     if settled:
         await asyncio.to_thread(queue.resolve_reconcile, claim)

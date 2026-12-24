@@ -3036,9 +3036,11 @@ contracts are implemented in the repository for candidate evaluation and remain
 **disabled by default** in production until live verification and cross-repo
 consumer sign-off complete.
 
-- Unconfirmed callers or requests omitting `X-Phyto-Delivery-Contract` and
-  `X-Phyto-Delivery-Confirmed` capability flags fail closed to
-  `legacy_readonly` rather than exposing separated delivery groups or axes.
+- Unconfirmed callers or requests omitting `X-Phyto-Delivery-Contract`,
+  `X-Phyto-Delivery-Confirmed`, and `X-Phyto-Delivery-Capabilities` capability
+  flags fail closed to `legacy_readonly` rather than exposing separated
+  delivery groups or axes. Unsupported contract versions fail closed with HTTP
+  `406` (`unsupported_delivery_contract`).
 - The `delivery_controls` object separates `recompute`, `reference`, `confirm`,
   and `stop_pending_late_delivery` without conflating actions or exposing
   internal transport fields.

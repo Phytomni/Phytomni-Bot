@@ -190,7 +190,9 @@ def _build_verdict(
         replayed=opt.replayed,
         late_callback_ignored=opt.late_callback_ignored,
         late_delivery_eligible=(
-            not blocked and not row.pending_late_delivery_stopped
+            not blocked
+            and row.cancel_state != CANCEL_STATE_PENDING
+            and not row.pending_late_delivery_stopped
         ),
         pending_late_delivery_stopped=row.pending_late_delivery_stopped,
         pending_exit_count=count_pending_exits(tx, run),
@@ -476,6 +478,19 @@ def settle(tx: Tx, run: RunKey, ready: tuple[Group, ...]) -> Verdict:
     )
 
 
+def _reject(tx: Tx, row: PublicationRow, run: RunKey, code: str) -> Verdict:
+    return _build_verdict(
+        tx, row, run, _VerdictMeta(rejection_reasons=(code,))
+    )
+
+
+def _auth_gen_bad(run: RunKey, row: PublicationRow) -> bool:
+    return (
+        run.expected_auth_generation is not None
+        and run.expected_auth_generation != row.auth_generation
+    )
+
+
 def request_cancel(
     tx: Tx, run: RunKey, *, reason: str = "cancel_requested"
 ) -> Verdict:
@@ -500,25 +515,18 @@ def request_cancel(
         CANCEL_STATE_PENDING,
     }:
         return _build_verdict(tx, row, clean_run, _VerdictMeta(replayed=True))
-    if (
-        clean_run.expected_auth_generation is not None
-        and clean_run.expected_auth_generation != row.auth_generation
-    ):
-        return _build_verdict(
-            tx,
-            row,
-            clean_run,
-            _VerdictMeta(rejection_reasons=("stale_auth_generation",)),
-        )
+    if _auth_gen_bad(clean_run, row):
+        return _reject(tx, row, clean_run, "stale_auth_generation")
     next_gen = row.auth_generation + 1
-    _update_row_fields(
+    if not _update_row_fields(
         tx,
         clean_run,
         row,
         cancel_state=CANCEL_STATE_PENDING,
         auth_generation=next_gen,
         failure_reason=clean_reason,
-    )
+    ):
+        return _reject(tx, row, clean_run, "cas_version_conflict")
     emit_publication_event(
         tx,
         clean_run,
@@ -647,24 +655,17 @@ def resolve_pending_cancel(
             clean_run,
             _VerdictMeta(rejection_reasons=("cancel_not_pending",)),
         )
-    if (
-        clean_run.expected_auth_generation is not None
-        and clean_run.expected_auth_generation != row.auth_generation
-    ):
-        return _build_verdict(
-            tx,
-            row,
-            clean_run,
-            _VerdictMeta(rejection_reasons=("stale_auth_generation",)),
-        )
+    if _auth_gen_bad(clean_run, row):
+        return _reject(tx, row, clean_run, "stale_auth_generation")
     next_gen = row.auth_generation + 1
-    _update_row_fields(
+    if not _update_row_fields(
         tx,
         clean_run,
         row,
         cancel_state=CANCEL_STATE_NONE,
         auth_generation=next_gen,
-    )
+    ):
+        return _reject(tx, row, clean_run, "cas_version_conflict")
     emit_publication_event(
         tx,
         clean_run,
@@ -686,26 +687,19 @@ def stop_pending_late_delivery(
     """Stop pending late delivery on auth generation without altering state."""
     clean_run, row = _require_writable_setup(tx, run)
     clean_reason = require_non_empty_text(reason, "reason", max_len=512)
-    if (
-        clean_run.expected_auth_generation is not None
-        and clean_run.expected_auth_generation != row.auth_generation
-    ):
-        return _build_verdict(
-            tx,
-            row,
-            clean_run,
-            _VerdictMeta(rejection_reasons=("stale_auth_generation",)),
-        )
+    if _auth_gen_bad(clean_run, row):
+        return _reject(tx, row, clean_run, "stale_auth_generation")
     if row.pending_late_delivery_stopped:
         return _build_verdict(tx, row, clean_run, _VerdictMeta(replayed=True))
     next_gen = row.auth_generation + 1
-    _update_row_fields(
+    if not _update_row_fields(
         tx,
         clean_run,
         row,
         auth_generation=next_gen,
         pending_late_delivery_stopped=True,
-    )
+    ):
+        return _reject(tx, row, clean_run, "cas_version_conflict")
     emit_publication_event(
         tx,
         clean_run,
@@ -731,7 +725,7 @@ def mark_parent_deleted(
     """Logically delete a parent publication without clearing obligations."""
     clean_run, row = _require_writable_setup(tx, run)
     next_gen = row.auth_generation + 1
-    _update_row_fields(
+    if not _update_row_fields(
         tx,
         clean_run,
         row,
@@ -739,7 +733,8 @@ def mark_parent_deleted(
         pending_late_delivery_stopped=True,
         failure_reason=reason,
         deleted_at=tx.now if row.deleted_at is None else row.deleted_at,
-    )
+    ):
+        return _reject(tx, row, clean_run, "cas_version_conflict")
     emit_publication_event(
         tx,
         clean_run,

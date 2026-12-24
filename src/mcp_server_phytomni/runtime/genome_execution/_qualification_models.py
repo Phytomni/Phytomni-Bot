@@ -88,7 +88,7 @@ class CheckResult(NamedTuple):
 
 
 class CutoffEvidence(NamedTuple):
-    """Snapshot of Task 12 containment and third-violation cutoff state."""
+    """Snapshot of incident containment and third-violation cutoff state."""
 
     cutoff_active: bool = False
     stopped_at: int | None = None

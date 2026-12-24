@@ -181,6 +181,12 @@ RELAY_CLIENT_WRAPPERS = (
         OutboundPoolName.RELAY_CONTROL,
     ),
     RelayClientWrapper(
+        "prebind_analysis",
+        "analysis/prebind",
+        "POST",
+        OutboundPoolName.RELAY_CONTROL,
+    ),
+    RelayClientWrapper(
         "put_obs_object",
         "obs/object",
         "PUT",
@@ -270,6 +276,9 @@ OPERATOR_SERVER_TERMINATED_ROUTES = (
         "/v1/relay/research-input/object-grants/revoke", "POST", "control"
     ),
     OperatorServerTerminatedRoute("/v1/relay/bi/query", "POST", "bi"),
+    OperatorServerTerminatedRoute(
+        "/v1/relay/analysis/prebind", "POST", "control"
+    ),
     OperatorServerTerminatedRoute("/v1/relay/css/search", "POST", "css"),
     OperatorServerTerminatedRoute("/v1/relay/css/rerank", "POST", "css"),
     OperatorServerTerminatedRoute("/v1/relay/obs/object", "PUT", "obs"),

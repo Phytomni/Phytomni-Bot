@@ -12,16 +12,20 @@ HTTP, Expert, and streaming routes enforce one contract without bloat.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from fastapi.responses import JSONResponse, Response
 
 from ..contracts.genome_delivery import (
     Actor,
+    ConsumerNegotiation,
     GenomeDeliveryContractError,
     RunView,
     classify_active_delivery_controls,
+    negotiate_consumer,
     parse_delivery_contract_headers,
     project,
     sanitize_public_delivery_payload,
@@ -30,6 +34,8 @@ from ..contracts.genome_delivery import (
 from .lifecycle_contract import SafeApiError
 
 __all__ = [
+    "bind_delivery_headers",
+    "current_delivery_headers",
     "enforce_delivery_controls",
     "enforce_expert_delivery_controls",
     "project_http_record_delivery",
@@ -37,6 +43,42 @@ __all__ = [
     "sanitize_json_response",
     "sanitize_response_for_request",
 ]
+
+_DELIVERY_HEADERS_VAR: ContextVar[Mapping[str, str] | None] = ContextVar(
+    "phytomni_delivery_headers", default=None
+)
+
+
+@contextmanager
+def bind_delivery_headers(
+    headers: Mapping[str, str] | None,
+) -> Iterator[None]:
+    """Bind request delivery negotiation headers for the active call scope."""
+    token = _DELIVERY_HEADERS_VAR.set(headers)
+    try:
+        yield
+    finally:
+        _DELIVERY_HEADERS_VAR.reset(token)
+
+
+def current_delivery_headers() -> Mapping[str, str] | None:
+    """Return delivery headers bound to the active request scope, if any."""
+    return _DELIVERY_HEADERS_VAR.get()
+
+
+def _require_supported_contract_headers(
+    headers: Mapping[str, str] | None,
+) -> ConsumerNegotiation | None:
+    consumer = parse_delivery_contract_headers(headers)
+    if negotiate_consumer(consumer).mode == "rejected":
+        raise SafeApiError(
+            status_code=406,
+            code="unsupported_delivery_contract",
+            message="Unsupported delivery contract version.",
+            stage="request_validation",
+            retryable=False,
+        )
+    return consumer
 
 
 def _control_error(code: str, message: str) -> SafeApiError:
@@ -116,7 +158,7 @@ def project_http_record_delivery(
     surface: str = "polling",
 ) -> dict[str, Any]:
     """Project an HTTP record through ``project(view, actor)`` when present."""
-    consumer = parse_delivery_contract_headers(headers)
+    consumer = _require_supported_contract_headers(headers)
     raw_run_view = record.get("run_view")
     if isinstance(raw_run_view, RunView):
         actor = Actor(
@@ -137,6 +179,7 @@ def sanitize_event_response(
     headers: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Sanitize one event-page, detail, projection, or SSE frame payload."""
+    _require_supported_contract_headers(headers)
     return sanitize_stream_event_payload(data, headers=headers)
 
 
@@ -145,6 +188,7 @@ def sanitize_json_response(
     headers: Mapping[str, str] | None = None,
 ) -> JSONResponse:
     """Sanitize a ``JSONResponse`` body while preserving status and headers."""
+    _require_supported_contract_headers(headers)
     raw_body = bytes(response.body)
     try:
         decoded = json.loads(raw_body.decode("utf-8"))
@@ -171,5 +215,6 @@ def sanitize_response_for_request(
 ) -> Response:
     """Sanitize a ``Response`` when it is a ``JSONResponse``."""
     if not isinstance(response, JSONResponse):
+        _require_supported_contract_headers(headers)
         return response
     return sanitize_json_response(response, headers=headers)

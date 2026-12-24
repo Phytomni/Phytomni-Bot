@@ -666,7 +666,7 @@ def test_reconciler_and_task_reconcile_block_cancelled(
             clock=lambda: now + timedelta(seconds=2),
         )
     )
-    assert disp is ReconcileDisposition.DEFERRED
+    assert disp is ReconcileDisposition.TERMINALIZED
     TaskManager(rec_db).record(
         Submission(
             task_id=rec_exec,

@@ -13,6 +13,7 @@
   "negotiation_headers": {
     "contract_version_header": "X-Phyto-Delivery-Contract",
     "confirmed_compatible_header": "X-Phyto-Delivery-Confirmed",
+    "capabilities_header": "X-Phyto-Delivery-Capabilities",
     "required_capabilities": [
       "supports_separated_groups",
       "supports_independent_axes",
@@ -88,6 +89,7 @@
     "inventory_ref",
     "last_error_code",
     "lease_token",
+    "maintenance_generation",
     "owner_secret",
     "owner_subject",
     "prebind_proof",

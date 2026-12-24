@@ -74,7 +74,10 @@ from ._continuation_sql import (
     mark_pending_status,
     release_material_holds,
 )
+from ._ledger_sql import read_write_mode
 from .records import (
+    WRITE_MODE_ACTIVE,
+    LedgerWriteBlockedError,
     Tx,
     deterministic_id,
     require_non_empty_text,
@@ -125,6 +128,11 @@ def register_pending(
 ) -> PendingContinuation:
     """Persist one pending continuation with 7-day material protection."""
     conn = tx.require_writable()
+    if read_write_mode(conn) != WRITE_MODE_ACTIVE:
+        raise LedgerWriteBlockedError(
+            "ledger_write_drained",
+            "ledger is drained; continuation writes are blocked",
+        )
     ensure_continuation_schema(conn)
     clean_now = require_strict_non_neg_int(now, "now")
     clean_spec = validate_pending_spec(spec)
@@ -544,6 +552,11 @@ def _verify_confirm_preconditions(
 def confirm(tx: Tx, decision: Decision, now: int) -> Continuation:
     """Re-verify and confirm one pending continuation inside ``tx``."""
     conn = tx.require_writable()
+    if read_write_mode(conn) != WRITE_MODE_ACTIVE:
+        raise LedgerWriteBlockedError(
+            "ledger_write_drained",
+            "ledger is drained; continuation writes are blocked",
+        )
     ensure_continuation_schema(conn)
     clean_dec, clean_now = validate_decision(decision, now)
     pending = fetch_pending_row(conn, clean_dec.pending_id)

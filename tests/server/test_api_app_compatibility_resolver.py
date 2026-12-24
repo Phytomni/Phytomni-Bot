@@ -61,7 +61,7 @@ def test_default_application_contract_is_literal() -> None:
     document = _normalized_openapi(app)
     if os.environ.get("PHYTOMNI_DEPENDENCY_FLOOR") != "1":
         assert _openapi_hash(app) == _OPENAPI_HASH
-    assert len(document["paths"]) == 65
+    assert len(document["paths"]) == 66
     assert len(document["components"]["schemas"]) == 60
     assert all(
         operation.get("operationId")
@@ -88,7 +88,7 @@ def test_optional_application_contract_is_literal(
     app = create_app()
 
     assert _route_manifest(app) == _all_flag_routes()
-    assert len(app.openapi()["paths"]) == 71
+    assert len(app.openapi()["paths"]) == 72
     assert _original_lifespan_name(app) == "_http_lifespan"
 
 
