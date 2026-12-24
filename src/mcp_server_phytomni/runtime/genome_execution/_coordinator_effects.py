@@ -6,8 +6,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, NamedTuple
+
+import httpx
+from mcp.shared.exceptions import McpError
 
 from ._coordinator_checks import verify_final_binding
 from ._coordinator_models import (
@@ -91,6 +94,44 @@ def _build_final_context(
     )
 
 
+def _mark_unknown_outcome(
+    tx: Tx,
+    state: Any,
+    hooks: Any,
+    disp_key: str,
+    reason: str,
+) -> tuple[str, ...]:
+    mark_dispatch_unknown(tx, disp_key, reason=reason)
+    state.stage.reconciliation_required = True
+    if hooks.on_reconcile_required is not None:
+        hooks.on_reconcile_required(disp_key, reason)
+    return ("send_outcome_unknown_reconcile_only",)
+
+
+def _finalize_remote_response(
+    tx: Tx,
+    state: Any,
+    hooks: Any,
+    disp_key: str,
+    res: Any,
+) -> tuple[str, ...]:
+    state.io.sent = True
+    state.stage.forwarded = True
+    if not isinstance(res, Mapping):
+        return _mark_unknown_outcome(
+            tx, state, hooks, disp_key, "missing_remote_task_id"
+        )
+    state.art.remote_result = dict(res)
+    job_id = str(res.get("id") or res.get("task_id") or "")
+    inst_id = str(res.get("instance_id") or job_id)
+    if not job_id or not inst_id:
+        return _mark_unknown_outcome(
+            tx, state, hooks, disp_key, "missing_remote_task_id"
+        )
+    confirm_dispatch_accepted(tx, disp_key, job_id, inst_id)
+    return ()
+
+
 def _execute_send(
     tx: Tx, state: Any, env: ExecEnv, callbacks: EffectCallbacks
 ) -> tuple[str, ...]:
@@ -107,27 +148,22 @@ def _execute_send(
         return callbacks.abort_post_reserve(tx, state, env.opts, guard_errs)
     ok, bind_errs = verify_final_binding(_build_final_context(tx, state, env))
     if not ok:
-        return bind_errs
+        return callbacks.abort_post_reserve(tx, state, env.opts, bind_errs)
     disp_key = state.art.dispatch.dispatch_key or ""
     state.trace.append("send")
     try:
         res = hooks.send_remote(
             state.art.dispatch, env.view, env.prebind, state.art.model_config
         )
-    except (ConnectionError, TimeoutError, OSError) as exc:
-        mark_dispatch_unknown(tx, disp_key, reason=str(exc))
-        state.stage.reconciliation_required = True
-        if hooks.on_reconcile_required is not None:
-            hooks.on_reconcile_required(disp_key, str(exc))
-        return ("send_outcome_unknown_reconcile_only",)
-    state.io.sent = True
-    state.stage.forwarded = True
-    state.art.remote_result = dict(res)
-    job_id = str(res.get("id") or res.get("task_id") or "")
-    inst_id = str(res.get("instance_id") or job_id)
-    if job_id and inst_id:
-        confirm_dispatch_accepted(tx, disp_key, job_id, inst_id)
-    return ()
+    except (
+        ConnectionError,
+        TimeoutError,
+        OSError,
+        httpx.HTTPError,
+        McpError,
+    ) as exc:
+        return _mark_unknown_outcome(tx, state, hooks, disp_key, str(exc))
+    return _finalize_remote_response(tx, state, hooks, disp_key, res)
 
 
 def _run_staged_forward(
@@ -198,6 +234,10 @@ def _run_staged_forward(
         state.stage.reconciliation_required = True
     if not result.forwarded:
         state.stage.forwarded = False
+        if not result.reconciliation_required and not state.io.sent:
+            return callbacks.abort_post_reserve(
+                tx, state, env.opts, result.rejection_reasons
+            )
         return result.rejection_reasons
     return tuple(send_errs)
 
@@ -217,7 +257,7 @@ def run_side_effects(
     if hooks.create_output_dir is not None:
         errs = callbacks.recheck_guards(tx, state, proof, opts)
         if errs:
-            return errs
+            return callbacks.abort_post_reserve(tx, state, opts, errs)
         state.trace.append("create_output_dir")
         hooks.create_output_dir(env.view, env.prebind)
         state.io.output_dir_created = True
@@ -228,7 +268,7 @@ def run_side_effects(
     if hooks.write_meta is not None:
         errs = callbacks.recheck_guards(tx, state, proof, opts)
         if errs:
-            return errs
+            return callbacks.abort_post_reserve(tx, state, opts, errs)
         state.trace.append("write_meta")
         written = hooks.write_meta(
             env.view, env.prebind, state.art.model_config

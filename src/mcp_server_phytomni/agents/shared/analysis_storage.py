@@ -13,6 +13,7 @@ mount is unavailable.
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 from ...common.prompts import file_cache_fingerprint
@@ -21,6 +22,11 @@ from ...config.defaults import AnalystConfig
 from ...config.relay_mode import relay_mode_enabled
 from ...runtime.genome_execution.coordinator import (
     PrebindRequiredError,
+)
+from ...runtime.genome_execution.platform import (
+    PrebindProof,
+    get_default_authority,
+    verify_prebind_proof,
 )
 from ...runtime.outbound import (
     ObsProfileName,
@@ -174,10 +180,32 @@ def _verify_storage_guards(config: Any, kwargs: dict[str, Any]) -> None:
         if not ok:
             raise PrebindRequiredError(code or "prebind_guard_rejected")
         return
-    if isolated and kwargs.get("prebind_proof") is None:
+    if not isolated:
+        return
+    proof = kwargs.get("prebind_proof")
+    if proof is None:
         raise PrebindRequiredError(
             "missing_prebind_proof",
             "isolated storage operation requires verified prebind proof",
+        )
+    if not isinstance(proof, PrebindProof):
+        raise PrebindRequiredError(
+            "invalid_prebind_proof",
+            "isolated storage requires a verified PrebindProof instance",
+        )
+    reasons = verify_prebind_proof(
+        proof,
+        authority=kwargs.get("authority") or get_default_authority(),
+        now=int(
+            kwargs["now_epoch"]
+            if kwargs.get("now_epoch") is not None
+            else time.time()
+        ),
+        expected_owner_scope=kwargs.get("expected_owner_scope"),
+    )
+    if reasons:
+        raise PrebindRequiredError(
+            reasons[0], "isolated storage prebind proof verification failed"
         )
 
 

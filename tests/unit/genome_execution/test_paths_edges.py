@@ -552,9 +552,43 @@ async def test_research_agent_and_runtime_forward_coordinator_context(
     assert BASE_NOW > 0
 
 
+def _build_signed_upload_state(
+    tmp_path: Path, fake_clock: FakeClock
+) -> tuple[str, dict[str, Any]]:
+    ledger = open_ledger(tmp_path, "upload_iso.sqlite", fake_clock)
+    now = fake_clock.now_epoch()
+    broker = materials.TrustedCredentialBroker(
+        {"coder": SYNTH_CODER_SECRET, "embed": SYNTH_EMBED_SECRET}
+    )
+    intent, proof = build_bundle(
+        95,
+        now=now,
+        model_capability=build_cap_spec(broker),
+    )
+    with ledger.transaction() as tx:
+        iso_out = coordinator.authorize_execution(tx, intent, proof)
+    assert iso_out.model_config is not None
+    assert proof.platform_proof is not None
+    assert proof.platform_proof.prebind is not None
+    return intent.owner_id, {
+        "isolated_model_config": iso_out.model_config,
+        "goal_description": "demo",
+        "data_list": {},
+        "now_epoch": now,
+        "auth_generation": 1,
+        "expected_auth_generation": 1,
+        "expected_owner_scope": proof.expected_owner_scope,
+        "genome_authority": proof.authority,
+        "genome_prebind_proof": proof.platform_proof.prebind,
+        "isolated_execution": True,
+    }
+
+
 @pytest.mark.asyncio
 async def test_analyst_upload_meta_isolated_disconnects_plaintext_keys(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    fake_clock: FakeClock,
 ) -> None:
     """Isolated _upload_submit_meta never calls build_model_yaml with keys."""
     uploaded: dict[str, str] = {}
@@ -588,27 +622,11 @@ async def test_analyst_upload_meta_isolated_disconnects_plaintext_keys(
         )
         sensitive_config = build_sens_config()
 
-    iso_cfg = coordinator.IsolatedModelConfig(
-        parameters={"coder_model": "coder-m"},
-        credential_refs=(
-            {"grant_id": "g-1", "endpoint_id": "https://relay.test/coder"},
-        ),
-        handles=(),
-        grants=(),
-    )
+    owner_id, state = _build_signed_upload_state(tmp_path, fake_clock)
     task_p, model_p = await getattr(_Stub(), "_upload_submit_meta")(
-        cast(
-            Any,
-            {
-                "isolated_execution": True,
-                "genome_prebind_proof": object(),
-                "isolated_model_config": iso_cfg,
-                "goal_description": "demo",
-                "data_list": {},
-            },
-        ),
+        cast(Any, state),
         "/isolated/out",
-        RunIdentity.create(user_id="owner-a", scope="analyst"),
+        RunIdentity.create(user_id=owner_id, scope="analyst"),
     )
     assert task_p.endswith("task.yaml") and model_p.endswith("model.yaml")
     for marker in (SYNTH_CODER_SECRET, SYNTH_EMBED_SECRET, SYNTH_RELAY_SECRET):

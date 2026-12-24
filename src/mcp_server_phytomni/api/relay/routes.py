@@ -397,6 +397,13 @@ def _extract_analysis_prebind(
         ) from None
 
 
+def _resolve_relay_server_generations(config: object) -> tuple[int, int]:
+    """Return authoritative server-side (auth_gen, maintenance_gen)."""
+    auth_gen = int(getattr(config, "AUTH_GENERATION", 1))
+    maint_gen = int(getattr(config, "MAINTENANCE_GENERATION", 0))
+    return auth_gen, maint_gen
+
+
 def _verify_analysis_prebind(
     context: RelayPrebindContext | None,
     bound_body: bytes,
@@ -406,9 +413,20 @@ def _verify_analysis_prebind(
 ) -> None:
     """Reject prebound analysis submits if proof or operator app drifted."""
     owner_scope = f"{principal.user_id}:{principal.key_prefix}"
+    cfg = DeepGenomeConfig()
     if request is not None:
+        iso_hdr = (request.headers.get(RELAY_ISOLATED_HEADER) or "").strip()
+        eff_isolated = iso_hdr == "1" or bool(
+            getattr(cfg, "ISOLATED_EXECUTION", False)
+            or getattr(ApiConfig(), "ISOLATED_EXECUTION", False)
+        )
+        srv_auth, srv_maint = _resolve_relay_server_generations(cfg)
         final_check = verify_relay_final_binding(
-            request.headers, owner_scope=owner_scope
+            request.headers,
+            owner_scope=owner_scope,
+            isolated=eff_isolated,
+            server_auth_generation=srv_auth,
+            server_maintenance_generation=srv_maint,
         )
         if not final_check.allowed:
             raise HTTPException(
@@ -423,7 +441,7 @@ def _verify_analysis_prebind(
             RelayVerifyContext(
                 owner_scope=owner_scope,
                 owner_id=principal.user_id,
-                config=DeepGenomeConfig(),
+                config=cfg,
                 now=_prebind_now_epoch(),
                 authority=get_relay_authority(),
             ),

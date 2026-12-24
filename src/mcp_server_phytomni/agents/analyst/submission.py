@@ -14,6 +14,7 @@ keep the import graph acyclic.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -26,7 +27,10 @@ from ...runtime.agent_registry import (
     agent_fingerprint_values,
     get_cached_agent,
 )
-from ...runtime.genome_execution.coordinator import run_coordinator_context
+from ...runtime.genome_execution.coordinator import (
+    PrebindRequiredError,
+    run_coordinator_context,
+)
 from ...storage.path_policy import RunIdentity
 from .core import (
     AnalystAgent,
@@ -149,12 +153,22 @@ async def submit(
         and compute resource.
     """
     geo_ctx = kwargs.get("genome_execution_context")
-    if isinstance(geo_ctx, dict) and "tx_factory" in geo_ctx:
-        outcome, _reused = run_coordinator_context(geo_ctx)
+    isolated = bool(
+        kwargs.get("isolated_execution")
+        or getattr(kwargs.get("analyst_config"), "ISOLATED_EXECUTION", False)
+        or getattr(ANALYST_CONFIG, "ISOLATED_EXECUTION", False)
+    )
+    if geo_ctx is not None or isolated:
+        if not isinstance(geo_ctx, Mapping) or "tx_factory" not in geo_ctx:
+            raise PrebindRequiredError(
+                "missing_coordinator_context",
+                "isolated or coordinated submit requires tx_factory",
+            )
+        outcome, reused_hit = run_coordinator_context(geo_ctx)
         remote = outcome.remote_result or {}
         return {
             "task_id": str(remote.get("id") or remote.get("task_id") or ""),
-            "task_status": "PENDING",
+            "task_status": "REUSED" if reused_hit else "PENDING",
             "output_dir": str(remote.get("output_dir") or ""),
             "coordinator_outcome": outcome,
         }

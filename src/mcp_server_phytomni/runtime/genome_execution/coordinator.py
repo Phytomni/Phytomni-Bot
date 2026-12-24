@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypedDict, Unpack
 from urllib.parse import urlsplit
 
 from ._coordinator_checks import (
@@ -76,7 +76,7 @@ from .materials import (
     MaterialPolicyError,
     approve_inputs,
 )
-from .platform import PrebindProof
+from .platform import RELAY_ISOLATED_HEADER, PrebindProof
 from .records import LedgerError, Tx
 from .references import (
     Pins,
@@ -454,7 +454,7 @@ def _reserve_and_claim(
     intent = state.intent
     assert state.adm.permit is not None and proof.platform_proof is not None
     if intent.cause is None:
-        return ()
+        return ("missing_resource_cause",)
     ensure_resources_schema(tx.conn)
     parent = state.adm.parent
     parent_id = parent.id if parent is not None else intent.parent_id
@@ -532,18 +532,41 @@ def _abort_post_reserve(
         if state.art.dispatch is not None
         else ""
     )
+    resolver = (
+        opts.side_effects.resolve_send_state
+        if opts.side_effects is not None
+        else None
+    )
+    if (
+        resolver is None
+        and not state.io.sent
+        and not state.stage.reconciliation_required
+    ):
+
+        def _proven_unsent(_key: str) -> bool:
+            return False
+
+        resolver = _proven_unsent
     outcome = reconcile_post_reserve_correction(
         tx,
         dispatch_key=disp_key,
         reservation_ids=tuple(state.acct.reservation_ids),
-        resolve_send_state=(
-            opts.side_effects.resolve_send_state
-            if opts.side_effects is not None
-            else None
+        resolve_send_state=resolver,
+        settle_unstarted=(
+            not state.io.sent and not state.stage.reconciliation_required
         ),
     )
+    if outcome.released_ids:
+        released_set = set(outcome.released_ids)
+        state.acct.reservation_ids = [
+            rid
+            for rid in state.acct.reservation_ids
+            if rid not in released_set
+        ]
     state.acct.released_ids.extend(outcome.released_ids)
-    state.stage.reconciliation_required = outcome.reconciliation_required
+    state.stage.reconciliation_required = (
+        state.stage.reconciliation_required or outcome.reconciliation_required
+    )
     return (*errs, *outcome.reasons)
 
 
@@ -569,7 +592,7 @@ def _execute_one_copy(
     state.acct.reservation_ids.append(reserve_out.allocation_id)
     errs = _recheck_guards(tx, state, proof, opts)
     if errs:
-        return _abort_post_reserve(tx, state, opts, errs)
+        return errs
     state.trace.append("copy_write")
     try:
         written = int(plan.write_fn())
@@ -581,10 +604,12 @@ def _execute_one_copy(
             succeeded=False,
             reason="copy_write_failed",
         )
+        state.acct.reservation_ids.remove(reserve_out.allocation_id)
         return ("copy_write_failed",)
     settle_copy_need(
         tx, reserve_out.allocation_id, actual_written=written, succeeded=True
     )
+    state.acct.reservation_ids.remove(reserve_out.allocation_id)
     state.io.copy_written = True
     return ()
 
@@ -599,14 +624,16 @@ def _run_copy_plans(
     if not intent.copy_plans:
         return ()
     if not intent.copy_writes_allowed or state.adm.parent is None:
-        return ("copy_write_not_permitted",)
+        return _abort_post_reserve(
+            tx, state, opts, ("copy_write_not_permitted",)
+        )
     for plan in intent.copy_plans:
         errs = _recheck_guards(tx, state, proof, opts)
         if errs:
-            return errs
+            return _abort_post_reserve(tx, state, opts, errs)
         copy_errs = _execute_one_copy(tx, state, proof, opts, plan)
         if copy_errs:
-            return copy_errs
+            return _abort_post_reserve(tx, state, opts, copy_errs)
     return ()
 
 
@@ -709,6 +736,21 @@ def authorize(
     return authorize_execution(tx, intent, proof, options=options).dispatch
 
 
+def extract_coordinator_task_id(outcome: CoordinatorOutcome) -> str:
+    """Return remote or reused logical task ID from a coordinator outcome."""
+    remote = outcome.remote_result or {}
+    return str(
+        remote.get("id")
+        or remote.get("task_id")
+        or (
+            outcome.reuse_match.new_logical_id
+            if outcome.reuse_match is not None
+            else ""
+        )
+        or ""
+    )
+
+
 def run_coordinator_context(
     geo_ctx: Mapping[str, Any],
     *,
@@ -737,24 +779,67 @@ def verify_relay_final_binding(
     headers: Mapping[str, str] | None,
     *,
     owner_scope: str | None = None,
+    isolated: bool = False,
+    server_auth_generation: int | None = None,
+    server_maintenance_generation: int | None = None,
 ) -> RelayBindingCheck:
     """Re-verify Relay final binding headers before upstream forward."""
-    return check_relay_headers(headers, owner_scope=owner_scope)
+    return check_relay_headers(
+        headers,
+        owner_scope=owner_scope,
+        isolated=isolated,
+        server_auth_generation=server_auth_generation,
+        server_maintenance_generation=server_maintenance_generation,
+    )
+
+
+def _header_flag_isolated(headers: Mapping[str, str] | None) -> bool:
+    if not headers:
+        return False
+    target = RELAY_ISOLATED_HEADER.lower()
+    return any(
+        k.lower() == target and v.strip() == "1" for k, v in headers.items()
+    )
+
+
+class _RelayClientBindingOptions(TypedDict, total=False):
+    isolated: bool
+    owner_scope: str | None
+    server_auth_generation: int | None
+    server_maintenance_generation: int | None
 
 
 def verify_relay_client_final_binding(
     relay_path: str,
     json_body: Any,
     extra_headers: Mapping[str, str] | None,
+    **options: Unpack[_RelayClientBindingOptions],
 ) -> None:
     """Enforce final-binding checks on Relay ``analysis/tasks`` POSTs."""
-    del json_body
     route_parts = [
         part for part in urlsplit(relay_path).path.split("/") if part
     ]
     if route_parts != ["analysis", "tasks"]:
         return
-    check = check_relay_headers(extra_headers)
+    body_map = json_body if isinstance(json_body, Mapping) else {}
+    eff_isolated = (
+        options.get("isolated", False)
+        or _header_flag_isolated(extra_headers)
+        or bool(body_map.get("isolated_execution"))
+        or body_map.get("prebind_proof") is not None
+    )
+    eff_scope = options.get("owner_scope")
+    if eff_scope is None and isinstance(body_map.get("owner_scope"), str):
+        eff_scope = str(body_map["owner_scope"])
+    check = check_relay_headers(
+        extra_headers,
+        owner_scope=eff_scope,
+        isolated=eff_isolated,
+        server_auth_generation=options.get("server_auth_generation"),
+        server_maintenance_generation=options.get(
+            "server_maintenance_generation"
+        ),
+    )
     if not check.allowed:
         raise CoordinatorError(
             check.code,

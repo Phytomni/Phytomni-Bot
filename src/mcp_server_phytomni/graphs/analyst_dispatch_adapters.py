@@ -34,7 +34,11 @@ from ..agents.shared.analysis_requests import (
 )
 from ..agents.shared.options import resolve_agent_locale
 from ..runtime.fingerprint_jobs import try_attach_reuse_claim
-from ..runtime.genome_execution.coordinator import run_coordinator_context
+from ..runtime.genome_execution.coordinator import (
+    PrebindRequiredError,
+    extract_coordinator_task_id,
+    run_coordinator_context,
+)
 from ..runtime.langgraph_runner import invoke_graph
 from ..runtime.request_context import current_request_user, current_run_id
 from ..runtime.result_run_layout import result_run_root_from_child
@@ -245,7 +249,7 @@ async def submit_analyst_via_subgraph(
         carries the prior tenant's remote id; the seam persists a
         caller-owned task row so the reuse caller polls a row they own.
     """
-    coordinated = _maybe_coordinated_subgraph(request)
+    coordinated = _maybe_coordinated_subgraph(request, config)
     if coordinated is not None:
         return coordinated
     output_dir_is_result_child, fingerprint = _dispatch_identity(request)
@@ -308,9 +312,19 @@ async def submit_analyst_via_subgraph(
 
 def _maybe_coordinated_subgraph(
     request: Mapping[str, Any],
+    config: Any = None,
 ) -> dict[str, Any] | None:
     geo_ctx = request.get("genome_execution_context")
-    if isinstance(geo_ctx, Mapping) and "tx_factory" in geo_ctx:
+    isolated = bool(
+        request.get("isolated_execution")
+        or getattr(config, "ISOLATED_EXECUTION", False)
+    )
+    if geo_ctx is not None or isolated:
+        if not isinstance(geo_ctx, Mapping) or "tx_factory" not in geo_ctx:
+            raise PrebindRequiredError(
+                "missing_coordinator_context",
+                "isolated or coordinated subgraph submit requires tx_factory",
+            )
         return _submit_coordinated_subgraph(
             geo_ctx, str(request["analysis_type"])
         )
@@ -326,16 +340,7 @@ def _submit_coordinated_subgraph(
         geo_ctx, error_message="coordinated subgraph submit rejected"
     )
     remote = outcome.remote_result or {}
-    task_id = str(
-        remote.get("id")
-        or remote.get("task_id")
-        or (
-            outcome.reuse_match.new_logical_id
-            if outcome.reuse_match is not None
-            else ""
-        )
-        or ""
-    )
+    task_id = extract_coordinator_task_id(outcome)
     return _stamp_analysis_type(
         {
             "task_id": task_id,

@@ -14,9 +14,15 @@ duplicate 30min-3h job collapses into a constant-time reuse hit. The
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from ...runtime.fingerprint_jobs import try_attach_reuse_claim
+from ...runtime.genome_execution.coordinator import (
+    PrebindRequiredError,
+    extract_coordinator_task_id,
+    run_coordinator_context,
+)
 from ...runtime.request_context import current_request_user, current_run_id
 from ...runtime.result_run_layout import (
     is_legacy_shared_output_dir,
@@ -83,6 +89,42 @@ async def _reuse_live_prior_task(
     return reused
 
 
+def _is_coordinated_request(kwargs: Mapping[str, Any]) -> bool:
+    return bool(
+        kwargs.get("genome_execution_context") is not None
+        or kwargs.get("isolated_execution")
+        or getattr(kwargs.get("analyst_config"), "ISOLATED_EXECUTION", False)
+        or getattr(ANALYST_CONFIG, "ISOLATED_EXECUTION", False)
+    )
+
+
+def _run_coordinated_retrieve_plan(
+    kwargs: Mapping[str, Any], fingerprint: str
+) -> dict[str, Any]:
+    geo_ctx = kwargs.get("genome_execution_context")
+    if not isinstance(geo_ctx, Mapping) or "tx_factory" not in geo_ctx:
+        raise PrebindRequiredError(
+            "missing_coordinator_context",
+            "isolated or coordinated submit requires tx_factory",
+        )
+    outcome, reused_hit = run_coordinator_context(
+        geo_ctx,
+        error_message="coordinated retrieve_plan_submit rejected",
+    )
+    remote = outcome.remote_result or {}
+    task_id = extract_coordinator_task_id(outcome)
+    result: dict[str, Any] = {
+        "task_id": task_id,
+        "task_status": "REUSED" if reused_hit else "PENDING",
+        "output_dir": str(remote.get("output_dir") or ""),
+        "input_fingerprint": fingerprint,
+        "coordinator_outcome": outcome,
+    }
+    if kwargs.get("meta_meta"):
+        result["meta_meta"] = kwargs["meta_meta"]
+    return result
+
+
 async def retrieve_plan_submit(
     goal_description: str,
     data_list: dict[str, str],
@@ -129,6 +171,8 @@ async def retrieve_plan_submit(
             kwargs.get("experiment_context")
         ),
     )
+    if _is_coordinated_request(kwargs):
+        return _run_coordinated_retrieve_plan(kwargs, fingerprint)
     prior = TaskManager(resolve_tasks_db_path()).get_task_by_fingerprint(
         fingerprint
     )

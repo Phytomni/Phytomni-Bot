@@ -455,6 +455,8 @@ def test_isolated_model_yaml_and_capability_transfer_rejected(
                 cfg,
                 capability_refs=iso_cfg.credential_refs,
                 model_params=iso_cfg.parameters,
+                grants=iso_cfg.grants,
+                now=fake_clock.now_epoch(),
             )
         )
         return ("control/isolated/model.yaml",)

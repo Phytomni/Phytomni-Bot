@@ -11,7 +11,7 @@ from typing import Any, NamedTuple, NotRequired, TypedDict, Unpack
 
 from ...contracts.genome_execution import Binding
 from ...storage.path_policy import StartKey
-from ._capacity_sql import fetch_allocation_by_key
+from ._capacity_sql import fetch_allocation_by_id, fetch_allocation_by_key
 from ._coordinator_models import (
     AUTH_GENERATION_HEADER,
     CAPABILITY_SCOPE_HEADER,
@@ -30,11 +30,12 @@ from ._coordinator_models import (
     RelayBindingCheck,
 )
 from ._corrections_sql import check_dispatch_upstream_correction
-from ._dispatch_sql import fetch_control
+from ._dispatch_sql import fetch_control, fetch_dispatch_row
 from ._ledger_sql import read_write_mode
 from ._materials_scope import check_secret_value
 from .admission import Permit
 from .capacity import release_allocation
+from .dispatch import settle_dispatch_exit
 from .exit_obligations import table_exists
 from .incidents import is_dispatch_blocked_by_hold
 from .materials import (
@@ -45,6 +46,7 @@ from .materials import (
     IsolatedCredentialHandle,
 )
 from .platform import (
+    RELAY_ISOLATED_HEADER,
     PrebindProof,
     compare_mapping_to_prebind,
     get_default_authority,
@@ -479,32 +481,103 @@ def lookup_demand_allocation_id(
     return row.allocation_id if row is not None else None
 
 
+def _release_reserved_allocs(
+    tx: Tx,
+    reservation_ids: tuple[str, ...],
+    dispatch_scope: tuple[str, str] | None,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    released: list[str] = []
+    retained: list[str] = []
+    reasons: list[str] = []
+    for alloc_id in reservation_ids:
+        alloc_row = fetch_allocation_by_id(tx.conn, alloc_id)
+        if (
+            dispatch_scope is not None
+            and alloc_row is not None
+            and (alloc_row.owner_id, alloc_row.parent_id) != dispatch_scope
+        ):
+            retained.append(alloc_id)
+            reasons.append("allocation_dispatch_mismatch")
+            continue
+        if alloc_row is not None and alloc_row.status not in (
+            "reserved",
+            "released",
+        ):
+            retained.append(alloc_id)
+            reasons.append("allocation_state_forbids_release")
+            continue
+        outcome = release_allocation(tx, alloc_id)
+        if not outcome.replayed:
+            released.append(alloc_id)
+    return tuple(released), tuple(retained), tuple(dict.fromkeys(reasons))
+
+
 def reconcile_post_reserve_correction(
     tx: Tx,
     *,
     dispatch_key: str,
     reservation_ids: tuple[str, ...],
     resolve_send_state: Callable[[str], bool | None] | None,
+    settle_unstarted: bool = False,
 ) -> PostReserveCorrectionOutcome:
     """Block old-generation send after reservation and settle safely."""
+    disp_row = (
+        fetch_dispatch_row(tx.conn, dispatch_key)
+        if dispatch_key and table_exists(tx.conn, "ge_dispatches")
+        else None
+    )
+    if disp_row is not None and str(disp_row[17]) in (
+        "accepted",
+        "dispatched_unknown",
+        "cancelling",
+        "exited_clean",
+    ):
+        state = str(disp_row[17])
+        return PostReserveCorrectionOutcome(
+            old_generation_blocked=True,
+            sent=(state == "accepted"),
+            reconciliation_required=True,
+            released_ids=(),
+            retained_ids=reservation_ids,
+            reasons=("dispatch_state_forbids_release",),
+        )
     send_state = (
         resolve_send_state(dispatch_key)
         if resolve_send_state is not None
         else None
     )
     if send_state is False:
-        released: list[str] = []
-        for alloc_id in reservation_ids:
-            outcome = release_allocation(tx, alloc_id)
-            if not outcome.replayed:
-                released.append(alloc_id)
+        scope = (
+            (str(disp_row[1]), str(disp_row[2]))
+            if disp_row is not None
+            else None
+        )
+        released, retained, rel_reasons = _release_reserved_allocs(
+            tx, reservation_ids, scope
+        )
+        if (
+            settle_unstarted
+            and disp_row is not None
+            and str(disp_row[17]) == "pre_send"
+            and not retained
+        ):
+            settle_dispatch_exit(
+                tx,
+                dispatch_key,
+                proven_unstarted=True,
+                reason="upstream_correction_post_reserve_released",
+            )
         return PostReserveCorrectionOutcome(
             old_generation_blocked=True,
             sent=False,
-            reconciliation_required=False,
-            released_ids=tuple(released),
-            retained_ids=(),
-            reasons=("upstream_correction_post_reserve_released",),
+            reconciliation_required=bool(retained),
+            released_ids=released,
+            retained_ids=retained,
+            reasons=(
+                rel_reasons
+                if rel_reasons
+                else ("upstream_correction_post_reserve_released",)
+            ),
         )
     reason = (
         "upstream_correction_already_accepted_reconcile"
@@ -521,12 +594,75 @@ def reconcile_post_reserve_correction(
     )
 
 
+def _check_generation_pair(
+    expected: int | None,
+    claimed_current: int | None,
+    server_current: int | None,
+    *,
+    isolated: bool,
+    kind: str,
+) -> RelayBindingCheck | None:
+    missing_code = f"missing_{kind}_generation_header"
+    unpaired_code = f"unpaired_{kind}_generation_header"
+    drift_code = f"{kind}_generation_drifted"
+    if isolated:
+        if expected is None or (
+            claimed_current is None and server_current is None
+        ):
+            return RelayBindingCheck(False, 400, missing_code)
+    elif (expected is None) != (
+        claimed_current is None and server_current is None
+    ) and (expected is not None or claimed_current is not None):
+        return RelayBindingCheck(False, 400, unpaired_code)
+    if (
+        expected is not None
+        and server_current is not None
+        and expected != server_current
+    ):
+        return RelayBindingCheck(False, 409, drift_code)
+    if (
+        claimed_current is not None
+        and server_current is not None
+        and claimed_current != server_current
+    ):
+        return RelayBindingCheck(False, 409, drift_code)
+    if (
+        expected is not None
+        and claimed_current is not None
+        and expected != claimed_current
+    ):
+        return RelayBindingCheck(False, 409, drift_code)
+    return None
+
+
+def _check_capability_scope_header(
+    headers: Mapping[str, str] | None,
+    owner_scope: str | None,
+    isolated: bool,
+) -> RelayBindingCheck:
+    claimed_scope = _read_header(headers, CAPABILITY_SCOPE_HEADER)
+    clean_scope = claimed_scope.strip() if claimed_scope is not None else ""
+    if isolated and not clean_scope:
+        return RelayBindingCheck(False, 403, "missing_capability_scope_header")
+    if isolated and (owner_scope is None or clean_scope != owner_scope):
+        return RelayBindingCheck(False, 403, "capability_scope_mismatch")
+    if clean_scope and owner_scope is not None and clean_scope != owner_scope:
+        return RelayBindingCheck(False, 403, "capability_scope_mismatch")
+    return RelayBindingCheck(True, 200, "ok")
+
+
 def check_relay_headers(
     headers: Mapping[str, str] | None,
     *,
     owner_scope: str | None = None,
+    isolated: bool = False,
+    server_auth_generation: int | None = None,
+    server_maintenance_generation: int | None = None,
 ) -> RelayBindingCheck:
-    """Validate optional isolated auth/maintenance/scope Relay headers."""
+    """Validate isolated auth/maintenance/scope headers vs server state."""
+    eff_isolated = isolated or (
+        (_read_header(headers, RELAY_ISOLATED_HEADER) or "").strip() == "1"
+    )
     try:
         exp_auth = _parse_strict_header_int(
             _read_header(headers, EXPECTED_AUTH_GENERATION_HEADER),
@@ -546,19 +682,19 @@ def check_relay_headers(
         )
     except CoordinatorError as exc:
         return RelayBindingCheck(False, exc.status_code, exc.code)
-    if exp_auth is not None and cur_auth is not None and exp_auth != cur_auth:
-        return RelayBindingCheck(False, 409, "auth_generation_drifted")
-    if (
-        exp_maint is not None
-        and cur_maint is not None
-        and exp_maint != cur_maint
-    ):
-        return RelayBindingCheck(False, 409, "maintenance_generation_drifted")
-    claimed_scope = _read_header(headers, CAPABILITY_SCOPE_HEADER)
-    if (
-        claimed_scope is not None
-        and owner_scope is not None
-        and claimed_scope.strip() != owner_scope
-    ):
-        return RelayBindingCheck(False, 403, "capability_scope_mismatch")
-    return RelayBindingCheck(True, 200, "ok")
+    gen_err = _check_generation_pair(
+        exp_auth,
+        cur_auth,
+        server_auth_generation,
+        isolated=eff_isolated,
+        kind="auth",
+    ) or _check_generation_pair(
+        exp_maint,
+        cur_maint,
+        server_maintenance_generation,
+        isolated=eff_isolated,
+        kind="maintenance",
+    )
+    if gen_err is not None:
+        return gen_err
+    return _check_capability_scope_header(headers, owner_scope, eff_isolated)
