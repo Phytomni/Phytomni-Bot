@@ -15,9 +15,14 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict, Unpack
 
 from ..agents.deep_genome.coordinator import derive_workflow_outcome
+from ._provenance_specs import MANUSCRIPT_ALIASES, TABLE_SPECS
+from .genome_execution._outcomes_snapshots import (
+    collect_genome_outcomes_from_conn,
+    snapshot_to_dicts,
+)
 from .stage_trace import DataStage
 
 __all__ = [
@@ -26,7 +31,6 @@ __all__ = [
     "normalize_cutoff_at",
     "resolve_git_commit_sha",
 ]
-
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _SAFE_CAT_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 _FORBIDDEN = ("http://", "https://", "obs://", "sk-", "bearer ")
@@ -39,36 +43,22 @@ _DLV_ERR_RE = re.compile(
     r"^(?:result_archive_delivery_failed|archive_publish_failed|"
     r"object_storage_upload_failed)$"
 )
-_TABLE_SPECS: dict[str, str] = {
-    "runs": "created_at, run_id|run_id,status,result_json,created_at,"
-    "updated_at,request_id,external_execution_id,execution_id,revision,"
-    "submission_id,web_request_id",
-    "execution_reservations_v2": "created_at, execution_id|execution_id,"
-    "run_id,submission_id,request_id,bot_request_id,web_request_id,status,"
-    "admission_state,created_at",
-    "execution_events_v2": "execution_id, seq|execution_id,seq,event_type,"
-    "status,occurred_at,span_id,attempt,public_payload_json,target_json,"
-    "source_idempotency_key",
-    "execution_projection_v2": "execution_id|execution_id,latest_seq,"
-    "projection_json,updated_at",
-    "execution_spans": "execution_id, started_at, span_id|execution_id,"
-    "span_id,kind,label_key,status,attempt,started_at,ended_at",
-    "execution_operations_v2": "execution_id, created_at, operation_id|"
-    "execution_id,operation,state,outcome_json,created_at,updated_at",
-    "run_events": "run_id, seq|run_id,seq,idempotency_key,occurred_at,"
-    "kind,status,public_payload_json,target_json",
-    "run_a2ui_actions": "claimed_at, run_id|run_id,outcome,claimed_at,"
-    "completed_at",
-    "deep_genome_work_items": "|run_id,execution_id,status,"
-    "summary_markdown,summary,updated_at,created_at",
-    "call_ledger_entries": "started_at, attempt, call_id|request_id,"
-    "web_request_id,execution_id,run_id,call_id,attempt,outcome,error_code,"
-    "admission_state,submission_id,started_at",
-    "decision_events": "created_at, revision, decision_id|decision_id,"
-    "revision,execution_id,run_id,stage,actor,action,submission_id,"
-    "request_id,web_request_id,created_at",
-    "relay_audit": "created_at, id|id,request_id,created_at,call_id",
-}
+_TABLE_SPECS = TABLE_SPECS
+_MANUSCRIPT_ALIASES = MANUSCRIPT_ALIASES
+_EX_ID, _RN_ID = "execution_id", "run_id"
+_CHILD_SPECS = (
+    ("execution_spans", "exec", _EX_ID, "started_at", "spans"),
+    ("execution_operations_v2", "exec", _EX_ID, "created_at", "operations"),
+    ("run_a2ui_actions", "run", _RN_ID, "claimed_at", "a2ui"),
+)
+_RUN_LOADERS = (
+    ("runs", _RN_ID, True),
+    ("execution_reservations_v2", _EX_ID, False),
+)
+_JOURNAL_LOADERS = (
+    ("execution_events_v2", "v2_events", _EX_ID),
+    ("run_events", "v1_events", _RN_ID),
+)
 
 
 @dataclass(slots=True)
@@ -268,10 +258,7 @@ def _record_rejected(
 def _load_runs_and_reservations(
     conn: sqlite3.Connection, ws: _ProvenanceWorkspace
 ) -> None:
-    for table, fb_key, overwrite in (
-        ("runs", "run_id", True),
-        ("execution_reservations_v2", "execution_id", False),
-    ):
+    for table, fb_key, overwrite in _RUN_LOADERS:
         for row in _query_table(conn, table):
             ts = row.get("created_at") or row.get("updated_at")
             if not _in_cutoff(ts, ws.cutoff_dt):
@@ -303,10 +290,7 @@ def _load_runs_and_reservations(
 def _load_journals_and_spans(
     conn: sqlite3.Connection, ws: _ProvenanceWorkspace
 ) -> None:
-    for table, bucket, id_key in (
-        ("execution_events_v2", "v2_events", "execution_id"),
-        ("run_events", "v1_events", "run_id"),
-    ):
+    for table, bucket, id_key in _JOURNAL_LOADERS:
         for row in _query_table(conn, table):
             occ, ent = row.get("occurred_at"), _clean(row.get(id_key))
             if ent is None or not _in_cutoff(occ, ws.cutoff_dt):
@@ -347,18 +331,7 @@ def _load_journals_and_spans(
 def _load_run_children(
     conn: sqlite3.Connection, ws: _ProvenanceWorkspace
 ) -> None:
-    children = (
-        ("execution_spans", "exec", "execution_id", "started_at", "spans"),
-        (
-            "execution_operations_v2",
-            "exec",
-            "execution_id",
-            "created_at",
-            "operations",
-        ),
-        ("run_a2ui_actions", "run", "run_id", "claimed_at", "a2ui"),
-    )
-    for table, idx_k, id_k, ts_k, bucket in children:
+    for table, idx_k, id_k, ts_k, bucket in _CHILD_SPECS:
         for row in _query_table(conn, table):
             ent = _clean(row.get(id_k))
             if (
@@ -936,35 +909,35 @@ def _build_export_records(
     records = [row for _, row in accepted] + rej
     if manuscript_aliases:
         for r in records:
-            for dst, src in (
-                ("bot_run_id", "run_id"),
-                ("attempt_index", "attempt"),
-                ("compute_outcome", "compute_status"),
-                ("delivery_outcome", "delivery_status"),
-                ("cutoff_ts", "cutoff_at"),
-            ):
+            for dst, src in _MANUSCRIPT_ALIASES:
                 r[dst] = r[src]
     return records
 
 
+class _ExportOptions(TypedDict, total=False):
+    relay_audit_db: str | Path | None
+    cutoff_at: str | None
+    commit_sha: str | None
+    manuscript_aliases: bool
+    genome_outcomes_cutoff: int | None
+    genome_target: str
+    genome_batch_id: str
+    genome_party: str
+
+
 def collect_provenance_records(
     tasks_db: str | Path,
-    *,
-    relay_audit_db: str | Path | None = None,
-    cutoff_at: str | None = None,
-    commit_sha: str | None = None,
-    manuscript_aliases: bool = False,
+    **options: Unpack[_ExportOptions],
 ) -> list[dict[str, Any]]:
     """Collect idempotent, sanitized run and delivery records up to cutoff."""
-    norm_cut = normalize_cutoff_at(cutoff_at)
+    norm_cut = normalize_cutoff_at(options.get("cutoff_at"))
     cutoff_dt = _parse_utc_datetime(norm_cut)
     assert cutoff_dt is not None
-    sha = (
-        _clean(commit_sha)
-        if commit_sha is not None
-        else resolve_git_commit_sha()
-    )
+    raw_sha = options.get("commit_sha")
+    sha = _clean(raw_sha) if raw_sha else resolve_git_commit_sha()
     ws = _ProvenanceWorkspace(cutoff_at=norm_cut, cutoff_dt=cutoff_dt)
+    genome_rows: list[dict[str, Any]] = []
+    genome_cut = options.get("genome_outcomes_cutoff")
     with closing(_open_readonly_sqlite(tasks_db)) as conn:
         for loader in (
             _load_runs_and_reservations,
@@ -974,26 +947,27 @@ def collect_provenance_records(
             _load_call_ledger_and_decisions,
         ):
             loader(conn, ws)
-    _load_relay_audit(relay_audit_db, ws)
-    return _build_export_records(ws, sha, manuscript_aliases)
+        if genome_cut is not None:
+            genome_rows = snapshot_to_dicts(
+                collect_genome_outcomes_from_conn(
+                    conn,
+                    cutoff=genome_cut,
+                    target=options.get("genome_target", "web"),
+                    batch_id=options.get("genome_batch_id", "cutoff-snapshot"),
+                    party=options.get("genome_party", "statistics"),
+                )
+            )
+    _load_relay_audit(options.get("relay_audit_db"), ws)
+    aliases = options.get("manuscript_aliases", False)
+    return _build_export_records(ws, sha, aliases) + genome_rows
 
 
 def export_provenance_jsonl(
     tasks_db: str | Path,
-    *,
-    relay_audit_db: str | Path | None = None,
-    cutoff_at: str | None = None,
-    commit_sha: str | None = None,
-    manuscript_aliases: bool = False,
+    **options: Unpack[_ExportOptions],
 ) -> str:
     """Serialize provenance cutoff records as deterministic JSONL."""
-    recs = collect_provenance_records(
-        tasks_db,
-        relay_audit_db=relay_audit_db,
-        cutoff_at=cutoff_at,
-        commit_sha=commit_sha,
-        manuscript_aliases=manuscript_aliases,
-    )
+    recs = collect_provenance_records(tasks_db, **options)
     return "".join(
         json.dumps(r, ensure_ascii=True, separators=(",", ":")) + "\n"
         for r in recs

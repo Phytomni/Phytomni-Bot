@@ -149,6 +149,7 @@ from .materials import (
     approve_inputs,
     evaluate_material_egress,
 )
+from .outcomes import DeliveryFacts, Outcome, classify
 from .platform import (
     ACCEPTABLE_STORAGE_ENFORCEMENT_MODES,
     DEFAULT_PREBIND_TTL_SECONDS,
@@ -551,6 +552,7 @@ __all__ = [
     "DeadlineCheck",
     "DeadlineDecision",
     "DeliveryEvidence",
+    "DeliveryFacts",
     "DeliveryKey",
     "DestinationKind",
     "DisabledSupervisionChannel",
@@ -585,6 +587,7 @@ __all__ = [
     "MountRequest",
     "NativeControllerProof",
     "NativeProbe",
+    "Outcome",
     "Parent",
     "Permit",
     "PinAccessStatus",
@@ -675,6 +678,7 @@ __all__ = [
     "check_pin_access",
     "check_schema_compatibility",
     "claim",
+    "classify",
     "classify_bottleneck",
     "classify_queued_correction_race",
     "compare_mapping_to_prebind",
