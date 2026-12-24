@@ -251,7 +251,7 @@ def check_maintenance_fence(
     if hook is not None:
         return hook(tx, expected)
     if tx is None:
-        return (expected == 0, "ok" if expected == 0 else "maintenance_fenced")
+        return False, "maintenance_fenced"
     result = check_persisted_fence(tx.conn, expected)
     return result.allowed, result.code
 
@@ -357,8 +357,13 @@ def _recheck_guards(
 ) -> tuple[str, ...]:
     auth_gen, auth_errs = check_auth_generation(tx, state.intent, proof)
     state.acct.auth_gen = auth_gen
+    bound_intent = (
+        state.intent._replace(parent=state.adm.parent)
+        if state.adm.parent is not None and state.intent.parent is None
+        else state.intent
+    )
     maint_gen, maint_errs = check_maintenance_generation(
-        tx, state.intent, proof, opts.maintenance_fence_check
+        tx, bound_intent, proof, opts.maintenance_fence_check
     )
     state.acct.maint_gen = maint_gen
     return (*auth_errs, *maint_errs)
@@ -701,8 +706,13 @@ def _run_preflight_and_reuse(
     if not errs:
         errs = _step_pin_inputs(tx, state)
     if not errs:
+        bound_intent = (
+            state.intent._replace(parent=state.adm.parent)
+            if state.adm.parent is not None and state.intent.parent is None
+            else state.intent
+        )
         maint_gen, errs = check_maintenance_generation(
-            tx, state.intent, proof, opts.maintenance_fence_check
+            tx, bound_intent, proof, opts.maintenance_fence_check
         )
         state.acct.maint_gen = maint_gen
     if errs:

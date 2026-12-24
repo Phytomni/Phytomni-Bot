@@ -31,6 +31,7 @@ __all__ = [
     "ensure_fence_schema",
     "fence_table_exists",
     "init_maintenance_fence",
+    "lookup_parent_maintenance_generation",
     "read_maintenance_fence",
     "require_fence_open",
     "upsert_maintenance_fence",
@@ -117,6 +118,20 @@ def current_maintenance_generation(conn: sqlite3.Connection) -> int:
     """Return the persisted maintenance generation (``0`` if absent)."""
     state = read_maintenance_fence(conn)
     return state.maintenance_generation if state is not None else 0
+
+
+def lookup_parent_maintenance_generation(
+    conn: sqlite3.Connection, parent_id: str, owner_id: str
+) -> int | None:
+    """Return a persisted parent's ``maintenance_generation`` if present."""
+    if not parent_id or not owner_id or not _table_exists(conn, "ge_parents"):
+        return None
+    row = conn.execute(
+        "SELECT maintenance_generation FROM ge_parents "
+        "WHERE parent_id = ? AND owner_id = ?",
+        (parent_id, owner_id),
+    ).fetchone()
+    return int(str(row[0])) if row is not None else None
 
 
 def check_persisted_fence(

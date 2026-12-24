@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from tests.unit.genome_execution._admission_helpers import BASE_NOW
@@ -28,6 +30,12 @@ from tests.unit.genome_execution.test_acceptance import _make_policy
 from tests.unit.genome_execution.test_corrections import (
     _seed_graph as _seed_corr_graph,
 )
+from tests.unit.genome_execution.test_groups import (
+    INPUT_VERSIONS,
+    METHOD_CONSTRAINTS,
+    OPT_ITEMS,
+    REQ_ITEMS,
+)
 from tests.unit.genome_execution.test_recovery import (
     DEADLINE,
     OWNER,
@@ -37,7 +45,11 @@ from tests.unit.genome_execution.test_recovery import (
     _late_ctx,
     _pub_event,
 )
+from tests.unit.genome_execution.test_recovery import (
+    _policy as _rec_policy,
+)
 from tests.unit.genome_execution.test_retention import (
+    TTL_WORKSPACE_SUCCEEDED_SECONDS,
     _make_workspace_version,
 )
 
@@ -52,6 +64,7 @@ from mcp_server_phytomni.runtime.genome_execution import (
     Group,
     LedgerOptions,
     LedgerWriteBlockedError,
+    Manifest,
     Parent,
     RecoveryEvent,
     Request,
@@ -367,10 +380,138 @@ def test_unified_fence_blocks_admission_dispatch_and_recovery(
     )
 
 
+def _assert_race_threads_clean(
+    threads: tuple[threading.Thread, ...],
+    errors: list[BaseException],
+) -> None:
+    for thread in threads:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+    assert not errors
+
+
+def _race_fence_vs_accept(
+    ledger_a: GenomeLedger, ledger_b: GenomeLedger
+) -> None:
+    barrier = threading.Barrier(2)
+    results: dict[str, str] = {}
+    errors: list[BaseException] = []
+
+    def _run_fence() -> None:
+        try:
+            barrier.wait()
+            with ledger_a.transaction(now=BASE_NOW + 1) as tx:
+                results["fence"] = fence(
+                    tx, expected=0, platform_backfill_blocked=True
+                ).status
+        except (
+            AssertionError,
+            RuntimeError,
+            ValueError,
+            sqlite3.Error,
+        ) as exc:
+            errors.append(exc)
+
+    def _run_accept() -> None:
+        try:
+            barrier.wait()
+            with ledger_b.transaction(now=BASE_NOW + 1) as tx:
+                accept(tx, _make_request("race"), _make_policy())
+            results["accept"] = "accepted"
+        except LedgerWriteBlockedError as exc:
+            results["accept"] = exc.code
+        except (
+            AssertionError,
+            RuntimeError,
+            ValueError,
+            sqlite3.Error,
+        ) as exc:
+            errors.append(exc)
+
+    threads = (
+        threading.Thread(target=_run_fence),
+        threading.Thread(target=_run_accept),
+    )
+    for thread in threads:
+        thread.start()
+    _assert_race_threads_clean(threads, errors)
+    assert results["fence"] == "fenced"
+    assert results["accept"] in {"accepted", "maintenance_fenced"}
+
+
+def _race_switch_vs_dispatch_publish(
+    ledger_a: GenomeLedger,
+    ledger_b: GenomeLedger,
+    pub_bundle: tuple[Parent, Group, ResultRevision],
+) -> None:
+    barrier = threading.Barrier(3)
+    res: dict[str, str] = {}
+    errors: list[BaseException] = []
+    intent, proof = build_bundle(11, now=BASE_NOW + 2)
+
+    def _run_switch() -> None:
+        try:
+            barrier.wait()
+            with ledger_a.transaction(now=BASE_NOW + 2) as tx:
+                res["switch"] = switch(tx, expected=0).status
+        except (
+            AssertionError,
+            RuntimeError,
+            ValueError,
+            sqlite3.Error,
+        ) as exc:
+            errors.append(exc)
+
+    def _run_dispatch() -> None:
+        try:
+            barrier.wait()
+            with ledger_b.transaction(now=BASE_NOW + 2) as tx:
+                out = authorize_execution(tx, intent, proof)
+            res["dispatch"] = (
+                "allowed" if out.dispatch.allowed else out.rejection_reasons[0]
+            )
+        except (
+            AssertionError,
+            RuntimeError,
+            ValueError,
+            sqlite3.Error,
+        ) as exc:
+            errors.append(exc)
+
+    def _run_publish() -> None:
+        try:
+            barrier.wait()
+            with ledger_b.transaction(now=BASE_NOW + 2) as tx:
+                rec = reconcile(
+                    _pub_event("publish", tx, TARGET_BOT, pub_bundle),
+                    now=BASE_NOW + 2,
+                )
+            res["publish"] = rec.reason
+        except (
+            AssertionError,
+            RuntimeError,
+            ValueError,
+            sqlite3.Error,
+        ) as exc:
+            errors.append(exc)
+
+    threads = (
+        threading.Thread(target=_run_switch),
+        threading.Thread(target=_run_dispatch),
+        threading.Thread(target=_run_publish),
+    )
+    for thread in threads:
+        thread.start()
+    _assert_race_threads_clean(threads, errors)
+    assert res["switch"] == "switched"
+    blocked = {"maintenance_fenced", "maintenance_generation_drifted"}
+    assert res["dispatch"] in blocked and res["publish"] in blocked
+
+
 def test_concurrent_drain_and_admission_barrier(
     tmp_path: Path, fake_clock: FakeClock
 ) -> None:
-    """Serialize racing drain and admission writes on dual connections."""
+    """Serialize racing drain/switch vs admission, dispatch, and publish."""
     db_path = tmp_path / "race.sqlite"
     ledger_a = GenomeLedger(
         str(db_path), options=LedgerOptions(clock=fake_clock.now_epoch)
@@ -380,33 +521,15 @@ def test_concurrent_drain_and_admission_barrier(
     )
     with ledger_a.transaction(now=BASE_NOW) as tx:
         init_maintenance_fence(tx, initial_generation=0)
-
-    barrier = threading.Barrier(2)
-    results: dict[str, str] = {}
-
-    def _run_fence() -> None:
-        barrier.wait()
-        with ledger_a.transaction(now=BASE_NOW + 1) as tx:
-            rc = fence(tx, expected=0, platform_backfill_blocked=True)
-            results["fence"] = rc.status
-
-    def _run_accept() -> None:
-        barrier.wait()
-        try:
-            with ledger_b.transaction(now=BASE_NOW + 1) as tx:
-                accept(tx, _make_request("race"), _make_policy())
-            results["accept"] = "accepted"
-        except LedgerWriteBlockedError as exc:
-            results["accept"] = exc.code
-
-    t1 = threading.Thread(target=_run_fence)
-    t2 = threading.Thread(target=_run_accept)
-    t1.start()
-    t2.start()
-    t1.join(timeout=5)
-    t2.join(timeout=5)
-    assert results["fence"] == "fenced"
-    assert results["accept"] in {"accepted", "maintenance_fenced"}
+        parent = _accept_parent(
+            tx,
+            submission_id="race-sub",
+            execution_id="race-exec",
+            run_id="race-run",
+        )
+        formal, _supp, rev = _build_revision(tx, parent, source=1)
+    _race_fence_vs_accept(ledger_a, ledger_b)
+    _race_switch_vs_dispatch_publish(ledger_a, ledger_b, (parent, formal, rev))
 
 
 def test_retirement_negative_rehearsals(
@@ -446,24 +569,24 @@ def _run_e2e_restart_checks(
     reopened = GenomeLedger(
         str(db_path), options=LedgerOptions(clock=fake_clock.now_epoch)
     )
-    with reopened.transaction(now=DEADLINE + 5) as tx:
-        dkey = _delivery_key(parent, formal, rev, TARGET_BOT)
-        late_ctx = _late_ctx(formal, finalized_at=80)
+    dkey = _delivery_key(parent, formal, rev, TARGET_BOT)
+    lctx = _late_ctx(
+        formal, finalized_at=80, parent_deadline_utc=parent.deadline
+    )
+    with reopened.transaction(now=parent.deadline + 5) as tx:
         late_rec = reconcile(
             _pub_event(
                 "late_delivery", tx, TARGET_BOT, (parent, formal, rev)
             )._replace(
                 delivery_key=dkey,
-                late_context=late_ctx,
-                effective_at=DEADLINE + 5,
-                closed_at=DEADLINE + 10,
-                parent_deadline_utc=DEADLINE,
-                cutoff_utc=DEADLINE + 60,
-                receipt_digest=canonical_sha256({"late": "ok"}),
+                late_context=lctx,
+                effective_at=parent.deadline + 5,
+                worker_id="w-cand-late-1",
+                generation=1,
             ),
-            now=DEADLINE + 5,
+            now=parent.deadline + 5,
         )
-        assert late_rec.status in {"published", "rejected", "fail_closed"}
+        assert late_rec.status == "published" and late_rec.ok
         _assert_correction_retention_and_reuse(tx, db_path)
 
 
@@ -486,11 +609,18 @@ def _assert_correction_retention_and_reuse(tx: Tx, db_path: Path) -> None:
         ),
     )
     assert corr.affected_ids
+    deleted_ids: set[str] = set()
+
+    def _ok_delete(target: Any) -> bool:
+        deleted_ids.add(f"{target.object_id}@{target.version_id}")
+        return True
+
     fv = _make_workspace_version(
         "ws-e2e", "v1", owner_id=OWNER, terminated_at=BASE_NOW
     )
-    cleanup = release(tx, fv, now=DEADLINE + 86_400 * 30)
-    assert cleanup.deleted or cleanup.blocking_reasons
+    t_exp = BASE_NOW + TTL_WORKSPACE_SUCCEEDED_SECONDS
+    cleanup = release(tx, fv, now=t_exp, deleter=_ok_delete)
+    assert cleanup.deleted and deleted_ids == {"ws-e2e@v1"}
     reuse_parent = accept_and_lock(tx, suffix="reuse-e2e")
     pins = bind_default_inputs(tx, reuse_parent, "ref-reuse-1")
     spec = ReuseQuerySpec(
@@ -529,36 +659,18 @@ def _assert_correction_retention_and_reuse(tx: Tx, db_path: Path) -> None:
     assert not legacy_view.reusable
 
 
-def test_end_to_end_offline_lifecycle_and_reuse_legacy(
-    tmp_path: Path, fake_clock: FakeClock
-) -> None:
-    """Exercise admission through publication, late delivery, and cleanup."""
-    db_path = tmp_path / "e2e.sqlite"
-    ledger = GenomeLedger(
-        str(db_path), options=LedgerOptions(clock=fake_clock.now_epoch)
+def _dispatch_e2e_bundle(
+    ledger: GenomeLedger,
+) -> tuple[Parent, Group, ResultRevision]:
+    raw_intent, proof = build_bundle(2, now=10)
+    assert raw_intent.request is not None
+    intent = raw_intent._replace(
+        manifest=Manifest(
+            REQ_ITEMS, OPT_ITEMS, INPUT_VERSIONS, METHOD_CONSTRAINTS
+        ),
+        request=raw_intent.request._replace(requested_at=10),
+        policy=_rec_policy(),
     )
-    with ledger.transaction(now=BASE_NOW) as tx:
-        parent = _accept_parent(
-            tx,
-            submission_id="cand-sub-e2e",
-            execution_id="cand-exec-e2e",
-            run_id="cand-run-e2e",
-        )
-        formal, _supp, rev = _build_revision(tx, parent, source=1)
-        assert (
-            "incomplete_required_deliverables"
-            in settle(
-                tx,
-                RunKey(
-                    owner_id=parent.owner_id,
-                    parent_id=parent.id,
-                    run_id=parent.run_id,
-                    business_attempt=parent.attempt_index,
-                    manifest_digest=rev.manifest_digest,
-                ),
-                (formal,),
-            ).rejection_reasons
-        )
     send_calls: list[str] = []
 
     def _send_e2e(
@@ -567,19 +679,72 @@ def test_end_to_end_offline_lifecycle_and_reuse_legacy(
         send_calls.append("sent")
         return {"id": "remote-e2e-1"}
 
-    with ledger.transaction(now=BASE_NOW + 11) as tx:
+    with ledger.transaction(now=10) as tx:
         outcome = run_with_effects(
             tx,
-            build_bundle(2, now=BASE_NOW + 11),
+            (intent, proof),
             CoordinatorSideEffects(
                 create_output_dir=lambda _v, _p: "/tmp/cand-out",
                 write_meta=lambda _v, _p, _m: {"ok": True},
                 send_remote=_send_e2e,
             ),
         )
-    assert outcome.dispatch.allowed and outcome.sent
-    assert send_calls == ["sent"]
-    _run_e2e_restart_checks(db_path, fake_clock, (parent, formal, rev))
+        assert outcome.dispatch.allowed and outcome.sent
+        assert outcome.parent is not None and send_calls == ["sent"]
+        parent = outcome.parent
+        formal, _supp, rev = _build_revision(
+            tx, parent, source=1, finalized_at=80
+        )
+        verdict = settle(
+            tx,
+            RunKey(
+                owner_id=parent.owner_id,
+                parent_id=parent.id,
+                run_id=parent.run_id,
+                business_attempt=parent.attempt_index,
+                manifest_digest=rev.manifest_digest,
+                revision_id=rev.id,
+                requested_status="failed",
+                allow_partial_on_failure=True,
+                parent_deadline_utc=parent.deadline,
+                late_delivery_window_seconds=(
+                    parent.late_delivery_window_seconds
+                ),
+                late_delivery_max_attempts=parent.late_delivery_max_attempts,
+                required_items=REQ_ITEMS,
+            ),
+            (formal,),
+        )
+        assert verdict.terminal_status == "failed"
+        assert verdict.pending_exit_count == 1
+        assert verdict.cleanup_tracked_separately
+        assert verdict.rejection_reasons == ()
+        assert outcome.dispatch.dispatch_key is not None
+        sw = reconcile(
+            RecoveryEvent(
+                kind="exit_sweep",
+                tx=tx,
+                dispatch_key=outcome.dispatch.dispatch_key,
+                writer_exited=True,
+                recreate_disabled=True,
+                writeback_flushed=True,
+            ),
+            now=12,
+        )
+        assert sw.ok and sw.released
+    return parent, formal, rev
+
+
+def test_end_to_end_offline_lifecycle_and_reuse_legacy(
+    tmp_path: Path, fake_clock: FakeClock
+) -> None:
+    """Exercise admission through dispatch, late delivery, and cleanup."""
+    db_path = tmp_path / "e2e.sqlite"
+    ledger = GenomeLedger(
+        str(db_path), options=LedgerOptions(clock=fake_clock.now_epoch)
+    )
+    bundle = _dispatch_e2e_bundle(ledger)
+    _run_e2e_restart_checks(db_path, fake_clock, bundle)
 
 
 def test_candidate_freeze_rejects_incomplete_or_floating_inputs() -> None:
@@ -692,3 +857,114 @@ def test_cutover_fence_and_index_edge_branches(
     idx_res = evaluate_offline_index(repo_root=REPO_ROOT)
     assert idx_res.complete and idx_res.a20_status == "unverified"
     assert idx_res.verified_node_count >= 50
+
+
+def _assert_fix1_transitions_and_audit(
+    ledger: GenomeLedger, parent: Parent
+) -> None:
+    with ledger.transaction(now=BASE_NOW + 2) as tx:
+        fenced_rc = fence(tx, expected=1, platform_backfill_blocked=True)
+        assert fenced_rc.ok and fenced_rc.can_switch
+        before_events = tx.conn.execute(
+            "SELECT COUNT(*) FROM ge_events"
+        ).fetchone()[0]
+        conf_res = accept(
+            tx,
+            Request(
+                owner_id=OWNER,
+                request_key="req-fix1-sub",
+                submission_id="fix1-sub",
+                attempt_index=0,
+                execution_id="fix1-exec",
+                run_id="fix1-run",
+                request_kind=REQUEST_KIND_INITIAL,
+                intent_summary="CONFLICTING SUMMARY WHILE FENCED",
+                intent_rule_version="intent-v1",
+                environment_baseline_digest=parent.environment_baseline_digest,
+                requested_at=BASE_NOW + 2,
+            ),
+            _make_policy(),
+        )
+        assert conf_res.conflict and not conf_res.accepted
+        assert (
+            tx.conn.execute("SELECT COUNT(*) FROM ge_events").fetchone()[0]
+            == before_events
+        )
+    with ledger.transaction(now=BASE_NOW + 10) as tx:
+        regress_drain = drain(tx, expected=1)
+        assert not regress_drain.ok
+        assert regress_drain.status == "invalid_transition"
+        clear_bf = fence(tx, expected=1, platform_backfill_blocked=False)
+        assert not clear_bf.ok
+        assert clear_bf.status == "invalid_transition"
+        bump_ts = fence(tx, expected=1, platform_backfill_blocked=True)
+        assert bump_ts.ok and bump_ts.can_switch
+    with ledger.transaction(now=BASE_NOW + 3) as tx:
+        switched = switch(tx, expected=1)
+        assert switched.ok and switched.mode == "switched"
+        assert switched.maintenance_generation == 2
+        row = tx.conn.execute(
+            "SELECT updated_at FROM ge_maintenance_fence "
+            "WHERE fence_id = 'primary'"
+        ).fetchone()
+        assert int(row[0]) == BASE_NOW + 10
+    with ledger.transaction(now=BASE_NOW + 11) as tx:
+        leave_sw = fence(tx, expected=2, platform_backfill_blocked=False)
+        assert not leave_sw.ok
+        assert leave_sw.status == "invalid_transition"
+        assert leave_sw.mode == "switched"
+        assert leave_sw.platform_backfill_blocked
+
+
+def test_fix1_blocking_defects(tmp_path: Path, fake_clock: FakeClock) -> None:
+    """Guard all five cutover fence, transition, audit, and index defects."""
+    assert check_maintenance_fence(cast(Any, None), 0) == (
+        False,
+        "maintenance_fenced",
+    )
+    ledger = GenomeLedger(
+        str(tmp_path / "fix1.sqlite"),
+        options=LedgerOptions(clock=fake_clock.now_epoch),
+    )
+    with ledger.transaction(now=BASE_NOW) as tx:
+        init_maintenance_fence(tx, initial_generation=0)
+        parent = _accept_parent(
+            tx,
+            submission_id="fix1-sub",
+            execution_id="fix1-exec",
+            run_id="fix1-run",
+        )
+        assert parent.maintenance_generation == 0
+        formal, _supp, rev = _build_revision(tx, parent, source=1)
+        advance_generation(tx, expected=0)
+    intent, proof = build_bundle(9, now=BASE_NOW + 1)
+    with ledger.transaction(now=BASE_NOW + 1) as tx:
+        drifted = authorize_execution(
+            tx,
+            intent._replace(
+                request=None,
+                policy=None,
+                parent=parent,
+                parent_id=parent.id,
+                expected_maintenance_generation=None,
+            ),
+            proof._replace(maintenance_generation=None),
+        )
+        assert not drifted.dispatch.allowed
+        assert "maintenance_generation_drifted" in drifted.rejection_reasons
+        pub_drift = reconcile(
+            _pub_event(
+                "publish", tx, TARGET_BOT, (parent, formal, rev)
+            )._replace(expected_maintenance_generation=None),
+            now=BASE_NOW + 1,
+        )
+        assert not pub_drift.ok and not pub_drift.resent
+        assert pub_drift.reason == "maintenance_generation_drifted"
+    _assert_fix1_transitions_and_audit(ledger, parent)
+    no_backfill = tuple(
+        entry._replace(covers_backfill=False)
+        for entry in OFFLINE_ACCEPTANCE_INDEX
+    )
+    assert "backfill_coverage" in validate_offline_index(
+        no_backfill, REPO_ROOT
+    )

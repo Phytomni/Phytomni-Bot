@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from typing import Final, NamedTuple
 
+from ...contracts.genome_execution import Policy, RetentionPolicy
 from ._cutover_fence import (
     FENCE_MODE_DRAINING,
     FENCE_MODE_FENCED,
@@ -35,9 +36,13 @@ from ._cutover_index import (
     evaluate_offline_index,
     validate_offline_index,
 )
+from ._reuse_models import ReuseQuerySpec
 from .admission_record import (
     REQUEST_KIND_EXPLICIT_RERUN,
     REQUEST_KIND_INTERNAL_RETRY,
+    Parent,
+    Request,
+    accept,
     get_parent,
 )
 from .records import (
@@ -46,6 +51,8 @@ from .records import (
     require_non_empty_text,
     require_strict_non_neg_int,
 )
+from .references import Pins
+from .reuse import reuse
 
 __all__ = [
     "FENCE_MODE_DRAINING",
@@ -84,6 +91,12 @@ __all__ = [
 
 _HEX40_RE: Final[re.Pattern[str]] = re.compile(r"^[a-f0-9]{40}$")
 _HEX64_RE: Final[re.Pattern[str]] = re.compile(r"^[a-f0-9]{64}$")
+_ALLOWED_MODE_TRANSITIONS: Final[dict[str, frozenset[str]]] = {
+    FENCE_MODE_OPEN: frozenset({FENCE_MODE_DRAINING, FENCE_MODE_FENCED}),
+    FENCE_MODE_DRAINING: frozenset({FENCE_MODE_DRAINING, FENCE_MODE_FENCED}),
+    FENCE_MODE_FENCED: frozenset({FENCE_MODE_FENCED}),
+    FENCE_MODE_SWITCHED: frozenset(),
+}
 
 
 class Receipt(NamedTuple):
@@ -198,6 +211,52 @@ def _generation_changed_receipt(
     )
 
 
+def _invalid_transition_receipt(
+    current: MaintenanceFenceState,
+    expected: int,
+    reason: str,
+) -> Receipt:
+    return Receipt(
+        ok=False,
+        status="invalid_transition",
+        reason=reason,
+        maintenance_generation=current.maintenance_generation,
+        expected_generation=expected,
+        mode=current.mode,
+        admitted=False,
+        resent=False,
+        can_read=True,
+        can_switch=False,
+        platform_backfill_blocked=current.platform_backfill_blocked,
+        rejection_reasons=(reason,),
+    )
+
+
+def _check_mode_transition(
+    current: MaintenanceFenceState,
+    expected: int,
+    target_mode: str,
+    platform_backfill_blocked: bool | None,
+) -> Receipt | None:
+    if target_mode not in _ALLOWED_MODE_TRANSITIONS.get(
+        current.mode, frozenset()
+    ):
+        return _invalid_transition_receipt(
+            current,
+            expected,
+            f"cannot_transition_{current.mode}_to_{target_mode}",
+        )
+    if (
+        current.mode in {FENCE_MODE_FENCED, FENCE_MODE_SWITCHED}
+        and current.platform_backfill_blocked
+        and platform_backfill_blocked is False
+    ):
+        return _invalid_transition_receipt(
+            current, expected, "platform_backfill_unblock_forbidden"
+        )
+    return None
+
+
 def _apply_fence_mode(
     tx: Tx,
     expected: int,
@@ -219,6 +278,11 @@ def _apply_fence_mode(
         )
     if current.maintenance_generation != clean_expected:
         return _generation_changed_receipt(current, clean_expected)
+    invalid = _check_mode_transition(
+        current, clean_expected, target_mode, platform_backfill_blocked
+    )
+    if invalid is not None:
+        return invalid
     backfill_blocked = (
         current.platform_backfill_blocked
         if platform_backfill_blocked is None
@@ -233,19 +297,17 @@ def _apply_fence_mode(
     upsert_maintenance_fence(conn, updated)
     pending, active, intents = count_barrier_blockers(conn)
     blockers = _blocker_reasons(pending, active, intents, backfill_blocked)
-    can_switch = target_mode == FENCE_MODE_FENCED and not blockers
-    reason = "ok" if not blockers else blockers[0]
     return Receipt(
         ok=True,
         status=target_mode,
-        reason=reason,
+        reason="ok" if not blockers else blockers[0],
         maintenance_generation=updated.maintenance_generation,
         expected_generation=clean_expected,
         mode=updated.mode,
         admitted=False,
         resent=False,
         can_read=True,
-        can_switch=can_switch,
+        can_switch=(target_mode == FENCE_MODE_FENCED and not blockers),
         platform_backfill_blocked=backfill_blocked,
         pending_exit_count=pending,
         active_dispatch_count=active,
@@ -338,11 +400,13 @@ def switch(tx: Tx, expected: int) -> Receipt:
     readiness = check_switch_readiness(tx, expected)
     if not readiness.can_switch:
         return readiness
+    current = read_maintenance_fence(conn)
+    prev_updated = current.updated_at if current is not None else 0
     updated = MaintenanceFenceState(
         maintenance_generation=readiness.maintenance_generation + 1,
         mode=FENCE_MODE_SWITCHED,
         platform_backfill_blocked=True,
-        updated_at=tx.now,
+        updated_at=max(prev_updated, tx.now),
     )
     upsert_maintenance_fence(conn, updated)
     return Receipt(
@@ -373,6 +437,105 @@ def _action_blocked_by_fence(
     return False
 
 
+def _default_rehearsal_policy() -> Policy:
+    retention = RetentionPolicy(
+        continuation_material_days=7,
+        failed_workspace_days=7,
+        success_workspace_hours=24,
+        supervision_aggregates_days=30,
+        supervision_features_days=7,
+    )
+    return Policy(
+        policy_version="rehearsal-v1",
+        authorized_tiers=("small",),
+        stop_reserve_seconds=60,
+        delivery_reserve_seconds=60,
+        parent_deadline_seconds=3600,
+        min_remote_dispatch_seconds=60,
+        max_remote_execution_seconds=1800,
+        late_delivery_window_seconds=300,
+        latest_source_selection_offset_seconds=60,
+        late_delivery_max_attempts=2,
+        retention=retention,
+        quota_policy_version=None,
+        storage_quota_enabled=False,
+        policy_digest="",
+    ).with_digest()
+
+
+def _attempt_blocked(
+    tx: Tx,
+    req: Request,
+    policy: Policy,
+    expected_generation: int,
+) -> bool:
+    try:
+        res = accept(
+            tx,
+            req,
+            policy,
+            expected_maintenance_generation=expected_generation,
+        )
+    except LedgerWriteBlockedError:
+        return True
+    return not res.accepted
+
+
+def _check_legacy_auto_reusable(tx: Tx, legacy_row: Parent) -> bool:
+    empty_pins = Pins(
+        allowed=True,
+        pin_group_id=f"rehearsal-pin-{legacy_row.id}",
+        owner_id=legacy_row.owner_id,
+        parent_id=legacy_row.id,
+        pinned=(),
+        copy_requests=(),
+        can_finish=True,
+        rejection_reasons=(),
+    )
+    spec = ReuseQuerySpec(
+        rule_version=legacy_row.intent_rule_version,
+        goal=legacy_row.intent_summary,
+        method="rehearsal-method",
+        software_versions={"tool": "1.0.0"},
+        reference_versions={"ref": "v1"},
+        environment_digest=legacy_row.environment_baseline_digest,
+        randomness_policy="deterministic",
+        required_deliverables=legacy_row.required_deliverables,
+        is_historical_environment=True,
+    )
+    return reuse(legacy_row, empty_pins, (), tx=tx, spec=spec).hit
+
+
+def _rehearse_with_parent(
+    tx: Tx, legacy_row: Parent, expected_generation: int
+) -> tuple[bool, bool, bool]:
+    eff_policy = _default_rehearsal_policy()
+    rerun_req = Request(
+        owner_id=legacy_row.owner_id,
+        request_key=f"rehearsal-rerun-{legacy_row.id}",
+        submission_id=legacy_row.submission_id,
+        attempt_index=legacy_row.attempt_index + 1,
+        execution_id=f"rehearsal-exec-rerun-{legacy_row.id}",
+        run_id=f"rehearsal-run-rerun-{legacy_row.id}",
+        request_kind=REQUEST_KIND_EXPLICIT_RERUN,
+        intent_summary=legacy_row.intent_summary,
+        intent_rule_version=legacy_row.intent_rule_version,
+        environment_baseline_digest=legacy_row.environment_baseline_digest,
+        requested_at=tx.now,
+    )
+    retry_req = rerun_req._replace(
+        request_key=f"rehearsal-retry-{legacy_row.id}",
+        execution_id=f"rehearsal-exec-retry-{legacy_row.id}",
+        run_id=f"rehearsal-run-retry-{legacy_row.id}",
+        request_kind=REQUEST_KIND_INTERNAL_RETRY,
+    )
+    return (
+        _attempt_blocked(tx, rerun_req, eff_policy, expected_generation),
+        _attempt_blocked(tx, retry_req, eff_policy, expected_generation),
+        _check_legacy_auto_reusable(tx, legacy_row),
+    )
+
+
 def rehearse_retirement_negative(
     tx: Tx,
     *,
@@ -381,27 +544,32 @@ def rehearse_retirement_negative(
     owner_id: str,
     rollback_candidate_available: bool = False,
 ) -> RetirementRehearsal:
-    """Verify A19 retirement negative invariants against the live fence."""
+    """Verify A19 retirement negative invariants against live APIs."""
     require_non_empty_text(legacy_parent_id, "legacy_parent_id")
     require_non_empty_text(owner_id, "owner_id")
-    new_blocked = _action_blocked_by_fence(
-        tx, expected_generation, REQUEST_KIND_EXPLICIT_RERUN
-    )
-    retry_blocked = _action_blocked_by_fence(
-        tx, expected_generation, REQUEST_KIND_INTERNAL_RETRY
-    )
     legacy_row = get_parent(tx, legacy_parent_id, owner_id)
     historical_read = legacy_row is not None
     state = read_maintenance_fence(tx.conn)
-    stopped = state is not None and state.mode != FENCE_MODE_OPEN
+    if legacy_row is None:
+        new_blocked = _action_blocked_by_fence(
+            tx, expected_generation, REQUEST_KIND_EXPLICIT_RERUN
+        )
+        retry_blocked = _action_blocked_by_fence(
+            tx, expected_generation, REQUEST_KIND_INTERNAL_RETRY
+        )
+        auto_reusable = False
+    else:
+        new_blocked, retry_blocked, auto_reusable = _rehearse_with_parent(
+            tx, legacy_row, expected_generation
+        )
     return RetirementRehearsal(
         legacy_new_execution_blocked=new_blocked,
         legacy_retry_blocked=retry_blocked,
         historical_read_allowed=historical_read,
         explicit_reference_readonly=historical_read,
-        explicit_reference_auto_reusable=False,
-        stopped_new_writes=stopped,
-        reopened_shared_write=False,
+        explicit_reference_auto_reusable=auto_reusable,
+        stopped_new_writes=state is not None and state.mode != FENCE_MODE_OPEN,
+        reopened_shared_write=(state is None or state.mode == FENCE_MODE_OPEN),
         can_rollback=bool(rollback_candidate_available),
     )
 

@@ -15,7 +15,7 @@ from ...contracts.canonical_json import (
     canonical_sha256,
     load_strict_json_bytes,
 )
-from ._cutover_fence import require_fence_open
+from ._cutover_fence import check_persisted_fence, require_fence_open
 from ._ledger_sql import read_write_mode
 from .records import (
     WRITE_MODE_ACTIVE,
@@ -165,6 +165,14 @@ def require_active_and_fence(
     """Enforce both ledger write mode and persisted maintenance fence."""
     require_active_mode(conn, action)
     return require_fence_open(conn, action, expected=expected_generation)
+
+
+def is_writable_and_unfenced(conn: sqlite3.Connection) -> bool:
+    """Return True only when ledger write mode is active and fence is open."""
+    return (
+        read_write_mode(conn) == WRITE_MODE_ACTIVE
+        and check_persisted_fence(conn).allowed
+    )
 
 
 def ensure_admission_schema(conn: sqlite3.Connection) -> None:

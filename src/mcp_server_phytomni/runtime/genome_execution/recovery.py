@@ -11,7 +11,10 @@ fencing, reconciles effective state before debiting, and gates retries.
 
 from __future__ import annotations
 
-from ._cutover_fence import check_persisted_fence
+from ._cutover_fence import (
+    check_persisted_fence,
+    lookup_parent_maintenance_generation,
+)
 from ._outcomes_models import (
     ORDER_ACTION_RECEIPT,
     ORDER_DECISION_INTERCEPT_ORIGINAL,
@@ -446,9 +449,12 @@ def _check_publish_preflight(
             status="fail_closed",
             reason="publication_identity_incomplete",
         )
-    fence_check = check_persisted_fence(
-        event.tx.conn, event.expected_maintenance_generation
-    )
+    expected_gen = event.expected_maintenance_generation
+    if expected_gen is None:
+        expected_gen = lookup_parent_maintenance_generation(
+            event.tx.conn, req.parent_id, req.owner_id
+        )
+    fence_check = check_persisted_fence(event.tx.conn, expected_gen)
     if not fence_check.allowed:
         return base_receipt(
             event,

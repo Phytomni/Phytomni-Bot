@@ -29,6 +29,7 @@ from ._admission_sql import (
     ensure_admission_schema,
     fetch_parent_row,
     insert_parent_row,
+    is_writable_and_unfenced,
     manifest_digest_for_parts,
     parents_table_exists,
     require_active_and_fence,
@@ -36,10 +37,8 @@ from ._admission_sql import (
     validate_new_identity_rows,
     verify_stored_manifest_digest,
 )
-from ._ledger_sql import read_write_mode
 from .ledger import get_aggregate_version, record
 from .records import (
-    WRITE_MODE_ACTIVE,
     Event,
     LedgerError,
     LedgerValidationError,
@@ -479,7 +478,7 @@ def _fetch_one(
 def _record_conflict_audit(
     tx: Tx, existing: Parent, incoming: Request, incoming_digest: str
 ) -> None:
-    if tx.readonly or read_write_mode(tx.conn) != WRITE_MODE_ACTIVE:
+    if tx.readonly or not is_writable_and_unfenced(tx.conn):
         return
     scope = f"{existing.id}:conflicts"
     ver = get_aggregate_version(tx.conn, existing.owner_id, scope)

@@ -73,6 +73,12 @@ from mcp_server_phytomni.runtime.genome_execution.coordinator import (
     CoordinatorOptions,
     CoordinatorSideEffects,
 )
+from mcp_server_phytomni.runtime.genome_execution.cutover import (
+    fence as cutover_fence,
+)
+from mcp_server_phytomni.runtime.genome_execution.cutover import (
+    init_maintenance_fence,
+)
 from mcp_server_phytomni.runtime.genome_execution.references import (
     SOURCE_UPLOAD,
     Ref,
@@ -203,10 +209,22 @@ def test_metadata_destination_and_hooks_and_shared_helper(
         )
     assert not rec_blocked.dispatch.allowed
     assert "pending_exit_hold" in rec_blocked.rejection_reasons
+    _assert_maintenance_fence_states(ledger)
+
+
+def _assert_maintenance_fence_states(ledger: Any) -> None:
     assert coordinator.check_maintenance_fence(cast(Any, None), 0) == (
-        True,
-        "ok",
+        False,
+        "maintenance_fenced",
     )
+    with ledger.transaction() as tx:
+        init_maintenance_fence(tx, initial_generation=0)
+        assert coordinator.check_maintenance_fence(tx, 0) == (True, "ok")
+        cutover_fence(tx, expected=0)
+        assert coordinator.check_maintenance_fence(tx, 0) == (
+            False,
+            "maintenance_fenced",
+        )
 
 
 def _run_copy_case(

@@ -202,9 +202,16 @@ def check_maintenance_generation(
     ):
         reasons.append("maintenance_fenced")
     fence_state = read_maintenance_fence(tx.conn)
-    persisted = check_persisted_fence(
-        tx.conn, intent.expected_maintenance_generation
+    expected_gen = (
+        intent.expected_maintenance_generation
+        if intent.expected_maintenance_generation is not None
+        else (
+            intent.parent.maintenance_generation
+            if intent.parent is not None
+            else None
+        )
     )
+    persisted = check_persisted_fence(tx.conn, expected_gen)
     if not persisted.allowed and persisted.code not in reasons:
         reasons.append(persisted.code)
     current = (
@@ -225,8 +232,8 @@ def check_maintenance_generation(
         )
     )
     if (
-        intent.expected_maintenance_generation is not None
-        and current != intent.expected_maintenance_generation
+        expected_gen is not None
+        and current != expected_gen
         and "maintenance_generation_drifted" not in reasons
     ):
         reasons.append("maintenance_generation_drifted")
