@@ -588,6 +588,16 @@ def test_stop_pending_late_delivery_race_both_orders(tmp_path: Path) -> None:
     with GenomeLedger(str(db_b)).transaction(now=106) as tx:
         eff = mark_effective(tx, deb_b, 110, effective_at=110)
         assert eff.valid and eff.late
+        ref_row = tx.conn.execute(
+            "SELECT delivery_phase, visibility, downloadable "
+            "FROM ge_publication_refs WHERE owner_id = ? AND parent_id = ? "
+            "AND group_id = ?",
+            (OWNER, parent_b.id, grp_b.id),
+        ).fetchone()
+        assert ref_row == ("late", "visible", 1)
+        assert check_download_authorization(
+            tx, OWNER, parent_b.id, grp_b.id
+        ).allowed
         mark_parent_deleted(tx, rk_b, reason="owner_deleted")
         access = check_download_authorization(tx, OWNER, parent_b.id, grp_b.id)
         assert not access.allowed and access.deleted

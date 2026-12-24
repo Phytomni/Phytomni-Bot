@@ -17,6 +17,8 @@ from typing import NamedTuple, Unpack
 
 from ._late_delivery_checks import resolve_policy_bounds
 from ._late_delivery_models import (
+    ACTION_PUBLISH,
+    ACTION_TRANSFER,
     CLASS_LATE,
     CLASS_ON_TIME,
     GRANT_STATUS_CANCELLED,
@@ -60,7 +62,9 @@ from ._late_delivery_sql import (
     ensure_late_delivery_schema,
     expire_overdue_grant_rows,
     fetch_budget_row,
+    fetch_delivery_row,
     fetch_grant_by_id,
+    fetch_grants_for_key,
     fetch_grants_for_parent,
     fetch_physical_delivery_exists,
     fetch_receipt_exists,
@@ -422,6 +426,8 @@ def _commit_effective(
         if spec.eff_ts < bounds.parent_deadline_utc
         else CLASS_LATE
     )
+    phase = "normal" if cls_name == CLASS_ON_TIME else "late"
+    phys_xfer = row.key.action_kind in {ACTION_TRANSFER, ACTION_PUBLISH}
     update_grant_row(
         tx.conn,
         row.debit_id,
@@ -438,7 +444,7 @@ def _commit_effective(
         DeliveryRecord(
             key=row.key,
             classification=cls_name,
-            physical_transferred=True,
+            physical_transferred=phys_xfer,
             effective_at=spec.eff_ts,
             receipt_at=(
                 spec.clean_now if spec.receipt_digest is not None else None
@@ -461,7 +467,7 @@ def _commit_effective(
                 spec.clean_now,
             ),
         )
-    sync_late_publication_ref(tx, row, spec.ctx, spec.clean_now)
+    sync_late_publication_ref(tx, row, spec.ctx, (spec.clean_now, phase))
     emit_late_delivery_event(
         tx,
         row.key,
@@ -539,6 +545,72 @@ def mark_effective(
     return _commit_effective(tx, row, bounds, spec)
 
 
+def _validate_late_receipt_target(
+    tx: Tx, key: DeliveryKey, eff_ts: int, deadline: int
+) -> tuple[str | None, tuple[str, int, bool] | None]:
+    existing = fetch_delivery_row(tx.conn, key)
+    if existing is not None:
+        ex_cls, ex_eff, ex_phys, _, _ = existing
+        if ex_eff != eff_ts:
+            return "receipt_effective_time_conflict", None
+        return None, (ex_cls, ex_eff, ex_phys)
+    cls_name = CLASS_ON_TIME if eff_ts < deadline else CLASS_LATE
+    phys_xfer = key.action_kind in {ACTION_TRANSFER, ACTION_PUBLISH}
+    if eff_ts < deadline:
+        return None, (cls_name, eff_ts, phys_xfer)
+    eligible_statuses = {GRANT_STATUS_EFFECTIVE, *UNRESOLVED_GRANT_STATUSES}
+    matching = [
+        g
+        for g in fetch_grants_for_key(tx.conn, key)
+        if g.status in eligible_statuses
+    ]
+    if not matching:
+        return "late_receipt_without_grant", None
+    eff_grant = next(
+        (g for g in matching if g.status == GRANT_STATUS_EFFECTIVE), None
+    )
+    if (
+        eff_grant is not None
+        and eff_grant.effective_at is not None
+        and eff_grant.effective_at != eff_ts
+    ):
+        return "receipt_effective_time_conflict", None
+    return None, (cls_name, eff_ts, phys_xfer)
+
+
+def _persist_receipt(
+    tx: Tx,
+    key: DeliveryKey,
+    target: tuple[str, int, bool],
+    meta: tuple[str, int, LateDeliveryContext | None],
+) -> bool:
+    cls_name, resolved_eff, phys_xfer = target
+    clean_digest, clean_now, ctx = meta
+    duplicate = fetch_receipt_exists(tx.conn, key, clean_digest)
+    upsert_delivery_row(
+        tx.conn,
+        DeliveryRecord(
+            key=key,
+            classification=cls_name,
+            physical_transferred=phys_xfer,
+            effective_at=resolved_eff,
+            receipt_at=clean_now,
+            receipt_digest=clean_digest,
+            original_delivery_closed=(
+                ctx.original_delivery_closed if ctx is not None else False
+            ),
+            delivery_index=ctx.delivery_index if ctx is not None else None,
+            debit_id=None,
+            now=clean_now,
+        ),
+    )
+    insert_receipt_row(
+        tx.conn,
+        ReceiptInsert(key, clean_digest, resolved_eff, cls_name, clean_now),
+    )
+    return duplicate
+
+
 def record_late_receipt(
     tx: Tx,
     obj: DeliveryKey,
@@ -552,9 +624,10 @@ def record_late_receipt(
     clean_digest = require_non_empty_text(
         options.get("receipt_digest"), "receipt_digest", max_len=256
     )
-    ctx = options.get("ctx")
-    bounds, _ = resolve_policy_bounds(tx, key, ctx)
+    bounds, mismatch = resolve_policy_bounds(tx, key, options.get("ctx"))
     remaining = remaining_for(tx, key, bounds)
+    if mismatch is not None:
+        return denied_grant(key, bounds, remaining, mismatch)
     if eff_ts >= bounds.cutoff_utc:
         return denied_grant(
             key,
@@ -563,34 +636,26 @@ def record_late_receipt(
             "window_expired",
             status=GRANT_STATUS_EXPIRED,
         )
-    cls_name = (
-        CLASS_ON_TIME if eff_ts < bounds.parent_deadline_utc else CLASS_LATE
+    target_err, target = _validate_late_receipt_target(
+        tx, key, eff_ts, bounds.parent_deadline_utc
     )
-    duplicate = fetch_receipt_exists(tx.conn, key, clean_digest)
-    upsert_delivery_row(
-        tx.conn,
-        DeliveryRecord(
-            key=key,
-            classification=cls_name,
-            physical_transferred=True,
-            effective_at=eff_ts,
-            receipt_at=clean_now,
-            receipt_digest=clean_digest,
-            original_delivery_closed=(
-                ctx.original_delivery_closed if ctx is not None else False
-            ),
-            delivery_index=ctx.delivery_index if ctx is not None else None,
-            debit_id=None,
-            now=clean_now,
-        ),
+    if target_err is not None or target is None:
+        return denied_grant(
+            key, bounds, remaining, target_err or "late_receipt_without_grant"
+        )
+    duplicate = _persist_receipt(
+        tx, key, target, (clean_digest, clean_now, options.get("ctx"))
     )
-    insert_receipt_row(
-        tx.conn,
-        ReceiptInsert(key, clean_digest, eff_ts, cls_name, clean_now),
-    )
-    reason = "receipt_replayed" if duplicate else "receipt_recorded"
     return effective_delivery_grant(
-        key, bounds, remaining, (True, reason, cls_name, eff_ts, True, True)
+        key,
+        bounds,
+        remaining,
+        (
+            True,
+            "receipt_replayed" if duplicate else "receipt_recorded",
+            *target,
+            True,
+        ),
     )
 
 

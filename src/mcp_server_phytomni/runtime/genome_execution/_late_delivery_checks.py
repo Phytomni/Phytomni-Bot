@@ -421,7 +421,7 @@ def _check_group_binding(
         (key.group_id,),
     ).fetchone()
     if row is None:
-        return None
+        return "group_not_sealed"
     expected = (
         key.owner_id,
         key.parent_id,
@@ -474,10 +474,12 @@ def check_revision_and_group(
         rev = get_result_revision(
             tx, key.owner_id, key.parent_id, key.revision_id
         )
+        if rev is None:
+            return "revision_not_found"
         supp_ids = list_supplemental_groups(
             tx, key.owner_id, key.parent_id, key.revision_id
         )
-        if rev is not None and key.group_id not in supp_ids:
+        if key.group_id not in supp_ids:
             return "supplemental_not_attached_to_revision"
     return None
 

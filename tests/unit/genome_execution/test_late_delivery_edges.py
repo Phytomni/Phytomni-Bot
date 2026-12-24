@@ -61,6 +61,7 @@ from mcp_server_phytomni.runtime.genome_execution.late_delivery import (
 )
 from mcp_server_phytomni.runtime.genome_execution.platform import Proof
 from mcp_server_phytomni.runtime.genome_execution.publication import (
+    check_download_authorization,
     prepare_staged,
 )
 from mcp_server_phytomni.runtime.genome_execution.records import Event
@@ -413,6 +414,12 @@ def _assert_registry_bridge_and_modes(
         _key_for(g2, revision_id=rev2.id, run_id="run-late-2"), now=105
     )
     assert not denied.valid and denied.reason == "finalization_unproven"
+    granted = registry.debit_late_delivery(
+        _key_for(g2, revision_id=rev2.id, run_id="run-late-2"),
+        105,
+        ctx=_ctx_for(g2, verified_at=105),
+    )
+    assert granted.valid and granted.new_charges == 1
     assert (
         attach_late_delivery_grant({"execution": {}}, denied)["execution"][
             "late_delivery"
@@ -639,3 +646,133 @@ def test_checks_deleted_child_cancel_regroup_violation_and_readback(
             ctx=_ctx_for(grp_s, verified_at=105),
         ).valid
         _assert_readback_and_controls(tx, parent, rev.id, grp_f)
+
+
+def test_verify_then_publish_and_physical_transfer_flag(
+    tmp_path: Path,
+) -> None:
+    """Verify action never blocks publish or falsifies physical transfer."""
+    ledger, parent, grp, rev_id = _seed_single(
+        tmp_path / "late_verify_pub.db", max_attempts=2
+    )
+    rk = _run_key(parent, rev_id, requested_status="failed")
+    ctx = _ctx_for(grp, verified_at=105)
+    with ledger.transaction(now=105) as tx:
+        prepare_staged(tx, rk, (grp,))
+        ver = debit(
+            tx,
+            _key_for(grp, revision_id=rev_id, action_kind="verify"),
+            105,
+            ctx=ctx,
+        )
+        assert ver.valid and ver.debit_id is not None
+        ver_eff = mark_effective(
+            tx, ver.debit_id, 106, effective_at=106, ctx=ctx
+        )
+        assert ver_eff.valid and ver_eff.retransfer_required
+        phys = tx.conn.execute(
+            "SELECT physical_transferred FROM ge_late_delivery_deliveries "
+            "WHERE owner_id = ? AND parent_id = ? AND group_id = ? "
+            "AND action_kind = 'verify'",
+            (OWNER, parent.id, grp.id),
+        ).fetchone()
+        assert phys == (0,)
+    with ledger.transaction(now=99) as tx:
+        _register_obligation(tx, parent, child_id=CHILD_A, drain=True)
+        settled = settle(tx, rk._replace(allow_partial_on_failure=True), ())
+        assert settled.terminal_status == "failed"
+    with ledger.transaction(now=108) as tx:
+        pub = debit(
+            tx,
+            _key_for(grp, revision_id=rev_id, action_kind="publish"),
+            108,
+            ctx=ctx,
+        )
+        assert (
+            pub.valid and pub.debit_id is not None and pub.retransfer_required
+        )
+        pub_eff = mark_effective(
+            tx, pub.debit_id, 110, effective_at=110, ctx=ctx
+        )
+        assert pub_eff.valid and pub_eff.late
+        assert check_download_authorization(
+            tx, OWNER, parent.id, grp.id
+        ).allowed
+        pub_phase = tx.conn.execute(
+            "SELECT delivery_phase FROM ge_publication_refs "
+            "WHERE owner_id = ? AND parent_id = ? AND group_id = ?",
+            (OWNER, parent.id, grp.id),
+        ).fetchone()
+        assert pub_phase == ("late",)
+
+
+def test_receipt_and_unsealed_revision_fail_closed(tmp_path: Path) -> None:
+    """Reject policy mismatch, conflicting receipt, ungranted late, bad id."""
+    ledger, parent, grp, rev_id = _seed_single(
+        tmp_path / "late_rcpt_guards.db", max_attempts=2
+    )
+    with ledger.transaction(now=105) as tx:
+        key = _key_for(grp, revision_id=rev_id)
+        bad_pol = record_late_receipt(
+            tx,
+            key,
+            105,
+            effective_at=99,
+            receipt_digest=_bare_digest("rcpt-bad-pol"),
+            ctx=LateDeliveryContext(late_delivery_window_seconds=999),
+        )
+        assert not bad_pol.valid and bad_pol.reason == "window_policy_mismatch"
+        ungranted = record_late_receipt(
+            tx,
+            key,
+            110,
+            effective_at=110,
+            receipt_digest=_bare_digest("rcpt-ungranted"),
+        )
+        assert not ungranted.valid
+        assert ungranted.reason == "late_receipt_without_grant"
+        ontime = record_late_receipt(
+            tx,
+            key,
+            105,
+            effective_at=99,
+            receipt_digest=_bare_digest("rcpt-ot-99"),
+        )
+        assert ontime.valid and ontime.on_time and ontime.new_charges == 0
+        conflict = record_late_receipt(
+            tx,
+            key,
+            110,
+            effective_at=110,
+            receipt_digest=_bare_digest("rcpt-conflict-110"),
+        )
+        assert not conflict.valid
+        assert conflict.reason == "receipt_effective_time_conflict"
+        missing_grp = debit(
+            tx,
+            key._replace(
+                category="supplemental",
+                group_id="grp-unsealed-missing",
+                revision_id=None,
+            ),
+            105,
+            ctx=LateDeliveryContext(
+                finalization_proofs=_ctx_for(grp).finalization_proofs
+            ),
+        )
+        assert not missing_grp.valid
+        assert missing_grp.reason == "group_not_sealed"
+        grp_s = _make_group(
+            parent,
+            child_id="child-s2",
+            finalized_at=98,
+            category="supplemental",
+        )
+        seal(tx, parent, (grp_s,), now=99)
+        bad_rev = debit(
+            tx,
+            _key_for(grp_s, revision_id="rev-does-not-exist"),
+            105,
+            ctx=_ctx_for(grp_s, verified_at=105),
+        )
+        assert not bad_rev.valid and bad_rev.reason == "revision_not_found"

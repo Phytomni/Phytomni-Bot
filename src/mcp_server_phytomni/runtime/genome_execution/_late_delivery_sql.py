@@ -57,6 +57,7 @@ __all__ = [
     "require_late_delivery_write_mode",
     "update_grant_row",
     "upsert_delivery_row",
+    "upsert_late_publication_ref_row",
 ]
 
 _CREATE_BUDGETS_DDL: Final[str] = (
@@ -139,6 +140,8 @@ _CREATE_DELIVERIES_DDL: Final[str] = (
     "group_revision INTEGER NOT NULL CHECK (group_revision >= 1), "
     "group_digest TEXT NOT NULL, "
     "revision_id TEXT NOT NULL DEFAULT '', "
+    "action_kind TEXT NOT NULL DEFAULT 'publish' "
+    "CHECK (action_kind IN ('transfer', 'verify', 'publish')), "
     "classification TEXT NOT NULL CHECK (classification IN ("
     "'on_time', 'late')), "
     "physical_transferred INTEGER NOT NULL DEFAULT 1 "
@@ -154,7 +157,7 @@ _CREATE_DELIVERIES_DDL: Final[str] = (
     "updated_at INTEGER NOT NULL CHECK (updated_at >= created_at), "
     "PRIMARY KEY (owner_id, parent_id, business_attempt, manifest_digest, "
     "target, child_id, source, category, group_id, group_revision, "
-    "group_digest, revision_id))"
+    "group_digest, revision_id, action_kind))"
 )
 _CREATE_RECEIPTS_DDL: Final[str] = (
     "CREATE TABLE IF NOT EXISTS ge_late_delivery_receipts ("
@@ -594,7 +597,7 @@ def fetch_grants_for_key(
         "AND manifest_digest = ? AND target = ? AND child_id = ? "
         "AND source = ? AND category = ? AND group_id = ? "
         "AND group_revision = ? AND group_digest = ? AND revision_id = ? "
-        "ORDER BY debit_seq DESC",
+        "AND action_kind = ? ORDER BY debit_seq DESC",
         (
             key.owner_id,
             key.parent_id,
@@ -608,6 +611,7 @@ def fetch_grants_for_key(
             key.group_revision,
             key.group_digest,
             _rev_str(key.revision_id),
+            key.action_kind,
         ),
     ).fetchall()
     return tuple(_row_to_grant(row) for row in rows)
@@ -643,14 +647,14 @@ def upsert_delivery_row(
         "INSERT INTO ge_late_delivery_deliveries ("
         "owner_id, parent_id, business_attempt, manifest_digest, target, "
         "child_id, source, category, group_id, group_revision, group_digest, "
-        "revision_id, classification, physical_transferred, effective_at, "
-        "receipt_at, receipt_digest, original_delivery_closed, "
+        "revision_id, action_kind, classification, physical_transferred, "
+        "effective_at, receipt_at, receipt_digest, original_delivery_closed, "
         "delivery_index, debit_id, created_at, updated_at"
         ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-        "?, ?, ?) ON CONFLICT(owner_id, parent_id, business_attempt, "
+        "?, ?, ?, ?) ON CONFLICT(owner_id, parent_id, business_attempt, "
         "manifest_digest, target, child_id, source, category, group_id, "
-        "group_revision, group_digest, revision_id) DO UPDATE SET "
-        "physical_transferred = MAX("
+        "group_revision, group_digest, revision_id, action_kind) DO UPDATE "
+        "SET physical_transferred = MAX("
         "ge_late_delivery_deliveries.physical_transferred, "
         "excluded.physical_transferred), "
         "receipt_at = COALESCE(excluded.receipt_at, "
@@ -672,6 +676,7 @@ def upsert_delivery_row(
             k.group_revision,
             k.group_digest,
             _rev_str(k.revision_id),
+            k.action_kind,
             spec.classification,
             int(spec.physical_transferred),
             spec.effective_at,
@@ -698,7 +703,8 @@ def fetch_delivery_row(
         "WHERE owner_id = ? AND parent_id = ? AND business_attempt = ? "
         "AND manifest_digest = ? AND target = ? AND child_id = ? "
         "AND source = ? AND category = ? AND group_id = ? "
-        "AND group_revision = ? AND group_digest = ? AND revision_id = ?",
+        "AND group_revision = ? AND group_digest = ? AND revision_id = ? "
+        "AND action_kind = ?",
         (
             key.owner_id,
             key.parent_id,
@@ -712,6 +718,7 @@ def fetch_delivery_row(
             key.group_revision,
             key.group_digest,
             _rev_str(key.revision_id),
+            key.action_kind,
         ),
     ).fetchone()
     if row is None:
@@ -806,6 +813,41 @@ def insert_receipt_row(conn: sqlite3.Connection, spec: ReceiptInsert) -> None:
             spec.effective_at,
             spec.classification,
             spec.recorded_at,
+        ),
+    )
+
+
+def upsert_late_publication_ref_row(
+    conn: sqlite3.Connection, key: DeliveryKey, phase: str, now: int
+) -> None:
+    """Sync a visible ``ge_publication_refs`` row directly from ``key``."""
+    conn.execute(
+        "INSERT INTO ge_publication_refs ("
+        "owner_id, parent_id, business_attempt, manifest_digest, group_id, "
+        "child_id, category, group_revision, group_digest, revision_id, "
+        "visibility, downloadable, staged_only, delivery_phase, created_at, "
+        "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'visible', 1, 0, "
+        "?, ?, ?) ON CONFLICT(owner_id, parent_id, business_attempt, "
+        "manifest_digest, group_id) DO UPDATE SET "
+        "revision_id = excluded.revision_id, visibility = 'visible', "
+        "downloadable = 1, staged_only = 0, "
+        "delivery_phase = excluded.delivery_phase, "
+        "updated_at = MAX(ge_publication_refs.updated_at, excluded.updated_at)"
+        " WHERE ge_publication_refs.visibility = 'prepared'",
+        (
+            key.owner_id,
+            key.parent_id,
+            key.business_attempt,
+            key.manifest_digest,
+            key.group_id,
+            key.child_id,
+            key.category,
+            key.group_revision,
+            key.group_digest,
+            _rev_str(key.revision_id),
+            phase,
+            now,
+            now,
         ),
     )
 

@@ -980,9 +980,9 @@ class RunRegistry(RunRegistryViewsMixin):
         with self.genome_ledger().transaction(now=now) as tx:
             return settle(tx, run, ready)
 
-    def debit_late_delivery(self, obj: Any, now: int) -> Any:
+    def debit_late_delivery(self, obj: Any, now: int, ctx: Any = None) -> Any:
         """Debit one bounded late-delivery attempt in the shared ledger Tx."""
-        return debit_late_delivery_grant(self, obj, now)
+        return debit_late_delivery_grant(self, obj, now, ctx=ctx)
 
     def _provider_join_fence(self) -> tuple[str, tuple[str, ...]]:
         """Return the optional domain-CAS clause for one join attempt."""

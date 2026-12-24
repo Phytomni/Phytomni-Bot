@@ -49,6 +49,7 @@ from ._late_delivery_sql import (
     fetch_grants_for_key,
     require_late_delivery_write_mode,
     update_grant_row,
+    upsert_late_publication_ref_row,
 )
 from ._publication_checks import NON_CANCEL_TERMINALS
 from ._publication_models import REF_VISIBILITY_VISIBLE, RunKey
@@ -452,19 +453,25 @@ def check_live_grant_guards(
 
 
 def sync_late_publication_ref(
-    tx: Tx, row: GrantRow, ctx: LateDeliveryContext | None, now: int
+    tx: Tx,
+    row: GrantRow,
+    ctx: LateDeliveryContext | None,
+    now_and_phase: tuple[int, str],
 ) -> None:
-    """Record a late visible ref without mutating closed terminal status."""
-    grp = ctx.group if ctx is not None else None
+    """Sync a visible ref using ``phase`` without mutating terminal state."""
+    now, phase = now_and_phase
     pub_row = resolve_pub_row(tx, row.key)
     if (
-        grp is None
-        or pub_row is None
+        pub_row is None
         or pub_row.terminal_status not in NON_CANCEL_TERMINALS
         or not table_exists(tx.conn, "ge_publication_refs")
     ):
         return
     if row.key.action_kind != ACTION_PUBLISH or not row.key.revision_id:
+        return
+    grp = ctx.group if ctx is not None else None
+    if grp is None:
+        upsert_late_publication_ref_row(tx.conn, row.key, phase, now)
         return
     upsert_publication_ref(
         tx.conn,
@@ -482,7 +489,7 @@ def sync_late_publication_ref(
             downloadable=True,
             staged_only=False,
             now=now,
-            delivery_phase="late",
+            delivery_phase=phase,
         ),
     )
 

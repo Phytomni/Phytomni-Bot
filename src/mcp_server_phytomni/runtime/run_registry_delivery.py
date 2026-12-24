@@ -989,8 +989,8 @@ def attach_late_delivery_grant(
 
 
 def debit_late_delivery_grant(
-    registry: RunRegistry, obj: DeliveryKey, now: int
+    registry: RunRegistry, obj: DeliveryKey, now: int, ctx: Any = None
 ) -> Grant:
     """Debit one bounded late-delivery attempt in the shared ledger Tx."""
     with registry.genome_ledger().transaction(now=now) as tx:
-        return debit(tx, obj, now)
+        return debit(tx, obj, now, ctx=ctx)
