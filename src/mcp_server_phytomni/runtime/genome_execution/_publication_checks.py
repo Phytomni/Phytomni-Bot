@@ -8,6 +8,10 @@ from __future__ import annotations
 
 from typing import Final
 
+from ._corrections_sql import (
+    check_parent_upstream_corrections,
+    find_correction_block_for_group,
+)
 from ._groups_models import (
     GROUP_CATEGORY_FORMAL,
     GROUP_CATEGORY_SUPPLEMENTAL,
@@ -311,10 +315,26 @@ def check_dependencies(
     if pin_err is not None:
         reasons.append(pin_err)
         return
+    corr_err = check_parent_upstream_corrections(
+        tx.conn, run.owner_id, run.parent_id
+    )
+    if corr_err is not None:
+        reasons.append(corr_err)
+        return
     for grp in ready:
         mem_err = _check_group_member_rows(tx, run.owner_id, grp)
         if mem_err is not None:
             reasons.append(mem_err)
+            return
+        grp_corr = find_correction_block_for_group(
+            tx.conn,
+            owner_id=run.owner_id,
+            group_id=grp.id,
+            parent_id=run.parent_id,
+            target_ids=tuple(m.candidate_id for m in grp.members),
+        )
+        if grp_corr is not None:
+            reasons.append(grp_corr)
             return
 
 
@@ -462,6 +482,15 @@ def stage_group_allowed(tx: Tx, run: RunKey, group: object) -> str | None:
     pin_err = _check_active_pins(tx, run.owner_id, run.parent_id)
     if pin_err is not None:
         return pin_err
+    corr_err = find_correction_block_for_group(
+        tx.conn,
+        owner_id=run.owner_id,
+        group_id=group.id,
+        parent_id=run.parent_id,
+        target_ids=tuple(m.candidate_id for m in group.members),
+    )
+    if corr_err is not None:
+        return corr_err
     mem_err = _check_group_member_rows(tx, run.owner_id, group)
     if mem_err is not None:
         return mem_err

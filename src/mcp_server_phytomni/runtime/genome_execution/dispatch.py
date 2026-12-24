@@ -19,6 +19,7 @@ from typing import Unpack
 from ...contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from ...contracts.genome_execution import CONTRACT_GENERATION
 from ...storage.path_policy import StartKey, private_workspace_root_key
+from ._corrections_sql import check_dispatch_upstream_correction
 from ._dispatch_sql import (
     CONTROLLER_BOT,
     CONTROLLER_MODES,
@@ -342,6 +343,11 @@ def _validate_claim(
     _check_claim_flags(
         opts, control.cancelled, control.upstream_correction_paused, reasons
     )
+    corr_err = check_dispatch_upstream_correction(
+        tx.conn, ticket.owner_id, ticket.parent_id, ticket.child_id
+    )
+    if corr_err is not None and corr_err not in reasons:
+        reasons.append(corr_err)
     if isinstance(start_key, StartKey):
         _check_start_bindings(
             start_key,

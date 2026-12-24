@@ -43,6 +43,7 @@ __all__ = [
     "fetch_work_owner",
     "list_conflict_rows",
     "list_dependent_rows",
+    "list_downstream_dependent_rows",
     "list_history_rows",
     "list_source_link_rows",
     "list_supplemental_rows",
@@ -439,6 +440,51 @@ def list_work_keys(
     return tuple(WorkKey(owner_id, conversation_id, str(r[0])) for r in rows)
 
 
+def _row_to_dep_record(r: tuple[object, ...]) -> WorkDependencyRecord:
+    return WorkDependencyRecord(
+        owner_id=str(r[0]),
+        work_id=str(r[1]),
+        revision_number=int(str(r[2])),
+        subject_key=str(r[3]),
+        source_work_id=str(r[4]) if r[4] is not None else None,
+        artifact_id=str(r[5]),
+        logical_version=int(str(r[6])),
+        file_version=int(str(r[7])),
+        content_digest=str(r[8]),
+        dep_generation=int(str(r[9])),
+        direct=bool(r[10]),
+        upstream_conclusion_key=str(r[11]) if r[11] is not None else None,
+        source_kind=str(r[12]),
+        validity=str(r[13]),
+        stale_reason=str(r[14]) if r[14] is not None else None,
+        correction_ref=str(r[15]) if r[15] is not None else None,
+        updated_at=int(str(r[16])),
+    )
+
+
+def list_downstream_dependent_rows(
+    conn: sqlite3.Connection,
+    owner_id: str,
+    work_id: str,
+    subject_key: str,
+) -> tuple[WorkDependencyRecord, ...]:
+    """Find downstream conclusions linked to ``(work_id, subject_key)``."""
+    if not table_exists(conn, "ge_work_report_dependencies"):
+        return ()
+    rows = conn.execute(
+        "SELECT owner_id, work_id, revision_number, subject_key, "
+        "source_work_id, artifact_id, logical_version, file_version, "
+        "content_digest, dep_generation, direct, upstream_conclusion_key, "
+        "source_kind, validity, stale_reason, correction_ref, updated_at "
+        "FROM ge_work_report_dependencies "
+        "WHERE owner_id = ? AND source_work_id = ? AND ("
+        "upstream_conclusion_key = ? "
+        "OR (direct = 0 AND upstream_conclusion_key IS NULL))",
+        (owner_id, work_id, subject_key),
+    ).fetchall()
+    return tuple(_row_to_dep_record(r) for r in rows)
+
+
 def list_dependent_rows(
     conn: sqlite3.Connection,
     artifact_id: str,
@@ -466,28 +512,7 @@ def list_dependent_rows(
         + " ORDER BY owner_id ASC, work_id ASC, subject_key ASC",
         params,
     ).fetchall()
-    return tuple(
-        WorkDependencyRecord(
-            owner_id=str(r[0]),
-            work_id=str(r[1]),
-            revision_number=int(r[2]),
-            subject_key=str(r[3]),
-            source_work_id=r[4],
-            artifact_id=str(r[5]),
-            logical_version=int(r[6]),
-            file_version=int(r[7]),
-            content_digest=str(r[8]),
-            dep_generation=int(r[9]),
-            direct=bool(r[10]),
-            upstream_conclusion_key=r[11],
-            source_kind=str(r[12]),
-            validity=str(r[13]),
-            stale_reason=r[14],
-            correction_ref=r[15],
-            updated_at=int(r[16]),
-        )
-        for r in rows
-    )
+    return tuple(_row_to_dep_record(r) for r in rows)
 
 
 class CurrentSnapshot(NamedTuple):

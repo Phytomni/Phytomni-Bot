@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from typing import NamedTuple
 
 from ._admission_sql import manifest_digest_for_parts
+from ._corrections_sql import find_correction_block_for_group
 from ._groups_models import (
     GROUP_CATEGORY_FORMAL,
     Group,
@@ -331,8 +332,17 @@ def check_version_invalidation(
             )
         )
     )
-    return find_reuse_invalidation(
+    inv = find_reuse_invalidation(
         tx.conn, owner_id=group.owner_id, target_ids=targets
+    )
+    if inv is not None:
+        return inv
+    return find_correction_block_for_group(
+        tx.conn,
+        owner_id=group.owner_id,
+        group_id=group.id,
+        parent_id=group.parent_id,
+        target_ids=targets,
     )
 
 

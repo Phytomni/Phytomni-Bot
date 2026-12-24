@@ -146,6 +146,11 @@ class ReportItem(NamedTuple):
     stale_reason: str | None = None
     correction_ref: str | None = None
 
+    @property
+    def invalid(self) -> bool:
+        """Return True when live validity is no longer ``valid``."""
+        return self.validity != VALIDITY_VALID
+
 
 class SupplementalOutput(NamedTuple):
     """Independently stored supplemental output that never fills gaps."""

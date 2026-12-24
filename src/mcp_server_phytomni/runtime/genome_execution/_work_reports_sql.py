@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from typing import Any, Final, NamedTuple
 
 from ...contracts.canonical_json import canonical_json_bytes
+from ._corrections_sql import find_revocation_for_artifact
 from ._work_reports_merge import item_to_dict, supp_to_dict
 from ._work_reports_models import (
     ConflictDetail,
@@ -544,14 +545,23 @@ def insert_dependency_rows(
 ) -> None:
     """Persist exact conclusion-to-artifact dependency lineage rows."""
     for dep in deps:
+        rev = find_revocation_for_artifact(
+            conn,
+            owner_id=work.owner_id,
+            artifact_id=dep.artifact_id,
+            logical_version=dep.logical_version,
+            file_version=dep.file_version,
+        )
+        validity = rev[0] if rev is not None else "valid"
+        stale_reason = rev[1] if rev is not None else None
+        corr_ref = rev[2] if rev is not None else None
         conn.execute(
             "INSERT OR REPLACE INTO ge_work_report_dependencies "
             "(owner_id, work_id, revision_number, subject_key, artifact_id, "
             "logical_version, file_version, content_digest, source_work_id, "
             "dep_generation, direct, upstream_conclusion_key, source_kind, "
             "validity, stale_reason, correction_ref, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'valid', "
-            "NULL, NULL, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 work.owner_id,
                 work.work_id,
@@ -566,6 +576,9 @@ def insert_dependency_rows(
                 int(dep.direct),
                 dep.upstream_conclusion_key,
                 dep.source_kind,
+                validity,
+                stale_reason,
+                corr_ref,
                 now,
             ),
         )

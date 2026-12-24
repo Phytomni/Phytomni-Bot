@@ -36,6 +36,7 @@ from .admission_record import (
 )
 from .capacity import Allocation, Demand, allocate
 from .continuation import Continuation, Decision, confirm
+from .corrections import Affected, Correction, correct
 from .dispatch import (
     CONTROLLER_BOT,
     CONTROLLER_MODES,
@@ -687,6 +688,8 @@ __all__ = [
     "authorize_historical_retry",
     "bind",
     "can_physically_clean",
+    "Affected",
+    "Correction",
     "confirm_cancel",
     "cancel_dispatch",
     "cancel_dispatch_in_conn",
@@ -706,6 +709,7 @@ __all__ = [
     "confirm_start",
     "confirm_user_choice",
     "contain",
+    "correct",
     "debit",
     "decode_relay_prebind_response",
     "detect_force_recompute",
