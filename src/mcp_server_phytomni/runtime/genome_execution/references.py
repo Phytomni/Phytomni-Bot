@@ -190,7 +190,6 @@ def _filter_authorized_candidates(
             artifact_id=row.artifact_id,
             content_digest=row.content_digest,
             owner_id=row.owner_id,
-            is_historical=(row.source_kind == SOURCE_HISTORICAL_DELIVERY),
         ):
             continue
         out.append(row)
@@ -278,7 +277,6 @@ def _check_ref_state(
         artifact_id=row.artifact_id,
         content_digest=row.content_digest,
         owner_id=row.owner_id,
-        is_historical=(row.source_kind == SOURCE_HISTORICAL_DELIVERY),
     ):
         reasons.append("artifact_frozen_by_hold")
     return reasons
@@ -607,7 +605,6 @@ def check_pin_access(
             artifact_id=ref.artifact_id,
             content_digest=ref.content_digest,
             owner_id=item.artifact_owner_id,
-            is_historical=(ref.source_kind == SOURCE_HISTORICAL_DELIVERY),
         ):
             internal_reasons.append("artifact_frozen_by_hold")
             ordinary_reasons.append("artifact_frozen_by_hold")
@@ -657,6 +654,16 @@ def can_physically_clean(
             tx, artifact_id=row.artifact_id, owner_id=row.owner_id
         )
     )
+    frozen = sum(
+        1
+        for row in rows
+        if is_artifact_frozen_safe(
+            tx,
+            artifact_id=row.artifact_id,
+            content_digest=row.content_digest,
+            owner_id=row.owner_id,
+        )
+    )
     blockers: list[str] = []
     if active_artifacts > 0:
         blockers.append("active_logical_artifacts")
@@ -664,6 +671,8 @@ def can_physically_clean(
         blockers.append("active_reference_pins")
     if preserved > 0:
         blockers.append("evidence_preserved")
+    if frozen > 0:
+        blockers.append("artifact_frozen_by_hold")
     if not retention_expired:
         blockers.append("retention_not_expired")
     return CleanupEligibility(
@@ -704,5 +713,4 @@ def is_ordinary_access_allowed(
         artifact_id=row.artifact_id,
         content_digest=row.content_digest,
         owner_id=row.owner_id,
-        is_historical=(row.source_kind == SOURCE_HISTORICAL_DELIVERY),
     )

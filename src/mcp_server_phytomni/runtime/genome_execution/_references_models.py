@@ -7,12 +7,15 @@
 from __future__ import annotations
 
 import json
+import posixpath
+import re
 from typing import Final, NamedTuple
 
 from ...contracts.canonical_json import (
     canonical_json_bytes,
     canonical_sha256,
 )
+from ...storage.path_policy import EXECUTION_WORKSPACES_ROOT
 from ._policy import CONTAINER_WORK_ROOT
 from .admission_record import Parent
 from .records import (
@@ -318,18 +321,31 @@ def is_workspace_path(entry: str) -> bool:
     """Return True if ``entry`` refers to an execution workspace path."""
     if "\\" in entry or any(ord(ch) < 32 or ord(ch) == 127 for ch in entry):
         return True
-    parts = [part for part in entry.split("/") if part]
-    if ".." in parts:
+    if ".." in (part for part in entry.split("/") if part):
         return True
-    norm = entry.strip()
-    lower = norm.lower()
+    collapsed = re.sub(r"/+", "/", entry.strip()).lower()
+    norm = posixpath.normpath(collapsed)
+    work_root = CONTAINER_WORK_ROOT.lower().rstrip("/")
+    work_rel = work_root.lstrip("/")
+    exec_ws = EXECUTION_WORKSPACES_ROOT.lower().strip("/")
+    segments = {part for part in norm.split("/") if part}
+    prefixes = (
+        f"{work_root}/",
+        f"{work_rel}/",
+        "work/",
+        "workspace/",
+        "w/",
+        "w:",
+        "old_work",
+    )
+    markers = ("/work/", "/workspace/", "/w/", "old_workspace")
+    suffixes = ("/work", "/workspace", "/w")
     return (
-        norm == CONTAINER_WORK_ROOT
-        or norm.startswith(f"{CONTAINER_WORK_ROOT}/")
-        or lower.startswith(("work/", "workspace/", "w/", "w:", "old_work"))
-        or "/work/" in lower
-        or "/workspace/" in lower
-        or "old_workspace" in lower
+        norm in {work_root, work_rel, "work", "workspace", "w"}
+        or exec_ws in segments
+        or norm.startswith(prefixes)
+        or any(marker in norm for marker in markers)
+        or norm.endswith(suffixes)
     )
 
 

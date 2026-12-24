@@ -164,38 +164,31 @@ def _ref(
     )
 
 
-def _suspected_event(
-    *,
-    event_key: str,
-    owner_id: str = "owner-a",
-    artifact_id: str | None = None,
-    content_digest: str | None = None,
-    recorded_at: int = 1_766_534_500,
-) -> Event:
+def _suspected_event(*, event_key: str, **overrides: Any) -> Event:
     payload: dict[str, Any] = {
         "signal_kind": "suspected_breach",
         "parent_id": "parent-inc",
         "child_id": "child-inc",
         "attempt_seq": 1,
         "actual_execution_id": "exec-inc",
-        "scope_known": True,
+        "scope_known": bool(overrides.get("scope_known", True)),
         "target_domain": "I",
         "operation_id": f"op-{event_key}",
         "decision_seq": 1,
         "source_id": "platform_audit",
     }
-    if artifact_id is not None:
-        payload["affected_artifacts"] = [artifact_id]
-    if content_digest is not None:
-        payload["affected_content_digests"] = [content_digest]
+    if overrides.get("artifact_id") is not None:
+        payload["affected_artifacts"] = [overrides["artifact_id"]]
+    if overrides.get("content_digest") is not None:
+        payload["affected_content_digests"] = [overrides["content_digest"]]
     return Event.create(
         Event(
-            owner_id,
+            str(overrides.get("owner_id", "owner-a")),
             "child:parent-inc:child-inc",
             event_key,
             "boundary_violation",
             payload,
-            recorded_at,
+            int(overrides.get("recorded_at", 1_766_534_500)),
             1,
             "",
             None,
@@ -856,3 +849,33 @@ def test_coordinator_bridge_and_idempotent_group_key(tmp_path: Path) -> None:
             register_artifact_version(
                 tx, _artifact("art-wired", digest=_DIGEST_B)
             )
+
+
+@pytest.mark.parametrize(
+    "bad_entry",
+    (
+        "isolated_workspaces/owner-a/run-1/child-1/att-1/out/table.tsv",
+        "/./exec/w/child/att/out/table.tsv",
+        "//exec/w/child/att/out/table.tsv",
+        "/EXEC/W/child/att/out/table.tsv",
+        "exec/w/child/att/out/table.tsv",
+        "obs://bucket/W/child/att/out/table.tsv",
+    ),
+)
+def test_workspace_path_bypasses_rejected(
+    tmp_path: Path, bad_entry: str
+) -> None:
+    """Normalized workspace roots and segments cannot pass as deliveries."""
+    _, _, ledger = _make_ledger(tmp_path / "ws_bypass")
+    with (
+        ledger.transaction() as tx,
+        pytest.raises(ValueError, match="workspace"),
+    ):
+        register_artifact_version(
+            tx,
+            _artifact(
+                "bad-ws-entry",
+                source_kind=SOURCE_HISTORICAL_DELIVERY,
+                delivery_entry=bad_entry,
+            ),
+        )

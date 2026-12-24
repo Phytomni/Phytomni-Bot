@@ -461,7 +461,7 @@ def is_artifact_frozen_safe(
     artifact_id: str,
     content_digest: str,
     owner_id: str,
-    is_historical: bool,
+    is_historical: bool = True,
 ) -> bool:
     """Check containment holds safely even before incident tables exist."""
     if not table_exists(tx.conn, "ge_containment_holds"):
