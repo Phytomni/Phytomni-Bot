@@ -385,11 +385,57 @@ def _reconcile_one_unresolved_pub(
     )
 
 
+def _grant_receipt(
+    grant: Grant,
+    pub_key: str,
+    generation: int,
+    spec: tuple[bool, str, str, bool],
+) -> Receipt:
+    ok, status, reason, frozen = spec
+    return Receipt(
+        ok=ok,
+        status=status,
+        reason=reason,
+        event_kind="parent_terminal_scan",
+        target=grant.key.target,
+        object_key=pub_key,
+        publication_key=pub_key,
+        frozen=frozen,
+        grant_debit_id=grant.debit_id,
+        claim_generation=generation,
+        rejection_reasons=() if ok or status == "reconciled" else (reason,),
+    )
+
+
+def _converged_grant_receipt(
+    grant: Grant, pub_key: str, pub: object | None, generation: int
+) -> Receipt | None:
+    visible = pub is not None and bool(getattr(pub, "visible"))
+    if visible or (grant.status == "effective" and pub is None):
+        return _grant_receipt(
+            grant,
+            pub_key,
+            generation,
+            (
+                True,
+                "reconciled",
+                "already_visible" if visible else grant.reason,
+                False,
+            ),
+        )
+    return None
+
+
 def _reconcile_one_grant(
     tx: Tx, grant: Grant, claim_meta: tuple[str, int, int], now: int
 ) -> Receipt:
     worker_id, generation, lease_seconds = claim_meta
     pub_key = derive_publication_key(grant.key)
+    converged = _converged_grant_receipt(
+        grant, pub_key, fetch_publication(tx.conn, pub_key), generation
+    )
+    if converged is not None:
+        return converged
     claim = claim_target_work(
         tx,
         ClaimRequest(
@@ -404,54 +450,39 @@ def _reconcile_one_grant(
         now=now,
     )
     if not claim.acquired:
-        return Receipt(
-            ok=False,
-            status="claimed_elsewhere",
-            reason=claim.reason,
-            event_kind="parent_terminal_scan",
-            target=grant.key.target,
-            object_key=pub_key,
-            publication_key=pub_key,
-            grant_debit_id=grant.debit_id,
-            claim_generation=generation,
-            rejection_reasons=(claim.reason,),
+        return _grant_receipt(
+            grant,
+            pub_key,
+            generation,
+            (False, "claimed_elsewhere", claim.reason, False),
         )
     claim_key = (grant.key.target, pub_key, worker_id, generation)
     pub = fetch_publication(tx.conn, pub_key)
-    if grant.status == "effective" or (pub is not None and pub.visible):
-        complete_target_claim(tx, claim_key, now)
-        return Receipt(
-            ok=True,
-            status="reconciled",
-            reason="already_visible" if pub and pub.visible else grant.reason,
-            event_kind="parent_terminal_scan",
-            target=grant.key.target,
-            object_key=pub_key,
-            publication_key=pub_key,
-            grant_debit_id=grant.debit_id,
-            claim_generation=generation,
-        )
+    recheck = _converged_grant_receipt(grant, pub_key, pub, generation)
+    if recheck is not None:
+        if pub is not None and pub.visible:
+            complete_target_claim(tx, claim_key, now)
+        else:
+            release_target_claim(tx, claim_key, now)
+        return recheck
     release_target_claim(tx, claim_key, now)
-    frozen = grant.status in {"unknown", "sent"}
-    pending = grant.status == "reserved" and grant.valid
-    status = (
-        "frozen_unknown"
-        if frozen
-        else ("pending" if pending else grant.status)
+    if grant.status == "effective":
+        return _grant_receipt(
+            grant,
+            pub_key,
+            generation,
+            (False, "pending", "publication_not_visible", False),
+        )
+    spec = (
+        (False, "frozen_unknown", grant.reason, True)
+        if grant.status in {"unknown", "sent"}
+        else (
+            (True, "pending", grant.reason, False)
+            if grant.status == "reserved" and grant.valid
+            else (False, grant.status, grant.reason, False)
+        )
     )
-    return Receipt(
-        ok=pending,
-        status=status,
-        reason=grant.reason,
-        event_kind="parent_terminal_scan",
-        target=grant.key.target,
-        object_key=pub_key,
-        publication_key=pub_key,
-        frozen=frozen,
-        grant_debit_id=grant.debit_id,
-        claim_generation=generation,
-        rejection_reasons=() if pending else (grant.reason,),
-    )
+    return _grant_receipt(grant, pub_key, generation, spec)
 
 
 def _scan_terminal_grants(
@@ -704,6 +735,11 @@ def sweep_target_recovery_if_initialized(
     ledger = GenomeLedger(db_path, initialize=False)
     claim_meta = (worker_id, generation, 60)
     receipts: list[Receipt] = []
+    for pub_key in pub_keys:
+        with ledger.transaction(now=now) as tx:
+            rec = _reconcile_one_unresolved_pub(tx, pub_key, claim_meta, now)
+            if rec is not None:
+                receipts.append(rec)
     for scope in scopes:
         with ledger.transaction(now=now) as tx:
             grants = scan_unsent_deliveries(tx, scope, now)
@@ -711,11 +747,6 @@ def sweep_target_recovery_if_initialized(
                 _reconcile_one_grant(tx, grant, claim_meta, now)
                 for grant in grants
             )
-    for pub_key in pub_keys:
-        with ledger.transaction(now=now) as tx:
-            rec = _reconcile_one_unresolved_pub(tx, pub_key, claim_meta, now)
-            if rec is not None:
-                receipts.append(rec)
     return tuple(receipts)
 
 

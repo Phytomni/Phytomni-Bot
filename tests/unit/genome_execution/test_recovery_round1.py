@@ -54,6 +54,7 @@ from mcp_server_phytomni.runtime.genome_execution.exit_obligations import (
 from mcp_server_phytomni.runtime.genome_execution.late_delivery import (
     LateDeliveryContext,
     debit,
+    mark_effective,
     record_grant_sent,
 )
 from mcp_server_phytomni.runtime.genome_execution.ledger import GenomeLedger
@@ -584,3 +585,121 @@ def test_b5_archive_validation_immutability_and_exact_readback(
                 22,
             ),
         )
+
+
+def test_round2_terminal_scan_converges_unknown_pub_and_grant(
+    tmp_path: Path,
+) -> None:
+    """Verified receipt converges frozen pub + unknown grant without clash."""
+    db_path = str(tmp_path / "r2_term.db")
+    with GenomeLedger(db_path).transaction(now=10) as tx:
+        p = _accept_parent(tx)
+        f, _s, r = _build_revision(tx, p, finalized_at=80)
+        _settle_partial(tx, p, f, r)
+        dk = _delivery_key(p, f, r, TARGET_WEB)
+        lctx = _aligned_ctx(f, p, finalized_at=80)
+    with GenomeLedger(db_path).transaction(now=p.deadline + 1) as tx:
+        paused = reconcile(
+            _pub_event("publish", tx, TARGET_WEB, (p, f, r))._replace(
+                delivery_key=dk,
+                late_context=lctx,
+                remote_state="unknown",
+                worker_id="w-orig",
+                generation=1,
+            ),
+            now=p.deadline + 1,
+        )
+        assert paused.frozen and paused.grant_debit_id is not None
+        assert paused.publication_key is not None
+        pub_key = paused.publication_key
+    _write_verified_receipt(db_path, (p, f, r), pub_key, p.deadline + 2)
+    with GenomeLedger(db_path).transaction(now=p.deadline + 3) as tx:
+        scan = reconcile(
+            Event(
+                kind="parent_terminal_scan",
+                tx=tx,
+                owner_id=OWNER,
+                parent_id=p.id,
+                business_attempt=0,
+                manifest_digest=r.manifest_digest,
+                run_key=_run_key(p, r.id),
+                worker_id="w-term",
+                generation=1,
+            ),
+            now=p.deadline + 3,
+        )
+        assert scan.ok and not scan.frozen
+        assert scan.status == "reconciled" and scan.materials_released
+        pub_after = get_target_publication(tx, pub_key)
+        assert pub_after is not None and pub_after.visible
+
+
+def _seed_effective_grant_with_frozen_pub(
+    db_path: str,
+) -> tuple[Any, str, str]:
+    with GenomeLedger(db_path).transaction(now=10) as tx:
+        p = _accept_parent(tx)
+        f, _s, r = _build_revision(tx, p, finalized_at=80)
+        _settle_partial(tx, p, f, r)
+        dk = _delivery_key(p, f, r, TARGET_WEB)
+        ctx = _aligned_ctx(f, p, finalized_at=80)
+        grant = debit(tx, dk, p.deadline + 1, ctx=ctx)
+        assert grant.valid and grant.debit_id is not None
+        record_grant_sent(tx, grant.debit_id, p.deadline + 2, ctx=ctx)
+        eff = mark_effective(
+            tx, grant.debit_id, p.deadline + 3, effective_at=p.deadline + 3
+        )
+        assert eff.valid
+        frz = mark_target_frozen_unknown(
+            tx, _aligned_req(TARGET_WEB, p, f, r), now=p.deadline + 3
+        )
+        frz_bot = mark_target_frozen_unknown(
+            tx, _aligned_req(TARGET_BOT, p, f, r), now=p.deadline + 3
+        )
+        claim_target_work(
+            tx,
+            ClaimRequest(
+                TARGET_BOT, frz_bot.publication_key, OWNER, p.id, "w-hold", 1
+            ),
+            now=p.deadline + 4,
+        )
+    _write_verified_receipt(
+        db_path, (p, f, r), frz.publication_key, p.deadline + 4
+    )
+    return p, frz.publication_key, frz_bot.publication_key
+
+
+def test_round2_periodic_sweeps_gen1_avoid_self_collision(
+    tmp_path: Path,
+) -> None:
+    """Periodic gen=1 sweeps converge cleanly and keep competing fencing."""
+    db_path = str(tmp_path / "r2_sweep.db")
+    p, web_key, bot_key = _seed_effective_grant_with_frozen_pub(db_path)
+    first = sweep_target_recovery_if_initialized(
+        db_path, now=p.deadline + 5, worker_id="w-periodic", generation=1
+    )
+    assert all(
+        r.status != "claimed_elsewhere"
+        for r in first
+        if r.publication_key == web_key
+    )
+    bot_rec = next(r for r in first if r.publication_key == bot_key)
+    assert bot_rec.status == "claimed_elsewhere"
+    with GenomeLedger(db_path).transaction(
+        readonly=True, now=p.deadline + 6
+    ) as tx:
+        pub = get_target_publication(tx, web_key)
+        assert pub is not None and pub.visible
+    second = sweep_target_recovery_if_initialized(
+        db_path, now=p.deadline + 7, worker_id="w-periodic", generation=1
+    )
+    assert all(
+        r.status != "claimed_elsewhere"
+        for r in second
+        if r.publication_key == web_key
+    )
+    assert any(
+        r.status == "claimed_elsewhere"
+        for r in second
+        if r.publication_key == bot_key
+    )
