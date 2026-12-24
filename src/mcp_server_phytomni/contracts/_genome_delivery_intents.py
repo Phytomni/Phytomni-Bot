@@ -31,6 +31,7 @@ from ._genome_delivery_models import (
 )
 
 __all__ = [
+    "DELIVERY_CAPS_HEADER",
     "DELIVERY_CONFIRMED_HEADER",
     "DELIVERY_CONTRACT_HEADER",
     "verify_mcp_schema_clean",
@@ -45,6 +46,7 @@ __all__ = [
     "negotiate_consumer",
     "find_transport_private_fields",
     "extract_delivery_view_from_payload",
+    "classify_active_delivery_controls",
     "build_control_params_payload",
     "build_consumer_negotiation",
     "assert_no_consumer_conflation",
@@ -53,6 +55,13 @@ __all__ = [
 
 DELIVERY_CONTRACT_HEADER: Final[str] = "X-Phyto-Delivery-Contract"
 DELIVERY_CONFIRMED_HEADER: Final[str] = "X-Phyto-Delivery-Confirmed"
+DELIVERY_CAPS_HEADER: Final[str] = "X-Phyto-Delivery-Capabilities"
+_REQUIRED_DELIVERY_CAPABILITIES: Final[tuple[str, ...]] = (
+    "supports_correction_invalidation",
+    "supports_independent_axes",
+    "supports_late_delivery_link",
+    "supports_separated_groups",
+)
 
 _RECOMPUTE_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:recompute|re-compute|rerun|re-run|from scratch|重新计算|重算|重跑)",
@@ -189,8 +198,26 @@ def parse_delivery_contract_headers(
         lowered.get(DELIVERY_CONFIRMED_HEADER.lower(), "").strip().lower()
     )
     confirmed = confirmed_raw in {"true", "1", "yes"}
-    return build_consumer_negotiation(
-        "http-header-consumer", version.strip(), confirmed=confirmed
+    caps_raw = lowered.get(DELIVERY_CAPS_HEADER.lower())
+    caps: frozenset[str] = (
+        frozenset(
+            tok.strip()
+            for tok in caps_raw.split(",")
+            if tok.strip() and tok.strip().lower() != "none"
+        )
+        if caps_raw is not None
+        else frozenset()
+    )
+    return ConsumerNegotiation(
+        consumer_id="http-header-consumer",
+        contract_version=version.strip(),
+        confirmed_compatible=confirmed,
+        supports_separated_groups="supports_separated_groups" in caps,
+        supports_independent_axes="supports_independent_axes" in caps,
+        supports_late_delivery_link="supports_late_delivery_link" in caps,
+        supports_correction_invalidation=(
+            "supports_correction_invalidation" in caps
+        ),
     )
 
 
@@ -375,6 +402,32 @@ def validate_delivery_controls_arg(arguments: Mapping[str, Any]) -> None:
     parse_control_request(raw_controls)
 
 
+def classify_active_delivery_controls(
+    raw_controls: Any,
+    *,
+    query: str | None = None,
+) -> tuple[ControlIntent, ...]:
+    """Return active, ambiguous, or conflicting delivery control intents."""
+    if raw_controls is None:
+        return ()
+    if not isinstance(raw_controls, Mapping):
+        raise GenomeDeliveryContractError(
+            "invalid_delivery_controls", "delivery_controls"
+        )
+    intents = parse_control_request(raw_controls, query=query)
+    return tuple(
+        intent
+        for intent in intents
+        if intent.force_recompute
+        or intent.reference_ids
+        or intent.confirmation_id is not None
+        or intent.stop_late_delivery
+        or intent.ambiguous
+        or intent.clarification_required
+        or intent.raw_conflicts
+    )
+
+
 def build_control_params_payload(
     *,
     recompute: bool = False,
@@ -470,44 +523,80 @@ def assert_no_consumer_conflation(
     return tuple(sorted(set(violations)))
 
 
+def _downgrade_delivery_view(
+    raw_view: Mapping[str, Any],
+    cleaned: Mapping[str, Any],
+    resolved: ConsumerNegotiation | None,
+    decision: NegotiationDecision,
+) -> dict[str, Any]:
+    """Downgrade a v2 delivery view to read-only legacy shape."""
+    if raw_view.get("web_owner_readable") is True:
+        safe_service = raw_view.get("historical_service", "unknown")
+    else:
+        axes = raw_view.get("axes")
+        axis_service = (
+            axes.get("service") if isinstance(axes, Mapping) else None
+        )
+        raw_service = raw_view.get("service")
+        raw_hist = raw_view.get("historical_service")
+        safe_service = (
+            "failed"
+            if "failed" in (axis_service, raw_service, raw_hist)
+            else "unknown"
+        )
+    return {
+        "contract_version": (
+            resolved.contract_version
+            if resolved is not None
+            else LEGACY_CONTRACT_VERSION
+        ),
+        "contract_mode": decision.mode,
+        "authorized": bool(raw_view.get("authorized", False)),
+        "run_id": raw_view.get("run_id", cleaned.get("run_id", "")),
+        "status": raw_view.get(
+            "original_run_status", cleaned.get("status", "unknown")
+        ),
+        "service": safe_service,
+        "complete": bool(raw_view.get("complete", False)),
+        "formal_missing": list(raw_view.get("formal_missing", ())),
+        "reusable": False,
+        "rejection_reasons": list(decision.rejection_reasons),
+    }
+
+
+def _gate_delivery_view_field(
+    target: dict[str, Any],
+    root: Mapping[str, Any],
+    resolved: ConsumerNegotiation | None,
+    decision: NegotiationDecision,
+) -> None:
+    raw_view = target.get("delivery_view")
+    if not isinstance(raw_view, Mapping):
+        return
+    if not decision.allowed_v2:
+        target["delivery_view"] = _downgrade_delivery_view(
+            raw_view, root, resolved, decision
+        )
+    else:
+        target["delivery_view"] = strip_transport_private_fields(raw_view)
+
+
 def sanitize_public_delivery_payload(
     record: Mapping[str, Any],
     *,
     headers: Mapping[str, str] | None = None,
     consumer: ConsumerNegotiation | None = None,
 ) -> dict[str, Any]:
-    """Strip private keys and gate embedded v2 views on negotiation."""
+    """Strip private keys and gate top-level and nested v2 views."""
     cleaned = strip_transport_private_fields(record)
-    raw_view = cleaned.get("delivery_view")
-    if isinstance(raw_view, Mapping):
-        resolved = consumer or parse_delivery_contract_headers(headers)
-        decision = negotiate_consumer(resolved)
-        if not decision.allowed_v2:
-            downgraded = {
-                "contract_version": (
-                    resolved.contract_version
-                    if resolved is not None
-                    else LEGACY_CONTRACT_VERSION
-                ),
-                "contract_mode": decision.mode,
-                "authorized": bool(raw_view.get("authorized", False)),
-                "run_id": raw_view.get("run_id", cleaned.get("run_id", "")),
-                "status": raw_view.get(
-                    "original_run_status", cleaned.get("status", "unknown")
-                ),
-                "service": (
-                    raw_view.get("historical_service", "unknown")
-                    if raw_view.get("web_owner_readable") is True
-                    else "unknown"
-                ),
-                "complete": bool(raw_view.get("complete", False)),
-                "formal_missing": list(raw_view.get("formal_missing", ())),
-                "reusable": False,
-                "rejection_reasons": list(decision.rejection_reasons),
-            }
-            cleaned["delivery_view"] = downgraded
-        else:
-            cleaned["delivery_view"] = strip_transport_private_fields(raw_view)
+    resolved = consumer or parse_delivery_contract_headers(headers)
+    decision = negotiate_consumer(resolved)
+    _gate_delivery_view_field(cleaned, cleaned, resolved, decision)
+    nested_result = cleaned.get("result")
+    if isinstance(nested_result, Mapping):
+        result_copy = dict(nested_result)
+        _gate_delivery_view_field(result_copy, cleaned, resolved, decision)
+        cleaned["result"] = result_copy
     return cleaned
 
 
@@ -521,30 +610,35 @@ def sanitize_stream_event_payload(
 
 
 def sanitize_mcp_client_payload(payload: Any) -> Any:
-    """Strip leaked transport-private keys from decoded MCP tool payloads."""
+    """Validate unstripped delivery views before scrubbing private keys."""
     if not isinstance(payload, Mapping):
         return payload
-    cleaned = strip_transport_private_fields(payload)
-    view = extract_delivery_view_from_payload(cleaned)
-    if view is not None:
-        violations = assert_no_consumer_conflation(view)
+    raw_view = extract_delivery_view_from_payload(payload, strip=False)
+    if raw_view is not None:
+        violations = assert_no_consumer_conflation(raw_view)
         if violations:
             raise GenomeDeliveryContractError(violations[0], "delivery_view")
-    return cleaned
+    return strip_transport_private_fields(payload)
 
 
 def extract_delivery_view_from_payload(
     payload: Mapping[str, Any] | None,
+    *,
+    strip: bool = True,
 ) -> dict[str, Any] | None:
     """Extract an optional public ``delivery_view`` dict without conflation."""
     if not isinstance(payload, Mapping):
         return None
     raw = payload.get("delivery_view")
     if isinstance(raw, Mapping):
-        return strip_transport_private_fields(raw)
+        return strip_transport_private_fields(raw) if strip else dict(raw)
     result = payload.get("result")
     if isinstance(result, Mapping):
         nested = result.get("delivery_view")
         if isinstance(nested, Mapping):
-            return strip_transport_private_fields(nested)
+            return (
+                strip_transport_private_fields(nested)
+                if strip
+                else dict(nested)
+            )
     return None

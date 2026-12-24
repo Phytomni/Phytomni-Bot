@@ -27,6 +27,7 @@ from mcp_server_phytomni.api.routes.expert_context import (
     resolve_expert_delivery_intents,
 )
 from mcp_server_phytomni.contracts.genome_delivery import (
+    DELIVERY_CAPS_HEADER,
     DELIVERY_CONFIRMED_HEADER,
     DELIVERY_CONTRACT_HEADER,
     DELIVERY_CONTRACT_VERSION,
@@ -71,13 +72,55 @@ _DIGEST_B = "b" * 64
 _DEADLINE = 1_766_538_000
 
 
-def _v2_consumer() -> ConsumerNegotiation:
+ALL_DELIVERY_CAPS = (
+    "supports_correction_invalidation,"
+    "supports_independent_axes,"
+    "supports_late_delivery_link,"
+    "supports_separated_groups"
+)
+
+
+class StubHttpClient:
+    """Async stub recording HTTP requests and returning scripted responses."""
+
+    def __init__(
+        self,
+        seen: list[httpx.Request],
+        responses: list[httpx.Response],
+    ) -> None:
+        self._seen = seen
+        self._responses = responses
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_: Any) -> None:
+        return None
+
+    async def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        json: Any,
+    ) -> httpx.Response:
+        """Capture one request and return the next scripted response."""
+        self._seen.append(
+            httpx.Request(method, url, headers=headers, json=json)
+        )
+        return self._responses.pop(0)
+
+
+def make_v2_consumer() -> ConsumerNegotiation:
+    """Return a confirmed v2 consumer negotiation fixture."""
     return build_consumer_negotiation(
         "web-v2", DELIVERY_CONTRACT_VERSION, confirmed=True
     )
 
 
-def _sample_view(**overrides: Any) -> RunView:
+def make_sample_view(**overrides: Any) -> RunView:
+    """Build a baseline RunView with formal and supplemental groups."""
     f_tbl = FileEntry(
         file_id="f-tbl",
         name="table.tsv",
@@ -149,6 +192,10 @@ def _sample_view(**overrides: Any) -> RunView:
         ),
     )
     return base._replace(**overrides)
+
+
+_v2_consumer = make_v2_consumer
+_sample_view = make_sample_view
 
 
 @pytest.mark.parametrize(
@@ -375,13 +422,25 @@ def test_negotiation_headers_and_sanitization_helpers() -> None:
         {DELIVERY_CONTRACT_HEADER: DELIVERY_CONTRACT_VERSION}
     )
     assert unconf is not None and not unconf.confirmed_compatible
-    conf = parse_delivery_contract_headers(
+    missing_caps = parse_delivery_contract_headers(
         {
             DELIVERY_CONTRACT_HEADER: DELIVERY_CONTRACT_VERSION,
             DELIVERY_CONFIRMED_HEADER: "true",
         }
     )
+    assert (
+        missing_caps is not None and not missing_caps.supports_separated_groups
+    )
+    assert not negotiate_consumer(missing_caps).allowed_v2
+    conf = parse_delivery_contract_headers(
+        {
+            DELIVERY_CONTRACT_HEADER: DELIVERY_CONTRACT_VERSION,
+            DELIVERY_CONFIRMED_HEADER: "true",
+            DELIVERY_CAPS_HEADER: ALL_DELIVERY_CAPS,
+        }
+    )
     assert conf is not None and conf.confirmed_compatible
+    assert negotiate_consumer(conf).allowed_v2
 
     v2_wire = project(
         _sample_view(),
@@ -582,29 +641,10 @@ async def test_http_client_negotiation_and_conflation_rejection() -> None:
         ),
     ]
 
-    class _StubClient:
-        async def __aenter__(self) -> Self:
-            return self
-
-        async def __aexit__(self, *_: Any) -> None:
-            return None
-
-        async def request(
-            self,
-            method: str,
-            url: str,
-            *,
-            headers: dict[str, str],
-            json: Any,
-        ) -> httpx.Response:
-            """Capture one request and return the next scripted response."""
-            seen.append(httpx.Request(method, url, headers=headers, json=json))
-            return responses.pop(0)
-
     client = PhytomniHttpClient(
         "https://bot.example.invalid",
         "k-test",
-        client=cast(Any, _StubClient()),
+        client=cast(Any, StubHttpClient(seen, responses)),
         delivery_contract=_v2_consumer(),
     )
     dv = await client.get_delivery_view("run-edge-1")
@@ -630,7 +670,7 @@ async def test_http_client_negotiation_and_conflation_rejection() -> None:
     default_client = PhytomniHttpClient(
         "https://bot.example.invalid",
         "k-test",
-        client=cast(Any, _StubClient()),
+        client=cast(Any, StubHttpClient(seen, responses)),
     )
     await default_client.get_run("run-edge-3")
     assert DELIVERY_CONTRACT_HEADER not in seen[2].headers

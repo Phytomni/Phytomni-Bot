@@ -15,10 +15,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
 from ...config.defaults import ApiConfig, ServerConfig
-from ...contracts.genome_delivery import (
-    advertised_delivery_contract,
-    sanitize_public_delivery_payload,
-)
+from ...contracts.genome_delivery import advertised_delivery_contract
 from ...runtime.conversation_context.adapters import ContextAgentInvocation
 from ...runtime.conversation_context.models import (
     ContextDelta,
@@ -45,6 +42,11 @@ from .._c3_recheck_hooks import (
     maybe_handle_chat_recheck,
     maybe_handle_expert_recheck,
     maybe_handle_native_recheck,
+)
+from .._delivery_wiring import (
+    enforce_delivery_controls,
+    enforce_expert_delivery_controls,
+    sanitize_json_response,
 )
 from ..advertised_protocols import serialize_protocols
 from ..advertised_protocols import (
@@ -600,7 +602,9 @@ def _register_native_routes(
                 accept_language=request.headers.get("accept-language"),
                 latest_user_query=_latest_argument_query(payload.arguments),
             )
-        arguments = dict(payload.arguments)
+        arguments = enforce_delivery_controls(
+            dict(payload.arguments), drop_keys=()
+        )
         arguments["locale"] = locale
         attach_verification_argument(agent, arguments, payload.verification)
         attachment_owner = resolve_attachment_owner(
@@ -624,7 +628,7 @@ def _register_native_routes(
                 execution_id=_execution_id_from_request(request),
             )
         if payload.conversation is not None:
-            return await _execute_context_native(
+            resp = await _execute_context_native(
                 ContextNativeExecutionRequest(
                     agent=agent,
                     payload=payload,
@@ -635,6 +639,7 @@ def _register_native_routes(
                     execution_id=_execution_id_from_request(request),
                 )
             )
+            return sanitize_json_response(resp, request.headers)
         resolved_input = resolve_attachment_input(
             payload.attachments,
             attachment_owner=attachment_owner,
@@ -655,9 +660,8 @@ def _register_native_routes(
             attachment_evidence=attachment_context.evidence,
             execution_id=_execution_id_from_request(request),
         )
-        return JSONResponse(
-            sanitize_public_delivery_payload(body, headers=request.headers),
-            status_code=status_code,
+        return sanitize_json_response(
+            JSONResponse(body, status_code=status_code), request.headers
         )
 
     @app.post(
@@ -679,6 +683,7 @@ def _register_native_routes(
         attachment_owner = resolve_attachment_owner(
             principal, payload.owner_subject
         )
+        enforce_expert_delivery_controls(payload, query=payload.user_query)
         if payload.conversation is not None:
             return await _execute_context_expert(
                 payload,
@@ -686,6 +691,7 @@ def _register_native_routes(
                 attachment_owner=attachment_owner,
                 idempotency_key=request.headers.get("Idempotency-Key"),
                 execution_id=_execution_id_from_request(request),
+                headers=request.headers,
             )
         payload = restrict_expert_payload_for_research(
             payload, ServerConfig().BUCKET_NAME
@@ -727,9 +733,8 @@ def _register_native_routes(
             idempotency_key=key,
             execution_id=execution_id,
         )
-        return JSONResponse(
-            sanitize_public_delivery_payload(body, headers=request.headers),
-            status_code=status_code,
+        return sanitize_json_response(
+            JSONResponse(body, status_code=status_code), request.headers
         )
 
 
@@ -853,21 +858,14 @@ async def _execute_context_native(
 async def _execute_context_expert(
     payload: ExpertQueryRequest,
     dependencies: AgentRouteDependencies,
-    *,
-    attachment_owner: str,
-    idempotency_key: str | None = None,
-    execution_id: str | None = None,
+    **options: Any,
 ) -> JSONResponse:
     """Delegate Expert context execution to the extracted helper module."""
     return await execute_context_expert(
         payload,
         dependencies,
-        attachment_owner=attachment_owner,
-        idempotency_key=idempotency_key,
-        execution_id=execution_id,
-        helpers=ExpertContextHelpers(
-            invoke_context_agent=_invoke_context_agent,
-        ),
+        helpers=ExpertContextHelpers(_invoke_context_agent),
+        **options,
     )
 
 

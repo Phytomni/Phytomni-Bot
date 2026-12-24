@@ -1,0 +1,175 @@
+# Copyright (c) Biotechnology Research Institute,
+# Chinese Academy of Agricultural Sciences. 2024-2026. All rights reserved.
+# Author: xieshang (xieshang0608@gmail.com)
+#         guxiaofeng (guxiaofeng@caas.cn)
+"""Shared HTTP delivery projection, sanitization, and control enforcement.
+
+Centralizes fail-closed control-intent validation, header-gated v2 delivery
+projection via ``project(view, actor)``, and response/event sanitization so
+HTTP, Expert, and streaming routes enforce one contract without bloat.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from typing import Any
+
+from fastapi.responses import JSONResponse, Response
+
+from ..contracts.genome_delivery import (
+    Actor,
+    GenomeDeliveryContractError,
+    RunView,
+    classify_active_delivery_controls,
+    parse_delivery_contract_headers,
+    project,
+    sanitize_public_delivery_payload,
+    sanitize_stream_event_payload,
+)
+from .lifecycle_contract import SafeApiError
+
+__all__ = [
+    "enforce_delivery_controls",
+    "enforce_expert_delivery_controls",
+    "project_http_record_delivery",
+    "sanitize_event_response",
+    "sanitize_json_response",
+    "sanitize_response_for_request",
+]
+
+
+def _control_error(code: str, message: str) -> SafeApiError:
+    return SafeApiError(
+        status_code=422,
+        code=code,
+        message=message,
+        stage="request_validation",
+        retryable=False,
+    )
+
+
+def enforce_delivery_controls(
+    arguments: Mapping[str, Any],
+    *,
+    drop_keys: tuple[str, ...] = ("delivery_controls",),
+    query: str | None = None,
+) -> dict[str, Any]:
+    """Validate delivery controls and fail closed on unwired active actions."""
+    raw_controls = arguments.get("delivery_controls")
+    if raw_controls is not None:
+        try:
+            active = classify_active_delivery_controls(
+                raw_controls, query=query
+            )
+        except GenomeDeliveryContractError as exc:
+            raise _control_error(
+                exc.code, "Invalid delivery controls."
+            ) from exc
+        if active:
+            first = active[0]
+            if first.raw_conflicts:
+                raise _control_error(
+                    "delivery_control_conflict",
+                    f"Conflicting delivery control for {first.action}.",
+                )
+            if first.clarification_required or first.ambiguous:
+                raise _control_error(
+                    "delivery_control_clarification_required",
+                    f"Delivery control {first.action} requires clarification.",
+                )
+            raise _control_error(
+                "unsupported_delivery_control",
+                f"Delivery control {first.action} is not supported on this "
+                "submission path.",
+            )
+    excluded = set(drop_keys) | {"delivery_controls"}
+    return {k: v for k, v in arguments.items() if k not in excluded}
+
+
+def enforce_expert_delivery_controls(
+    payload: Any,
+    *,
+    query: str,
+    selected_arguments: Mapping[str, Any] | None = None,
+) -> None:
+    """Reject unsupported, ambiguous, or forbidden Expert delivery controls."""
+    raw_controls = getattr(payload, "delivery_controls", None)
+    if raw_controls is None:
+        raw_args = getattr(payload, "arguments", None)
+        if isinstance(raw_args, Mapping):
+            raw_controls = raw_args.get("delivery_controls")
+    if raw_controls is None and isinstance(selected_arguments, Mapping):
+        raw_controls = selected_arguments.get("delivery_controls")
+    if raw_controls is None:
+        return
+    if hasattr(raw_controls, "model_dump"):
+        raw_controls = raw_controls.model_dump(exclude_unset=True)
+    enforce_delivery_controls({"delivery_controls": raw_controls}, query=query)
+
+
+def project_http_record_delivery(
+    record: Mapping[str, Any],
+    *,
+    owner: str,
+    headers: Mapping[str, str] | None = None,
+    surface: str = "polling",
+) -> dict[str, Any]:
+    """Project an HTTP record through ``project(view, actor)`` when present."""
+    consumer = parse_delivery_contract_headers(headers)
+    raw_run_view = record.get("run_view")
+    if isinstance(raw_run_view, RunView):
+        actor = Actor(
+            actor_id=owner,
+            role="owner",
+            surface=surface,
+            consumer=consumer,
+        )
+        wire = project(raw_run_view, actor).to_wire_dict()
+        merged = {k: v for k, v in record.items() if k != "run_view"}
+        merged["delivery_view"] = wire
+        return sanitize_public_delivery_payload(merged, consumer=consumer)
+    return sanitize_public_delivery_payload(record, consumer=consumer)
+
+
+def sanitize_event_response(
+    data: Mapping[str, Any],
+    headers: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Sanitize one event-page, detail, projection, or SSE frame payload."""
+    return sanitize_stream_event_payload(data, headers=headers)
+
+
+def sanitize_json_response(
+    response: JSONResponse,
+    headers: Mapping[str, str] | None = None,
+) -> JSONResponse:
+    """Sanitize a ``JSONResponse`` body while preserving status and headers."""
+    raw_body = bytes(response.body)
+    try:
+        decoded = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return response
+    if not isinstance(decoded, Mapping):
+        return response
+    cleaned = sanitize_public_delivery_payload(decoded, headers=headers)
+    kept_headers = {
+        k: v
+        for k, v in response.headers.items()
+        if k.lower() != "content-length"
+    }
+    return JSONResponse(
+        cleaned,
+        status_code=response.status_code,
+        headers=kept_headers,
+    )
+
+
+def sanitize_response_for_request(
+    response: Response,
+    headers: Mapping[str, str] | None = None,
+) -> Response:
+    """Sanitize a ``Response`` when it is a ``JSONResponse``."""
+    if not isinstance(response, JSONResponse):
+        return response
+    return sanitize_json_response(response, headers=headers)

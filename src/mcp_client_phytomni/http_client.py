@@ -19,11 +19,14 @@ from mcp_server_phytomni.contracts.deep_genome import (
     sanitize_nonnegative_int,
 )
 from mcp_server_phytomni.contracts.genome_delivery import (
+    DELIVERY_CAPS_HEADER,
     DELIVERY_CONFIRMED_HEADER,
     DELIVERY_CONTRACT_HEADER,
     ConsumerNegotiation,
     assert_no_consumer_conflation,
     extract_delivery_view_from_payload,
+    negotiate_consumer,
+    strip_transport_private_fields,
 )
 from mcp_server_phytomni.runtime.locale import SupportedLocale
 
@@ -635,13 +638,22 @@ class PhytomniHttpClient:
         client = self._get_client()
         headers = {"Authorization": f"Bearer {self._api_key}"}
         if self._delivery_contract is not None:
-            headers[DELIVERY_CONTRACT_HEADER] = (
-                self._delivery_contract.contract_version
+            contract = self._delivery_contract
+            allowed = negotiate_consumer(contract).allowed_v2
+            cap_names = tuple(
+                name
+                for name in (
+                    "supports_correction_invalidation",
+                    "supports_independent_axes",
+                    "supports_late_delivery_link",
+                    "supports_separated_groups",
+                )
+                if getattr(contract, name) is True
             )
-            headers[DELIVERY_CONFIRMED_HEADER] = (
-                "true"
-                if self._delivery_contract.confirmed_compatible
-                else "false"
+            headers[DELIVERY_CONTRACT_HEADER] = contract.contract_version
+            headers[DELIVERY_CONFIRMED_HEADER] = "true" if allowed else "false"
+            headers[DELIVERY_CAPS_HEADER] = (
+                ",".join(cap_names) if cap_names else "none"
             )
         if extra_headers:
             headers.update(extra_headers)
@@ -699,16 +711,16 @@ def _check_claim_response_status(status_code: int) -> None:
 def _validated_delivery_view(
     body: Mapping[str, Any],
 ) -> dict[str, Any] | None:
-    """Extract and reject merged or conflated delivery projections."""
-    view = extract_delivery_view_from_payload(body)
-    if view is None:
+    """Reject merged, conflated, or private-key-leaking views before scrub."""
+    raw_view = extract_delivery_view_from_payload(body, strip=False)
+    if raw_view is None:
         return None
-    violations = assert_no_consumer_conflation(view)
+    violations = assert_no_consumer_conflation(raw_view)
     if violations:
         raise RunProtocolError(
             f"delivery view violates contract: {violations[0]}"
         )
-    return view
+    return strip_transport_private_fields(raw_view)
 
 
 def _new_run_snapshot(

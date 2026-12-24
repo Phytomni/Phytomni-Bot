@@ -486,12 +486,12 @@ class DeliveryView(NamedTuple):
 
 
 def strip_private_keys(value: Any) -> Any:
-    """Recursively remove transport-private keys from JSON-like mappings."""
+    """Recursively remove forbidden private keys from JSON-like mappings."""
     if isinstance(value, Mapping):
         return {
             key: strip_private_keys(item)
             for key, item in value.items()
-            if key not in TRANSPORT_PRIVATE_FIELDS
+            if key not in FORBIDDEN_MCP_SCHEMA_FIELDS
         }
     if isinstance(value, list):
         return [strip_private_keys(item) for item in value]

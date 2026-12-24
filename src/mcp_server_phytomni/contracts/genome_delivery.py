@@ -14,12 +14,14 @@ from __future__ import annotations
 from typing import Literal
 
 from ._genome_delivery_intents import (
+    DELIVERY_CAPS_HEADER,
     DELIVERY_CONFIRMED_HEADER,
     DELIVERY_CONTRACT_HEADER,
     advertised_delivery_contract,
     assert_no_consumer_conflation,
     build_consumer_negotiation,
     build_control_params_payload,
+    classify_active_delivery_controls,
     extract_delivery_view_from_payload,
     find_transport_private_fields,
     negotiate_consumer,
@@ -61,6 +63,7 @@ from ._genome_delivery_models import (
 __all__ = [
     "AUTHORIZATION_SURFACES",
     "CONTROL_ACTIONS",
+    "DELIVERY_CAPS_HEADER",
     "DELIVERY_CONFIRMED_HEADER",
     "DELIVERY_CONTRACT_GENERATION",
     "DELIVERY_CONTRACT_HEADER",
@@ -87,6 +90,7 @@ __all__ = [
     "assert_no_consumer_conflation",
     "build_consumer_negotiation",
     "build_control_params_payload",
+    "classify_active_delivery_controls",
     "extract_delivery_view_from_payload",
     "find_transport_private_fields",
     "negotiate_consumer",
@@ -214,14 +218,13 @@ def _filter_group_files(
 def _resolve_negotiation(
     actor: Actor,
 ) -> tuple[str, _ContractMode, tuple[str, ...]]:
-    if actor.consumer is None:
-        return DELIVERY_CONTRACT_VERSION, "v2", ()
     decision = negotiate_consumer(actor.consumer)
-    return (
-        actor.consumer.contract_version,
-        decision.mode,
-        decision.rejection_reasons,
+    version = (
+        actor.consumer.contract_version
+        if actor.consumer is not None
+        else LEGACY_CONTRACT_VERSION
     )
+    return version, decision.mode, decision.rejection_reasons
 
 
 def _collect_delegated_groups(
@@ -331,7 +334,7 @@ def _delegated_result(
         control_intents=(),
         rejection_reasons=neg_reasons,
         bot_ready=False,
-        web_owner_readable=view.web_owner_readable,
+        web_owner_readable=False,
     )
 
 
@@ -357,19 +360,21 @@ def _project_delegated(
             contract_version=contract_version,
             contract_mode=contract_mode,
         )
-    groups = _collect_delegated_groups(view, actor)
-    if not groups[2] and not groups[3]:
-        reason = (
-            "isolated_hold"
-            if view.isolated_hold
-            else (
-                "retracted" if view.retracted else "delegated_file_unavailable"
-            )
-        )
+    if view.isolated_hold or view.retracted:
+        reason = "isolated_hold" if view.isolated_hold else "retracted"
         return _denied_view(
             view,
             actor,
             reason,
+            contract_version=contract_version,
+            contract_mode=contract_mode,
+        )
+    groups = _collect_delegated_groups(view, actor)
+    if not groups[2] and not groups[3]:
+        return _denied_view(
+            view,
+            actor,
+            "delegated_file_unavailable",
             contract_version=contract_version,
             contract_mode=contract_mode,
         )
@@ -649,7 +654,7 @@ def project(view: RunView, actor: Actor) -> DeliveryView:
             contract_version=meta[0],
             contract_mode=meta[1],
         )
-    if actor.role == "delegated" and actor.actor_id != view.owner_id:
+    if actor.role == "delegated":
         return _project_delegated(
             view,
             actor,

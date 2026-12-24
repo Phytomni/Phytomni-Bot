@@ -16,10 +16,6 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from ...contracts.genome_delivery import (
-    sanitize_public_delivery_payload,
-    sanitize_stream_event_payload,
-)
 from ...mcp.result_formatting import resolve_debug, strip_agent_result
 from ...runtime.execution_event_limits import DEFAULT_EXECUTION_EVENT_LIMITS
 from ...runtime.execution_events import ExecutionEventV1, RunEventProjectionV1
@@ -31,6 +27,10 @@ from ...runtime.genome_execution.publication import (
 )
 from ...runtime.run_registry import RunRegistry
 from .. import run_lifecycle
+from .._delivery_wiring import (
+    project_http_record_delivery,
+    sanitize_event_response,
+)
 from ..a2ui_limits import (
     A2uiPayloadError,
     A2uiPayloadTooLargeError,
@@ -212,6 +212,10 @@ async def _build_run_paging_query(
     )
 
 
+def _req_owner(principal: ApiPrincipal, deps: RunRouteDependencies) -> str:
+    return principal.user_id or deps.context.current_user() or "anonymous"
+
+
 def _owned_execution_run_id(execution_id: str, owner: str) -> str:
     """Resolve one owner-visible execution identity to its run id."""
     record = RunRegistry(_tasks_db_path()).get_run_by_execution_id(
@@ -301,6 +305,7 @@ def _register_event_read_routes(
     )
     async def get_execution_events(
         execution_id: str,
+        request: Request,
         principal: ApiPrincipal = Depends(dependencies.auth.require_agents),
         after_seq: int = Query(default=0, ge=0),
         limit: int = Query(
@@ -310,11 +315,7 @@ def _register_event_read_routes(
         ),
     ) -> JSONResponse:
         """Resolve an owned public execution identity to its root ledger."""
-        owner = (
-            principal.user_id
-            or dependencies.context.current_user()
-            or "anonymous"
-        )
+        owner = _req_owner(principal, dependencies)
         run_id = _owned_execution_run_id(execution_id, owner)
         page = V1ExecutionCompatibilityReader(_tasks_db_path()).list_events(
             run_id,
@@ -330,7 +331,9 @@ def _register_event_read_routes(
                 "execution_id": execution_id,
                 "run_id": run_id,
                 "items": [
-                    sanitize_stream_event_payload(item.to_public_dict())
+                    sanitize_event_response(
+                        item.to_public_dict(), request.headers
+                    )
                     for item in page.items
                 ],
                 "next_after_seq": page.next_after_seq,
@@ -341,6 +344,7 @@ def _register_event_read_routes(
     @app.get("/v1/runs/{run_id}/logs")
     async def get_run_logs(
         run_id: str,
+        request: Request,
         principal: ApiPrincipal = Depends(dependencies.auth.require_agents),
         debug: bool = False,
     ) -> JSONResponse:
@@ -350,12 +354,15 @@ def _register_event_read_routes(
         each task in the run. Default mode strips the raw handler
         payload from each task log; pass ``debug=true`` to include it.
         """
-        del principal
-        return JSONResponse(
-            await dependencies.projection.reconcile_task_logs(
-                run_id, resolve_debug(debug)
-            )
+        owner = _req_owner(principal, dependencies)
+        logs = await dependencies.projection.reconcile_task_logs(
+            run_id, resolve_debug(debug)
         )
+        if not resolve_debug(debug):
+            logs = project_http_record_delivery(
+                logs, owner=owner, headers=request.headers
+            )
+        return JSONResponse(logs)
 
     @app.get(
         "/v1/runs/{run_id}/events",
@@ -363,6 +370,7 @@ def _register_event_read_routes(
     )
     async def get_run_events(
         run_id: str,
+        request: Request,
         principal: ApiPrincipal = Depends(dependencies.auth.require_agents),
         after_seq: int = Query(default=0, ge=0),
         limit: int = Query(
@@ -372,11 +380,7 @@ def _register_event_read_routes(
         ),
     ) -> JSONResponse:
         """Return one bounded, owner-scoped page of committed run events."""
-        owner = (
-            principal.user_id
-            or dependencies.context.current_user()
-            or "anonymous"
-        )
+        owner = _req_owner(principal, dependencies)
         page = V1ExecutionCompatibilityReader(_tasks_db_path()).list_events(
             run_id,
             owner=owner,
@@ -390,7 +394,9 @@ def _register_event_read_routes(
                 "schema_version": 1,
                 "run_id": run_id,
                 "items": [
-                    sanitize_stream_event_payload(item.to_public_dict())
+                    sanitize_event_response(
+                        item.to_public_dict(), request.headers
+                    )
                     for item in page.items
                 ],
                 "next_after_seq": page.next_after_seq,
@@ -404,20 +410,21 @@ def _register_event_read_routes(
     )
     async def get_run_event_projection(
         run_id: str,
+        request: Request,
         principal: ApiPrincipal = Depends(dependencies.auth.require_agents),
     ) -> JSONResponse:
         """Return the replaceable projection, rebuilding from history."""
-        owner = (
-            principal.user_id
-            or dependencies.context.current_user()
-            or "anonymous"
-        )
+        owner = _req_owner(principal, dependencies)
         projection = V1ExecutionCompatibilityReader(
             _tasks_db_path()
         ).get_projection(run_id, owner=owner)
         if projection is None:
             raise HTTPException(status_code=404, detail="run not found")
-        return JSONResponse(projection.to_public_dict())
+        return JSONResponse(
+            sanitize_event_response(
+                projection.to_public_dict(), request.headers
+            )
+        )
 
 
 def _register_run_event_stream_route(
@@ -502,8 +509,8 @@ def _register_run_event_stream_route(
                         current = item.seq
                         yield _sse_frame(
                             event="execution_event",
-                            data=sanitize_stream_event_payload(
-                                item.to_public_dict()
+                            data=sanitize_event_response(
+                                item.to_public_dict(), request.headers
                             ),
                             event_id=item.seq,
                         )
@@ -540,14 +547,11 @@ def _register_run_event_stream_route(
     async def get_run_event_detail(
         run_id: str,
         event_id: str,
+        request: Request,
         principal: ApiPrincipal = Depends(dependencies.auth.require_agents),
     ) -> JSONResponse:
         """Return one typed event only through its owner-visible parent run."""
-        owner = (
-            principal.user_id
-            or dependencies.context.current_user()
-            or "anonymous"
-        )
+        owner = _req_owner(principal, dependencies)
         event = V1ExecutionCompatibilityReader(_tasks_db_path()).get_event(
             run_id,
             event_id,
@@ -555,7 +559,9 @@ def _register_run_event_stream_route(
         )
         if event is None:
             raise HTTPException(status_code=404, detail="run not found")
-        return JSONResponse(event.to_public_dict())
+        return JSONResponse(
+            sanitize_event_response(event.to_public_dict(), request.headers)
+        )
 
 
 def _register_execution_projection_route(
@@ -570,14 +576,11 @@ def _register_execution_projection_route(
     )
     async def get_execution_event_projection(
         execution_id: str,
+        request: Request,
         principal: ApiPrincipal = Depends(dependencies.auth.require_agents),
     ) -> JSONResponse:
         """Resolve one execution identity to its root event projection."""
-        owner = (
-            principal.user_id
-            or dependencies.context.current_user()
-            or "anonymous"
-        )
+        owner = _req_owner(principal, dependencies)
         run_id = _owned_execution_run_id(execution_id, owner)
         projection = V1ExecutionCompatibilityReader(
             _tasks_db_path()
@@ -585,10 +588,10 @@ def _register_execution_projection_route(
         if projection is None:
             raise HTTPException(status_code=404, detail="resource not found")
         return JSONResponse(
-            {
-                **projection.to_public_dict(),
-                "execution_id": execution_id,
-            }
+            sanitize_event_response(
+                {**projection.to_public_dict(), "execution_id": execution_id},
+                request.headers,
+            )
         )
 
 
@@ -678,8 +681,8 @@ def _register_execution_event_stream_route(
                         current = item.seq
                         yield _sse_frame(
                             event="execution_event",
-                            data=sanitize_stream_event_payload(
-                                item.to_public_dict()
+                            data=sanitize_event_response(
+                                item.to_public_dict(), request.headers
                             ),
                             event_id=item.seq,
                         )
@@ -723,14 +726,11 @@ def _register_run_detail_routes(
     async def get_execution_event_detail(
         execution_id: str,
         event_id: str,
+        request: Request,
         principal: ApiPrincipal = Depends(dependencies.auth.require_agents),
     ) -> JSONResponse:
         """Read one event through its owner-scoped execution binding."""
-        owner = (
-            principal.user_id
-            or dependencies.context.current_user()
-            or "anonymous"
-        )
+        owner = _req_owner(principal, dependencies)
         run_id = _owned_execution_run_id(execution_id, owner)
         event = V1ExecutionCompatibilityReader(_tasks_db_path()).get_event(
             run_id,
@@ -739,7 +739,9 @@ def _register_run_detail_routes(
         )
         if event is None:
             raise HTTPException(status_code=404, detail="resource not found")
-        return JSONResponse(event.to_public_dict())
+        return JSONResponse(
+            sanitize_event_response(event.to_public_dict(), request.headers)
+        )
 
     @app.get("/v1/runs/{run_id}")
     async def get_run(
@@ -753,7 +755,7 @@ def _register_run_detail_routes(
         Default mode strips the raw handler payload from result;
         pass ``debug=true`` to include it.
         """
-        del principal
+        owner = _req_owner(principal, dependencies)
         record = await dependencies.projection.fetch_owner_run(
             run_id, debug=resolve_debug(debug)
         )
@@ -763,8 +765,8 @@ def _register_run_detail_routes(
                     **record,
                     "result": strip_agent_result(record["result"]),
                 }
-            record = sanitize_public_delivery_payload(
-                record, headers=request.headers
+            record = project_http_record_delivery(
+                record, owner=owner, headers=request.headers
             )
         return JSONResponse(record)
 
@@ -775,10 +777,12 @@ def _register_run_detail_routes(
         principal: ApiPrincipal = Depends(dependencies.auth.require_agents),
     ) -> JSONResponse:
         """Begin one owner-scoped archive delivery retry."""
-        del principal
+        owner = _req_owner(principal, dependencies)
         body = await dependencies.projection.retry_owner_delivery(run_id)
         return JSONResponse(
-            sanitize_public_delivery_payload(body, headers=request.headers)
+            project_http_record_delivery(
+                body, owner=owner, headers=request.headers
+            )
         )
 
     @app.post("/v1/runs/{run_id}/cancel")
@@ -890,13 +894,10 @@ def _register_list_route(
 
     @app.get("/v1/runs")
     async def list_runs(
+        request: Request,
         filters: RunFilterQuery = Depends(_build_run_filter_query),
         paging: RunPagingQuery = Depends(_build_run_paging_query),
         principal: ApiPrincipal = Depends(dependencies.auth.require_agents),
-        authorization: str | None = Header(default=None),
-        x_service_token: str | None = Header(
-            default=None, alias="X-Service-Token"
-        ),
     ) -> JSONResponse:
         """List runs with owner-only or service-token-delegated scoping.
 
@@ -917,7 +918,8 @@ def _register_list_route(
         """
         del principal
         is_service = dependencies.context.service_token_valid(
-            authorization, x_service_token
+            request.headers.get("authorization"),
+            request.headers.get("x-service-token"),
         )
         if filters["user_id"] is not None and not is_service:
             raise HTTPException(
@@ -954,7 +956,11 @@ def _register_list_route(
                 body = {
                     **body,
                     "data": [
-                        dependencies.projection.strip_run_result(item)
+                        project_http_record_delivery(
+                            dependencies.projection.strip_run_result(item),
+                            owner=owner,
+                            headers=request.headers,
+                        )
                         for item in data
                     ],
                 }

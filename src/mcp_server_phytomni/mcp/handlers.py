@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any
 
 from mcp.server.lowlevel.server import request_ctx
+from mcp.shared.exceptions import McpError
+from mcp.types import INVALID_PARAMS, ErrorData
 
 from ..agents.analyst.agent import retrieve_plan_submit
 from ..agents.brief_gene.agent import brief_gene_function
@@ -44,6 +46,10 @@ from ..config.defaults import (
     KnowledgeConfig,
     ReviewConfig,
     ServerConfig,
+)
+from ..contracts.genome_delivery import (
+    GenomeDeliveryContractError,
+    classify_active_delivery_controls,
 )
 from ..runtime.request_context import current_request_user
 from ..runtime.submit_recorder import records_submission
@@ -317,6 +323,33 @@ async def handle_data_agent(args: DataAgent) -> HandlerResult:
     return result
 
 
+def _enforce_mcp_delivery_controls(controls: Any) -> None:
+    """Fail closed instead of silently dropping unwired MCP controls."""
+    if controls is None:
+        return
+    raw = (
+        controls.model_dump(exclude_unset=True)
+        if hasattr(controls, "model_dump")
+        else controls
+    )
+    try:
+        active = classify_active_delivery_controls(raw)
+    except GenomeDeliveryContractError as exc:
+        raise McpError(
+            ErrorData(code=INVALID_PARAMS, message=f"Invalid controls: {exc}")
+        ) from exc
+    if not active:
+        return
+    first = active[0]
+    if first.raw_conflicts:
+        msg = f"Conflicting delivery control for {first.action}"
+    elif first.clarification_required or first.ambiguous:
+        msg = f"Delivery control {first.action} requires clarification"
+    else:
+        msg = f"Unsupported delivery control on stdio handler: {first.action}"
+    raise McpError(ErrorData(code=INVALID_PARAMS, message=msg))
+
+
 @records_submission("analyst")
 async def handle_analyst_agent(args: AnalystAgent) -> HandlerResult:
     """Execute AnalystAgent with default runtime configuration.
@@ -328,6 +361,7 @@ async def handle_analyst_agent(args: AnalystAgent) -> HandlerResult:
         AnalystAgent submission envelope dict (task_id + output_dir +
         optional input_fingerprint for the dedup contract).
     """
+    _enforce_mcp_delivery_controls(args.delivery_controls)
     analyst_config = AnalystConfig()
     runtime = load_handler_runtime()
     return await retrieve_plan_submit(
@@ -501,6 +535,7 @@ async def handle_in_silico_research_agent(
         InSilicoResearchAgent submission envelope dict (task_ids dict
         keyed by research goal + shared output_dir).
     """
+    _enforce_mcp_delivery_controls(args.delivery_controls)
     in_silico_config = InSilicoResearchConfig()
     runtime = load_handler_runtime()
     return await in_silico_research(

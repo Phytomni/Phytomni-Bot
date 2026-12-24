@@ -36,11 +36,7 @@ from ..agents.research.input_inventory import (
     validate_research_inventory,
 )
 from ..config.defaults import ApiConfig, ServerConfig
-from ..contracts.genome_delivery import (
-    GenomeDeliveryContractError,
-    sanitize_public_delivery_payload,
-    validate_delivery_controls_arg,
-)
+from ..contracts.genome_delivery import sanitize_public_delivery_payload
 from ..mcp.app import invoke_tool_enveloped, validate_tool_arguments
 from ..mcp.result_formatting import strip_agent_result
 from ..runtime.execution_entrypoint_v2 import (
@@ -68,6 +64,10 @@ from ._c3_channel_hooks import (
     attach_http_recorded_delivery,
     build_http_c3_scope_config,
     http_c3_verification_scope,
+)
+from ._delivery_wiring import (
+    enforce_delivery_controls,
+    sanitize_json_response,
 )
 from .agent_run_pipeline import (
     AgentRunPreflight as _AgentRunPreflight,
@@ -260,21 +260,9 @@ async def execute_native_research_http(**options: Any) -> JSONResponse:
             "dedicated_web" if payload.conversation is not None else "native"
         ),
     )
-    try:
-        validate_delivery_controls_arg(arguments)
-    except GenomeDeliveryContractError as exc:
-        raise SafeApiError(
-            422,
-            exc.code,
-            "Invalid delivery controls.",
-            stage="request_validation",
-            retryable=False,
-        ) from exc
-    prepared = {
-        key: value
-        for key, value in arguments.items()
-        if key not in {"data_list", "obs_file_list", "delivery_controls"}
-    }
+    prepared = enforce_delivery_controls(
+        arguments, drop_keys=("data_list", "obs_file_list")
+    )
     body, status_code = await dependencies.native.invoke_agent_run(
         agent=agent,
         arguments=prepared,
@@ -290,7 +278,9 @@ async def execute_native_research_http(**options: Any) -> JSONResponse:
         research_attachment_bundle=resolve_bundle,
         execution_id=options.get("execution_id"),
     )
-    return JSONResponse(body, status_code=status_code)
+    return sanitize_json_response(
+        JSONResponse(body, status_code=status_code), request.headers
+    )
 
 
 def _opaque_attachment_ids(attachments: Any) -> tuple[str, ...]:

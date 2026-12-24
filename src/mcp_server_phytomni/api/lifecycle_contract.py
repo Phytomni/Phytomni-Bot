@@ -456,6 +456,8 @@ def canonicalize_run_record(
         projected.pop("error", None)
     if canonical.get("degraded_tracking"):
         projected["degraded_tracking"] = True
+    if isinstance(record.get("delivery_view"), Mapping):
+        projected["delivery_view"] = deepcopy(dict(record["delivery_view"]))
     return projected
 
 
@@ -699,6 +701,9 @@ def _canonicalize_result_projection(
     submitted_surface = _project_a2ui_result(result.get("a2ui"))
     if submitted_surface is not None:
         projected["a2ui"] = submitted_surface
+    delivery_view = result.get("delivery_view")
+    if isinstance(delivery_view, Mapping):
+        projected["delivery_view"] = deepcopy(dict(delivery_view))
     return projected
 
 

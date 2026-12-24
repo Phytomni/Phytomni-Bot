@@ -21,7 +21,9 @@ from ...agents.research.input_contracts import ResearchInputFailure
 from ...config.defaults import ServerConfig
 from ...contracts.genome_delivery import (
     Actor,
+    ConsumerNegotiation,
     ControlIntent,
+    GenomeDeliveryContractError,
     RunView,
     parse_control_request,
     project,
@@ -54,6 +56,10 @@ from ...runtime.genome_execution.records import Tx
 from ...runtime.locale import current_effective_locale
 from ...runtime.request_context import current_request_user
 from ...runtime.research_input_store import ResearchAdmissionLookup
+from .._delivery_wiring import (
+    enforce_expert_delivery_controls,
+    sanitize_json_response,
+)
 from ..agent_capabilities import (
     agent_uses_user_query,
     filter_tools_for_attachment_channels,
@@ -306,6 +312,7 @@ class _ExecuteExpertOptions(TypedDict):
     idempotency_key: NotRequired[str | None]
     execution_id: NotRequired[str | None]
     selected_arguments: NotRequired[Mapping[str, Any] | None]
+    headers: NotRequired[Mapping[str, str] | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -394,6 +401,8 @@ def get_pending_continuations_view(
     *,
     owner_id: str,
     conversation_id: str | None = None,
+    headers: Mapping[str, str] | None = None,
+    consumer: ConsumerNegotiation | None = None,
 ) -> dict[str, Any]:
     """Return safe owner-scoped pending continuations without leakage."""
     rows = list_pending_for_conversation(tx, owner_id, conversation_id)
@@ -401,8 +410,15 @@ def get_pending_continuations_view(
         {
             "owner_id": owner_id,
             "items": [project_pending_summary(row) for row in rows],
-        }
+        },
+        headers=headers,
+        consumer=consumer,
     )
+
+
+class _DeliveryGateOptions(TypedDict, total=False):
+    headers: Mapping[str, str] | None
+    consumer: ConsumerNegotiation | None
 
 
 def confirm_pending_continuation_bridge(
@@ -411,20 +427,27 @@ def confirm_pending_continuation_bridge(
     actor_owner: str,
     decision: Decision,
     now: int,
+    **delivery: Unpack[_DeliveryGateOptions],
 ) -> dict[str, Any]:
     """Bridge an authenticated Expert confirmation to ``confirm()``."""
+    headers = delivery.get("headers")
+    consumer = delivery.get("consumer")
     if actor_owner != decision.actor_id:
-        return {
-            "accepted": False,
-            "status_code": 403,
-            "status": "rejected",
-            "linked_tasks": 0,
-            "dispatch_required": False,
-            "first_publications": 0,
-            "auto_rerun": False,
-            "held_processes": 0,
-            "rejection_reasons": ["unauthorized_actor"],
-        }
+        return sanitize_public_delivery_payload(
+            {
+                "accepted": False,
+                "status_code": 403,
+                "status": "rejected",
+                "linked_tasks": 0,
+                "dispatch_required": False,
+                "first_publications": 0,
+                "auto_rerun": False,
+                "held_processes": 0,
+                "rejection_reasons": ["unauthorized_actor"],
+            },
+            headers=headers,
+            consumer=consumer,
+        )
     res = confirm(tx, decision, now)
     code = 200 if res.accepted else (409 if res.conflict else 422)
     if "unauthorized_actor" in res.rejection_reasons:
@@ -456,7 +479,9 @@ def confirm_pending_continuation_bridge(
             "clarify_only_affected": res.clarify_only_affected,
             "unaffected_choices_preserved": res.unaffected_choices_preserved,
             "rejection_reasons": list(res.rejection_reasons),
-        }
+        },
+        headers=headers,
+        consumer=consumer,
     )
 
 
@@ -472,6 +497,25 @@ async def execute_context_expert(
         raise HTTPException(
             status_code=422, detail="expert context requires expert mode"
         )
+    selected_args = options.get("selected_arguments")
+    enforce_expert_delivery_controls(
+        payload,
+        query=envelope.current_message.content,
+        selected_arguments=selected_args,
+    )
+    try:
+        resolve_expert_delivery_intents(
+            selected_args, envelope.current_message.content
+        )
+    except GenomeDeliveryContractError as exc:
+        raise SafeApiError(
+            status_code=422,
+            code=exc.code,
+            message="Invalid delivery controls.",
+            stage="request_validation",
+            retryable=False,
+        ) from exc
+    headers = options.get("headers")
     resolve_http_locale(
         explicit=envelope.current_message.locale,
         accept_language=None,
@@ -495,7 +539,7 @@ async def execute_context_expert(
     if replay is not None:
         response = research.context(replay, envelope)
         if response is not None:
-            return response
+            return sanitize_json_response(response, headers)
     payload = payload.model_copy(
         update={
             "user_query": envelope.current_message.content,
@@ -553,8 +597,9 @@ async def execute_context_expert(
             ),
         )
     )
-    return context_response(
-        prepared, envelope, verify_research=research.verify
+    return sanitize_json_response(
+        context_response(prepared, envelope, verify_research=research.verify),
+        headers,
     )
 
 
