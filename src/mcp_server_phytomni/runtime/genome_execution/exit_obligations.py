@@ -485,7 +485,12 @@ def record_send_unknown(
 
 
 def record_accepted_instance(
-    tx: Tx, dispatch_key: str, platform_job_id: str, instance_id: str
+    tx: Tx,
+    dispatch_key: str,
+    platform_job_id: str,
+    instance_id: str,
+    *,
+    force_cancelled: bool = False,
 ) -> ExitObligation:
     """Bind a job and instance ID, re-locking even on late post-cancel ack."""
     conn = tx.require_writable()
@@ -504,37 +509,41 @@ def record_accepted_instance(
         if is_new_instance
         else current.instance_ids
     )
+    eff_cancelled = current.cancelled or force_cancelled
     next_state = (
         OBLIGATION_STATE_CANCELLING
-        if current.cancelled
+        if eff_cancelled
         else OBLIGATION_STATE_ACCEPTED
     )
     if (
         not is_new_instance
         and current.platform_job_id == job
         and current.state == next_state
+        and current.cancelled == eff_cancelled
         and not current.workspace_unlocked
     ):
         return current
-    reset_flags = is_new_instance or (
-        current.state in TERMINAL_OBLIGATION_STATES
+    flags = (
+        (0, 0, 0)
+        if is_new_instance or (current.state in TERMINAL_OBLIGATION_STATES)
+        else (
+            int(current.writer_exited),
+            int(current.recreate_disabled),
+            int(current.writeback_flushed),
+        )
     )
-    writer_exited = 0 if reset_flags else int(current.writer_exited)
-    recreate_disabled = 0 if reset_flags else int(current.recreate_disabled)
-    writeback_flushed = 0 if reset_flags else int(current.writeback_flushed)
     conn.execute(
         "UPDATE ge_exit_obligations SET platform_job_id = ?, "
-        "instance_ids_json = ?, state = ?, writer_exited = ?, "
-        "recreate_disabled = ?, writeback_flushed = ?, "
+        "instance_ids_json = ?, state = ?, cancelled = ?, "
+        "writer_exited = ?, recreate_disabled = ?, writeback_flushed = ?, "
         "workspace_unlocked = 0, proven_unstarted = 0, "
         "updated_at = MAX(updated_at, ?) WHERE dispatch_key = ?",
         (
             job,
             _encode_instances(merged),
             next_state,
-            writer_exited,
-            recreate_disabled,
-            writeback_flushed,
+            int(eff_cancelled),
+            *flags,
             tx.now,
             current.dispatch_key,
         ),
@@ -688,30 +697,30 @@ def preserve_cancel_obligations_in_conn(
     reason = options.get("reason", "cancel_requested")
     if not table_exists(conn, "ge_exit_obligations"):
         return 0
+    set_clause = (
+        "UPDATE ge_exit_obligations SET cancelled = 1, "
+        "state = CASE WHEN state IN "
+        "('exited_clean', 'released_unstarted') THEN state "
+        "ELSE 'cancelling' END, "
+        "workspace_unlocked = CASE WHEN state IN "
+        "('exited_clean', 'released_unstarted') "
+        "THEN workspace_unlocked ELSE 0 END, "
+        "reason = CASE WHEN state IN "
+        "('exited_clean', 'released_unstarted') "
+        "THEN reason ELSE COALESCE(?, reason) END, "
+        "updated_at = MAX(updated_at, ?) "
+    )
     if child_id is None:
         cursor = conn.execute(
-            "UPDATE ge_exit_obligations SET cancelled = 1, "
-            "state = CASE WHEN state IN "
-            "('exited_clean', 'released_unstarted') THEN state "
-            "ELSE 'cancelling' END, "
-            "workspace_unlocked = CASE WHEN state IN "
-            "('exited_clean', 'released_unstarted') "
-            "THEN workspace_unlocked ELSE 0 END, "
-            "reason = COALESCE(?, reason), "
-            "updated_at = MAX(updated_at, ?) "
-            "WHERE owner_id = ? AND (parent_id = ? OR run_id = ?) "
-            "AND state NOT IN ('exited_clean', 'released_unstarted')",
+            set_clause
+            + "WHERE owner_id = ? AND (parent_id = ? OR run_id = ?)",
             (reason, ts, owner_id, parent_id, parent_id),
         )
     else:
         cursor = conn.execute(
-            "UPDATE ge_exit_obligations SET cancelled = 1, "
-            "state = 'cancelling', workspace_unlocked = 0, "
-            "reason = COALESCE(?, reason), "
-            "updated_at = MAX(updated_at, ?) "
-            "WHERE owner_id = ? AND (parent_id = ? OR run_id = ?) "
-            "AND child_id = ? "
-            "AND state NOT IN ('exited_clean', 'released_unstarted')",
+            set_clause
+            + "WHERE owner_id = ? AND (parent_id = ? OR run_id = ?) "
+            "AND child_id = ?",
             (reason, ts, owner_id, parent_id, parent_id, child_id),
         )
     return cursor.rowcount
@@ -730,10 +739,17 @@ def preserve_cancel_for_dispatch_in_conn(
         return 0
     cursor = conn.execute(
         "UPDATE ge_exit_obligations SET cancelled = 1, "
-        "state = 'cancelling', workspace_unlocked = 0, "
-        "reason = COALESCE(?, reason), updated_at = MAX(updated_at, ?) "
-        "WHERE dispatch_key = ? AND run_id = ? "
-        "AND state NOT IN ('exited_clean', 'released_unstarted')",
+        "state = CASE WHEN state IN "
+        "('exited_clean', 'released_unstarted') THEN state "
+        "ELSE 'cancelling' END, "
+        "workspace_unlocked = CASE WHEN state IN "
+        "('exited_clean', 'released_unstarted') "
+        "THEN workspace_unlocked ELSE 0 END, "
+        "reason = CASE WHEN state IN "
+        "('exited_clean', 'released_unstarted') "
+        "THEN reason ELSE COALESCE(?, reason) END, "
+        "updated_at = MAX(updated_at, ?) "
+        "WHERE dispatch_key = ? AND run_id = ?",
         (reason, max(0, int(now)), dispatch_key, run_id),
     )
     return cursor.rowcount
@@ -769,11 +785,33 @@ def record_obligation_accepted_in_conn(
     """Attach an accepted remote job ID without clearing cancel state."""
     if not table_exists(conn, "ge_exit_obligations"):
         return 0
+    existing = conn.execute(
+        "SELECT platform_job_id FROM ge_exit_obligations "
+        "WHERE dispatch_key = ?",
+        (dispatch_key,),
+    ).fetchone()
+    if existing is None:
+        return 0
+    if existing[0] is not None and str(existing[0]) != platform_job_id:
+        raise LedgerError(
+            "exit_obligation_job_conflict",
+            f"dispatch_key {dispatch_key} already bound to {existing[0]}",
+        )
+    terminal = "('exited_clean', 'released_unstarted')"
     cursor = conn.execute(
         "UPDATE ge_exit_obligations SET "
         "platform_job_id = COALESCE(platform_job_id, ?), "
         "state = CASE WHEN cancelled = 1 THEN 'cancelling' ELSE 'accepted' "
-        "END, workspace_unlocked = 0, updated_at = MAX(updated_at, ?) "
+        "END, "
+        f"writer_exited = CASE WHEN state IN {terminal} THEN 0 "
+        "ELSE writer_exited END, "
+        f"recreate_disabled = CASE WHEN state IN {terminal} THEN 0 "
+        "ELSE recreate_disabled END, "
+        f"writeback_flushed = CASE WHEN state IN {terminal} THEN 0 "
+        "ELSE writeback_flushed END, "
+        f"proven_unstarted = CASE WHEN state IN {terminal} THEN 0 "
+        "ELSE proven_unstarted END, "
+        "workspace_unlocked = 0, updated_at = MAX(updated_at, ?) "
         "WHERE dispatch_key = ? "
         "AND (platform_job_id IS NULL OR platform_job_id = ?)",
         (platform_job_id, max(0, int(now)), dispatch_key, platform_job_id),
@@ -782,16 +820,27 @@ def record_obligation_accepted_in_conn(
 
 
 def obligation_blocks_dispatch_in_conn(
-    conn: sqlite3.Connection, *, dispatch_key: str, run_id: str
+    conn: sqlite3.Connection,
+    *,
+    dispatch_key: str,
+    run_id: str,
+    for_relaunch: bool = False,
 ) -> bool:
     """Return True if a durable obligation cancels or blocks dispatch."""
     if not table_exists(conn, "ge_exit_obligations"):
         return False
-    row = conn.execute(
+    sql = (
         "SELECT 1 FROM ge_exit_obligations WHERE dispatch_key = ? "
-        "AND run_id = ? AND (cancelled = 1 OR state = 'cancelling') LIMIT 1",
-        (dispatch_key, run_id),
-    ).fetchone()
+        "AND run_id = ? AND (cancelled = 1 "
+        "OR state NOT IN ('exited_clean', 'released_unstarted') "
+        "OR workspace_unlocked = 0) LIMIT 1"
+        if for_relaunch
+        else "SELECT 1 FROM ge_exit_obligations WHERE dispatch_key = ? "
+        "AND run_id = ? AND (cancelled = 1 "
+        "OR state IN ('dispatched_unknown', 'accepted', 'cancelling')) "
+        "LIMIT 1"
+    )
+    row = conn.execute(sql, (dispatch_key, run_id)).fetchone()
     return row is not None
 
 

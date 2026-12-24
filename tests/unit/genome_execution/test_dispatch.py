@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -49,6 +49,7 @@ from mcp_server_phytomni.runtime.genome_execution import LedgerError
 from mcp_server_phytomni.runtime.genome_execution.dispatch import (
     CONTROLLER_BOT,
     CONTROLLER_NATIVE,
+    BotControllerProof,
     DispatchClaimOptions,
     cancel_dispatch,
     claim,
@@ -137,11 +138,16 @@ def _verify_late_ack_and_settlement(
 
 
 def _dispatch_unknown_and_cancel(
-    env: Any, ledger: Any, bundle: tuple[StartKey, Any, Any]
+    env: Any,
+    ledger: Any,
+    bundle: tuple[StartKey, Any, Any],
+    submit: Any,
 ) -> int:
     with ledger.transaction() as tx:
         dispatched = claim_bot(tx, bundle)
     assert dispatched.allowed is True
+    with pytest.raises(httpx.ReadError, match="dropped after remote create"):
+        submit(dispatched)
     with ledger.transaction() as tx:
         mark_dispatch_unknown(
             tx, bundle[0].dispatch_key, reason="lost_ack_after_send"
@@ -152,32 +158,48 @@ def _dispatch_unknown_and_cancel(
     return dispatched.active_controllers
 
 
+def _check_restart_state(restarted: Any, start: StartKey) -> Any:
+    with restarted.transaction(readonly=True) as tx:
+        plan = recover_pending_work(tx)
+        cancelled_restart = get_exit_obligation(tx, start.dispatch_key)
+        assert start in pending_exits(tx)
+    assert start.dispatch_key not in plan.active_outbox_keys
+    assert start.dispatch_key in plan.cancelled_never_redispatch_keys
+    assert cancelled_restart is not None
+    return cancelled_restart
+
+
 def test_dispatch_boundary(tmp_path: Path) -> None:
     """Lost-ack send plus cancel and restart never resubmits or unlocks W."""
     env = new_env(tmp_path)
     bundle = reserve_initial(env, open_ledger(env.db_path, env.clock))
+    stats: dict[str, Any] = {"posts": 0, "after_lost": 0, "jobs": []}
+
+    def fake_submit(claimed: Any) -> None:
+        if not claimed.allowed:
+            return
+        if stats["jobs"]:
+            stats["after_lost"] += 1
+        stats["posts"] += 1
+        stats["jobs"].append(f"job-{stats['posts']}")
+        raise httpx.ReadError("dropped after remote create")
+
     active_controllers = _dispatch_unknown_and_cancel(
-        env, open_ledger(env.db_path, env.clock), bundle
+        env, open_ledger(env.db_path, env.clock), bundle, fake_submit
     )
-    provider_create_posts = 1
-
     restarted = open_ledger(env.db_path, env.clock)
-    with restarted.transaction(readonly=True) as tx:
-        plan = recover_pending_work(tx)
-        cancelled_restart = get_exit_obligation(tx, bundle[0].dispatch_key)
-        assert bundle[0] in pending_exits(tx)
-    assert bundle[0].dispatch_key not in plan.active_outbox_keys
-    assert bundle[0].dispatch_key in plan.cancelled_never_redispatch_keys
-    assert cancelled_restart is not None
-
+    cancelled_restart = _check_restart_state(restarted, bundle[0])
     with restarted.transaction() as tx:
-        sends_after_lost_ack = 1 if claim_bot(tx, bundle).allowed else 0
+        fake_submit(claim_bot(tx, bundle))
     writable_after_exit, late_retry = _verify_late_ack_and_settlement(
         env, restarted, bundle[0], bundle[1]
     )
+    sends_after_lost_ack = stats["after_lost"]
+    provider_create_posts = stats["posts"]
 
     assert active_controllers == 1
     assert sends_after_lost_ack == 0 and provider_create_posts == 1
+    assert len(stats["jobs"]) == 1
     assert cancelled_restart.exit_due and not cancelled_restart.unlocked
     assert not writable_after_exit and not late_retry.allowed
 
@@ -232,18 +254,26 @@ async def test_relay_client_create_is_single_shot_others_still_retry(
         max_retries=2,
         retriable_codes=(503,),
     )
-    outbound_runtime.transport.enqueue(status=503, content=b'{"e":"temp"}')
-    outbound_runtime.transport.enqueue(status=201, content=b'{"id":"dup"}')
-    with pytest.raises(McpError):
-        await client.post_json(
-            "analysis/tasks",
-            {"name": "job"},
-            pool=OutboundPoolName.ANALYSIS_CONTROL,
-            options=rc.RelayRequestOptions(
-                message="submit failed", max_retries=5
-            ),
-        )
-    assert len(outbound_runtime.transport.requests) == 1
+    for route in (
+        "analysis/tasks",
+        "analysis//tasks",
+        "analysis/tasks#frag",
+        "analysis/tasks?x=1",
+    ):
+        outbound_runtime.transport.requests.clear()
+        outbound_runtime.transport.responses.clear()
+        outbound_runtime.transport.enqueue(status=503, content=b'{"e":"temp"}')
+        outbound_runtime.transport.enqueue(status=201, content=b'{"id":"dup"}')
+        with pytest.raises(McpError):
+            await client.post_json(
+                route,
+                {"name": "job"},
+                pool=OutboundPoolName.ANALYSIS_CONTROL,
+                options=rc.RelayRequestOptions(
+                    message="submit failed", max_retries=5
+                ),
+            )
+        assert len(outbound_runtime.transport.requests) == 1
     outbound_runtime.transport.responses.clear()
 
     outbound_runtime.transport.requests.clear()
@@ -568,3 +598,49 @@ def test_r1_queued_correction_race_classification() -> None:
         )
         == "post_correction_anomalous_accept_withdraw"
     )
+
+
+def test_dual_controller_and_strict_binding_guards(tmp_path: Path) -> None:
+    """Reject dual proofs regardless of mode, non-bool flags, and None keys."""
+    env = new_env(tmp_path)
+    ledger = open_ledger(env.db_path, env.clock)
+    s1, t1, p1 = reserve_initial(
+        env, ledger, InitialSpec(child_id="child-h", dispatch_key="disp-h1")
+    )
+    with ledger.transaction() as tx:
+        for mode, bot_proof in (
+            (CONTROLLER_BOT, BOT_INITIAL),
+            (
+                CONTROLLER_NATIVE,
+                BOT_INITIAL._replace(native_auto_retry_disabled=False),
+            ),
+        ):
+            opts = DispatchClaimOptions(
+                start_key=s1,
+                controller_mode=mode,
+                native_proof=NATIVE_OK,
+                bot_proof=bot_proof,
+            )
+            res = claim(tx, t1, p1, options=opts)
+            assert not res.allowed
+            assert "dual_controller_rejected" in res.rejection_reasons
+        for bad_silence in (cast(Any, None), cast(Any, "no")):
+            bad_bot = BotControllerProof(
+                native_auto_retry_disabled=True,
+                silence_only_inferred=bad_silence,
+            )
+            res = claim(
+                tx,
+                t1,
+                p1,
+                options=DispatchClaimOptions(start_key=s1, bot_proof=bad_bot),
+            )
+            assert not res.allowed
+            assert "silence_not_exit_proof" in res.rejection_reasons
+        opts = DispatchClaimOptions(start_key=s1, bot_proof=BOT_INITIAL)
+        res = claim(tx, t1, p1._replace(generation=None), options=opts)
+        assert not res.allowed
+        assert "dispatch_key_generation_mismatch" in res.rejection_reasons
+        res = claim(tx, t1, p1._replace(start=None), options=opts)
+        assert not res.allowed
+        assert "permit_start_key_mismatch" in res.rejection_reasons

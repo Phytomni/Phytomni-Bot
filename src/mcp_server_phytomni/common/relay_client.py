@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from mcp.shared.exceptions import McpError
 from mcp.types import INTERNAL_ERROR, ErrorData
@@ -194,7 +194,9 @@ class RelayClient:
         relay_path = request.url.removeprefix(
             f"{self.base_url}/{_RELAY_PREFIX}/"
         )
-        route_parts = relay_path.split("?", 1)[0].strip("/").split("/")
+        route_parts = [
+            part for part in urlsplit(relay_path).path.split("/") if part
+        ]
         effective_retries = (
             0
             if request.method.upper() == "POST"

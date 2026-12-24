@@ -135,13 +135,13 @@ def _select_controller_mode(
         return None
     has_native = opts.native_proof is not None
     has_bot = opts.bot_proof is not None
+    if has_native and has_bot:
+        reasons.append("dual_controller_rejected")
+        return None
     if opts.controller_mode is not None:
         if opts.controller_mode in CONTROLLER_MODES:
             return opts.controller_mode
         reasons.append("invalid_controller_mode")
-        return None
-    if has_native and has_bot:
-        reasons.append("dual_controller_rejected")
         return None
     if has_native or has_bot:
         return CONTROLLER_NATIVE if has_native else CONTROLLER_BOT
@@ -154,12 +154,6 @@ def _validate_native_proof(
 ) -> str | None:
     if opts.native_proof is None:
         reasons.append("missing_native_controller_proof")
-        return None
-    if (
-        opts.bot_proof is not None
-        and opts.bot_proof.native_auto_retry_disabled is True
-    ):
-        reasons.append("contradictory_controller_proofs")
         return None
     missing = opts.native_proof.missing_reasons
     if missing:
@@ -185,7 +179,7 @@ def _arbitrate_controller(
 def _validate_bot_proof(
     proof: BotControllerProof, attempt_seq: int, reasons: list[str]
 ) -> str | None:
-    if proof.silence_only_inferred is True:
+    if proof.silence_only_inferred is not False:
         reasons.append("silence_not_exit_proof")
     if proof.native_auto_retry_disabled is not True:
         reasons.append("native_auto_retry_not_disabled")
@@ -256,10 +250,7 @@ def _check_start_bindings(
         and start_key.attempt_seq != ticket.attempt_seq
     ):
         reasons.append("dispatch_key_seq_mismatch")
-    if (
-        permit.generation is not None
-        and start_key.generation != permit.generation
-    ):
+    if permit.generation is None or start_key.generation != permit.generation:
         reasons.append("dispatch_key_generation_mismatch")
     if start_key.generation < active_gen:
         reasons.append("stale_generation")
@@ -286,7 +277,7 @@ def _check_claim_basics(
         reasons.append("permit_expired")
     if not isinstance(start_key, StartKey):
         reasons.append("missing_start_key")
-    elif permit.start is not None and start_key != permit.start:
+    elif permit.start is None or start_key != permit.start:
         reasons.append("permit_start_key_mismatch")
     try:
         parent = get_parent(tx, ticket.parent_id, ticket.owner_id)
@@ -634,15 +625,18 @@ def confirm_dispatch_accepted(
     row = _require_dispatch_row(conn, dispatch_key)
     key, token, state = str(row[0]), str(row[14]), str(row[17])
     confirm_intent(tx, token, platform_job_id, now=tx.now)
-    obligation = record_accepted_instance(
-        tx, key, platform_job_id, instance_id
-    )
     control = fetch_control(conn, str(row[1]), str(row[2]), str(row[3]))
+    force_cancelled = control.cancelled or state == OBLIGATION_STATE_CANCELLING
+    obligation = record_accepted_instance(
+        tx,
+        key,
+        platform_job_id,
+        instance_id,
+        force_cancelled=force_cancelled,
+    )
     next_state = (
         OBLIGATION_STATE_CANCELLING
-        if control.cancelled
-        or obligation.cancelled
-        or state == OBLIGATION_STATE_CANCELLING
+        if force_cancelled or obligation.cancelled
         else OBLIGATION_STATE_ACCEPTED
     )
     conn.execute(

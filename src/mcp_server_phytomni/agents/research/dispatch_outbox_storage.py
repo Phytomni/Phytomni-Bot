@@ -663,6 +663,7 @@ def relaunch_row(request: RelaunchRequest) -> bool:
             connection,
             dispatch_key=_effective_dispatch_key(record),
             run_id=record.run_id,
+            for_relaunch=True,
         ):
             return False
         changed = connection.execute(

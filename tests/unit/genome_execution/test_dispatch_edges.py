@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from tests.support.research_fakes import persist_research_resolution
 from tests.unit.genome_execution._dispatch_helpers import (
     BOT_INITIAL,
     NATIVE_OK,
@@ -24,6 +25,7 @@ from tests.unit.genome_execution._dispatch_helpers import (
     reserve_retry,
     settle_clean,
 )
+from tests.unit.genome_execution.test_resources import _add_parent, _policy
 from tests.unit.test_research_dispatch_outbox import (
     _authority_verifier,
     _plan,
@@ -31,6 +33,9 @@ from tests.unit.test_research_dispatch_outbox import (
     _store,
 )
 
+from mcp_server_phytomni.agents.research import (
+    dispatch_outbox as outbox_mod,
+)
 from mcp_server_phytomni.agents.research import (
     dispatch_outbox_storage as outbox_storage,
 )
@@ -58,13 +63,16 @@ from mcp_server_phytomni.runtime.genome_execution.dispatch import (
     settle_dispatch_exit,
 )
 from mcp_server_phytomni.runtime.genome_execution.exit_obligations import (
+    OBLIGATION_STATE_ACCEPTED,
     OBLIGATION_STATE_CANCELLING,
+    OBLIGATION_STATE_EXITED_CLEAN,
     OBLIGATION_STATE_RELEASED_UNSTARTED,
     OBLIGATION_STATE_UNKNOWN,
     confirm_exit_and_flush,
     get_exit_obligation,
     pending_exits,
     record_accepted_instance,
+    record_obligation_accepted_in_conn,
     record_send_unknown,
     register_exit_obligation,
 )
@@ -72,8 +80,10 @@ from mcp_server_phytomni.runtime.genome_execution.resources import (
     confirm_start,
 )
 from mcp_server_phytomni.runtime.research_input_store import (
+    ResearchInputStore,
     cancel_research_run,
 )
+from mcp_server_phytomni.runtime.run_registry import RunRegistry, RunSpec
 from mcp_server_phytomni.runtime.sqlite import sqlite_transaction
 from mcp_server_phytomni.storage.path_policy import StartKey
 
@@ -426,3 +436,255 @@ def test_controller_switch_and_retry_exit_proof_guards(
         )
         with pytest.raises(LedgerError):
             confirm_exit_and_flush(tx, s2.dispatch_key, proven_unstarted=True)
+
+
+def test_cancel_research_run_blocks_sibling_under_admitted_parent(
+    tmp_path: Path,
+) -> None:
+    """cancel_research_run(run_id) cancels controls keyed by gep-<hash>."""
+    database = str(tmp_path / "research.db")
+    clock = new_env(tmp_path / "clock").clock
+    ledger = open_ledger(Path(database), clock)
+    pol = _policy()
+    parent_id, run_id = _add_parent(ledger, pol, "req-admitted", lock=True)
+    assert parent_id.startswith("gep-") and parent_id != run_id
+    RunRegistry(database).create_run(
+        RunSpec(
+            run_id=run_id, user_id="owner-a", agent="research", origin="api"
+        )
+    )
+    store = ResearchInputStore(database)
+    persist_research_resolution(store, run_id, query_length=5)
+    env_stub = new_env(tmp_path / "stub", "req-stub")._replace(
+        db_path=Path(database),
+        clock=clock,
+        parent_id=parent_id,
+        run_id=run_id,
+        policy=pol,
+    )
+    b1 = reserve_initial(
+        env_stub, ledger, InitialSpec(child_id="c1", dispatch_key="disp-ad-c1")
+    )
+    with ledger.transaction() as tx:
+        assert claim_bot(tx, b1).allowed
+    with sqlite_transaction(database) as conn:
+        rev_row = conn.execute(
+            "SELECT revision FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+    assert rev_row is not None
+    cancel_research_run(store, run_id, "owner-a", int(rev_row[0]))
+
+    b2 = reserve_initial(
+        env_stub, ledger, InitialSpec(child_id="c2", dispatch_key="disp-ad-c2")
+    )
+    with ledger.transaction() as tx:
+        blocked = claim_bot(tx, b2)
+    assert not blocked.allowed
+    assert "child_cancelled" in blocked.rejection_reasons
+
+
+def test_late_outbox_accept_resets_terminal_flags_and_rejects_conflict(
+    tmp_path: Path,
+) -> None:
+    """Outbox late accept clears terminal flags and enforces job conflict."""
+    env = new_env(tmp_path)
+    ledger = open_ledger(env.db_path, env.clock)
+    s_ex = StartKey("owner-a", env.run_id, "c-ex", 1, 1, "disp-late-ex")
+    s_un = StartKey("owner-a", env.run_id, "c-un", 1, 1, "disp-late-un")
+    with ledger.transaction() as tx:
+        register_exit_obligation(tx, s_ex, parent_id=env.parent_id)
+        confirm_exit_and_flush(
+            tx,
+            s_ex.dispatch_key,
+            writer_exited=True,
+            recreate_disabled=True,
+            writeback_flushed=True,
+        )
+        register_exit_obligation(tx, s_un, parent_id=env.parent_id)
+        confirm_exit_and_flush(tx, s_un.dispatch_key, proven_unstarted=True)
+
+    with sqlite_transaction(env.db_path) as conn:
+        assert (
+            record_obligation_accepted_in_conn(
+                conn,
+                dispatch_key=s_ex.dispatch_key,
+                platform_job_id="job-late-ex",
+                now=env.clock.now_epoch() + 1,
+            )
+            == 1
+        )
+        assert (
+            record_obligation_accepted_in_conn(
+                conn,
+                dispatch_key=s_un.dispatch_key,
+                platform_job_id="job-late-un",
+                now=env.clock.now_epoch() + 1,
+            )
+            == 1
+        )
+        with pytest.raises(LedgerError) as exc_info:
+            record_obligation_accepted_in_conn(
+                conn,
+                dispatch_key=s_ex.dispatch_key,
+                platform_job_id="job-conflict",
+                now=env.clock.now_epoch() + 2,
+            )
+        assert exc_info.value.code == "exit_obligation_job_conflict"
+
+    with ledger.transaction() as tx:
+        for key in (s_ex.dispatch_key, s_un.dispatch_key):
+            ob = get_exit_obligation(tx, key)
+            assert ob is not None
+            assert ob.state == OBLIGATION_STATE_ACCEPTED
+            assert not ob.unlocked
+            assert not ob.writer_exited and not ob.recreate_disabled
+            assert not ob.writeback_flushed and not ob.proven_unstarted
+            bare = confirm_exit_and_flush(tx, key)
+            assert bare.state == OBLIGATION_STATE_ACCEPTED
+            assert not bare.unlocked
+
+
+def _assert_outbox_blocked_by_obligation(
+    outbox: ResearchDispatchOutbox,
+    sql: outbox_storage.SqlContext,
+    dispatch_id: str,
+    now_iso: str,
+) -> None:
+    db_path = outbox.store.db_path
+    with sqlite_transaction(db_path) as conn:
+        conn.execute(
+            "UPDATE research_dispatch_outbox SET state='pending', "
+            "lease_owner=NULL, lease_expires_at=NULL WHERE outbox_id=?",
+            (dispatch_id,),
+        )
+    assert outbox.claim(dispatch_id, "worker-2") is None
+    with sqlite_transaction(db_path) as conn:
+        conn.execute(
+            "UPDATE research_dispatch_outbox SET state='leased', "
+            "lease_owner='worker-2', "
+            "lease_expires_at='2099-01-01T00:00:00Z' WHERE outbox_id=?",
+            (dispatch_id,),
+        )
+    assert not outbox_storage.mark_sent(
+        outbox_storage.SentRequest(
+            sql=sql,
+            record=outbox.load(dispatch_id),
+            owner="worker-2",
+            now_iso=now_iso,
+            expiry="2099-01-01T00:00:00Z",
+        )
+    )
+    with sqlite_transaction(db_path) as conn:
+        conn.execute(
+            "UPDATE research_dispatch_outbox SET state='accepted', "
+            "lease_owner=NULL, lease_expires_at=NULL WHERE outbox_id=?",
+            (dispatch_id,),
+        )
+    assert not outbox_storage.relaunch_row(
+        outbox_storage.RelaunchRequest(
+            sql=sql,
+            record=outbox.load(dispatch_id),
+            task_id="job-r2",
+            now_iso=now_iso,
+        )
+    )
+
+
+def test_unresolved_obligations_block_outbox_claim_send_and_relaunch(
+    tmp_path: Path,
+) -> None:
+    """Block claim/send on unknown/accepted; block relaunch while locked."""
+    store = _store(tmp_path)
+    outbox = ResearchDispatchOutbox(
+        store, authority_verifier=_authority_verifier
+    )
+    rec = persist_plan_and_outbox(store, "run-1", 0, _prepared(), _plan(1))[0]
+    key = "disp-blk-c0-a1-g1"
+    _link_outbox_key(store, rec.dispatch_id, key)
+    clock = new_env(tmp_path / "clk").clock
+    ledger = open_ledger(Path(store.db_path), clock)
+    with ledger.transaction() as tx:
+        register_exit_obligation(
+            tx,
+            StartKey("owner", "run-1", "child-0", 1, 1, key),
+            parent_id="run-1",
+        )
+    sql = outbox_storage.SqlContext(
+        store.db_path,
+        "SELECT * FROM research_dispatch_outbox WHERE outbox_id = ?",
+        getattr(outbox_mod, "_parent_live_sql")(),
+    )
+    now_iso = clock.now_utc().isoformat()
+    with sqlite_transaction(store.db_path) as conn:
+        conn.execute(
+            "UPDATE research_dispatch_outbox SET state='accepted' "
+            "WHERE outbox_id=?",
+            (rec.dispatch_id,),
+        )
+    assert not outbox_storage.relaunch_row(
+        outbox_storage.RelaunchRequest(
+            sql=sql,
+            record=outbox.load(rec.dispatch_id),
+            task_id="job-relaunch",
+            now_iso=now_iso,
+        )
+    )
+    with sqlite_transaction(store.db_path) as conn:
+        conn.execute(
+            "UPDATE research_dispatch_outbox SET state='pending' "
+            "WHERE outbox_id=?",
+            (rec.dispatch_id,),
+        )
+    claimed = outbox.claim(rec.dispatch_id, "worker-pre")
+    assert claimed is not None
+    assert outbox_storage.mark_sent(
+        outbox_storage.SentRequest(
+            sql=sql,
+            record=claimed,
+            owner="worker-pre",
+            now_iso=now_iso,
+            expiry="2099-01-01T00:00:00Z",
+        )
+    )
+    for state_fn in (
+        lambda tx: record_send_unknown(tx, key, reason="lost_ack"),
+        lambda tx: record_accepted_instance(tx, key, "job-1", "inst-1"),
+    ):
+        with ledger.transaction() as tx:
+            state_fn(tx)
+        _assert_outbox_blocked_by_obligation(
+            outbox, sql, rec.dispatch_id, now_iso
+        )
+
+
+def test_cancel_after_exited_clean_then_late_instance_stays_coherent(
+    tmp_path: Path,
+) -> None:
+    """Cancel after clean exit keeps settled state until late instance."""
+    env = new_env(tmp_path)
+    ledger = open_ledger(env.db_path, env.clock)
+    s1, t1, p1 = reserve_initial(
+        env, ledger, InitialSpec(child_id="child-co", dispatch_key="disp-co1")
+    )
+    with ledger.transaction() as tx:
+        assert claim_bot(tx, (s1, t1, p1)).allowed
+        confirm_dispatch_accepted(tx, s1.dispatch_key, "job-co1", "inst-1")
+        settle_clean(tx, s1.dispatch_key)
+        cancel_dispatch(tx, "owner-a", env.parent_id, child_id="child-co")
+        after_cancel = get_exit_obligation(tx, s1.dispatch_key)
+        assert after_cancel is not None
+        assert after_cancel.state == OBLIGATION_STATE_EXITED_CLEAN
+        assert after_cancel.unlocked and after_cancel.cancelled
+
+        late = confirm_dispatch_accepted(
+            tx, s1.dispatch_key, "job-co1", "inst-2"
+        )
+        ob_late = get_exit_obligation(tx, s1.dispatch_key)
+        assert late.state == OBLIGATION_STATE_CANCELLING
+        assert ob_late is not None
+        assert ob_late.state == OBLIGATION_STATE_CANCELLING
+        assert ob_late.cancelled and not ob_late.unlocked
+        assert not ob_late.writer_exited and not ob_late.recreate_disabled
+        assert not ob_late.writeback_flushed
+        assert not is_workspace_writable(tx, s1.dispatch_key)
+        assert s1 in pending_exits(tx)

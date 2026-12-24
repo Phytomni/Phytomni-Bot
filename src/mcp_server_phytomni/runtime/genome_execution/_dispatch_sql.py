@@ -421,6 +421,36 @@ def bump_control_flag(
     return active_gen
 
 
+def _matching_parent_ids(
+    conn: sqlite3.Connection, owner_id: str, parent_id: str
+) -> tuple[str, ...]:
+    """Collect every parent_id matching ``parent_id`` or ``run_id``."""
+    matched = {parent_id}
+    queries = (
+        (
+            "ge_parents",
+            "SELECT DISTINCT parent_id FROM ge_parents "
+            "WHERE owner_id = ? AND (parent_id = ? OR run_id = ?)",
+        ),
+        (
+            "ge_dispatches",
+            "SELECT DISTINCT parent_id FROM ge_dispatches "
+            "WHERE owner_id = ? AND (parent_id = ? OR run_id = ?)",
+        ),
+        (
+            "ge_exit_obligations",
+            "SELECT DISTINCT parent_id FROM ge_exit_obligations "
+            "WHERE owner_id = ? AND (parent_id = ? OR run_id = ?)",
+        ),
+    )
+    for table_name, sql in queries:
+        if table_exists(conn, table_name):
+            for row in conn.execute(sql, (owner_id, parent_id, parent_id)):
+                if row[0]:
+                    matched.add(str(row[0]))
+    return tuple(sorted(matched))
+
+
 def cancel_dispatch_in_conn(
     conn: sqlite3.Connection,
     *,
@@ -435,12 +465,14 @@ def cancel_dispatch_in_conn(
     active_gen = 0
     cancelled_rows = 0
     if table_exists(conn, "ge_dispatch_controls"):
-        active_gen = bump_control_flag(
-            conn,
-            ControlScope(owner_id, parent_id, child_id),
-            is_cancel=True,
-            now=ts,
-        )
+        for target_parent in _matching_parent_ids(conn, owner_id, parent_id):
+            bumped = bump_control_flag(
+                conn,
+                ControlScope(owner_id, target_parent, child_id),
+                is_cancel=True,
+                now=ts,
+            )
+            active_gen = max(active_gen, bumped)
     if table_exists(conn, "ge_dispatches"):
         if child_id is None:
             cursor = conn.execute(
