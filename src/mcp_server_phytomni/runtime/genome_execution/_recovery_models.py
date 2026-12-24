@@ -110,6 +110,7 @@ class Event(NamedTuple):
     linked_late: bool = False
     proven_non_effective: bool = False
     delivery_index: int | None = None
+    expected_maintenance_generation: int | None = None
 
 
 class Receipt(NamedTuple):

@@ -428,3 +428,11 @@ The progress event's fields (`kind`, `phase`, `current`, `total`,
 particular, `phase` describes work within a running task; it is not a
 task lifecycle state. An A2A adapter must derive `TaskState` separately
 and may carry these progress fields in status metadata.
+
+## Isolated Execution Delivery Boundary (Candidate, Default-Off)
+
+Public MCP tool schemas omit internal execution-isolation fields (such as
+prebind proofs, workspace paths, capability tokens, lease tokens, and
+maintenance generations). The opt-in `genome-delivery` contract remains
+**disabled by default** pending live verification and cross-repo sign-off; see
+the [acceptance index](../contracts/genome-execution/acceptance.md).

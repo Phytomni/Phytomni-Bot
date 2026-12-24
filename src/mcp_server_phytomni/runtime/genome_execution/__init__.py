@@ -38,6 +38,27 @@ from .capacity import Allocation, Demand, allocate
 from .continuation import Continuation, Decision, confirm
 from .coordinator import Intent, authorize
 from .corrections import Affected, Correction, correct
+from .cutover import (
+    OFFLINE_A20_STATUS,
+    OFFLINE_ACCEPTANCE_INDEX,
+    CandidateFreeze,
+    CandidateInputs,
+    MaintenanceFenceState,
+    SignOffStatus,
+    advance_generation,
+    check_switch_readiness,
+    drain,
+    evaluate_candidate_freeze,
+    evaluate_offline_index,
+    fence,
+    init_maintenance_fence,
+    rehearse_retirement_negative,
+    switch,
+    validate_offline_index,
+)
+from .cutover import (
+    Receipt as CutoverReceipt,
+)
 from .dispatch import (
     CONTROLLER_BOT,
     CONTROLLER_MODES,
@@ -832,6 +853,23 @@ __all__ = [
     "validate_projection_integrity",
     "validate_relay_timeout_body",
     "validate_upgrade_evidence",
+    "OFFLINE_A20_STATUS",
+    "OFFLINE_ACCEPTANCE_INDEX",
+    "CandidateFreeze",
+    "CandidateInputs",
+    "CutoverReceipt",
+    "MaintenanceFenceState",
+    "SignOffStatus",
+    "advance_generation",
+    "check_switch_readiness",
+    "drain",
+    "evaluate_candidate_freeze",
+    "evaluate_offline_index",
+    "fence",
+    "init_maintenance_fence",
+    "rehearse_retirement_negative",
+    "switch",
+    "validate_offline_index",
     "verify_prebind_proof",
     "verify_relay_prebind_request",
     "verify_restore",

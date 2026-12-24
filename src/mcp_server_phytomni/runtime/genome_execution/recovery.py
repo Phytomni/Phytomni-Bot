@@ -11,6 +11,7 @@ fencing, reconciles effective state before debiting, and gates retries.
 
 from __future__ import annotations
 
+from ._cutover_fence import check_persisted_fence
 from ._outcomes_models import (
     ORDER_ACTION_RECEIPT,
     ORDER_DECISION_INTERCEPT_ORIGINAL,
@@ -435,9 +436,9 @@ def _run_publish_or_late(
     )
 
 
-def _reconcile_publish(event: Event, now: int) -> Receipt:
-    req = build_open_request(event)
-    pub_key = derive_key_for_event(event)
+def _check_publish_preflight(
+    event: Event, req: TargetOpenRequest | None, pub_key: str | None
+) -> Receipt | None:
     if req is None or pub_key is None:
         return base_receipt(
             event,
@@ -445,6 +446,26 @@ def _reconcile_publish(event: Event, now: int) -> Receipt:
             status="fail_closed",
             reason="publication_identity_incomplete",
         )
+    fence_check = check_persisted_fence(
+        event.tx.conn, event.expected_maintenance_generation
+    )
+    if not fence_check.allowed:
+        return base_receipt(
+            event,
+            ok=False,
+            status="frozen_unknown",
+            reason=fence_check.code,
+        )._replace(publication_key=pub_key, frozen=True, resent=False)
+    return None
+
+
+def _reconcile_publish(event: Event, now: int) -> Receipt:
+    req = build_open_request(event)
+    pub_key = derive_key_for_event(event)
+    blocked = _check_publish_preflight(event, req, pub_key)
+    if blocked is not None or req is None or pub_key is None:
+        assert blocked is not None
+        return blocked
     claim = claim_target_work(
         event.tx,
         ClaimRequest(

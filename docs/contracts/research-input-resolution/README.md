@@ -242,3 +242,11 @@ Rollback stops new version-1 submissions, drains safe pending work, reverts
 Bot while retaining additive SQLite tables, and lets grants expire/purge. It
 does not drop state, delete uploads, narrow Web columns, or claim cancellation
 of an ambiguous remote child.
+
+## Relationship to Opt-In Execution Isolation
+
+Reference binding and explicit historical artifact reuse under the opt-in
+`genome-execution` generation `1` candidate build on exact authorized versions
+and never migrate pre-isolation automatic reuse eligibility. Production
+activation remains gated on live verification and consumer sign-off; see the
+[acceptance index](../genome-execution/acceptance.md).

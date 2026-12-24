@@ -15,6 +15,7 @@ from ...contracts.canonical_json import (
     canonical_sha256,
     load_strict_json_bytes,
 )
+from ._cutover_fence import require_fence_open
 from ._ledger_sql import read_write_mode
 from .records import (
     WRITE_MODE_ACTIVE,
@@ -156,6 +157,16 @@ def require_active_mode(conn: sqlite3.Connection, action: str) -> None:
         )
 
 
+def require_active_and_fence(
+    conn: sqlite3.Connection,
+    action: str,
+    expected_generation: int | None = None,
+) -> int:
+    """Enforce both ledger write mode and persisted maintenance fence."""
+    require_active_mode(conn, action)
+    return require_fence_open(conn, action, expected=expected_generation)
+
+
 def ensure_admission_schema(conn: sqlite3.Connection) -> None:
     """Create the additive ``ge_parents`` table and indexes idempotently."""
     conn.execute(_CREATE_PARENTS_DDL)
@@ -215,7 +226,7 @@ def insert_parent_row(
             meth_json,
             None,
             1,
-            0,
+            int(fields["maintenance_generation"]),
         ),
     )
 

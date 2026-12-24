@@ -3028,3 +3028,19 @@ logs.
 
 The MCP stdio server remains `python -m mcp_server_phytomni.server` and is
 unaffected by HTTP run-registry writes.
+
+## Isolated Genome Execution Delivery (Candidate, Default-Off)
+
+Opt-in `genome-execution` generation `1` and `genome-delivery` `1.0.0`
+contracts are implemented in the repository for candidate evaluation and remain
+**disabled by default** in production until live verification and cross-repo
+consumer sign-off complete.
+
+- Unconfirmed callers or requests omitting `X-Phyto-Delivery-Contract` and
+  `X-Phyto-Delivery-Confirmed` capability flags fail closed to
+  `legacy_readonly` rather than exposing separated delivery groups or axes.
+- The `delivery_controls` object separates `recompute`, `reference`, `confirm`,
+  and `stop_pending_late_delivery` without conflating actions or exposing
+  internal transport fields.
+- See the [acceptance index](../contracts/genome-execution/acceptance.md) for
+  offline coverage boundaries and unverified live items.

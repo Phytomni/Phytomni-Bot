@@ -424,3 +424,18 @@ Tune `API_GRACEFUL_SHUTDOWN` only if you also tune systemd's
 uvicorn finishes its own shutdown before systemd sends `SIGKILL`. See
 [Configuration](../reference/configuration.md) for the full description
 of each knob.
+
+## Isolated Genome Execution Tables (Additive, Default-Off)
+
+Additive `ge_*` ledger tables (including `ge_maintenance_fence`) are created
+idempotently without modifying or backfilling legacy `runs` or `tasks` rows.
+Isolated execution routing and optional capabilities (quota enforcement,
+external supervision signaling, shadow stall detection) remain **disabled by
+default**.
+
+- Upgrades preserve historical read-only access and never grant automatic
+  reuse eligibility to pre-isolation outputs.
+- Keep new writes fenced when draining for cutover or if rollback lacks a
+  qualified isolated target. See the
+  [acceptance index](../contracts/genome-execution/acceptance.md) before
+  requesting external acceptance.

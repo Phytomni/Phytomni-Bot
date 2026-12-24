@@ -2525,3 +2525,18 @@ Common failures:
 If `/readyz` returns 200 but authenticated endpoints return 500, inspect
 stderr or `journalctl -u phytomni-api` and escalate with the request id from
 the response header.
+
+## Isolated Genome Execution Cutover Fence (Candidate)
+
+During an approved maintenance window for isolated `genome-execution`
+generation `1`, operators use the persisted `ge_maintenance_fence` record in
+the local ledger to drain and fence admission, dispatch, and recovery resends
+under one `maintenance_generation` while keeping historical reads available.
+
+- Never switch if platform automatic backfill or legacy creation cannot be
+  synchronously blocked, if pending exits/dispatches/intents remain, or if the
+  maintenance generation drifted.
+- If no qualified isolated rollback target exists, keep new writes fenced and
+  preserve historical read-only access; never reopen shared legacy write paths.
+- See the [acceptance index](../contracts/genome-execution/acceptance.md) for
+  offline coverage boundaries and unverified live requirements.

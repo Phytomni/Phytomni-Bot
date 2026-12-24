@@ -30,6 +30,7 @@ from ._coordinator_models import (
     RelayBindingCheck,
 )
 from ._corrections_sql import check_dispatch_upstream_correction
+from ._cutover_fence import check_persisted_fence, read_maintenance_fence
 from ._dispatch_sql import fetch_control, fetch_dispatch_row
 from ._ledger_sql import read_write_mode
 from ._materials_scope import check_secret_value
@@ -200,6 +201,12 @@ def check_maintenance_generation(
         and read_write_mode(tx.conn) != WRITE_MODE_ACTIVE
     ):
         reasons.append("maintenance_fenced")
+    fence_state = read_maintenance_fence(tx.conn)
+    persisted = check_persisted_fence(
+        tx.conn, intent.expected_maintenance_generation
+    )
+    if not persisted.allowed and persisted.code not in reasons:
+        reasons.append(persisted.code)
     current = (
         proof.resolve_maintenance_generation()
         if proof.resolve_maintenance_generation is not None
@@ -207,15 +214,20 @@ def check_maintenance_generation(
             proof.maintenance_generation
             if proof.maintenance_generation is not None
             else (
-                intent.parent.maintenance_generation
-                if intent.parent is not None
-                else 0
+                fence_state.maintenance_generation
+                if fence_state is not None
+                else (
+                    intent.parent.maintenance_generation
+                    if intent.parent is not None
+                    else 0
+                )
             )
         )
     )
     if (
         intent.expected_maintenance_generation is not None
         and current != intent.expected_maintenance_generation
+        and "maintenance_generation_drifted" not in reasons
     ):
         reasons.append("maintenance_generation_drifted")
     if fence_check is not None:
@@ -226,7 +238,9 @@ def check_maintenance_generation(
         )
         ok, code = fence_check(tx, expected)
         if not ok:
-            reasons.append(code or "maintenance_fenced")
+            err = code or "maintenance_fenced"
+            if err not in reasons:
+                reasons.append(err)
     return current, tuple(reasons)
 
 

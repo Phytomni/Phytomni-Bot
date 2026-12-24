@@ -313,11 +313,32 @@ _EXPECTED_CLOSE_OWNERS: dict[str, Counter[str]] = {
     ),
     "mcp_server_phytomni/runtime/fingerprint_jobs.py": Counter(
         {
+            "_has_table": 1,
             "_select_latest": 1,
             "_fetch_active_run_claims": 3,
             "_active_claim_count": 1,
             "_mark_zero_claim_jobs_cancelling": 2,
+            "list_job_claims": 1,
         }
+    ),
+    "mcp_server_phytomni/runtime/genome_execution/_ledger_sql.py": Counter(
+        {"check_schema_compatibility": 1}
+    ),
+    "mcp_server_phytomni/runtime/genome_execution/_outcomes_target.py": (
+        Counter({"arbitrate_target_delivery": 1})
+    ),
+    "mcp_server_phytomni/runtime/genome_execution/_qualification_checks.py": (
+        Counter({"read_checked_bytes": 1})
+    ),
+    "mcp_server_phytomni/runtime/genome_execution/ledger.py": Counter(
+        {
+            "GenomeLedger._managed_transaction": 4,
+            "GenomeLedger.initialize": 1,
+            "upgrade_ledger_schema": 1,
+        }
+    ),
+    "mcp_server_phytomni/runtime/genome_execution/publication.py": Counter(
+        {"resolve_publication_cancel_conflict": 1}
     ),
     "mcp_server_phytomni/runtime/langgraph_runner.py": Counter(
         {"stream_graph": 1}
@@ -386,6 +407,7 @@ _EXPECTED_CLOSE_OWNERS: dict[str, Counter[str]] = {
             "TaskManager.set_task_final_report": 1,
             "TaskManager.set_task_log": 1,
             "TaskManager.update_task": 1,
+            "TaskManager.coordination_snapshot": 1,
         }
     ),
     "mcp_server_phytomni/storage/downloads.py": Counter(
@@ -402,6 +424,13 @@ _EXPECTED_CLOSE_OWNERS: dict[str, Counter[str]] = {
     ),
     "mcp_server_phytomni/storage/obs_relay_ops.py": Counter(
         {"_iter_sdk_chunks": 1, "close_stream": 1}
+    ),
+    "mcp_server_phytomni/storage/obs_storage.py": Counter(
+        {
+            "_copy_to_immutable_target": 1,
+            "_stat_and_hash_fd": 1,
+            "_stream_copy_fd": 1,
+        }
     ),
 }
 
@@ -458,6 +487,21 @@ _EXPECTED_CLOSE_PATH_DISPOSITIONS: dict[str, _CloseDisposition] = {
         "local_not_outbound"
     ),
     "mcp_server_phytomni/runtime/fingerprint_jobs.py": "local_not_outbound",
+    "mcp_server_phytomni/runtime/genome_execution/_ledger_sql.py": (
+        "local_not_outbound"
+    ),
+    "mcp_server_phytomni/runtime/genome_execution/_outcomes_target.py": (
+        "local_not_outbound"
+    ),
+    "mcp_server_phytomni/runtime/genome_execution/_qualification_checks.py": (
+        "local_not_outbound"
+    ),
+    "mcp_server_phytomni/runtime/genome_execution/ledger.py": (
+        "local_not_outbound"
+    ),
+    "mcp_server_phytomni/runtime/genome_execution/publication.py": (
+        "local_not_outbound"
+    ),
     "mcp_server_phytomni/runtime/langgraph_runner.py": ("downstream_iterator"),
     "mcp_server_phytomni/runtime/memory/sqlite.py": "local_not_outbound",
     "mcp_server_phytomni/runtime/outbound/http.py": "server_outbound_owner",
@@ -478,6 +522,7 @@ _EXPECTED_CLOSE_PATH_DISPOSITIONS: dict[str, _CloseDisposition] = {
     ),
     "mcp_server_phytomni/storage/gene_examples.py": "local_not_outbound",
     "mcp_server_phytomni/storage/obs_relay_ops.py": "server_outbound_owner",
+    "mcp_server_phytomni/storage/obs_storage.py": "local_not_outbound",
 }
 
 

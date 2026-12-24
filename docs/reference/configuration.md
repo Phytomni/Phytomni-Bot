@@ -1097,3 +1097,19 @@ a production service.
 - API keys, OBS credentials, model keys, or copied customer tokens
 - Local SQLite registries, cache databases, WAL/SHM files, and virtual
   environments
+
+## Execution Isolation Policy Defaults (Candidate, Default-Off)
+
+Isolated `genome-execution` capabilities remain **opt-in** and are not enabled
+by default in production deployments:
+
+- Elastic storage quota enforcement (`quota_enforcement`), external supervision
+  signaling (`supervision_signaling`), and shadow stall detection
+  (`stall_shadow`) default to off and must pass policy validation and
+  capability negotiation before activation.
+- Independent runtime bundles live under `execution_runtime/` outside `src/`
+  and are excluded from the Bot Python wheel.
+- Do not enable isolated execution routing in production until live platform
+  verification and cross-repo consumer sign-offs are recorded in the external
+  archive referenced by the
+  [acceptance index](../contracts/genome-execution/acceptance.md).

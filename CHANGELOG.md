@@ -22,6 +22,17 @@ citation database](docs/ops/upgrading.md).
 
 ### Added
 
+- **Opt-in execution isolation cutover fence and offline acceptance index** —
+  Added a persisted `ge_maintenance_fence` table and CAS helpers under
+  `runtime/genome_execution/cutover.py` shared across admission, dispatch, and
+  recovery resends, blocking new admissions and resends while preserving
+  historical read-only access and rejecting cutover switches on generation
+  drift, unblocked platform backfill, or un-drained blockers. Added a
+  repeatable AST-verified offline `A01`–`A19` index and candidate freeze check
+  that keeps live verification (`A20`) explicitly unverified, plus
+  `docs/contracts/genome-execution/acceptance.md`. Production activation and
+  optional quota, supervision, and stall-shadow capabilities remain disabled by
+  default pending live verification and cross-repo sign-off.
 - **C3 v2 claim-evidence verification** — Added Draft `schema_version = 2`
   claim-evidence verification across `KnowledgeAgent`, `BriefGeneAgent`, and
   `ReviewAgent`, with tri-state delivery (`inline` for non-V2 within 64 KiB,

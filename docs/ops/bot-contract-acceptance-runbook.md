@@ -322,3 +322,12 @@ previous value, and rerun the focused packet. Do not delete evidence or
 rewrite a prior SHA packet. DataAgent backend replay, Analyst historical
 repair, Web/Go migration, and production activation require their respective
 owners to authorize the next step.
+
+## Genome Execution Isolation Candidate Reference
+
+The repeatable offline acceptance index for opt-in `genome-execution`
+generation `1` and `genome-delivery` `1.0.0` lives in the
+[candidate acceptance index](../contracts/genome-execution/acceptance.md).
+Offline checks remain separate from live platform verification, representative
+task delivery, owner readback, and cross-repo consumer sign-offs
+(`External Pending` / `Needs Verification`).

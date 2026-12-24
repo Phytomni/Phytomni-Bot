@@ -41,3 +41,11 @@ The coordinator is deliberately in-process. A service restart settles an
 orphaned non-terminal umbrella at the documented restart-failure boundary and
 retains its latest intermediate snapshot; this fixture set does not promise a
 durable worker or background processing outside the Bot process.
+
+## Relationship to Opt-In Execution Isolation
+
+Isolated `genome-execution` generation `1` and `genome-delivery` `1.0.0`
+contracts are tracked separately and remain **disabled by default** pending
+live verification and cross-repo sign-off. Existing DeepGenome response shapes
+and `RunSnapshot` fields remain unchanged for unconfirmed consumers; see the
+[acceptance index](../genome-execution/acceptance.md).

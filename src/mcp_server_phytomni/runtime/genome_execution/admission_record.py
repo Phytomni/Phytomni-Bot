@@ -31,7 +31,7 @@ from ._admission_sql import (
     insert_parent_row,
     manifest_digest_for_parts,
     parents_table_exists,
-    require_active_mode,
+    require_active_and_fence,
     update_manifest_lock_row,
     validate_new_identity_rows,
     verify_stored_manifest_digest,
@@ -620,13 +620,19 @@ def _handle_lookup_only_request(
 
 
 def _insert_new_parent(
-    tx: Tx, req: Request, semantic_digest: str, policy: Policy
+    tx: Tx,
+    req: Request,
+    semantic_digest: str,
+    policy: Policy,
+    maint_gen: int = 0,
 ) -> Parent:
     conn = tx.require_writable()
     parent_id = deterministic_id(
         "gep", {"owner_id": req.owner_id, "request_key": req.request_key}
     )
-    parent = _build_parent(req, policy, _ParentFlags(parent_id, True, tx.now))
+    parent = _build_parent(
+        req, policy, _ParentFlags(parent_id, True, tx.now)
+    )._replace(maintenance_generation=maint_gen)
     payload: dict[str, Any] = {
         "parent_id": parent.id,
         "request_key": parent.request_key,
@@ -671,7 +677,13 @@ def _insert_new_parent(
     return parent
 
 
-def accept(tx: Tx, request: Request, policy: Policy) -> Parent:
+def accept(
+    tx: Tx,
+    request: Request,
+    policy: Policy,
+    *,
+    expected_maintenance_generation: int | None = None,
+) -> Parent:
     """Accept, replay, retry, or reject one request inside ``tx``."""
     req = _validate_request(request)
     if not isinstance(policy, Policy):
@@ -693,7 +705,9 @@ def accept(tx: Tx, request: Request, policy: Policy) -> Parent:
                 ),
             )
         conn = tx.require_writable()
-        require_active_mode(conn, "new parent acceptance")
+        require_active_and_fence(
+            conn, "new parent acceptance", expected_maintenance_generation
+        )
         ensure_admission_schema(conn)
 
     by_key = _fetch_one(
@@ -710,7 +724,9 @@ def accept(tx: Tx, request: Request, policy: Policy) -> Parent:
         return _handle_lookup_only_request(tx, req, digest, policy)
 
     writable = tx.require_writable()
-    require_active_mode(writable, "new parent acceptance")
+    maint_gen = require_active_and_fence(
+        writable, "new parent acceptance", expected_maintenance_generation
+    )
     identity_reasons = validate_new_identity_rows(
         writable,
         IdentityProbe(
@@ -728,7 +744,7 @@ def accept(tx: Tx, request: Request, policy: Policy) -> Parent:
             policy,
             _ParentFlags("", False, tx.now, False, identity_reasons),
         )
-    return _insert_new_parent(tx, req, digest, policy)
+    return _insert_new_parent(tx, req, digest, policy, maint_gen)
 
 
 def get_parent(tx: Tx, parent_id: str, owner_id: str) -> Parent | None:
@@ -838,11 +854,14 @@ def lock_manifest(
 ) -> Parent:
     """Lock non-empty required deliverables and inputs under version CAS."""
     conn = tx.require_writable()
-    require_active_mode(conn, "manifest locking")
+    require_active_and_fence(conn, "manifest locking")
     clean_id = require_non_empty_text(parent_id, "parent_id")
     clean_owner = require_non_empty_text(owner_id, "owner_id")
     expected = require_strict_non_neg_int(expected_version, "expected_version")
     current = _load_lockable_parent(conn, clean_id, clean_owner, expected)
+    require_active_and_fence(
+        conn, "manifest locking", current.maintenance_generation
+    )
     clean_manifest = _validate_manifest(manifest, require_non_empty=True)
     if current.required_deliverables and not set(
         current.required_deliverables

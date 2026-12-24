@@ -140,6 +140,13 @@ RELAY_GENERIC_CALLS = (
     ),
     RelayGenericCall(
         "common/relay_client.py",
+        "RelayClient.prebind_analysis",
+        "post_json",
+        "analysis/prebind",
+        OutboundPoolName.RELAY_CONTROL,
+    ),
+    RelayGenericCall(
+        "common/relay_client.py",
         "RelayClient.get_obs_list",
         "get_json",
         "obs/list",

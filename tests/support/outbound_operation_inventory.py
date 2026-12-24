@@ -113,6 +113,11 @@ _EXPECTED_NETWORK_OPERATIONS: Counter[_CallSite] = Counter(
             "sdk_client.getObjectMetadata",
         ): 1,
         (
+            "mcp_server_phytomni/storage/obs_storage.py",
+            "_fetch_sdk_digest",
+            "client.getObject",
+        ): 1,
+        (
             "mcp_server_phytomni/storage/multipart.py",
             "BoundedMultipartStorage.begin",
             "client.initiateMultipartUpload",

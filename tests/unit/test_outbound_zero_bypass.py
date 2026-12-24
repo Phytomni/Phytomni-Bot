@@ -342,6 +342,16 @@ _EXPECTED_LOCAL_SQLITE_CALLS: Counter[_CallSite] = Counter(
             "_open_readonly_sqlite",
             "sqlite3.connect",
         ): 2,
+        (
+            "mcp_server_phytomni/runtime/genome_execution/_ledger_sql.py",
+            "open_local_db",
+            "sqlite3.connect",
+        ): 1,
+        (
+            "mcp_server_phytomni/runtime/genome_execution/publication.py",
+            "resolve_publication_cancel_conflict",
+            "sqlite3.connect",
+        ): 1,
     }
 )
 

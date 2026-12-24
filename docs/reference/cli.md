@@ -251,3 +251,12 @@ phytomni-task-db prepare-deep-genome-rollback \
 
 Successful preparation returns exit code `0` and prints only database paths
 and deletion counts. Invalid paths or SQLite failures return exit code `1`.
+
+## Isolated Delivery Compatibility Boundary
+
+The official Python HTTP client and CLI preserve existing command surfaces and
+exit codes. When communicating with isolated `genome-delivery` endpoints, the
+client advertises explicit capability headers only when confirmed compatible
+and strips transport-private keys from returned views. Production activation
+remains opt-in and gated on live verification and consumer sign-off; see the
+[acceptance index](../contracts/genome-execution/acceptance.md).

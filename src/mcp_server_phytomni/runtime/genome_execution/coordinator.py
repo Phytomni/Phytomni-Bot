@@ -50,6 +50,7 @@ from ._coordinator_models import (
     RelayBindingCheck,
     empty_rejected_dispatch,
 )
+from ._cutover_fence import check_persisted_fence
 from ._reuse_models import Match
 from .admission import (
     AdmissionOptions,
@@ -77,7 +78,7 @@ from .materials import (
     approve_inputs,
 )
 from .platform import RELAY_ISOLATED_HEADER, PrebindProof
-from .records import LedgerError, Tx
+from .records import LedgerError, LedgerWriteBlockedError, Tx
 from .references import (
     Pins,
     bind,
@@ -246,10 +247,13 @@ def check_maintenance_fence(
     *,
     hook: Any = None,
 ) -> tuple[bool, str]:
-    """Check maintenance generation against an optional cutover fence hook."""
-    if hook is None:
-        return True, "ok"
-    return hook(tx, expected)
+    """Check maintenance generation against persisted fence or hook."""
+    if hook is not None:
+        return hook(tx, expected)
+    if tx is None:
+        return (expected == 0, "ok" if expected == 0 else "maintenance_fenced")
+    result = check_persisted_fence(tx.conn, expected)
+    return result.allowed, result.code
 
 
 def _step_dedup(tx: Tx, state: _RunState) -> tuple[str, ...]:
@@ -257,7 +261,17 @@ def _step_dedup(tx: Tx, state: _RunState) -> tuple[str, ...]:
     intent = state.intent
     if intent.request is not None and intent.policy is not None:
         ensure_admission_schema(tx.conn)
-        parent = accept(tx, intent.request, intent.policy)
+        try:
+            parent = accept(
+                tx,
+                intent.request,
+                intent.policy,
+                expected_maintenance_generation=(
+                    intent.expected_maintenance_generation
+                ),
+            )
+        except LedgerWriteBlockedError as exc:
+            return (exc.code,)
         state.adm.parent = parent
         if parent.conflict or not parent.accepted:
             return parent.rejection_reasons or ("admission_rejected",)
