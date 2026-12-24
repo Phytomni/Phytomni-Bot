@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import PurePosixPath
@@ -30,6 +29,15 @@ from ..storage.result_archive_storage import (
     persist_result_archive_inventory_with_runtime,
 )
 from .execution_models import ExecutionWarning
+from .genome_execution.records import Tx
+from .genome_execution.work_reports import (
+    Delta,
+    Revision,
+    WorkKey,
+)
+from .genome_execution.work_reports import (
+    revise as revise_work_report,
+)
 from .result_archive import (
     ResultArchiveError,
     build_result_archive_inventory,
@@ -47,8 +55,26 @@ from .run_registry_models import (
     _has_partial_child_failure,
     _now_iso,
 )
+from .run_registry_report_fields import (
+    any_degraded,
+    failed_task_ids,
+    stored_submission_warnings,
+)
+from .run_registry_report_fields import (
+    execution_warnings as _execution_warnings,
+)
+from .run_registry_report_fields import (
+    failure_diagnostics as _failure_diagnostics,
+)
+from .run_registry_report_fields import (
+    failure_warnings as _failure_warnings,
+)
+from .run_registry_report_fields import json_compatible as _json_compatible
+from .run_registry_report_fields import (
+    public_output_dirs as _public_output_dirs,
+)
+from .run_registry_report_fields import public_task_row as _public_task_row
 from .sqlite import sqlite_transaction
-from .submission_outcome import project_submission_warnings
 from .task_manager import TaskManager
 from .terminal_artifacts import (
     ArtifactLister,
@@ -67,7 +93,6 @@ from .terminal_report import (
 )
 
 _SUCCESS_STATUSES = frozenset({"succeeded", "success", "completed", "done"})
-_KIND_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -886,115 +911,47 @@ def mark_partial_child_failure(
     return current, live, True
 
 
-def _public_task_row(row: Mapping[str, Any]) -> dict[str, Any]:
-    """Project one reconciled task into the execution-only task shape."""
-    task_id = row.get("task_id")
-    projected: dict[str, Any] = {
-        "id": str(task_id) if task_id is not None else "unknown",
-        "accepted": (
-            row["accepted"] if isinstance(row.get("accepted"), bool) else True
-        ),
-    }
-    status = row.get("status")
-    if isinstance(status, str) and status:
-        projected["status"] = status
-    if "kind" in row:
-        kind = row.get("kind")
-        projected["kind"] = (
-            kind
-            if isinstance(kind, str) and _KIND_PATTERN.fullmatch(kind)
-            else ""
-        )
-    if "error_code" in row:
-        error_code = row.get("error_code")
-        projected["error_code"] = (
-            error_code
-            if isinstance(error_code, str)
-            and _KIND_PATTERN.fullmatch(error_code)
-            else None
-        )
-    return projected
-
-
-def _public_output_dirs(live: Sequence[Mapping[str, Any]]) -> list[str]:
-    """Return nonblank owner-scoped output references in task order."""
-    return [
-        output_dir
-        for row in live
-        if isinstance(output_dir := row.get("output_dir"), str) and output_dir
-    ]
-
-
-def _execution_warnings(
-    warnings: Sequence[Mapping[str, Any]] | None,
-) -> tuple[ExecutionWarning, ...]:
-    """Convert persisted submit warnings into the canonical warning type."""
-    if not warnings:
-        return ()
-    projected: list[ExecutionWarning] = []
-    for item in warnings:
-        code = item.get("code")
-        if not isinstance(code, str) or not code:
-            continue
-        stage = item.get("stage")
-        projected.append(
-            ExecutionWarning(
-                code=code,
-                retryable=item.get("retryable") is True,
-                stage=stage if isinstance(stage, str) else "submission",
-            )
-        )
-    return tuple(projected)
-
-
-def _failure_warnings(
-    status: str, live: Sequence[Mapping[str, Any]]
-) -> tuple[ExecutionWarning, ...]:
-    """Return one stable warning for a failed aggregate run."""
-    if status == "succeeded":
-        return ()
-    code = "task_failed" if failed_task_ids(live) else "run_not_succeeded"
-    return (ExecutionWarning(code=code, stage="reconcile"),)
-
-
-def _failure_diagnostics(
-    status: str, live: Sequence[Mapping[str, Any]]
-) -> list[dict[str, Any]]:
-    """Return bounded diagnostics without task payloads or exceptions."""
-    if status == "succeeded":
-        return []
-    code = "task_failed" if failed_task_ids(live) else "run_not_succeeded"
-    return [{"code": code, "retryable": False, "stage": "reconcile"}]
-
-
-def failed_task_ids(live: Sequence[Mapping[str, Any]]) -> list[str]:
-    """Return stable failed task ids for the terminal error string."""
-    return [
-        str(row.get("task_id", "?"))
-        for row in live
-        if str(row.get("status") or "").lower() in _FAILURE_STATUSES
-    ]
-
-
-def _json_compatible(value: Any) -> Any:
-    return json.loads(json.dumps(value))
-
-
-def stored_submission_warnings(
-    result: Mapping[str, Any] | None,
-) -> list[dict[str, object]]:
-    """Carry safe submit-time warnings into the terminal result."""
-    if not isinstance(result, Mapping):
-        return []
-    execution = result.get("execution")
-    raw = (
-        execution.get("warnings")
-        if isinstance(execution, Mapping)
-        else result.get("submission_warnings")
+def revise_work_report_from_run(
+    tx: Tx,
+    *,
+    work: WorkKey,
+    base: int,
+    delta: Delta,
+    single_run_report_revision: int | None = None,
+) -> Revision:
+    """Apply an opt-in work-report revision without mutating run state."""
+    revision = revise_work_report(tx, work, base, delta)
+    if single_run_report_revision is None:
+        return revision
+    if (
+        isinstance(single_run_report_revision, bool)
+        or not isinstance(single_run_report_revision, int)
+        or single_run_report_revision < 0
+    ):
+        raise ValueError("single_run_report_revision must be int >= 0")
+    return revision._replace(
+        single_run_report_revision=single_run_report_revision
     )
-    return project_submission_warnings(raw)
 
 
-def any_degraded(live: Sequence[Mapping[str, Any]]) -> bool:
-    """Return True when any reconciled child task is degraded."""
-    return any(bool(row.get("degraded")) for row in live)
+__all__ = [
+    "ReportArtifactGroup",
+    "ReportArtifactSources",
+    "ReportSettlementRequest",
+    "ReportTerminalState",
+    "annotate_live_with_stored_tasks",
+    "any_degraded",
+    "attach_partial_child_degraded",
+    "canonical_terminal_payload",
+    "collect_report_artifact_groups",
+    "collect_report_artifact_set",
+    "failed_task_ids",
+    "legacy_terminal_payload",
+    "mark_partial_child_failure",
+    "merge_report_artifact_groups",
+    "persist_report_compatibility",
+    "revise_work_report_from_run",
+    "settle_report_terminal",
+    "stored_submission_warnings",
+    "touch_running_run",
+]

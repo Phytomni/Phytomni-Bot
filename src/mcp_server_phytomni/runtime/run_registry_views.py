@@ -14,6 +14,11 @@ import json
 import sqlite3
 from typing import Any
 
+from .genome_execution.work_reports import (
+    WorkKey,
+    WorkReportProjection,
+    project_work_report_for_conn,
+)
 from .run_registry_models import (
     A2ACorrelation,
     A2UIActionAudit,
@@ -353,6 +358,32 @@ class RunRegistryViewsMixin:
                 (row["run_id"],),
             ).fetchall()
         return _row_to_record(row, task_rows)
+
+    def get_work_report_view(
+        self,
+        *,
+        owner: str,
+        conversation_id: str,
+        work_id: str,
+        run_id: str | None = None,
+    ) -> WorkReportProjection | None:
+        """Project one owner-scoped comprehensive work report view."""
+        with sqlite_transaction(self.db_path) as conn:
+            single_rev: int | None = None
+            if run_id is not None:
+                row = conn.execute(
+                    "SELECT revision FROM runs "
+                    "WHERE run_id = ? AND user_id = ?",
+                    (run_id, owner),
+                ).fetchone()
+                if row is not None and row[0] is not None:
+                    single_rev = int(row[0])
+            return project_work_report_for_conn(
+                conn,
+                WorkKey(owner, conversation_id, work_id),
+                owner,
+                single_run_report_revision=single_rev,
+            )
 
 
 def _row_to_record(row: sqlite3.Row, task_rows: list[Any]) -> RunRecord:

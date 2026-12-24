@@ -398,6 +398,7 @@ from .time_budget import (
     validate_projection_integrity,
     validate_relay_timeout_body,
 )
+from .work_reports import Delta, Revision, WorkKey, revise
 from .workspace import (
     CONTAINER_DELIVERY_PREFIX,
     CONTAINER_INPUT_PREFIX,
@@ -532,6 +533,7 @@ __all__ = [
     "CopyNeed",
     "Decision",
     "DeletionResult",
+    "Delta",
     "ApprovedDestination",
     "ApprovedMaterial",
     "BottleneckEvidence",
@@ -607,6 +609,7 @@ __all__ = [
     "ResolutionResult",
     "ResultRevision",
     "ResultRevisionError",
+    "Revision",
     "SafeCandidateSummary",
     "PlatformPrebindError",
     "PrebindOptions",
@@ -666,6 +669,7 @@ __all__ = [
     "ValidationOptions",
     "Verdict",
     "View",
+    "WorkKey",
     "WorkspacePolicyError",
     "WriterLease",
     "accept",
@@ -775,6 +779,7 @@ __all__ = [
     "resolve_platform_timeout_policy",
     "resolve_references",
     "reuse",
+    "revise",
     "run_prebound_stage",
     "seal",
     "select",
