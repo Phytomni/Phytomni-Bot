@@ -18,7 +18,7 @@ import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, overload
+from typing import Any, TypedDict, Unpack, overload
 
 from ..config.defaults import ServerConfig
 from ..storage.artifact_listing import (
@@ -35,6 +35,18 @@ from .artifact_roles import (
     classify_artifacts,
 )
 from .execution_models import ExecutionWarning
+from .genome_execution.admission_record import Parent
+from .genome_execution.platform import TrustedAuthority
+from .genome_execution.qualification import (
+    DISPOSITION_PENDING,
+    DISPOSITION_QUALIFIED,
+    DISPOSITION_UNQUALIFIED,
+    Candidate,
+    Checked,
+    QualificationContext,
+    QualificationProof,
+    qualify,
+)
 from .outbound import current_obs_runtime
 
 logger = logging.getLogger(__name__)
@@ -43,10 +55,12 @@ __all__ = [
     "ArtifactLister",
     "ArtifactObjectLister",
     "ManifestLoader",
+    "QualifiedArtifactSet",
     "TerminalArtifactSet",
     "collect_terminal_artifact_set",
     "collect_terminal_artifacts",
     "enumerate_artifact_paths",
+    "qualify_terminal_artifact_set",
     "repair_unescaped_json_string_controls",
     "sanitize_artifact_relpath",
 ]
@@ -85,6 +99,82 @@ class TerminalArtifactSet:
     def to_public(self) -> tuple[PublicArtifactDescriptor, ...]:
         """Project classified artifacts without private source paths."""
         return tuple(artifact.to_public() for artifact in self.artifacts)
+
+
+@dataclass(frozen=True, slots=True)
+class QualifiedArtifactSet:
+    """Opt-in independent qualification results alongside legacy metadata."""
+
+    terminal_set: TerminalArtifactSet | None
+    checked: tuple[Checked, ...]
+    qualified: tuple[Checked, ...]
+    unqualified: tuple[Checked, ...]
+    pending: tuple[Checked, ...]
+    warnings: tuple[ExecutionWarning, ...]
+
+
+class QualifyBridgeOptions(TypedDict, total=False):
+    """Optional bridge arguments for :func:`qualify_terminal_artifact_set`."""
+
+    terminal_set: TerminalArtifactSet | None
+    context: QualificationContext | None
+    authority: TrustedAuthority | None
+
+
+def qualify_terminal_artifact_set(
+    candidates: Iterable[Candidate],
+    proofs: Mapping[str, QualificationProof],
+    parent: Parent,
+    **options: Unpack[QualifyBridgeOptions],
+) -> QualifiedArtifactSet:
+    """Qualify nominated candidates strictly against independent proofs.
+
+    Producer manifest classifications carried inside ``terminal_set`` never
+    promote an unverified file into ``qualified``.
+    """
+    terminal_set = options.get("terminal_set")
+    context = options.get("context")
+    authority = options.get("authority")
+    results: list[Checked] = []
+    warnings: list[ExecutionWarning] = (
+        list(terminal_set.warnings) if terminal_set is not None else []
+    )
+    for candidate in candidates:
+        proof = proofs.get(candidate.relative_path)
+        item = qualify(
+            candidate,
+            proof,
+            parent,
+            authority=authority,
+            context=context,
+        )
+        results.append(item)
+        if item.snapshot_index_degraded:
+            warnings.append(
+                ExecutionWarning(
+                    code="latest_snapshot_index_corrupt",
+                    retryable=False,
+                    stage="artifact_qualification",
+                )
+            )
+    return QualifiedArtifactSet(
+        terminal_set=terminal_set,
+        checked=tuple(results),
+        qualified=tuple(
+            item
+            for item in results
+            if item.allowed and item.disposition == DISPOSITION_QUALIFIED
+        ),
+        unqualified=tuple(
+            item
+            for item in results
+            if item.disposition == DISPOSITION_UNQUALIFIED
+        ),
+        pending=tuple(
+            item for item in results if item.disposition == DISPOSITION_PENDING
+        ),
+        warnings=tuple(warnings),
+    )
 
 
 async def _default_artifact_lister(

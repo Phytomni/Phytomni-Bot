@@ -12,15 +12,46 @@ Functions: normalize_obs_object_key, obsfs_bucket_root, obsfs_path_for,
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import hashlib
+import os
+import stat
+from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath
+from typing import Any, NamedTuple, TypedDict, Unpack
 
 DEFAULT_OBSFS_MOUNT_ROOT = "/obs"
 OBSFS_FALLBACK_ERRORS = (OSError,)
+_HASH_CHUNK_SIZE = 65_536
 
 
 class ObsPathError(ValueError):
     """Raised when an OBS-style path cannot be safely mapped to obsfs."""
+
+
+class VerifiedReadError(ObsPathError):
+    """Fail-closed verified read or freeze error with a stable code."""
+
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(f"{code}: {detail}")
+        self.code = code
+        self.detail = detail
+
+
+class VerifiedObjectSnapshot(NamedTuple):
+    """Digest-verified snapshot metadata computed from real bytes."""
+
+    source_locator: str
+    physical_object_id: str
+    size_bytes: int
+    sha256: str
+    stable_read: bool
+    is_symlink: bool
+    hardlink_count: int
+    untrusted_etag: str | None = None
+    untrusted_mtime_ns: int | None = None
+    frozen_path: str | None = None
+    frozen_size_bytes: int | None = None
+    frozen_sha256: str | None = None
 
 
 def normalize_obs_object_key(obs_path: str, bucket_name: str) -> str:
@@ -220,3 +251,342 @@ def _safe_object_key(object_key: str) -> str:
     if safe_key and trailing_slash:
         return f"{safe_key}/"
     return safe_key
+
+
+def _check_no_symlink_ancestors(path: Path, auth_root: Path | None) -> None:
+    if auth_root is not None:
+        try:
+            rel = path.relative_to(auth_root)
+        except ValueError as exc:
+            raise VerifiedReadError(
+                "outside_authorized_root", str(path)
+            ) from exc
+        if any(part == ".." for part in rel.parts):
+            raise VerifiedReadError("path_traversal_forbidden", str(path))
+        cursor = auth_root
+        for part in rel.parts[:-1]:
+            cursor = cursor / part
+            if cursor.is_symlink():
+                raise VerifiedReadError("symlink_escape", str(cursor))
+        if not path.parent.resolve(strict=False).is_relative_to(
+            auth_root.resolve(strict=False)
+        ):
+            raise VerifiedReadError("outside_authorized_root", str(path))
+        return
+    for parent in path.parents:
+        if parent.is_symlink():
+            raise VerifiedReadError("symlink_escape", str(parent))
+
+
+def _stat_and_hash_fd(
+    path: Path, *, allow_symlink: bool, allow_hardlink: bool
+) -> tuple[os.stat_result, int, str, bool]:
+    try:
+        lst = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise VerifiedReadError("source_missing", path.name) from exc
+    except OSError as exc:
+        raise VerifiedReadError("source_unreadable", path.name) from exc
+    is_link = stat.S_ISLNK(lst.st_mode)
+    if is_link and not allow_symlink:
+        raise VerifiedReadError("symlink_forbidden", path.name)
+    if not is_link and not stat.S_ISREG(lst.st_mode):
+        raise VerifiedReadError("not_regular_file", path.name)
+    if not is_link and not allow_hardlink and lst.st_nlink > 1:
+        raise VerifiedReadError("hardlink_forbidden", path.name)
+    flags = os.O_RDONLY | (
+        0 if allow_symlink else getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise VerifiedReadError("symlink_forbidden", path.name) from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise VerifiedReadError("not_regular_file", path.name)
+        if not is_link and (fst.st_dev, fst.st_ino) != (
+            lst.st_dev,
+            lst.st_ino,
+        ):
+            raise VerifiedReadError("unstable_read", path.name)
+        if not allow_hardlink and fst.st_nlink > 1:
+            raise VerifiedReadError("hardlink_forbidden", path.name)
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(fd, _HASH_CHUNK_SIZE)
+            if not chunk:
+                break
+            digest.update(chunk)
+            total += len(chunk)
+        return fst, total, f"sha256:{digest.hexdigest()}", is_link
+    finally:
+        os.close(fd)
+
+
+def _check_expected_digest_and_size(
+    size_bytes: int,
+    sha256_digest: str,
+    *,
+    expected_size_bytes: int | None,
+    expected_sha256: str | None,
+) -> None:
+    if expected_size_bytes is not None and size_bytes != expected_size_bytes:
+        raise VerifiedReadError(
+            "size_mismatch", f"{size_bytes} != {expected_size_bytes}"
+        )
+    if expected_sha256 is not None and sha256_digest != expected_sha256:
+        raise VerifiedReadError(
+            "digest_mismatch", f"{sha256_digest} != {expected_sha256}"
+        )
+
+
+class VerifiedReadOptions(TypedDict, total=False):
+    """Optional controls for verified local or SDK object reads."""
+
+    authorized_root: str | Path | None
+    allow_symlink: bool
+    allow_hardlink: bool
+    read_twice: bool
+    untrusted_etag: str | None
+    expected_sha256: str | None
+    expected_size_bytes: int | None
+
+
+def _verify_second_read(
+    target: Path,
+    first: tuple[os.stat_result, int, str],
+    allow_sym: bool,
+    allow_hl: bool,
+) -> None:
+    st1, size1, dig1 = first
+    st2, size2, dig2, _ = _stat_and_hash_fd(
+        target, allow_symlink=allow_sym, allow_hardlink=allow_hl
+    )
+    key1 = (st1.st_dev, st1.st_ino, st1.st_size, st1.st_mtime_ns)
+    key2 = (st2.st_dev, st2.st_ino, st2.st_size, st2.st_mtime_ns)
+    if key1 != key2 or size1 != size2 or dig1 != dig2:
+        raise VerifiedReadError("unstable_read", target.name)
+
+
+def read_verified_object_snapshot(
+    path: str | Path,
+    **options: Unpack[VerifiedReadOptions],
+) -> VerifiedObjectSnapshot:
+    """Read real bytes and compute SHA-256 without trusting ETag or mtime."""
+    target = Path(path)
+    auth_raw = options.get("authorized_root")
+    auth = Path(auth_raw) if auth_raw is not None else None
+    allow_sym = bool(options.get("allow_symlink", False))
+    allow_hl = bool(options.get("allow_hardlink", False))
+    if not allow_sym:
+        _check_no_symlink_ancestors(target, auth)
+    elif auth is not None and not target.is_relative_to(auth):
+        raise VerifiedReadError("outside_authorized_root", str(target))
+    st1, size1, dig1, is_link = _stat_and_hash_fd(
+        target, allow_symlink=allow_sym, allow_hardlink=allow_hl
+    )
+    if options.get("read_twice", True):
+        _verify_second_read(target, (st1, size1, dig1), allow_sym, allow_hl)
+    return VerifiedObjectSnapshot(
+        source_locator=target.as_posix(),
+        physical_object_id=f"fs:{st1.st_dev}:{st1.st_ino}",
+        size_bytes=size1,
+        sha256=dig1,
+        stable_read=True,
+        is_symlink=is_link,
+        hardlink_count=st1.st_nlink,
+        untrusted_etag=options.get("untrusted_etag"),
+        untrusted_mtime_ns=st1.st_mtime_ns,
+    )
+
+
+def _stream_copy_fd(source: Path, tmp_path: Path) -> tuple[int, str]:
+    src_fd = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        dst_fd = os.open(
+            tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
+        )
+        try:
+            digest = hashlib.sha256()
+            written = 0
+            while chunk := os.read(src_fd, _HASH_CHUNK_SIZE):
+                view = memoryview(chunk)
+                while view:
+                    step = os.write(dst_fd, view)
+                    if step <= 0:
+                        raise VerifiedReadError("write_failed", source.name)
+                    view = view[step:]
+                digest.update(chunk)
+                written += len(chunk)
+            os.fsync(dst_fd)
+            return written, f"sha256:{digest.hexdigest()}"
+        finally:
+            os.close(dst_fd)
+    finally:
+        os.close(src_fd)
+
+
+def _copy_to_immutable_target(
+    source: Path,
+    dest_dir: Path,
+    expected_digest: str,
+    expected_size: int,
+) -> Path:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    hex_digest = expected_digest.removeprefix("sha256:")
+    final_path = dest_dir / f"{hex_digest}.frozen"
+    tmp_path = dest_dir / f".{hex_digest}.{os.getpid()}.tmp"
+    written, got_digest = _stream_copy_fd(source, tmp_path)
+    if written != expected_size or got_digest != expected_digest:
+        tmp_path.unlink(missing_ok=True)
+        raise VerifiedReadError("unstable_read", source.name)
+    os.chmod(tmp_path, 0o444)
+    if final_path.exists():
+        tmp_path.unlink(missing_ok=True)
+        existing = read_verified_object_snapshot(
+            final_path, authorized_root=dest_dir, read_twice=False
+        )
+        if (
+            existing.sha256 != expected_digest
+            or existing.size_bytes != expected_size
+        ):
+            raise VerifiedReadError(
+                "immutable_target_conflict", final_path.name
+            )
+        return final_path
+    os.replace(tmp_path, final_path)
+    return final_path
+
+
+def freeze_verified_file(
+    source: str | Path,
+    dest_dir: str | Path,
+    **options: Unpack[VerifiedReadOptions],
+) -> VerifiedObjectSnapshot:
+    """Copy a verified file to immutable storage with dual-end SHA-256."""
+    if options.get("authorized_root") is None:
+        raise VerifiedReadError("outside_authorized_root", str(source))
+    src_snap = read_verified_object_snapshot(source, **options)
+    _check_expected_digest_and_size(
+        src_snap.size_bytes,
+        src_snap.sha256,
+        expected_size_bytes=options.get("expected_size_bytes"),
+        expected_sha256=options.get("expected_sha256"),
+    )
+    frozen_path = _copy_to_immutable_target(
+        Path(source), Path(dest_dir), src_snap.sha256, src_snap.size_bytes
+    )
+    frozen_snap = read_verified_object_snapshot(
+        frozen_path, authorized_root=dest_dir, read_twice=False
+    )
+    _check_expected_digest_and_size(
+        frozen_snap.size_bytes,
+        frozen_snap.sha256,
+        expected_size_bytes=src_snap.size_bytes,
+        expected_sha256=src_snap.sha256,
+    )
+    post_src = read_verified_object_snapshot(
+        source,
+        authorized_root=options.get("authorized_root"),
+        allow_symlink=bool(options.get("allow_symlink", False)),
+        allow_hardlink=bool(options.get("allow_hardlink", False)),
+        read_twice=False,
+        untrusted_etag=options.get("untrusted_etag"),
+    )
+    if (
+        post_src.physical_object_id != src_snap.physical_object_id
+        or post_src.sha256 != src_snap.sha256
+        or post_src.size_bytes != src_snap.size_bytes
+    ):
+        raise VerifiedReadError("unstable_read", Path(source).name)
+    return src_snap._replace(
+        frozen_path=frozen_path.as_posix(),
+        frozen_size_bytes=frozen_snap.size_bytes,
+        frozen_sha256=frozen_snap.sha256,
+    )
+
+
+def _read_sdk_body(resp: Any) -> bytes:
+    body = getattr(resp, "body", None)
+    if body is None:
+        raise VerifiedReadError("source_unreadable", "missing SDK body")
+    stream = getattr(body, "response", None)
+    if stream is not None and hasattr(stream, "read"):
+        raw = stream.read()
+        return raw if isinstance(raw, bytes) else bytes(raw)
+    buf = getattr(body, "buffer", None)
+    if isinstance(buf, (bytes, bytearray, memoryview)):
+        return bytes(buf)
+    if hasattr(body, "read"):
+        raw = body.read()
+        return raw if isinstance(raw, bytes) else bytes(raw)
+    raise VerifiedReadError("source_unreadable", "unsupported SDK body")
+
+
+def _extract_sdk_headers(resp: Any) -> tuple[str | None, str | None]:
+    headers = getattr(resp, "header", None)
+    if headers is None:
+        return None, None
+    pairs = headers.items() if isinstance(headers, Mapping) else headers
+    etag: str | None = None
+    version_id: str | None = None
+    for key, val in pairs:
+        low = str(key).lower()
+        if low == "etag":
+            etag = str(val)
+        elif low in {"versionid", "x-obs-version-id", "version_id"}:
+            version_id = str(val)
+    return etag, version_id
+
+
+def _fetch_sdk_digest(
+    client: Any, bucket_name: str, safe_key: str
+) -> tuple[int, str, str | None, str | None]:
+    resp = client.getObject(bucket_name, safe_key)
+    data = _read_sdk_body(resp)
+    etag, version_id = _extract_sdk_headers(resp)
+    return (
+        len(data),
+        f"sha256:{hashlib.sha256(data).hexdigest()}",
+        etag,
+        version_id,
+    )
+
+
+def read_verified_sdk_object(
+    client: Any,
+    bucket_name: str,
+    object_key: str,
+    **options: Unpack[VerifiedReadOptions],
+) -> VerifiedObjectSnapshot:
+    """Read an OBS SDK object and verify SHA-256 without trusting ETag."""
+    safe_key = normalize_obs_object_key(object_key, bucket_name)
+    size1, dig1, etag1, ver1 = _fetch_sdk_digest(client, bucket_name, safe_key)
+    if options.get("read_twice", True):
+        size2, dig2, _, ver2 = _fetch_sdk_digest(client, bucket_name, safe_key)
+        if dig1 != dig2 or size1 != size2 or ver1 != ver2:
+            raise VerifiedReadError("unstable_read", safe_key)
+    _check_expected_digest_and_size(
+        size1,
+        dig1,
+        expected_size_bytes=options.get("expected_size_bytes"),
+        expected_sha256=options.get("expected_sha256"),
+    )
+    phys = (
+        f"obs:{bucket_name}:{safe_key}:{ver1}"
+        if ver1
+        else f"obs:{bucket_name}:{safe_key}"
+    )
+    return VerifiedObjectSnapshot(
+        source_locator=f"obs://{bucket_name}/{safe_key}",
+        physical_object_id=phys,
+        size_bytes=size1,
+        sha256=dig1,
+        stable_read=True,
+        is_symlink=False,
+        hardlink_count=1,
+        untrusted_etag=etag1,
+        untrusted_mtime_ns=None,
+    )
