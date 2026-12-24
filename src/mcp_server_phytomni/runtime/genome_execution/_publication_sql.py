@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -37,6 +38,7 @@ from .records import (
 )
 
 __all__ = [
+    "DownloadRefRow",
     "PUBLICATION_TABLE_NAMES",
     "PubAuditEvent",
     "PubUpdate",
@@ -49,11 +51,15 @@ __all__ = [
     "ensure_publication_schema",
     "fetch_active_pins",
     "fetch_child_cancel_flag",
+    "fetch_download_ref_row",
+    "fetch_group_members_json",
+    "fetch_latest_publication_deleted",
     "fetch_parent_cancel_flag",
     "fetch_parent_deadline",
     "fetch_publication_by_run_id",
     "fetch_publication_refs",
     "fetch_publication_row",
+    "fetch_publication_status_row",
     "fetch_runs_row",
     "insert_publication_if_absent",
     "is_artifact_row_invalid",
@@ -198,6 +204,18 @@ class PubAuditEvent(NamedTuple):
     event_type: str
     payload: Mapping[str, object]
     generation: int
+
+
+class DownloadRefRow(NamedTuple):
+    """Deterministic projection of the latest ref row for download checks."""
+
+    revision_id: str
+    visibility: str
+    downloadable: bool
+    staged_only: bool
+    business_attempt: int
+    manifest_digest: str
+    child_id: str
 
 
 def ensure_publication_schema(conn: sqlite3.Connection) -> None:
@@ -396,15 +414,13 @@ def upsert_publication_ref(conn: sqlite3.Connection, spec: RefWrite) -> None:
         + ") ON CONFLICT(owner_id, parent_id, business_attempt, "
         "manifest_digest, group_id) DO UPDATE SET "
         "revision_id = excluded.revision_id, "
-        "visibility = CASE WHEN ge_publication_refs.visibility = 'visible' "
-        "THEN 'visible' ELSE excluded.visibility END, "
-        "downloadable = CASE WHEN ge_publication_refs.visibility = 'visible' "
-        "THEN ge_publication_refs.downloadable "
-        "ELSE excluded.downloadable END, "
-        "staged_only = CASE WHEN ge_publication_refs.visibility = 'visible' "
-        "THEN 0 ELSE excluded.staged_only END, "
+        "visibility = excluded.visibility, "
+        "downloadable = excluded.downloadable, "
+        "staged_only = excluded.staged_only, "
+        "delivery_phase = excluded.delivery_phase, "
         "updated_at = MAX("
-        "ge_publication_refs.updated_at, excluded.updated_at)",
+        "ge_publication_refs.updated_at, excluded.updated_at) "
+        "WHERE ge_publication_refs.visibility = 'prepared'",
         (
             run.owner_id,
             run.parent_id,
@@ -627,6 +643,131 @@ def emit_publication_event(
     raise LedgerError(
         receipt.reason or "publication_audit_failed", spec.event_type
     )
+
+
+def fetch_latest_publication_deleted(
+    conn: sqlite3.Connection, owner_id: str, parent_id: str
+) -> bool:
+    """Return True if the latest publication attempt for parent is deleted."""
+    if not table_exists(conn, "ge_parent_publications"):
+        return False
+    row = conn.execute(
+        "SELECT deleted_at FROM ge_parent_publications "
+        "WHERE owner_id = ? AND parent_id = ? "
+        "ORDER BY business_attempt DESC, updated_at DESC, version DESC "
+        "LIMIT 1",
+        (owner_id, parent_id),
+    ).fetchone()
+    return row is not None and row[0] is not None
+
+
+def fetch_publication_status_row(
+    conn: sqlite3.Connection,
+    owner_id: str,
+    parent_id: str,
+    ref: DownloadRefRow,
+) -> tuple[str | None, str, int | None] | None:
+    """Load status, cancel state, and deletion timestamp matching ``ref``."""
+    row = conn.execute(
+        "SELECT terminal_status, cancel_state, deleted_at "
+        "FROM ge_parent_publications "
+        "WHERE owner_id = ? AND parent_id = ? AND business_attempt = ? "
+        "AND manifest_digest = ?",
+        (owner_id, parent_id, ref.business_attempt, ref.manifest_digest),
+    ).fetchone()
+    if row is None:
+        return None
+    return (
+        str(row[0]) if row[0] is not None else None,
+        str(row[1]),
+        int(str(row[2])) if row[2] is not None else None,
+    )
+
+
+def fetch_download_ref_row(
+    conn: sqlite3.Connection,
+    owner_id: str,
+    parent_id: str,
+    group_id: str,
+) -> DownloadRefRow | None:
+    """Load the latest ref row deterministically for download authorization."""
+    row = conn.execute(
+        "SELECT revision_id, visibility, downloadable, staged_only, "
+        "business_attempt, manifest_digest, child_id "
+        "FROM ge_publication_refs "
+        "WHERE owner_id = ? AND parent_id = ? AND group_id = ? "
+        "ORDER BY business_attempt DESC, updated_at DESC, "
+        "group_revision DESC LIMIT 1",
+        (owner_id, parent_id, group_id),
+    ).fetchone()
+    if row is None:
+        return None
+    return DownloadRefRow(
+        revision_id=str(row[0]),
+        visibility=str(row[1]),
+        downloadable=bool(row[2]),
+        staged_only=bool(row[3]),
+        business_attempt=int(str(row[4])),
+        manifest_digest=str(row[5]),
+        child_id=str(row[6]),
+    )
+
+
+def _parse_member_entry(
+    item: object,
+) -> tuple[str, str, tuple[str, ...]] | None:
+    if not isinstance(item, Mapping):
+        return None
+    cand_id = item.get("candidate_id")
+    digest = item.get("digest")
+    raw_grounds = item.get("grounding_digests", ())
+    valid_strings = isinstance(cand_id, str) and bool(cand_id)
+    valid_digest = isinstance(digest, str) and bool(digest)
+    valid_grounds = isinstance(raw_grounds, (list, tuple)) and all(
+        isinstance(g, str) and g for g in raw_grounds
+    )
+    if not (valid_strings and valid_digest and valid_grounds):
+        return None
+    return (str(cand_id), str(digest), tuple(raw_grounds))
+
+
+def _decode_members_json(
+    raw_json: object,
+) -> tuple[tuple[tuple[str, str, tuple[str, ...]], ...] | None, str | None]:
+    try:
+        parsed = json.loads(str(raw_json))
+    except (TypeError, ValueError):
+        return None, "group_members_corrupt"
+    if not isinstance(parsed, list):
+        return None, "group_members_corrupt"
+    members: list[tuple[str, str, tuple[str, ...]]] = []
+    for item in parsed:
+        entry = _parse_member_entry(item)
+        if entry is None:
+            return None, "group_members_corrupt"
+        members.append(entry)
+    return tuple(members), None
+
+
+def fetch_group_members_json(
+    conn: sqlite3.Connection,
+    owner_id: str,
+    parent_id: str,
+    group_id: str,
+) -> tuple[tuple[tuple[str, str, tuple[str, ...]], ...] | None, str | None]:
+    """Load ``(candidate_id, digest, grounding)`` rows from ``ge_groups``."""
+    if not table_exists(conn, "ge_groups"):
+        return None, None
+    row = conn.execute(
+        "SELECT owner_id, parent_id, members_json FROM ge_groups "
+        "WHERE group_id = ?",
+        (group_id,),
+    ).fetchone()
+    if row is None:
+        return None, None
+    if str(row[0]) != owner_id or str(row[1]) != parent_id:
+        return None, "group_scope_mismatch"
+    return _decode_members_json(row[2])
 
 
 def ref_is_visible(ref: PublicationRef) -> bool:

@@ -23,11 +23,13 @@ from ._groups_models import (
     GROUP_CATEGORY_SUPPLEMENTAL,
     Group,
 )
-from ._incidents_sql import is_artifact_frozen
 from ._publication_checks import (
     NON_CANCEL_TERMINALS,
+    check_download_group_live_guards,
     count_pending_exits,
+    is_identical_terminal_replay,
     parent_is_cancelled,
+    stage_group_allowed,
     validate_settle_inputs,
 )
 from ._publication_models import (
@@ -50,6 +52,7 @@ from ._publication_models import (
     validate_run_key,
 )
 from ._publication_sql import (
+    DownloadRefRow,
     PubAuditEvent,
     PubUpdate,
     RefWrite,
@@ -59,9 +62,12 @@ from ._publication_sql import (
     cas_update_runs_terminal,
     emit_publication_event,
     ensure_publication_schema,
+    fetch_download_ref_row,
+    fetch_latest_publication_deleted,
     fetch_publication_by_run_id,
     fetch_publication_refs,
     fetch_publication_row,
+    fetch_publication_status_row,
     fetch_runs_row,
     insert_publication_if_absent,
     mark_prepared_refs_rejected,
@@ -195,17 +201,25 @@ def _build_verdict(
     )
 
 
+_STAGEABLE_DEADLINE_REASONS = frozenset(
+    {"deadline_expired_normal_publication", "writers_not_drained"}
+)
+
+
 def _stage_groups(
     tx: Tx,
     run: RunKey,
     ready: tuple[Group, ...],
     revision_id: str | None,
-) -> None:
+) -> tuple[str, ...]:
     if not ready:
-        return
+        return ()
     rev_id = revision_id or "unsealed"
+    rejected: list[str] = []
     for grp in ready:
-        if not isinstance(grp, Group):
+        err = stage_group_allowed(tx, run, grp)
+        if err is not None:
+            rejected.append(err)
             continue
         upsert_publication_ref(
             tx.conn,
@@ -219,6 +233,7 @@ def _stage_groups(
                 now=tx.now,
             ),
         )
+    return tuple(dict.fromkeys(rejected))
 
 
 def _require_writable_setup(
@@ -250,10 +265,7 @@ def _check_pre_state_blocks(
             rejection_reasons=("parent_cancelled",),
         )
     elif row.terminal_status in NON_CANCEL_TERMINALS:
-        replayed = (
-            row.bound_revision_id == run.revision_id
-            and run.revision_id is not None
-        )
+        replayed = is_identical_terminal_replay(tx, run, row, ready)
         meta = _VerdictMeta(
             replayed=replayed,
             late_callback_ignored=not replayed,
@@ -270,8 +282,8 @@ def _check_pre_state_blocks(
     ):
         meta = _VerdictMeta(rejection_reasons=("stale_auth_generation",))
     elif row.cancel_state == CANCEL_STATE_PENDING:
-        _stage_groups(tx, run, ready, run.revision_id)
-        meta = _VerdictMeta(rejection_reasons=("cancel_pending",))
+        rejected = _stage_groups(tx, run, ready, run.revision_id)
+        meta = _VerdictMeta(rejection_reasons=("cancel_pending", *rejected))
     return _build_verdict(tx, row, run, meta) if meta is not None else None
 
 
@@ -320,25 +332,33 @@ def _update_row_fields(
 def prepare_staged(tx: Tx, run: RunKey, ready: tuple[Group, ...]) -> Verdict:
     """Stage ready groups without making them visible or downloadable."""
     clean_run, row = _require_writable_setup(tx, run)
+    runs_row = fetch_runs_row(tx.conn, clean_run.owner_id, clean_run.run_id)
+    meta: _VerdictMeta | None = None
     if row.deleted_at is not None or clean_run.deleted:
-        return _build_verdict(
-            tx,
-            row,
-            clean_run,
-            _VerdictMeta(rejection_reasons=("parent_deleted",)),
+        meta = _VerdictMeta(rejection_reasons=("parent_deleted",))
+    elif parent_is_cancelled(tx, clean_run, row) or (
+        runs_row is not None and runs_row.status == TERMINAL_CANCELLED
+    ):
+        meta = _VerdictMeta(
+            late_callback_ignored=True,
+            rejection_reasons=("parent_cancelled",),
         )
-    if parent_is_cancelled(tx, clean_run, row):
-        return _build_verdict(
-            tx,
-            row,
-            clean_run,
-            _VerdictMeta(
-                late_callback_ignored=True,
-                rejection_reasons=("parent_cancelled",),
-            ),
+    elif row.terminal_status in NON_CANCEL_TERMINALS or (
+        runs_row is not None and runs_row.status in NON_CANCEL_TERMINALS
+    ):
+        meta = _VerdictMeta(
+            late_callback_ignored=True,
+            rejection_reasons=("parent_already_terminal",),
         )
-    _stage_groups(tx, clean_run, ready, clean_run.revision_id)
-    return _build_verdict(tx, row, clean_run)
+    if meta is not None:
+        return _build_verdict(tx, row, clean_run, meta)
+    rejected = _stage_groups(tx, clean_run, ready, clean_run.revision_id)
+    return _build_verdict(
+        tx,
+        row,
+        clean_run,
+        _VerdictMeta(rejection_reasons=rejected) if rejected else None,
+    )
 
 
 def settle(tx: Tx, run: RunKey, ready: tuple[Group, ...]) -> Verdict:
@@ -358,7 +378,10 @@ def settle(tx: Tx, run: RunKey, ready: tuple[Group, ...]) -> Verdict:
         tx, clean_run, row, ready
     )
     if reasons:
-        if "deadline_expired_normal_publication" in reasons:
+        if (
+            "deadline_expired_normal_publication" in reasons
+            and set(reasons) <= _STAGEABLE_DEADLINE_REASONS
+        ):
             _stage_groups(
                 tx, clean_run, ready, revision.id if revision else None
             )
@@ -768,90 +791,71 @@ def _evaluate_ref_download_access(
     tx: Tx,
     owner_id: str,
     parent_id: str,
-    ref_row: tuple[object, ...],
+    group_id: str,
+    ref: DownloadRefRow,
 ) -> DownloadAccess:
-    rev_id, vis, dl, staged, attempt, digest, child_id = (
-        str(ref_row[0]),
-        str(ref_row[1]),
-        bool(ref_row[2]),
-        bool(ref_row[3]),
-        int(str(ref_row[4])),
-        str(ref_row[5]),
-        str(ref_row[6]),
-    )
-    pub = tx.conn.execute(
-        "SELECT terminal_status, cancel_state, deleted_at "
-        "FROM ge_parent_publications "
-        "WHERE owner_id = ? AND parent_id = ? AND business_attempt = ? "
-        "AND manifest_digest = ?",
-        (owner_id, parent_id, attempt, digest),
-    ).fetchone()
+    pub = fetch_publication_status_row(tx.conn, owner_id, parent_id, ref)
     if pub is not None and pub[2] is not None:
         return _deny_access(
             "parent_deleted",
-            rev_id=rev_id,
-            flags=(False, staged, False, True, False),
+            rev_id=ref.revision_id,
+            flags=(False, ref.staged_only, False, True, False),
         )
     if pub is not None and (
-        str(pub[0]) == TERMINAL_CANCELLED
-        or str(pub[1]) == CANCEL_STATE_CONFIRMED
+        pub[0] == TERMINAL_CANCELLED or pub[1] == CANCEL_STATE_CONFIRMED
     ):
         return _deny_access(
             "parent_cancelled",
-            rev_id=rev_id,
-            flags=(False, staged, True, False, False),
+            rev_id=ref.revision_id,
+            flags=(False, ref.staged_only, True, False, False),
         )
-    if table_exists(tx.conn, "ge_containment_holds") and is_artifact_frozen(
-        tx,
-        artifact_id=None,
-        content_digest=None,
-        owner_id=owner_id,
-        child_id=child_id,
-        is_historical=True,
-    ):
+    guard_err = check_download_group_live_guards(
+        tx, owner_id, parent_id, group_id, ref.child_id
+    )
+    is_vis = ref.visibility == REF_VISIBILITY_VISIBLE
+    if guard_err is not None:
+        held = guard_err in _HOLD_REASONS
         return _deny_access(
-            "artifact_frozen_by_hold",
-            rev_id=rev_id,
-            flags=(vis == REF_VISIBILITY_VISIBLE, staged, False, False, True),
+            guard_err,
+            rev_id=ref.revision_id,
+            flags=(is_vis, ref.staged_only, False, False, held),
         )
-    if not (vis == REF_VISIBILITY_VISIBLE and not staged and dl):
-        reason = "staged_not_visible" if staged else f"visibility_{vis}"
+    if not (is_vis and not ref.staged_only and ref.downloadable):
+        reason = (
+            "staged_not_visible"
+            if ref.staged_only
+            else f"visibility_{ref.visibility}"
+        )
         return _deny_access(
             reason,
-            rev_id=rev_id,
-            flags=(False, staged, False, False, False),
+            rev_id=ref.revision_id,
+            flags=(False, ref.staged_only, False, False, False),
         )
-    return DownloadAccess(True, "ok", rev_id, True, False, False, False, False)
+    return DownloadAccess(
+        True, "ok", ref.revision_id, True, False, False, False, False
+    )
 
 
 def check_download_authorization(
     tx: Tx, owner_id: str, parent_id: str, group_id: str
 ) -> DownloadAccess:
     """Allow downloads strictly for visible, uncancelled, non-held groups."""
-    if table_exists(tx.conn, "ge_parent_publications"):
-        pub_head = tx.conn.execute(
-            "SELECT deleted_at FROM ge_parent_publications "
-            "WHERE owner_id = ? AND parent_id = ? "
-            "ORDER BY updated_at DESC LIMIT 1",
-            (owner_id, parent_id),
-        ).fetchone()
-        if pub_head is not None and pub_head[0] is not None:
+    if not table_exists(tx.conn, "ge_publication_refs"):
+        if fetch_latest_publication_deleted(tx.conn, owner_id, parent_id):
             return _deny_access(
                 "parent_deleted", flags=(False, False, False, True, False)
             )
-    if not table_exists(tx.conn, "ge_publication_refs"):
         return _deny_access("publication_not_found")
-    row = tx.conn.execute(
-        "SELECT revision_id, visibility, downloadable, staged_only, "
-        "business_attempt, manifest_digest, child_id "
-        "FROM ge_publication_refs "
-        "WHERE owner_id = ? AND parent_id = ? AND group_id = ? "
-        "ORDER BY updated_at DESC LIMIT 1",
-        (owner_id, parent_id, group_id),
-    ).fetchone()
-    if row is None:
+    ref = fetch_download_ref_row(tx.conn, owner_id, parent_id, group_id)
+    if ref is None:
+        if fetch_latest_publication_deleted(tx.conn, owner_id, parent_id):
+            return _deny_access(
+                "parent_deleted", flags=(False, False, False, True, False)
+            )
         return _deny_access("group_not_published")
-    return _evaluate_ref_download_access(tx, owner_id, parent_id, row)
+    return _evaluate_ref_download_access(
+        tx, owner_id, parent_id, group_id, ref
+    )
 
 
 def resolve_publication_cancel_conflict(

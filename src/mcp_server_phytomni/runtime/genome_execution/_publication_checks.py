@@ -21,6 +21,7 @@ from ._incidents_models import (
 from ._incidents_sql import is_artifact_frozen
 from ._publication_models import (
     CANCEL_STATE_CONFIRMED,
+    REF_VISIBILITY_VISIBLE,
     TERMINAL_CANCELLED,
     TERMINAL_FAILED,
     TERMINAL_SUCCEEDED,
@@ -30,8 +31,10 @@ from ._publication_models import (
 from ._publication_sql import (
     fetch_active_pins,
     fetch_child_cancel_flag,
+    fetch_group_members_json,
     fetch_parent_cancel_flag,
     fetch_parent_deadline,
+    fetch_publication_refs,
     is_artifact_row_invalid,
 )
 from ._qualification_checks import normalize_bare_digest
@@ -61,13 +64,16 @@ __all__ = [
     "NON_CANCEL_TERMINALS",
     "check_containment",
     "check_dependencies",
+    "check_download_group_live_guards",
     "check_group_against_revision",
     "check_writers_drained",
     "compute_missing_required",
     "count_pending_exits",
+    "is_identical_terminal_replay",
     "load_and_verify_revision",
     "parent_is_cancelled",
     "resolve_deadline",
+    "stage_group_allowed",
     "validate_settle_inputs",
 ]
 
@@ -186,18 +192,13 @@ def _verify_sealed_group_binding(
     return "invalid_group_category"
 
 
-def check_group_against_revision(
-    tx: Tx,
-    run: RunKey,
-    group: Group,
-    revision: ResultRevision,
-    reasons: list[str],
-) -> None:
-    """Verify group integrity and exact binding to ``revision``."""
-    err: str | None = None
+def _group_scope_and_integrity_err(
+    tx: Tx, run: RunKey, group: object, *, require_sealed: bool
+) -> str | None:
     if not isinstance(group, Group):
-        err = "invalid_group"
-    elif (
+        return "invalid_group"
+    err: str | None = None
+    if (
         group.owner_id != run.owner_id
         or group.parent_id != run.parent_id
         or group.manifest_digest != run.manifest_digest
@@ -207,14 +208,30 @@ def check_group_against_revision(
     elif not (group.ready and group.transfer_complete and group.members):
         err = "group_not_ready"
     else:
-        expected_req = run.required_items or group.required_items
-        err = validate_group_integrity(group, expected_req)
-        if err is None:
-            exists, conflict_err = check_group_row_conflict(tx.conn, group)
-            if conflict_err is not None or not exists:
-                err = conflict_err or "group_not_sealed"
-            else:
-                err = _verify_sealed_group_binding(tx, run, group, revision)
+        err = validate_group_integrity(
+            group, run.required_items or group.required_items
+        )
+    if err is not None:
+        return err
+    if table_exists(tx.conn, "ge_groups"):
+        exists, conflict_err = check_group_row_conflict(tx.conn, group)
+        if conflict_err is not None:
+            return conflict_err
+        return "group_not_sealed" if require_sealed and not exists else None
+    return "group_not_sealed" if require_sealed else None
+
+
+def check_group_against_revision(
+    tx: Tx,
+    run: RunKey,
+    group: Group,
+    revision: ResultRevision,
+    reasons: list[str],
+) -> None:
+    """Verify group integrity and exact binding to ``revision``."""
+    err = _group_scope_and_integrity_err(tx, run, group, require_sealed=True)
+    if err is None:
+        err = _verify_sealed_group_binding(tx, run, group, revision)
     if err is not None:
         reasons.append(err)
 
@@ -223,7 +240,7 @@ def check_writers_drained(
     tx: Tx, run: RunKey, ready: tuple[Group, ...], reasons: list[str]
 ) -> None:
     """Require writer exit, recreate disable, and writeback flush."""
-    if run.pure_reuse or not table_exists(tx.conn, "ge_exit_obligations"):
+    if not table_exists(tx.conn, "ge_exit_obligations"):
         return
     obligations = pending_obligations(
         tx, owner_id=run.owner_id, parent_id=run.parent_id
@@ -250,12 +267,10 @@ def check_writers_drained(
             return
 
 
-def check_dependencies(
-    tx: Tx, run: RunKey, ready: tuple[Group, ...], reasons: list[str]
-) -> None:
-    """Verify active input pins and deliverable rows are live and clean."""
+def _check_active_pins(tx: Tx, owner_id: str, parent_id: str) -> str | None:
+    has_holds = table_exists(tx.conn, "ge_containment_holds")
     for art_id, log_v, file_v, pin_digest in fetch_active_pins(
-        tx.conn, run.owner_id, run.parent_id
+        tx.conn, owner_id, parent_id
     ):
         row = fetch_artifact_row(tx.conn, art_id, log_v, file_v)
         if (
@@ -265,28 +280,42 @@ def check_dependencies(
             or row.contaminated
             or row.content_digest != pin_digest
         ):
-            reasons.append("dependency_invalidated_or_deleted")
-            return
-        if table_exists(
-            tx.conn, "ge_containment_holds"
-        ) and is_artifact_frozen(
+            return "dependency_invalidated_or_deleted"
+        if has_holds and is_artifact_frozen(
             tx,
             artifact_id=art_id,
             content_digest=normalize_bare_digest(pin_digest),
-            owner_id=run.owner_id,
+            owner_id=owner_id,
             child_id=None,
             is_historical=True,
         ):
-            reasons.append("dependency_frozen_by_hold")
-            return
+            return "dependency_frozen_by_hold"
+    return None
+
+
+def _check_group_member_rows(tx: Tx, owner_id: str, grp: Group) -> str | None:
+    for member in grp.members:
+        digests = (member.digest, normalize_bare_digest(member.digest))
+        if is_artifact_row_invalid(
+            tx.conn, owner_id, member.candidate_id, digests
+        ):
+            return "artifact_deleted_or_unavailable"
+    return None
+
+
+def check_dependencies(
+    tx: Tx, run: RunKey, ready: tuple[Group, ...], reasons: list[str]
+) -> None:
+    """Verify active input pins and deliverable rows are live and clean."""
+    pin_err = _check_active_pins(tx, run.owner_id, run.parent_id)
+    if pin_err is not None:
+        reasons.append(pin_err)
+        return
     for grp in ready:
-        for member in grp.members:
-            digests = (member.digest, normalize_bare_digest(member.digest))
-            if is_artifact_row_invalid(
-                tx.conn, run.owner_id, member.candidate_id, digests
-            ):
-                reasons.append("artifact_deleted_or_unavailable")
-                return
+        mem_err = _check_group_member_rows(tx, run.owner_id, grp)
+        if mem_err is not None:
+            reasons.append(mem_err)
+            return
 
 
 def _group_hold_reason(tx: Tx, run: RunKey, grp: Group) -> str | None:
@@ -355,6 +384,117 @@ def _check_group_containment(
         reasons.append(err)
         return False
     return True
+
+
+def _check_member_tuple_guards(
+    tx: Tx,
+    owner_id: str,
+    child_id: str,
+    members: tuple[tuple[str, str, tuple[str, ...]], ...],
+    has_holds: bool,
+) -> str | None:
+    for cand_id, digest, grounds in members:
+        bare = normalize_bare_digest(digest)
+        if has_holds and is_artifact_frozen(
+            tx,
+            artifact_id=cand_id,
+            content_digest=bare,
+            owner_id=owner_id,
+            child_id=child_id,
+            is_historical=True,
+        ):
+            return "artifact_frozen_by_hold"
+        if has_holds and any(
+            is_artifact_frozen(
+                tx,
+                artifact_id=None,
+                content_digest=normalize_bare_digest(ground),
+                owner_id=owner_id,
+                child_id=child_id,
+                is_historical=True,
+            )
+            for ground in grounds
+        ):
+            return "artifact_frozen_by_hold"
+        if is_artifact_row_invalid(tx.conn, owner_id, cand_id, (digest, bare)):
+            return "artifact_deleted_or_unavailable"
+    return None
+
+
+def check_download_group_live_guards(
+    tx: Tx,
+    owner_id: str,
+    parent_id: str,
+    group_id: str,
+    child_id: str,
+) -> str | None:
+    """Re-verify holds, member rows, grounding digests, and active pins."""
+    pin_err = _check_active_pins(tx, owner_id, parent_id)
+    if pin_err is not None:
+        return pin_err
+    has_holds = table_exists(tx.conn, "ge_containment_holds")
+    members, load_err = fetch_group_members_json(
+        tx.conn, owner_id, parent_id, group_id
+    )
+    if load_err is not None:
+        return load_err
+    if members:
+        return _check_member_tuple_guards(
+            tx, owner_id, child_id, members, has_holds
+        )
+    if has_holds and is_artifact_frozen(
+        tx,
+        artifact_id=None,
+        content_digest=None,
+        owner_id=owner_id,
+        child_id=child_id,
+        is_historical=True,
+    ):
+        return "artifact_frozen_by_hold"
+    return None
+
+
+def stage_group_allowed(tx: Tx, run: RunKey, group: object) -> str | None:
+    """Validate scope, integrity, dependencies, and holds before staging."""
+    err = _group_scope_and_integrity_err(tx, run, group, require_sealed=False)
+    if err is not None or not isinstance(group, Group):
+        return err or "invalid_group"
+    pin_err = _check_active_pins(tx, run.owner_id, run.parent_id)
+    if pin_err is not None:
+        return pin_err
+    mem_err = _check_group_member_rows(tx, run.owner_id, group)
+    if mem_err is not None:
+        return mem_err
+    reasons: list[str] = []
+    flags = (
+        table_exists(tx.conn, "ge_containment_holds"),
+        table_exists(tx.conn, "ge_child_violation_state"),
+    )
+    if not _check_group_containment(tx, run, group, flags, reasons):
+        return reasons[0]
+    return None
+
+
+def is_identical_terminal_replay(
+    tx: Tx, run: RunKey, row: PublicationRow, ready: tuple[Group, ...]
+) -> bool:
+    """Return True only when ``settle`` replays the exact settled outcome."""
+    if (
+        run.revision_id is None
+        or row.bound_revision_id != run.revision_id
+        or run.requested_status != row.terminal_status
+    ):
+        return False
+    expected_partial = run.requested_status == TERMINAL_FAILED and bool(ready)
+    if expected_partial != row.partial_deliverable:
+        return False
+    refs = fetch_publication_refs(tx.conn, run)
+    vis_ids = {
+        r.group_id
+        for r in refs
+        if r.visibility == REF_VISIBILITY_VISIBLE and not r.staged_only
+    }
+    return {g.id for g in ready} == vis_ids
 
 
 def check_containment(

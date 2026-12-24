@@ -87,28 +87,58 @@ class DownloadVisibilityStatus(NamedTuple):
     revision_id: str | None = None
 
 
+def _read_mapping_flag(
+    visibility: Mapping[str, Any], key: str, *, default: bool = False
+) -> bool:
+    if key not in visibility:
+        return default
+    value = visibility[key]
+    if not isinstance(value, bool):
+        raise DownloadAuthorizationError("invalid_visibility")
+    return value
+
+
+def _extract_visibility_flags(
+    visibility: DownloadVisibilityStatus | Mapping[str, Any],
+) -> tuple[bool, bool, bool, bool, bool, bool, str]:
+    if isinstance(visibility, DownloadVisibilityStatus):
+        return (
+            visibility.allowed is True,
+            visibility.visible is True,
+            visibility.prepared is not False,
+            visibility.cancelled is not False,
+            visibility.deleted is not False,
+            visibility.held is not False,
+            visibility.reason,
+        )
+    if isinstance(visibility, Mapping):
+        raw_reason = visibility.get("reason")
+        reason = (
+            raw_reason
+            if isinstance(raw_reason, str) and raw_reason
+            else "not_visible"
+        )
+        return (
+            _read_mapping_flag(visibility, "allowed"),
+            _read_mapping_flag(visibility, "visible"),
+            _read_mapping_flag(visibility, "prepared"),
+            _read_mapping_flag(visibility, "cancelled"),
+            _read_mapping_flag(visibility, "deleted"),
+            _read_mapping_flag(visibility, "held"),
+            reason,
+        )
+    raise DownloadAuthorizationError("invalid_visibility")
+
+
 def require_downloadable_visibility(
-    visibility: DownloadVisibilityStatus | Mapping[str, Any] | None,
+    visibility: DownloadVisibilityStatus | Mapping[str, Any],
 ) -> None:
     """Block staged, prepared, hidden, cancelled, deleted, or held refs."""
     if visibility is None:
-        return
-    if isinstance(visibility, DownloadVisibilityStatus):
-        allowed = visibility.allowed
-        visible = visibility.visible
-        prepared = visibility.prepared
-        cancelled = visibility.cancelled
-        deleted = visibility.deleted
-        held = visibility.held
-        reason = visibility.reason
-    else:
-        allowed = bool(visibility.get("allowed", False))
-        visible = bool(visibility.get("visible", False))
-        prepared = bool(visibility.get("prepared", False))
-        cancelled = bool(visibility.get("cancelled", False))
-        deleted = bool(visibility.get("deleted", False))
-        held = bool(visibility.get("held", False))
-        reason = str(visibility.get("reason") or "not_visible")
+        raise DownloadAuthorizationError("missing_visibility")
+    allowed, visible, prepared, cancelled, deleted, held, reason = (
+        _extract_visibility_flags(visibility)
+    )
     if any((not allowed, not visible, prepared, cancelled, deleted, held)):
         raise DownloadAuthorizationError(reason)
 
@@ -116,7 +146,7 @@ def require_downloadable_visibility(
 def issue_download_url(
     target_ref: str,
     *,
-    visibility: DownloadVisibilityStatus | Mapping[str, Any] | None = None,
+    visibility: DownloadVisibilityStatus | Mapping[str, Any],
     url_builder: Callable[[str], str],
 ) -> str:
     """Issue a downloadable URL only when visibility checks pass."""
@@ -211,7 +241,8 @@ async def download_obs_source(
     **kwargs: Any,
 ) -> ResolvedObsFile:
     """Resolve one OBS object to a local file without loading it into RAM."""
-    require_downloadable_visibility(kwargs.get("visibility"))
+    if "visibility" in kwargs:
+        require_downloadable_visibility(kwargs["visibility"])
     context = _obs_transfer_context(server_dir, kwargs)
     return await _resolve_obs_file(obs_file, context)
 
