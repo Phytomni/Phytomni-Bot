@@ -18,6 +18,7 @@ from ...contracts.canonical_json import (
 from ._corrections_models import (
     PROPAGATION_COMPLETE,
     SCOPE_PRIVATE,
+    SCOPE_PUBLIC,
     Affected,
     AffectedNode,
     Correction,
@@ -83,6 +84,8 @@ def request_digest(corr: Correction) -> str:
             "correction_id": corr.correction_id,
             "dependency_chain_known": corr.dependency_chain_known,
             "exact_version_verified": corr.exact_version_verified,
+            "historical_comparison_only": corr.historical_comparison_only,
+            "inflight": [item._asdict() for item in corr.inflight],
             "is_authorized": corr.is_authorized,
             "kind": corr.kind,
             "linked_group_ids": list(corr.linked_group_ids),
@@ -269,7 +272,7 @@ def _preserved_subjects(
     if not table_exists(conn, "ge_research_works"):
         return preserved
     for w_owner, w_id in sorted(touched_works):
-        meta = fetch_work_meta(conn, w_id)
+        meta = fetch_work_meta(conn, w_id, owner_id=w_owner)
         if meta is None or meta[0] != w_owner:
             continue
         vmap = list_validity_map(conn, WorkKey(w_owner, meta[1], w_id))
@@ -343,10 +346,18 @@ def _traverse_work_graph(
     return entries, preserved, bool(touched)
 
 
+def _is_confirmed_public(corr: Correction) -> bool:
+    return corr.scope == SCOPE_PUBLIC and corr.publisher_confirmed
+
+
 def _seed_reuse_queue(
     corr: Correction,
 ) -> tuple[dict[str, tuple[str, str, bool]], deque[str]]:
-    default_owner = corr.target.owner_id or corr.actor_owner_id
+    default_owner = (
+        "*"
+        if _is_confirmed_public(corr)
+        else (corr.target.owner_id or corr.actor_owner_id)
+    )
     seeds: list[str] = list(corr.linked_group_ids)
     if corr.target.group_id:
         seeds.append(corr.target.group_id)
@@ -478,7 +489,11 @@ def discover_affected(
 ) -> GraphResult:
     """Traverse direct and indirect logical dependents without byte links."""
     owner_scope = corr.actor_owner_id if corr.scope == SCOPE_PRIVATE else None
-    src_owner = corr.target.owner_id or corr.actor_owner_id
+    src_owner = (
+        "*"
+        if _is_confirmed_public(corr)
+        else (corr.target.owner_id or corr.actor_owner_id)
+    )
     default_val = (
         VALIDITY_UNVERIFIED
         if not corr.propagation_complete or not corr.dependency_chain_known

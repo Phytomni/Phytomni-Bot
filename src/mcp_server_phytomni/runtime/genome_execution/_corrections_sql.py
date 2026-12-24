@@ -452,26 +452,32 @@ def find_revocation_for_artifact(
 
 
 def _expand_reuse_ancestors(
-    conn: sqlite3.Connection, seed_ids: tuple[str, ...]
+    conn: sqlite3.Connection, owner_id: str, seed_ids: tuple[str, ...]
 ) -> tuple[str, ...]:
     if not seed_ids or not table_exists(conn, "ge_reuse_deliveries"):
         return seed_ids
-    seen = set(seed_ids)
-    queue: deque[str] = deque(seed_ids)
+    seen_ids = set(seed_ids)
+    seen_pairs: set[tuple[str, str]] = {(sid, owner_id) for sid in seed_ids}
+    queue: deque[tuple[str, str]] = deque((sid, owner_id) for sid in seed_ids)
     while queue:
-        current = queue.popleft()
+        current, cur_owner = queue.popleft()
         rows = conn.execute(
-            "SELECT source_group_id, source_parent_id "
+            "SELECT source_group_id, source_parent_id, source_owner_id "
             "FROM ge_reuse_deliveries "
-            "WHERE new_logical_id = ? OR parent_id = ?",
-            (current, current),
+            "WHERE new_logical_id = ? OR (parent_id = ? AND owner_id = ?)",
+            (current, current, cur_owner),
         ).fetchall()
-        for src_grp, src_parent in rows:
+        for src_grp, src_parent, src_owner in rows:
+            s_owner = str(src_owner)
             for item in (str(src_grp), str(src_parent)):
-                if item and item not in seen:
-                    seen.add(item)
-                    queue.append(item)
-    return tuple(sorted(seen))
+                if not item:
+                    continue
+                seen_ids.add(item)
+                pair = (item, s_owner)
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    queue.append(pair)
+    return tuple(sorted(seen_ids))
 
 
 def _check_revocations_for_targets(
@@ -573,7 +579,9 @@ def find_correction_block_for_group(
     if parent_id:
         seeds.append(parent_id)
         seeds.extend(_active_pin_exact_keys(conn, owner_id, parent_id))
-    expanded = _expand_reuse_ancestors(conn, tuple(dict.fromkeys(seeds)))
+    expanded = _expand_reuse_ancestors(
+        conn, owner_id, tuple(dict.fromkeys(seeds))
+    )
     rev = _check_revocations_for_targets(conn, owner_id, expanded)
     if rev is not None:
         return rev
@@ -586,7 +594,9 @@ def check_parent_upstream_corrections(
     """Check active pins, reuse ancestors, and revocations for a parent."""
     seeds: list[str] = [parent_id]
     seeds.extend(_active_pin_exact_keys(conn, owner_id, parent_id))
-    expanded = _expand_reuse_ancestors(conn, tuple(dict.fromkeys(seeds)))
+    expanded = _expand_reuse_ancestors(
+        conn, owner_id, tuple(dict.fromkeys(seeds))
+    )
     rev = _check_revocations_for_targets(conn, owner_id, expanded)
     if rev is not None:
         return rev

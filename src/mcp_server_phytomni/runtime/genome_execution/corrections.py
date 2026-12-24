@@ -159,6 +159,8 @@ def _build_physical_blast_radius(
     conn: sqlite3.Connection, corr: Correction
 ) -> BlastRadiusGraph:
     if corr.blast_radius is not None:
+        if not corr.dependency_chain_known and corr.blast_radius.scope_known:
+            return corr.blast_radius._replace(scope_known=False)
         return corr.blast_radius
     digest = corr.target.content_digest
     artifacts: set[str] = {
@@ -177,12 +179,31 @@ def _build_physical_blast_radius(
             ).fetchall()
             artifacts.update(str(r[0]) for r in rows)
         digest_map[digest] = frozenset(artifacts)
+    children: set[str] = set()
+    parents: set[str] = set()
+    child_to_parent: dict[str, str] = {}
+    has_cross_owner = False
+    for item in corr.inflight:
+        if item.owner_id != corr.actor_owner_id:
+            has_cross_owner = True
+            continue
+        children.add(item.child_id)
+        parents.add(item.parent_id)
+        child_to_parent[item.child_id] = item.parent_id
+    scope_known = (
+        digest is not None
+        and corr.dependency_chain_known
+        and not has_cross_owner
+    )
     return BlastRadiusGraph(
-        scope_known=True,
+        scope_known=scope_known,
+        children=frozenset(children),
+        parents=frozenset(parents),
         content_digests=frozenset(digests),
         inflight_artifacts=frozenset(artifacts),
         published_artifacts=frozenset(artifacts),
         content_digest_to_artifacts=digest_map,
+        child_to_parent=child_to_parent,
     )
 
 
@@ -204,11 +225,7 @@ def _persist_inflight_rows(
             conn,
             InFlightRowWrite(corr.correction_id, verdict, tx.now),
         )
-        if (
-            not is_security
-            and verdict.paused
-            and table_exists(conn, "ge_dispatch_controls")
-        ):
+        if verdict.paused and table_exists(conn, "ge_dispatch_controls"):
             pause_for_upstream_correction(
                 tx,
                 verdict.owner_id,
@@ -221,6 +238,14 @@ def _persist_inflight_rows(
 
 
 def _route_security_to_containment(tx: Tx, corr: Correction) -> Affected:
+    has_evt = corr.physical_incident_event is not None
+    has_proof = corr.physical_incident_proof is not None
+    if has_evt != has_proof:
+        raise CorrectionError(
+            "incomplete_incident_evidence",
+            "physical_incident_event and physical_incident_proof "
+            "must be provided together",
+        )
     blast = _build_physical_blast_radius(tx.conn, corr)
     if (
         corr.physical_incident_event is not None
@@ -265,34 +290,57 @@ def _route_security_to_containment(tx: Tx, corr: Correction) -> Affected:
     )
 
 
+def _check_private_scope(
+    corr: Correction, art: object, target_owner: str
+) -> str | None:
+    if corr.actor_owner_id != target_owner:
+        return "cross_owner_correction_forbidden"
+    if (
+        art is not None
+        and corr.target.owner_id is not None
+        and corr.target.owner_id != target_owner
+    ):
+        return "target_owner_mismatch"
+    if any(item.owner_id != corr.actor_owner_id for item in corr.inflight):
+        return "cross_owner_inflight_forbidden"
+    return None
+
+
 def _check_authorization_and_version(
     conn: sqlite3.Connection, corr: Correction
 ) -> tuple[str, ...] | None:
     if not corr.is_authorized:
         return ("unauthorized_correction",)
-    target_owner = corr.target.owner_id or corr.actor_owner_id
-    if corr.scope == SCOPE_PRIVATE and corr.actor_owner_id != target_owner:
-        return ("cross_owner_correction_forbidden",)
-    if corr.scope == SCOPE_PUBLIC and (
-        not corr.publisher_confirmed or not corr.publisher_id
-    ):
-        return ("publisher_confirmation_required",)
-    if not corr.exact_version_verified:
-        return ("exact_version_required",)
-    if table_exists(conn, "ge_artifact_versions"):
-        art = fetch_artifact_row(
+    art = (
+        fetch_artifact_row(
             conn,
             corr.target.artifact_id,
             corr.target.logical_version,
             corr.target.file_version,
         )
-        if (
-            art is not None
-            and corr.target.content_digest is not None
-            and art.content_digest != corr.target.content_digest
-        ):
-            return ("target_version_digest_mismatch",)
-    return None
+        if table_exists(conn, "ge_artifact_versions")
+        else None
+    )
+    target_owner = (
+        art.owner_id
+        if art is not None
+        else (corr.target.owner_id or corr.actor_owner_id)
+    )
+    err: str | None = None
+    if corr.scope == SCOPE_PRIVATE:
+        err = _check_private_scope(corr, art, target_owner)
+    elif not corr.publisher_confirmed or not corr.publisher_id:
+        err = "publisher_confirmation_required"
+    if err is None and not corr.exact_version_verified:
+        err = "exact_version_required"
+    if (
+        err is None
+        and art is not None
+        and corr.target.content_digest is not None
+        and art.content_digest != corr.target.content_digest
+    ):
+        err = "target_version_digest_mismatch"
+    return (err,) if err is not None else None
 
 
 def _invalidate_reuse_and_pins(
@@ -364,7 +412,7 @@ def _apply_work_validity(
         grouped.setdefault((w_owner, w_id, val), []).append(subj)
     total = 0
     for (w_owner, w_id, val), subjects in sorted(grouped.items()):
-        meta = fetch_work_meta(tx.conn, w_id)
+        meta = fetch_work_meta(tx.conn, w_id, owner_id=w_owner)
         if meta is None or meta[0] != w_owner:
             continue
         total += mark_conclusions_validity(
@@ -605,13 +653,36 @@ def authorize_historical_comparison(
         reasons.append("unauthorized_historical_comparison")
     if not req.explicit_version_confirmed:
         reasons.append("explicit_version_required")
-    target_owner = req.target.owner_id or req.owner_id
+    art = (
+        fetch_artifact_row(
+            tx.conn,
+            req.target.artifact_id,
+            req.target.logical_version,
+            req.target.file_version,
+        )
+        if table_exists(tx.conn, "ge_artifact_versions")
+        else None
+    )
+    target_owner = (
+        art.owner_id
+        if art is not None
+        else (req.target.owner_id or req.owner_id)
+    )
     if req.target.scope_kind == SCOPE_PRIVATE and req.owner_id != target_owner:
         reasons.append("cross_owner_historical_forbidden")
+    if (
+        art is not None
+        and req.target.content_digest is not None
+        and req.target.content_digest != art.content_digest
+    ):
+        reasons.append("target_version_digest_mismatch")
+    effective_digest = req.target.content_digest or (
+        art.content_digest if art is not None else None
+    )
     if table_exists(tx.conn, "ge_containment_holds") and is_artifact_frozen(
         tx,
         artifact_id=req.target.artifact_id,
-        content_digest=req.target.content_digest,
+        content_digest=effective_digest,
         owner_id=target_owner,
         is_historical=True,
     ):

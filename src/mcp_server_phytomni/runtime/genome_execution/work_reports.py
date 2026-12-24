@@ -338,7 +338,9 @@ def _persist_non_published(
 
 
 def _check_work_owner(conn: sqlite3.Connection, work: WorkKey) -> None:
-    meta = fetch_work_meta(conn, work.work_id)
+    meta = fetch_work_meta(conn, work.work_id, owner_id=work.owner_id)
+    if meta is None:
+        meta = fetch_work_meta(conn, work.work_id)
     if meta is None:
         return
     if meta[0] != work.owner_id:

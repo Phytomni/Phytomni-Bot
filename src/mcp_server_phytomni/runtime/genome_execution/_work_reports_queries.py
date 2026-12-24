@@ -145,16 +145,26 @@ def decode_conflicts(raw_json: str) -> tuple[ConflictDetail, ...]:
 
 
 def fetch_work_meta(
-    conn: sqlite3.Connection, work_id: str
+    conn: sqlite3.Connection,
+    work_id: str,
+    *,
+    owner_id: str | None = None,
 ) -> tuple[str, str] | None:
     """Return ``(owner_id, conversation_id)`` registered for ``work_id``."""
     if not table_exists(conn, "ge_research_works"):
         return None
-    row = conn.execute(
-        "SELECT owner_id, conversation_id FROM ge_research_works "
-        "WHERE work_id = ? LIMIT 1",
-        (work_id,),
-    ).fetchone()
+    if owner_id is not None:
+        row = conn.execute(
+            "SELECT owner_id, conversation_id FROM ge_research_works "
+            "WHERE owner_id = ? AND work_id = ?",
+            (owner_id, work_id),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT owner_id, conversation_id FROM ge_research_works "
+            "WHERE work_id = ? LIMIT 1",
+            (work_id,),
+        ).fetchone()
     return (str(row[0]), str(row[1])) if row is not None else None
 
 
