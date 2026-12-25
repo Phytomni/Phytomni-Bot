@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from collections.abc import AsyncIterator
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -223,7 +224,7 @@ def test_call_ledger_schema_privacy_and_best_effort_paths(
     assert len(rows) == 1
     assert rows[0].reported_model == "unknown"
 
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn:
         cols = {
             row[1]
             for row in conn.execute("PRAGMA table_info(call_ledger_entries)")

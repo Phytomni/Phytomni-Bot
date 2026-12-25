@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import httpx
@@ -187,7 +188,7 @@ async def test_legacy_audit_db_remains_readable_and_exports_provenance(
 ) -> None:
     """Pre-existing 12-column audit DBs migrate cleanly and stay readable."""
     db = tmp_path / "legacy_audit.sqlite"
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn:
         conn.row_factory = sqlite3.Row
         legacy_cols = (
             "id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, "
@@ -217,6 +218,7 @@ async def test_legacy_audit_db_remains_readable_and_exports_provenance(
                 "2026-01-01T00:00:00+00:00",
             ),
         )
+        conn.commit()
         legacy_row = conn.execute("SELECT * FROM relay_audit").fetchone()
     parsed_legacy = RelayAuditRecord.from_row(legacy_row)
     assert parsed_legacy.request_id == "legacy-req-1"
@@ -300,7 +302,7 @@ async def test_audit_export_scrubs_legacy_sse_urls_tokens_and_keeps_meta(
     monkeypatch.setenv("PHYTOMNI_RELAY_AUDIT_DB_PATH", str(db))
     store = RelayAuditStore(str(db))
     # Insert raw legacy values directly in SQLite to prove export scrubbing.
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn:
         conn.execute(
             "INSERT INTO relay_audit ("
             "request_id, user_id, key_prefix, service, status_code, "
@@ -326,6 +328,7 @@ async def test_audit_export_scrubs_legacy_sse_urls_tokens_and_keeps_meta(
                 "2026-12-18T00:00:00+00:00",
             ),
         )
+        conn.commit()
     store.record(
         RelayAuditRecord(
             request_id="css-meta-req",

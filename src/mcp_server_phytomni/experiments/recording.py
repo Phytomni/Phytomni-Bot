@@ -830,14 +830,20 @@ class Recorder:
         return freeze_row(
             {
                 "schema_version": SCHEMA_VERSION,
-                **{
-                    k: require_token(options[k], "id", f"snapshot.{k}")
-                    for k in ("experiment_id", "batch_id")
-                },
-                **{
-                    k: require_token(options[k], "sha256", f"snapshot.{k}")
-                    for k in ("plan_digest", "projection_digest")
-                },
+                "experiment_id": require_token(
+                    options["experiment_id"], "id", "snapshot.experiment_id"
+                ),
+                "batch_id": require_token(
+                    options["batch_id"], "id", "snapshot.batch_id"
+                ),
+                "plan_digest": require_token(
+                    options["plan_digest"], "sha256", "snapshot.plan_digest"
+                ),
+                "projection_digest": require_token(
+                    options["projection_digest"],
+                    "sha256",
+                    "snapshot.projection_digest",
+                ),
                 **extract_revision_fields(options, "snapshot"),
                 "assigned": [{"cell_id": cid} for cid in assigned_ids],
                 "stream_watermarks": [

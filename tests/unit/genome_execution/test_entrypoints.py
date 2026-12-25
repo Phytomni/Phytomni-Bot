@@ -14,6 +14,7 @@ import json
 import sqlite3
 import threading
 from collections.abc import Mapping
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -654,9 +655,10 @@ def _init_relaunch_db(db_path: Path) -> None:
         "'accepted', 'job-0001', ?, 'dg', '[]', 'sd', "
         "'2026-12-24T00:00:00+00:00', NULL, NULL, NULL, NULL, 1)"
     )
-    with sqlite3.connect(str(db_path)) as conn:
+    with closing(sqlite3.connect(str(db_path))) as conn:
         conn.executescript(ddl)
         conn.execute(ins, (json.dumps({"compute_resource": "small"}),))
+        conn.commit()
 
 
 @dataclass(frozen=True)
@@ -770,7 +772,7 @@ async def _run_relaunch_probe(
         now=fake_clock.now_utc(),
     )
     assert outcome.state == "accepted"
-    with sqlite3.connect(str(db_path)) as conn:
+    with closing(sqlite3.connect(str(db_path))) as conn:
         assert conn.execute(
             "SELECT source_task_id FROM tasks WHERE task_id='job-0001'"
         ).fetchone() == ("job-0003",)

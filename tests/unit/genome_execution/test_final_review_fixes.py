@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -180,7 +181,7 @@ def test_gate_command_dispatch_blocks_sole_maintenance_fence(
 ) -> None:
     """Block redispatch even when ge_maintenance_fence is the sole table."""
     db_path = tmp_path / f"sole-fence-{mode}.sqlite"
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn:
         upsert_maintenance_fence(
             conn,
             MaintenanceFenceState(
