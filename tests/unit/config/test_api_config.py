@@ -511,3 +511,18 @@ def test_relay_config_unprefixed_env_override(
     assert config.RELAY_RATE_LIMIT_PER_MIN == 9
     assert config.RELAY_MAX_CONCURRENT_PER_KEY == 2
     assert config.RELAY_RESPONSE_MAX_BYTES == 65536
+
+
+def test_api_config_isolated_execution_defaults_off_and_aliases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ApiConfig.ISOLATED_EXECUTION stays false unless explicitly opted in."""
+    monkeypatch.delenv("ISOLATED_EXECUTION", raising=False)
+    monkeypatch.delenv("PHYTOMNI_ISOLATED_EXECUTION", raising=False)
+    assert ApiConfig().ISOLATED_EXECUTION is False
+
+    monkeypatch.setenv("PHYTOMNI_ISOLATED_EXECUTION", "1")
+    assert ApiConfig().ISOLATED_EXECUTION is True
+
+    monkeypatch.setenv("ISOLATED_EXECUTION", "false")
+    assert ApiConfig().ISOLATED_EXECUTION is False

@@ -203,6 +203,13 @@ class SensitiveConfig(BaseSettings):
             `EMBED_URL`.
         EMBED_API_KEY (SecretStr): Encrypted API key for the embedding
             service at `EMBED_URL`.
+        PREBIND_SIGNING_KEY (SecretStr): Persistent HMAC signing key for
+            isolated direct prebind proofs (optional while
+            `ISOLATED_EXECUTION=False`; required when isolated).
+        RELAY_PREBIND_SIGNING_KEY (SecretStr): Persistent HMAC signing key
+            for isolated relay prebind proofs (optional while
+            `ISOLATED_EXECUTION=False`; falls back to domain-separated
+            `PREBIND_SIGNING_KEY` when unset).
     """
 
     DOMAIN_NAME: str
@@ -255,6 +262,29 @@ class SensitiveConfig(BaseSettings):
             default=SecretStr(""),
             validation_alias=AliasChoices(
                 "RELAY_API_KEY", "PHYTOMNI_RELAY_API_KEY"
+            ),
+        ),
+    ] = SecretStr("")
+    # Persistent HMAC signing keys for isolated GenomeAgent execution
+    # prebind proofs. Optional (empty) while ISOLATED_EXECUTION is False;
+    # required (>= 16 bytes) and fail-closed whenever ISOLATED_EXECUTION
+    # is enabled. Never serialized in logs or repr.
+    PREBIND_SIGNING_KEY: Annotated[
+        SecretStr,
+        Field(
+            default=SecretStr(""),
+            validation_alias=AliasChoices(
+                "PREBIND_SIGNING_KEY", "PHYTOMNI_PREBIND_SIGNING_KEY"
+            ),
+        ),
+    ] = SecretStr("")
+    RELAY_PREBIND_SIGNING_KEY: Annotated[
+        SecretStr,
+        Field(
+            default=SecretStr(""),
+            validation_alias=AliasChoices(
+                "RELAY_PREBIND_SIGNING_KEY",
+                "PHYTOMNI_RELAY_PREBIND_SIGNING_KEY",
             ),
         ),
     ] = SecretStr("")

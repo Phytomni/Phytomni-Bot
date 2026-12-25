@@ -263,6 +263,12 @@ class ApiConfig(ApiLimitsConfig):
             "RELAY_ENABLED", "PHYTOMNI_RELAY_ENABLED"
         ),
     )
+    ISOLATED_EXECUTION: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "ISOLATED_EXECUTION", "PHYTOMNI_ISOLATED_EXECUTION"
+        ),
+    )
 
     @field_validator("A2A_PUBLIC_BASE_URL", mode="after")
     @classmethod

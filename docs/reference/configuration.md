@@ -1101,7 +1101,109 @@ a production service.
 ## Execution Isolation Policy Defaults (Candidate, Default-Off)
 
 Isolated `genome-execution` capabilities remain **opt-in** and are not enabled
-by default in production deployments:
+by default in production deployments. Every variable below accepts an
+unprefixed or `PHYTOMNI_`-prefixed alias and stays dark while
+`ISOLATED_EXECUTION=false`:
+
+- **Variable:** `ISOLATED_EXECUTION`
+  **Default:** `false`
+  **Sensitive?:** no
+  **Purpose:** Opt-in isolated analysis submission path on `AnalystConfig`
+  (and subclasses) and `ApiConfig`. When `false`, legacy `/obs` and
+  `agent_data/` behavior is unchanged. Accepts
+  `PHYTOMNI_ISOLATED_EXECUTION`.
+
+- **Variable:** `ISOLATED_WORKING_DIR`
+  **Default:** unset (resolves to `/exec/w/work` when isolated)
+  **Sensitive?:** no
+  **Purpose:** Container `working_dir` written into isolated `task.yaml`
+  metadata; rejects `/obs`, `/agent_data`, `/shared`, and `..` traversal.
+  Accepts `PHYTOMNI_ISOLATED_WORKING_DIR`.
+
+- **Variable:** `ANALYSIS_TIME_UNIT`
+  **Default:** unset (`None`)
+  **Sensitive?:** no
+  **Purpose:** Platform-confirmed remote timeout unit (`seconds` or `minutes`).
+  Required and fail-closed when `ISOLATED_EXECUTION=true` or when validating a
+  unit-bearing timeout projection. Accepts `PHYTOMNI_ANALYSIS_TIME_UNIT`.
+
+- **Variable:** `ANALYSIS_TIMEOUT_CAP_MINUTES`
+  **Default:** unset (`None`)
+  **Sensitive?:** no
+  **Purpose:** Positive integer ceiling paired with
+  `ANALYSIS_TIME_UNIT=minutes`. Accepts
+  `PHYTOMNI_ANALYSIS_TIMEOUT_CAP_MINUTES`.
+
+- **Variable:** `ANALYSIS_TIMEOUT_CAP_SECONDS`
+  **Default:** unset (`None`)
+  **Sensitive?:** no
+  **Purpose:** Positive integer ceiling paired with
+  `ANALYSIS_TIME_UNIT=seconds`. Accepts
+  `PHYTOMNI_ANALYSIS_TIMEOUT_CAP_SECONDS`.
+
+- **Variable:** `AUTH_GENERATION`
+  **Default:** `1`
+  **Sensitive?:** no
+  **Purpose:** Authoritative server-side authorization generation (`>= 1`)
+  checked against `X-Phytomni-Auth-Generation` headers. Accepts
+  `PHYTOMNI_AUTH_GENERATION`.
+
+- **Variable:** `MAINTENANCE_GENERATION`
+  **Default:** `0`
+  **Sensitive?:** no
+  **Purpose:** Authoritative server-side maintenance fence generation (`>= 0`)
+  checked against `X-Phytomni-Maintenance-Generation` headers. Accepts
+  `PHYTOMNI_MAINTENANCE_GENERATION`.
+
+- **Variable:** `APP_SPECS`
+  **Default:** `{}`
+  **Sensitive?:** no
+  **Purpose:** JSON map of compute tier to pinned operator app spec name.
+  Required without synthetic fallback when `ISOLATED_EXECUTION=true`. Accepts
+  `PHYTOMNI_APP_SPECS`.
+
+- **Variable:** `APP_VERSIONS`
+  **Default:** `{}`
+  **Sensitive?:** no
+  **Purpose:** JSON map of compute tier to pinned operator app version
+  (rejects floating tokens such as `latest`). Accepts `PHYTOMNI_APP_VERSIONS`.
+
+- **Variable:** `APP_SPEC_DIGESTS`
+  **Default:** `{}`
+  **Sensitive?:** no
+  **Purpose:** JSON map of compute tier to 64-character hex SHA-256 app-spec
+  digests. Accepts `PHYTOMNI_APP_SPEC_DIGESTS`.
+
+- **Variable:** `IMAGE_DIGESTS`
+  **Default:** `{}`
+  **Sensitive?:** no
+  **Purpose:** JSON map of compute tier to immutable `sha256:` image digests.
+  Accepts `PHYTOMNI_IMAGE_DIGESTS`.
+
+- **Variable:** `RUNTIME_MANIFEST_DIGEST`
+  **Default:** unset (`None`)
+  **Sensitive?:** no
+  **Purpose:** Pinned 64-character hex SHA-256 digest of the active execution
+  runtime manifest. Required when `ISOLATED_EXECUTION=true`. Accepts
+  `PHYTOMNI_RUNTIME_MANIFEST_DIGEST`.
+
+- **Variable:** `PREBIND_SIGNING_KEY`
+  **Default:** unset (`""`)
+  **Sensitive?:** yes
+  **Purpose:** Persistent `SecretStr` HMAC key (`>= 16` bytes) in
+  `SensitiveConfig` used to sign and verify isolated prebind proofs instead of
+  process-ephemeral random bytes. Fail-closed when `ISOLATED_EXECUTION=true`.
+  Accepts `PHYTOMNI_PREBIND_SIGNING_KEY`.
+
+- **Variable:** `RELAY_PREBIND_SIGNING_KEY`
+  **Default:** unset (`""`)
+  **Sensitive?:** yes
+  **Purpose:** Optional dedicated `SecretStr` HMAC key (`>= 16` bytes) for
+  relay-issued prebind proofs; when unset in isolated mode, derives a
+  domain-separated key from `PREBIND_SIGNING_KEY` or fails closed if both are
+  absent. Accepts `PHYTOMNI_RELAY_PREBIND_SIGNING_KEY`.
+
+Additional candidate isolation boundaries:
 
 - Elastic storage quota enforcement (`quota_enforcement`) and external
   supervision signaling (`supervision_signaling`) are default-off

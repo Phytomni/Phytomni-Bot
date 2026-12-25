@@ -53,6 +53,10 @@ from ..storage.research_objects import (
     ResearchObjectVerifyRequest,
     research_object_snapshot_payload,
 )
+from ._relay_isolated import (
+    IsolatedRelaySubmitBinding,
+    build_isolated_analysis_headers,
+)
 from .http import (
     JsonPostRequest,
     JsonPostRetry,
@@ -61,9 +65,11 @@ from .http import (
 )
 
 __all__ = [
+    "IsolatedRelaySubmitBinding",
     "RelayClient",
     "RelayRequestOptions",
     "ResearchRelayCapabilities",
+    "build_isolated_analysis_headers",
     "build_relay_client",
     "current_relay_client",
     "is_opaque_relay_text",

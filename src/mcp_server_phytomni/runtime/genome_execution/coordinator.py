@@ -11,6 +11,10 @@ from dataclasses import dataclass, field
 from typing import Any, TypedDict, Unpack
 from urllib.parse import urlsplit
 
+from ...contracts.canonical_json import (
+    CanonicalJsonError,
+    load_strict_json_bytes,
+)
 from ._coordinator_checks import (
     PrebindCheckRequest,
     build_isolated_model_config,
@@ -77,7 +81,12 @@ from .materials import (
     MaterialPolicyError,
     approve_inputs,
 )
-from .platform import RELAY_ISOLATED_HEADER, PrebindProof
+from .platform import (
+    RELAY_ISOLATED_HEADER,
+    RELAY_PREBIND_HEADER,
+    PlatformPrebindError,
+    PrebindProof,
+)
 from .records import LedgerError, LedgerWriteBlockedError, Tx
 from .references import (
     Pins,
@@ -836,6 +845,28 @@ class _RelayClientBindingOptions(TypedDict, total=False):
     server_maintenance_generation: int | None
 
 
+def _header_prebind_scope(headers: Mapping[str, str] | None) -> str | None:
+    """Extract signed owner_scope from ``X-Phytomni-Prebind-Proof`` header."""
+    if not headers:
+        return None
+    target = RELAY_PREBIND_HEADER.lower()
+    raw = next(
+        (val for key, val in headers.items() if key.lower() == target),
+        None,
+    )
+    if raw is None:
+        return None
+    try:
+        parsed = load_strict_json_bytes(raw.encode("utf-8"))
+        return PrebindProof.from_dict(parsed).owner_scope
+    except (UnicodeDecodeError, CanonicalJsonError, PlatformPrebindError):
+        raise CoordinatorError(
+            "invalid_prebind_proof",
+            "malformed X-Phytomni-Prebind-Proof header",
+            status_code=400,
+        ) from None
+
+
 def verify_relay_client_final_binding(
     relay_path: str,
     json_body: Any,
@@ -858,6 +889,8 @@ def verify_relay_client_final_binding(
     eff_scope = options.get("owner_scope")
     if eff_scope is None and isinstance(body_map.get("owner_scope"), str):
         eff_scope = str(body_map["owner_scope"])
+    if eff_scope is None and eff_isolated:
+        eff_scope = _header_prebind_scope(extra_headers)
     check = check_relay_headers(
         extra_headers,
         owner_scope=eff_scope,

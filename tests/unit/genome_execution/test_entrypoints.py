@@ -903,25 +903,25 @@ def test_entrypoints_boundary(
     tmp_path: Path,
 ) -> None:
     """Every reachable cell and relaunch/relay path must be classified."""
-    runtime_obs = asyncio.run(
+    obs = asyncio.run(
         _run_offline_observations(
             monkeypatch, fake_platform, fake_clock, tmp_path
         )
     )
-    assert runtime_obs.relaunched_tier == "medium"
+    assert obs.relaunched_tier == "medium"
     assert fake_platform.create_post_count == 3
-
-    observed = _collect_independent_bindings(runtime_obs)
+    observed = _collect_independent_bindings(obs)
     inventory = _load_inventory()
     reachable = observed.reachable_cells()
-
-    covered, unclassified_combinations, unknown_combinations = (
-        evaluate_entrypoint_inventory(inventory, observed)
+    cov, unclass, unk = evaluate_entrypoint_inventory(inventory, observed)
+    assert reachable - cov == set() and unclass == set() and unk
+    fsp = inventory["final_submission_point"]
+    assert inventory["baseline_git_sha"] != (
+        "c13b7c72804965387de013eec2c2c1f118c2e92c"
     )
-    assert reachable - covered == set()
-    assert unclassified_combinations == set()
-    assert unknown_combinations
-
+    assert fsp["direct_submit_max_retries"] == 0
+    assert fsp["relay_submit_max_retries"] == 0
+    assert fsp["isolated_automatic_recreate_flag"] is False
     _assert_path_removals_expose_gaps(inventory, observed, reachable)
     _assert_inventory_mutations_flagged(inventory, observed)
 
@@ -964,8 +964,10 @@ def test_shared_fixtures_enforce_determinism_and_confinement(
     assert fake_platform.create_posts[0].payload["n"]["k"] == "v"
     fake_platform.inject_fault("recreate")
     created = fake_platform.submit_job({"tool_id": "a", "automatic": True})
-    assert fake_platform.create_post_count == 2
-    assert len(fake_platform.instances) == 2
+    assert (
+        fake_platform.create_post_count == 2
+        and len(fake_platform.instances) == 2
+    )
     with pytest.raises(ValueError, match="stale instance_id"):
         fake_platform.record_exit(
             created["id"], fake_platform.instances[0]["instance_id"], 1, "old"

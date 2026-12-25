@@ -4,10 +4,16 @@
 #         guxiaofeng (guxiaofeng@caas.cn)
 """Non-secret configuration models used by the Phytomni agents."""
 
+import posixpath
+import re
 from typing import Annotated, Any, ClassVar, Literal
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, ValidationInfo, field_validator
 
+from ...contracts.genome_execution import (
+    FORBIDDEN_VERSION_TOKENS,
+    KNOWN_TIME_UNITS,
+)
 from ..required_env import (
     ANALYST_REQUIRED_ENDPOINT_FIELDS,
     DATA_REQUIRED_ENDPOINT_FIELDS,
@@ -19,9 +25,46 @@ from .base import (
     PRE_PREPARED_REGION_PATH,
     ServerConfig,
     _require_non_empty_endpoint,
+    normalize_optional_path,
 )
 
 ComputeResourceName = Literal["small", "medium", "large"]
+_HEX64_RE = re.compile(r"^[a-f0-9]{64}$")
+_IMAGE_DIGEST_RE = re.compile(
+    r"^(?:[A-Za-z0-9][A-Za-z0-9._-]*(?::[0-9]{1,5})?"
+    r"(?:/[A-Za-z0-9._-]+)*@)?sha256:[a-f0-9]{64}$"
+)
+_FORBIDDEN_ISOLATED_WORK_ROOTS = ("/obs", "/agent_data", "/shared")
+
+
+def _blank_to_none(value: Any) -> Any:
+    """Convert blank env strings to ``None`` for optional isolation fields."""
+    if isinstance(value, str) and not value.strip():
+        return None
+    return value
+
+
+def _validate_isolated_working_dir(value: str | None) -> str | None:
+    """Validate optional isolated ``working_dir`` without ``/obs``."""
+    cleaned = normalize_optional_path(value)
+    if cleaned is None:
+        return None
+    if (
+        "\\" in cleaned
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+        or not cleaned.startswith("/")
+    ):
+        raise ValueError("ISOLATED_WORKING_DIR must be an absolute POSIX path")
+    parts = [part for part in cleaned.split("/") if part]
+    if ".." in parts:
+        raise ValueError("ISOLATED_WORKING_DIR cannot contain '..' segments")
+    normalized = posixpath.normpath(cleaned)
+    for forbidden in _FORBIDDEN_ISOLATED_WORK_ROOTS:
+        if normalized == forbidden or normalized.startswith(f"{forbidden}/"):
+            raise ValueError(
+                f"ISOLATED_WORKING_DIR cannot target {forbidden!r}"
+            )
+    return normalized
 
 
 def resolve_compute_resource(
@@ -182,6 +225,162 @@ class AnalystConfig(KnowledgeConfig):
     MAX_POLL: float = 86400
     ANALYSIS_JOB_TIMEOUT: float = 86400
     PLAN_MIN_SCORE: int = 0
+    ISOLATED_EXECUTION: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "ISOLATED_EXECUTION", "PHYTOMNI_ISOLATED_EXECUTION"
+        ),
+    )
+    ISOLATED_WORKING_DIR: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "ISOLATED_WORKING_DIR", "PHYTOMNI_ISOLATED_WORKING_DIR"
+        ),
+    )
+    ANALYSIS_TIME_UNIT: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "ANALYSIS_TIME_UNIT", "PHYTOMNI_ANALYSIS_TIME_UNIT"
+        ),
+    )
+    ANALYSIS_TIMEOUT_CAP_MINUTES: int | None = Field(
+        default=None,
+        ge=1,
+        validation_alias=AliasChoices(
+            "ANALYSIS_TIMEOUT_CAP_MINUTES",
+            "PHYTOMNI_ANALYSIS_TIMEOUT_CAP_MINUTES",
+        ),
+    )
+    ANALYSIS_TIMEOUT_CAP_SECONDS: int | None = Field(
+        default=None,
+        ge=1,
+        validation_alias=AliasChoices(
+            "ANALYSIS_TIMEOUT_CAP_SECONDS",
+            "PHYTOMNI_ANALYSIS_TIMEOUT_CAP_SECONDS",
+        ),
+    )
+    AUTH_GENERATION: int = Field(
+        default=1,
+        ge=1,
+        validation_alias=AliasChoices(
+            "AUTH_GENERATION", "PHYTOMNI_AUTH_GENERATION"
+        ),
+    )
+    MAINTENANCE_GENERATION: int = Field(
+        default=0,
+        ge=0,
+        validation_alias=AliasChoices(
+            "MAINTENANCE_GENERATION", "PHYTOMNI_MAINTENANCE_GENERATION"
+        ),
+    )
+    APP_SPECS: dict[str, str] = Field(
+        default_factory=dict,
+        validation_alias=AliasChoices("APP_SPECS", "PHYTOMNI_APP_SPECS"),
+    )
+    APP_VERSIONS: dict[str, str] = Field(
+        default_factory=dict,
+        validation_alias=AliasChoices("APP_VERSIONS", "PHYTOMNI_APP_VERSIONS"),
+    )
+    APP_SPEC_DIGESTS: dict[str, str] = Field(
+        default_factory=dict,
+        validation_alias=AliasChoices(
+            "APP_SPEC_DIGESTS", "PHYTOMNI_APP_SPEC_DIGESTS"
+        ),
+    )
+    IMAGE_DIGESTS: dict[str, str] = Field(
+        default_factory=dict,
+        validation_alias=AliasChoices(
+            "IMAGE_DIGESTS", "PHYTOMNI_IMAGE_DIGESTS"
+        ),
+    )
+    RUNTIME_MANIFEST_DIGEST: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "RUNTIME_MANIFEST_DIGEST", "PHYTOMNI_RUNTIME_MANIFEST_DIGEST"
+        ),
+    )
+
+    @field_validator(
+        "ANALYSIS_TIMEOUT_CAP_MINUTES",
+        "ANALYSIS_TIMEOUT_CAP_SECONDS",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_blank_timeout_cap(cls, value: Any) -> Any:
+        """Treat blank timeout cap env strings as unset."""
+        return _blank_to_none(value)
+
+    @field_validator("ANALYSIS_TIME_UNIT", mode="after")
+    @classmethod
+    def _validate_analysis_time_unit(cls, value: str | None) -> str | None:
+        """Require confirmed ``seconds`` or ``minutes`` when set."""
+        cleaned = normalize_optional_path(value)
+        if cleaned is None:
+            return None
+        if cleaned not in KNOWN_TIME_UNITS:
+            raise ValueError(
+                "ANALYSIS_TIME_UNIT must be 'seconds' or 'minutes'"
+            )
+        return cleaned
+
+    @field_validator("ISOLATED_WORKING_DIR", mode="after")
+    @classmethod
+    def _validate_isolated_work_dir(cls, value: str | None) -> str | None:
+        """Reject legacy shared prefixes in ``ISOLATED_WORKING_DIR``."""
+        return _validate_isolated_working_dir(value)
+
+    @field_validator("RUNTIME_MANIFEST_DIGEST", mode="after")
+    @classmethod
+    def _validate_runtime_manifest_digest(
+        cls, value: str | None
+    ) -> str | None:
+        """Require a 64-hex SHA-256 digest when configured."""
+        cleaned = normalize_optional_path(value)
+        if cleaned is None:
+            return None
+        if not _HEX64_RE.fullmatch(cleaned):
+            raise ValueError(
+                "RUNTIME_MANIFEST_DIGEST must be a 64-character hex sha256"
+            )
+        return cleaned
+
+    @field_validator("APP_SPECS", "APP_VERSIONS", mode="after")
+    @classmethod
+    def _validate_pinned_tier_tokens(
+        cls, value: dict[str, str], info: ValidationInfo
+    ) -> dict[str, str]:
+        """Reject empty or floating version tokens in operator tier maps."""
+        for tier, token in value.items():
+            cleaned = token.strip()
+            if not cleaned or cleaned.lower() in FORBIDDEN_VERSION_TOKENS:
+                raise ValueError(
+                    f"{info.field_name}[{tier!r}] must be a pinned value"
+                )
+        return value
+
+    @field_validator("APP_SPEC_DIGESTS", mode="after")
+    @classmethod
+    def _validate_app_spec_digests(
+        cls, value: dict[str, str]
+    ) -> dict[str, str]:
+        """Require 64-hex SHA-256 values in ``APP_SPEC_DIGESTS``."""
+        for tier, digest in value.items():
+            if not _HEX64_RE.fullmatch(digest):
+                raise ValueError(
+                    f"APP_SPEC_DIGESTS[{tier!r}] must be 64-character hex"
+                )
+        return value
+
+    @field_validator("IMAGE_DIGESTS", mode="after")
+    @classmethod
+    def _validate_image_digests(cls, value: dict[str, str]) -> dict[str, str]:
+        """Require immutable ``sha256:`` image digests in ``IMAGE_DIGESTS``."""
+        for tier, digest in value.items():
+            if not _IMAGE_DIGEST_RE.fullmatch(digest):
+                raise ValueError(
+                    f"IMAGE_DIGESTS[{tier!r}] must be a pinned sha256 digest"
+                )
+        return value
 
 
 class ReviewConfig(KnowledgeConfig):

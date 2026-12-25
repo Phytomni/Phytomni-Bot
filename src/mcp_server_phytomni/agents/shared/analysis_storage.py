@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Mapping
 from typing import Any
 
 from ...common.prompts import file_cache_fingerprint
@@ -24,6 +25,7 @@ from ...runtime.genome_execution.coordinator import (
     PrebindRequiredError,
 )
 from ...runtime.genome_execution.platform import (
+    PlatformPrebindError,
     PrebindProof,
     get_default_authority,
     verify_prebind_proof,
@@ -40,6 +42,8 @@ from ...storage.obs_storage import (
 )
 from ...storage.path_policy import (
     RunIdentity,
+    StartKey,
+    private_workspace_root_key,
     shared_job_output_key,
     shared_output_key,
     task_output_key,
@@ -168,12 +172,95 @@ def resolve_data_list_key(analysis_type: str) -> str:
     return resolved
 
 
-def _verify_storage_guards(config: Any, kwargs: dict[str, Any]) -> None:
-    """Enforce prebind and auth-generation checks before isolated writes."""
-    isolated = bool(
+def _is_isolated_storage(config: Any, kwargs: Mapping[str, Any]) -> bool:
+    """Return True when storage resolution runs on the isolated path."""
+    return bool(
         kwargs.get("isolated_execution")
         or getattr(config, "ISOLATED_EXECUTION", False)
     )
+
+
+def resolve_isolated_start_key(
+    proof: object, raw_start: object, *, context: str = "isolated storage"
+) -> StartKey:
+    """Resolve and cross-check the StartKey for an isolated write."""
+    if raw_start is not None and not isinstance(raw_start, StartKey):
+        raise PrebindRequiredError(
+            "invalid_start_key", f"{context} requires a StartKey instance"
+        )
+    proof_start = proof.start if isinstance(proof, PrebindProof) else None
+    if (
+        raw_start is not None
+        and proof_start is not None
+        and raw_start != proof_start
+    ):
+        raise PrebindRequiredError(
+            "start_key_mismatch",
+            f"{context} start_key differs from prebind proof",
+        )
+    resolved_start = raw_start if raw_start is not None else proof_start
+    if resolved_start is None:
+        raise PrebindRequiredError(
+            "missing_start_key", f"{context} requires a prebound StartKey"
+        )
+    return resolved_start
+
+
+def verify_isolated_prebind_proof(
+    proof: PrebindProof,
+    context: Mapping[str, Any],
+    *,
+    config: Any,
+    now_epoch: int,
+    sensitive_config: Any = None,
+) -> None:
+    """Verify a PrebindProof against explicit or persistent HMAC authority."""
+    resolved_auth = context.get("authority") or context.get("genome_authority")
+    if resolved_auth is None:
+        try:
+            resolved_auth = get_default_authority(
+                isolated=True,
+                config=config,
+                sensitive_config=sensitive_config,
+            )
+        except PlatformPrebindError as exc:
+            raise PrebindRequiredError(exc.code, exc.detail) from None
+    reasons = verify_prebind_proof(
+        proof,
+        authority=resolved_auth,
+        now=now_epoch,
+        expected_owner_scope=context.get("expected_owner_scope"),
+    )
+    if reasons:
+        raise PrebindRequiredError(
+            reasons[0], "isolated prebind proof verification failed"
+        )
+
+
+def _resolve_isolated_output_key(kwargs: Mapping[str, Any]) -> str:
+    """Resolve per-start private output key for isolated execution."""
+    resolved_start = resolve_isolated_start_key(
+        kwargs.get("prebind_proof"),
+        kwargs.get("start_key"),
+        context="isolated storage",
+    )
+    return f"{private_workspace_root_key(resolved_start)}/out/"
+
+
+def _reject_legacy_isolated_output_dir(output_dir: str) -> None:
+    """Reject reuse of legacy shared ``agent_data/`` or ``shared/`` paths."""
+    cleaned = output_dir.replace("\\", "/").strip().lstrip("/").lower()
+    normalized = f"/{cleaned}"
+    if "/agent_data/" in normalized or "/shared/" in normalized:
+        raise PrebindRequiredError(
+            "legacy_shared_output_dir",
+            "isolated execution cannot reuse legacy shared output paths",
+        )
+
+
+def _verify_storage_guards(config: Any, kwargs: dict[str, Any]) -> None:
+    """Enforce prebind and auth-generation checks before isolated writes."""
+    isolated = _is_isolated_storage(config, kwargs)
     guard = kwargs.get("prebind_guard")
     if guard is not None:
         ok, code = guard()
@@ -193,20 +280,17 @@ def _verify_storage_guards(config: Any, kwargs: dict[str, Any]) -> None:
             "invalid_prebind_proof",
             "isolated storage requires a verified PrebindProof instance",
         )
-    reasons = verify_prebind_proof(
+    verify_isolated_prebind_proof(
         proof,
-        authority=kwargs.get("authority") or get_default_authority(),
-        now=int(
+        kwargs,
+        config=config,
+        now_epoch=int(
             kwargs["now_epoch"]
             if kwargs.get("now_epoch") is not None
             else time.time()
         ),
-        expected_owner_scope=kwargs.get("expected_owner_scope"),
+        sensitive_config=kwargs.get("sensitive_config"),
     )
-    if reasons:
-        raise PrebindRequiredError(
-            reasons[0], "isolated storage prebind proof verification failed"
-        )
 
 
 async def create_output_dir(user_id: str, task: str, **kwargs: Any) -> str:
@@ -227,8 +311,12 @@ async def create_output_dir(user_id: str, task: str, **kwargs: Any) -> str:
     Raises:
         OSError: If both obsfs creation and OBS SDK fallback fail.
     """
-    _verify_storage_guards(ANALYST_CONFIG, kwargs)
-    bucket_name = kwargs.get("bucket_name", ANALYST_CONFIG.BUCKET_NAME)
+    cfg = kwargs.get("config", ANALYST_CONFIG)
+    _verify_storage_guards(cfg, kwargs)
+    isolated = _is_isolated_storage(cfg, kwargs)
+    bucket_name = kwargs.get(
+        "bucket_name", getattr(cfg, "BUCKET_NAME", ANALYST_CONFIG.BUCKET_NAME)
+    )
     obsfs_mount_root = kwargs.get(
         "obsfs_mount_root",
         DEFAULT_OBSFS_MOUNT_ROOT,
@@ -236,14 +324,17 @@ async def create_output_dir(user_id: str, task: str, **kwargs: Any) -> str:
     run_identity = kwargs.get("run_identity")
     if not isinstance(run_identity, RunIdentity):
         run_identity = RunIdentity.create(user_id=user_id, scope=task)
-    fingerprint = kwargs.get("fingerprint")
-    job_id = kwargs.get("job_id")
-    if fingerprint and job_id:
-        output_dir = shared_job_output_key(str(fingerprint), str(job_id))
-    elif fingerprint:
-        output_dir = shared_output_key(fingerprint)
+    if isolated:
+        output_dir = _resolve_isolated_output_key(kwargs)
     else:
-        output_dir = task_output_key(run_identity, task)
+        fingerprint = kwargs.get("fingerprint")
+        job_id = kwargs.get("job_id")
+        if fingerprint and job_id:
+            output_dir = shared_job_output_key(str(fingerprint), str(job_id))
+        elif fingerprint:
+            output_dir = shared_output_key(fingerprint)
+        else:
+            output_dir = task_output_key(run_identity, task)
     if relay_mode_enabled():
         # OBS has a flat namespace, so the zero-byte directory marker is
         # cosmetic: the remote analysis platform creates the path when it
@@ -298,18 +389,27 @@ async def ensure_run_output_dir(
         OSError: If output directory creation fails.
     """
     _verify_storage_guards(config, kwargs)
+    isolated = _is_isolated_storage(config, kwargs)
     if output_dir:
+        if isolated:
+            _reject_legacy_isolated_output_dir(output_dir)
         return output_dir
     return await create_output_dir(
         user_id=run_identity.user_id,
         task=task,
+        config=config,
         bucket_name=config.BUCKET_NAME,
         run_identity=run_identity,
         fingerprint=kwargs.get("fingerprint"),
         job_id=kwargs.get("job_id"),
-        isolated_execution=kwargs.get("isolated_execution", False),
+        isolated_execution=isolated,
+        start_key=kwargs.get("start_key"),
         prebind_proof=kwargs.get("prebind_proof"),
         prebind_guard=kwargs.get("prebind_guard"),
+        authority=kwargs.get("authority"),
+        now_epoch=kwargs.get("now_epoch"),
+        expected_owner_scope=kwargs.get("expected_owner_scope"),
+        sensitive_config=kwargs.get("sensitive_config"),
     )
 
 

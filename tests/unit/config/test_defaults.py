@@ -828,3 +828,101 @@ def test_deep_genome_config_has_no_bi_url() -> None:
 def test_sensitive_config_has_no_bi_token() -> None:
     """BI_TOKEN is gone from SensitiveConfig after the GaussDB cutover."""
     assert "BI_TOKEN" not in dict(SensitiveConfig.model_fields)
+
+
+def test_analyst_isolation_fields_default_off() -> None:
+    """Isolated execution config defaults dark on Analyst and subclasses."""
+    for cls in (AnalystConfig, DeepGenomeConfig, InSilicoResearchConfig):
+        cfg = cls()
+        assert cfg.ISOLATED_EXECUTION is False
+        assert cfg.ISOLATED_WORKING_DIR is None
+        assert cfg.ANALYSIS_TIME_UNIT is None
+        assert cfg.ANALYSIS_TIMEOUT_CAP_MINUTES is None
+        assert cfg.ANALYSIS_TIMEOUT_CAP_SECONDS is None
+        assert cfg.AUTH_GENERATION == 1
+        assert cfg.MAINTENANCE_GENERATION == 0
+        assert cfg.APP_SPECS == {}
+        assert cfg.APP_VERSIONS == {}
+        assert cfg.APP_SPEC_DIGESTS == {}
+        assert cfg.IMAGE_DIGESTS == {}
+        assert cfg.RUNTIME_MANIFEST_DIGEST is None
+
+
+def test_analyst_isolation_fields_accept_prefixed_aliases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Isolation fields parse both unprefixed and PHYTOMNI_ env aliases."""
+    hex_a = "a" * 64
+    hex_b = "b" * 64
+    monkeypatch.setenv("PHYTOMNI_ISOLATED_EXECUTION", "1")
+    monkeypatch.setenv("PHYTOMNI_ISOLATED_WORKING_DIR", "/exec/w/custom/")
+    monkeypatch.setenv("PHYTOMNI_ANALYSIS_TIME_UNIT", "minutes")
+    monkeypatch.setenv("PHYTOMNI_ANALYSIS_TIMEOUT_CAP_MINUTES", "720")
+    monkeypatch.setenv("PHYTOMNI_ANALYSIS_TIMEOUT_CAP_SECONDS", "  ")
+    monkeypatch.setenv("PHYTOMNI_AUTH_GENERATION", "3")
+    monkeypatch.setenv("PHYTOMNI_MAINTENANCE_GENERATION", "2")
+    monkeypatch.setenv("PHYTOMNI_APP_SPECS", '{"small":"spec-a"}')
+    monkeypatch.setenv("PHYTOMNI_APP_VERSIONS", '{"small":"1.2.3"}')
+    monkeypatch.setenv("PHYTOMNI_APP_SPEC_DIGESTS", f'{{"small":"{hex_a}"}}')
+    monkeypatch.setenv(
+        "PHYTOMNI_IMAGE_DIGESTS",
+        f'{{"small":"repo.invalid/img@sha256:{hex_a}"}}',
+    )
+    monkeypatch.setenv("PHYTOMNI_RUNTIME_MANIFEST_DIGEST", hex_b)
+
+    cfg = DeepGenomeConfig()
+
+    assert cfg.ISOLATED_EXECUTION is True
+    assert cfg.ISOLATED_WORKING_DIR == "/exec/w/custom"
+    assert cfg.ANALYSIS_TIME_UNIT == "minutes"
+    assert cfg.ANALYSIS_TIMEOUT_CAP_MINUTES == 720
+    assert cfg.ANALYSIS_TIMEOUT_CAP_SECONDS is None
+    assert cfg.AUTH_GENERATION == 3
+    assert cfg.MAINTENANCE_GENERATION == 2
+    assert cfg.APP_SPECS == {"small": "spec-a"}
+    assert cfg.APP_VERSIONS == {"small": "1.2.3"}
+    assert {"small": hex_a} == cfg.APP_SPEC_DIGESTS
+    assert {"small": f"repo.invalid/img@sha256:{hex_a}"} == cfg.IMAGE_DIGESTS
+    assert hex_b == cfg.RUNTIME_MANIFEST_DIGEST
+
+
+@pytest.mark.parametrize(
+    ("env_name", "value"),
+    [
+        ("ANALYSIS_TIME_UNIT", "hours"),
+        ("ISOLATED_WORKING_DIR", "relative/work"),
+        ("ISOLATED_WORKING_DIR", "/exec/w/../obs"),
+        ("ISOLATED_WORKING_DIR", "/obs"),
+        ("ISOLATED_WORKING_DIR", "/obs/phytomni"),
+        ("ISOLATED_WORKING_DIR", "/agent_data/run"),
+        ("ISOLATED_WORKING_DIR", "/shared/tmp"),
+        ("RUNTIME_MANIFEST_DIGEST", "not-a-hex-digest"),
+        ("APP_SPECS", '{"small":"latest"}'),
+        ("APP_VERSIONS", '{"small":"  "}'),
+        ("APP_SPEC_DIGESTS", '{"small":"bad"}'),
+        ("IMAGE_DIGESTS", '{"small":"repo/img:latest"}'),
+        ("ANALYSIS_TIMEOUT_CAP_MINUTES", "0"),
+        ("AUTH_GENERATION", "0"),
+        ("MAINTENANCE_GENERATION", "-1"),
+    ],
+)
+def test_analyst_isolation_fields_reject_invalid_values(
+    monkeypatch: pytest.MonkeyPatch, env_name: str, value: str
+) -> None:
+    """Invalid isolation values fail validation eagerly."""
+    monkeypatch.setenv(env_name, value)
+    with pytest.raises(ValidationError):
+        AnalystConfig()
+
+
+def test_analyst_isolation_blank_strings_normalize_to_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blank optional isolation strings normalize to unset None."""
+    monkeypatch.setenv("ANALYSIS_TIME_UNIT", "   ")
+    monkeypatch.setenv("ISOLATED_WORKING_DIR", "  ")
+    monkeypatch.setenv("RUNTIME_MANIFEST_DIGEST", "  ")
+    cfg = AnalystConfig()
+    assert cfg.ANALYSIS_TIME_UNIT is None
+    assert cfg.ISOLATED_WORKING_DIR is None
+    assert cfg.RUNTIME_MANIFEST_DIGEST is None

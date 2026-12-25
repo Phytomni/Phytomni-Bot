@@ -205,6 +205,7 @@ from .platform import (
     prebind,
     resolve_operator_app_mapping,
     sign_prebind_proof,
+    validate_isolated_platform_config,
     verify_prebind_proof,
     verify_relay_prebind_request,
 )
@@ -848,6 +849,7 @@ __all__ = [
     "validate_digest",
     "validate_event",
     "validate_intent",
+    "validate_isolated_platform_config",
     "validate_projected_timeout",
     "validate_projection_integrity",
     "validate_relay_timeout_body",

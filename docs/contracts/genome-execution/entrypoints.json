@@ -1,17 +1,35 @@
 {
   "schema_version": 1,
-  "baseline_git_sha": "c13b7c72804965387de013eec2c2c1f118c2e92c",
+  "baseline_git_sha": "64d70e03808ee2e2666337cbd6fe3b8d1647efa0",
   "design_sha256": "732f41b0c9af2b31700871bc9fb4e498ebe1e4d4683fe791ddea32f43fb56a49",
   "final_submission_point": {
     "symbol": "AnalystGraphMixin.submit_node",
     "path": "src/mcp_server_phytomni/agents/analyst/graph.py",
-    "line": 158,
+    "line": 191,
     "job_builder": "_submit_job_data",
     "direct_post": "_post_submit_job -> self.analyst_config.ANALYSIS_URL",
     "relay_post": "_post_submit_job -> analysis/tasks",
+    "direct_submit_max_retries": 0,
+    "relay_submit_max_retries": 0,
     "automatic_recreate_flag": true,
+    "isolated_automatic_recreate_flag": false,
     "working_dir": "/obs",
-    "obs_mount_default": "phytomni:/agent_data/"
+    "isolated_working_dir_default": "/exec/w/work",
+    "isolated_working_dir_config": "AnalystConfig.ISOLATED_WORKING_DIR",
+    "isolated_private_workspace_root": "storage.path_policy.private_workspace_root_key",
+    "obs_mount_default": "phytomni:/agent_data/",
+    "isolated_obs_mount_omitted": true,
+    "relay_prebind_call": "RelayClient.prebind_analysis -> POST /v1/relay/analysis/prebind",
+    "relay_isolated_headers": [
+      "X-Phytomni-Isolated-Execution",
+      "X-Phytomni-Prebind-Proof",
+      "X-Phytomni-Expected-Auth-Generation",
+      "X-Phytomni-Auth-Generation",
+      "X-Phytomni-Expected-Maintenance-Generation",
+      "X-Phytomni-Maintenance-Generation",
+      "X-Phytomni-Capability-Scope",
+      "X-Phytomni-Timeout-Projection"
+    ]
   },
   "axes": {
     "field_specs": [
@@ -63,25 +81,37 @@
         "GET /v1/relay/analysis/{task_id}",
         "GET /v1/relay/analysis/{task_id}/logs",
         "POST /v1/relay/analysis/{task_id}/terminate"
-      ]
+      ],
+      "prebind_route": "POST /v1/relay/analysis/prebind",
+      "prebind_handler": "_analysis_prebind_handler",
+      "prebind_extractor": "_extract_analysis_prebind",
+      "prebind_verifier": "_verify_analysis_prebind",
+      "timeout_validator": "_validate_analysis_timeout",
+      "client_prebind_method": "RelayClient.prebind_analysis",
+      "client_header_builder": "build_isolated_analysis_headers",
+      "client_max_retries": 0
     }
   ],
   "relaunch_paths": [
     {
       "id": "http_submit_retry",
       "scope": "all_entrypoints",
-      "source": "direct: src/mcp_server_phytomni/agents/analyst/graph.py:_post_submit_job -> request_response_with_retries (AnalystConfig); relay: src/mcp_server_phytomni/common/relay_client.py:189,910-923 -> post_json_with_retries (ServerConfig)",
-      "mechanism": "Direct mode retries using AnalystConfig TIMEOUT/MAX_RETRIES/RETRIABLE_CODES via request_response_with_retries; relay mode delegates to current_relay_client().post_json('analysis/tasks', ...) using ServerConfig TIMEOUT/MAX_RETRIES/RETRIABLE_CODES via post_json_with_retries.",
+      "source": "direct: src/mcp_server_phytomni/agents/analyst/graph.py:_post_submit_job -> request_response_with_retries (max_retries=0); relay: src/mcp_server_phytomni/common/relay_client.py:_request_json -> post_json_with_retries (max_retries=0 forced for POST analysis/tasks)",
+      "mechanism": "Direct mode fixes max_retries=0 on request_response_with_retries and relay mode forces max_retries=0 for POST analysis/tasks in RelayClient._request_json; retry suppression is enforced offline while live single-attempt behavior awaits platform verification.",
       "config_ownership": {
         "direct": "AnalystConfig",
         "relay": "ServerConfig"
-      }
+      },
+      "direct_max_retries": 0,
+      "relay_max_retries": 0
     },
     {
       "id": "platform_automatic_recreate",
       "scope": "all_entrypoints",
       "source": "src/mcp_server_phytomni/agents/analyst/graph.py:_submit_job_data",
-      "mechanism": "payload['automatic'] = True (native Pod recreate)"
+      "mechanism": "Default-off legacy mode sets payload['automatic'] = True; isolated execution (ISOLATED_EXECUTION=True) sets payload['automatic'] = False and omits obs-mount while native Pod recreate controllability awaits live platform verification.",
+      "default_off_automatic": true,
+      "isolated_automatic": false
     },
     {
       "id": "research_memory_relaunch",
@@ -102,7 +132,7 @@
       "domain": "analyst",
       "symbol": "retrieve_plan_submit",
       "source_path": "src/mcp_server_phytomni/agents/analyst/planning.py",
-      "line": 86,
+      "line": 128,
       "final_submission_point": "AnalystGraphMixin.submit_node",
       "submission_chain": [
         "retrieve_plan_submit",
@@ -155,9 +185,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/analyst/planning.py:86-175",
             "src/mcp_server_phytomni/mcp/handlers.py:321-350",
             "src/mcp_server_phytomni/runtime/task_reconcile.py:443-452"
@@ -188,9 +218,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/analyst/planning.py:86-175",
             "src/mcp_server_phytomni/mcp/handlers.py:321-350",
             "src/mcp_server_phytomni/runtime/task_reconcile.py:443-452"
@@ -223,9 +253,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/analyst/planning.py:86-175",
             "src/mcp_server_phytomni/mcp/handlers.py:321-350",
             "src/mcp_server_phytomni/runtime/task_reconcile.py:443-452"
@@ -258,9 +288,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/analyst/planning.py:86-175",
             "src/mcp_server_phytomni/mcp/handlers.py:321-350",
             "src/mcp_server_phytomni/runtime/task_reconcile.py:443-452"
@@ -413,7 +443,7 @@
       "domain": "analyst",
       "symbol": "submit",
       "source_path": "src/mcp_server_phytomni/agents/analyst/submission.py",
-      "line": 133,
+      "line": 138,
       "final_submission_point": "AnalystGraphMixin.submit_node",
       "submission_chain": [
         "submit",
@@ -461,9 +491,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/analyst/submission.py:133-170",
             "src/mcp_server_phytomni/agents/analyst/agent.py:33-57"
           ]
@@ -524,9 +554,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/analyst/submission.py:133-170",
             "src/mcp_server_phytomni/agents/analyst/agent.py:33-57"
           ]
@@ -753,9 +783,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/research/agent.py:396-481",
             "src/mcp_server_phytomni/agents/research/agent.py:941",
             "src/mcp_server_phytomni/mcp/handlers.py:492-520"
@@ -786,9 +816,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/research/agent.py:396-481",
             "src/mcp_server_phytomni/agents/research/agent.py:941",
             "src/mcp_server_phytomni/mcp/handlers.py:492-520"
@@ -821,9 +851,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/research/agent.py:396-481",
             "src/mcp_server_phytomni/agents/research/agent.py:941",
             "src/mcp_server_phytomni/mcp/handlers.py:492-520"
@@ -856,9 +886,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/research/agent.py:396-481",
             "src/mcp_server_phytomni/agents/research/agent.py:941",
             "src/mcp_server_phytomni/mcp/handlers.py:492-520"
@@ -1011,7 +1041,7 @@
       "domain": "research",
       "symbol": "_RuntimeBindings.submit",
       "source_path": "src/mcp_server_phytomni/agents/research/dispatch_runtime.py",
-      "line": 75,
+      "line": 79,
       "final_submission_point": "AnalystGraphMixin.submit_node",
       "submission_chain": [
         "ResearchDispatchOutbox.dispatch_once / relaunch_memory_exhausted",
@@ -1083,7 +1113,7 @@
           "status": "insufficient_evidence",
           "live_status": "Needs Verification",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
             "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
             "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
@@ -1092,7 +1122,7 @@
             "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
           ],
           "needs_verification": true,
-          "reason": "Submit payload sets automatic=True; Bot memory relaunch and pending-row recovery are mapped, but native platform recreate controllability and post-recreate isolation remain unverified."
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; Bot memory relaunch and pending-row recovery are mapped, but native platform recreate controllability and post-recreate isolation remain unverified."
         },
         {
           "field_spec": "field_spec_a",
@@ -1124,7 +1154,7 @@
           "status": "insufficient_evidence",
           "live_status": "Needs Verification",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
             "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
             "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
@@ -1133,7 +1163,7 @@
             "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
           ],
           "needs_verification": true,
-          "reason": "Submit payload sets automatic=True; Bot memory relaunch and pending-row recovery are mapped, but native platform recreate controllability and post-recreate isolation remain unverified."
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; Bot memory relaunch and pending-row recovery are mapped, but native platform recreate controllability and post-recreate isolation remain unverified."
         },
         {
           "field_spec": "field_spec_a",
@@ -1167,7 +1197,7 @@
           "status": "insufficient_evidence",
           "live_status": "Needs Verification",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
             "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
             "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
@@ -1176,7 +1206,7 @@
             "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
           ],
           "needs_verification": true,
-          "reason": "Submit payload sets automatic=True; Bot memory relaunch and pending-row recovery are mapped, but native platform recreate controllability and post-recreate isolation remain unverified."
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; Bot memory relaunch and pending-row recovery are mapped, but native platform recreate controllability and post-recreate isolation remain unverified."
         },
         {
           "field_spec": "field_spec_a",
@@ -1210,7 +1240,7 @@
           "status": "insufficient_evidence",
           "live_status": "Needs Verification",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/research/dispatch_runtime.py:75-103",
             "src/mcp_server_phytomni/agents/research/dispatch_outbox.py:415-532",
             "src/mcp_server_phytomni/agents/research/dispatch_outbox_relaunch.py:40-116",
@@ -1219,7 +1249,7 @@
             "src/mcp_server_phytomni/api/routes/expert_context.py:565-569"
           ],
           "needs_verification": true,
-          "reason": "Submit payload sets automatic=True; Bot memory relaunch and pending-row recovery are mapped, but native platform recreate controllability and post-recreate isolation remain unverified."
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; Bot memory relaunch and pending-row recovery are mapped, but native platform recreate controllability and post-recreate isolation remain unverified."
         },
         {
           "field_spec": "field_spec_b",
@@ -1400,7 +1430,7 @@
       "domain": "deep_genome",
       "symbol": "gene_function / RemoteIO.submit_analysis",
       "source_path": "src/mcp_server_phytomni/agents/deep_genome/remote_io.py",
-      "line": 272,
+      "line": 246,
       "final_submission_point": "AnalystGraphMixin.submit_node",
       "submission_chain": [
         "gene_function",
@@ -1463,9 +1493,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/deep_genome/agent.py:442-457",
             "src/mcp_server_phytomni/agents/deep_genome/agent.py:845",
             "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:250-288",
@@ -1500,9 +1530,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/deep_genome/agent.py:442-457",
             "src/mcp_server_phytomni/agents/deep_genome/agent.py:845",
             "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:250-288",
@@ -1539,9 +1569,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/deep_genome/agent.py:442-457",
             "src/mcp_server_phytomni/agents/deep_genome/agent.py:845",
             "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:250-288",
@@ -1578,9 +1608,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/deep_genome/agent.py:442-457",
             "src/mcp_server_phytomni/agents/deep_genome/agent.py:845",
             "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:250-288",
@@ -1810,9 +1840,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/design/agent.py:366-414",
             "src/mcp_server_phytomni/agents/design/agent.py:863",
             "src/mcp_server_phytomni/mcp/handlers.py:524-561"
@@ -1843,9 +1873,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/design/agent.py:366-414",
             "src/mcp_server_phytomni/agents/design/agent.py:863",
             "src/mcp_server_phytomni/mcp/handlers.py:524-561"
@@ -1878,9 +1908,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/design/agent.py:366-414",
             "src/mcp_server_phytomni/agents/design/agent.py:863",
             "src/mcp_server_phytomni/mcp/handlers.py:524-561"
@@ -1913,9 +1943,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/design/agent.py:366-414",
             "src/mcp_server_phytomni/agents/design/agent.py:863",
             "src/mcp_server_phytomni/mcp/handlers.py:524-561"
@@ -2124,9 +2154,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/design/agent.py:925",
             "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
             "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:284-285"
@@ -2157,9 +2187,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/design/agent.py:925",
             "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
             "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:284-285"
@@ -2192,9 +2222,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/design/agent.py:925",
             "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
             "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:284-285"
@@ -2227,9 +2257,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/design/agent.py:925",
             "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
             "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:284-285"
@@ -2436,9 +2466,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/design/agent.py:949",
             "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
             "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:286-287"
@@ -2469,9 +2499,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/design/agent.py:949",
             "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
             "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:286-287"
@@ -2504,9 +2534,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/design/agent.py:949",
             "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
             "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:286-287"
@@ -2539,9 +2569,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/design/agent.py:949",
             "src/mcp_server_phytomni/agents/design/entrypoints.py:58-100",
             "src/mcp_server_phytomni/agents/deep_genome/remote_io.py:286-287"
@@ -2694,7 +2724,7 @@
       "domain": "network",
       "symbol": "network_analysis / _dispatch",
       "source_path": "src/mcp_server_phytomni/agents/network/agent.py",
-      "line": 897,
+      "line": 681,
       "final_submission_point": "AnalystGraphMixin.submit_node",
       "submission_chain": [
         "network_analysis",
@@ -2749,9 +2779,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/network/agent.py:699-721",
             "src/mcp_server_phytomni/agents/network/agent.py:897",
             "src/mcp_server_phytomni/mcp/handlers.py:565-598"
@@ -2782,9 +2812,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/network/agent.py:699-721",
             "src/mcp_server_phytomni/agents/network/agent.py:897",
             "src/mcp_server_phytomni/mcp/handlers.py:565-598"
@@ -2817,9 +2847,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/network/agent.py:699-721",
             "src/mcp_server_phytomni/agents/network/agent.py:897",
             "src/mcp_server_phytomni/mcp/handlers.py:565-598"
@@ -2852,9 +2882,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/network/agent.py:699-721",
             "src/mcp_server_phytomni/agents/network/agent.py:897",
             "src/mcp_server_phytomni/mcp/handlers.py:565-598"
@@ -3062,9 +3092,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/network/chain.py:813-937",
             "src/mcp_server_phytomni/agents/network/chain.py:883",
             "src/mcp_server_phytomni/agents/network/chain.py:913"
@@ -3127,9 +3157,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/network/chain.py:813-937",
             "src/mcp_server_phytomni/agents/network/chain.py:883",
             "src/mcp_server_phytomni/agents/network/chain.py:913"
@@ -3358,9 +3388,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/environment/agent.py:138-160",
             "src/mcp_server_phytomni/agents/environment/graph.py:133-188",
             "src/mcp_server_phytomni/config/models/agents.py:267-276"
@@ -3423,9 +3453,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/environment/agent.py:138-160",
             "src/mcp_server_phytomni/agents/environment/graph.py:133-188",
             "src/mcp_server_phytomni/config/models/agents.py:267-276"
@@ -3659,9 +3689,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/evolution/agent.py:117-160",
             "src/mcp_server_phytomni/agents/evolution/graph.py:134-197",
             "src/mcp_server_phytomni/agents/deep_genome/agent.py:450-457",
@@ -3694,9 +3724,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/evolution/agent.py:117-160",
             "src/mcp_server_phytomni/agents/evolution/graph.py:134-197",
             "src/mcp_server_phytomni/agents/deep_genome/agent.py:450-457",
@@ -3731,9 +3761,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/evolution/agent.py:117-160",
             "src/mcp_server_phytomni/agents/evolution/graph.py:134-197",
             "src/mcp_server_phytomni/agents/deep_genome/agent.py:450-457",
@@ -3768,9 +3798,9 @@
           "status": "insufficient_evidence",
           "needs_verification": true,
           "live_status": "Needs Verification",
-          "reason": "Submit payload sets automatic=True; native platform recreate controllability and post-recreate isolation remain unverified.",
+          "reason": "Default-off submit sets automatic=True while isolated mode sets automatic=False with max_retries=0; native platform recreate controllability and post-recreate isolation remain unverified.",
           "evidence": [
-            "src/mcp_server_phytomni/agents/analyst/graph.py:421",
+            "src/mcp_server_phytomni/agents/analyst/graph.py:534-537",
             "src/mcp_server_phytomni/agents/evolution/agent.py:117-160",
             "src/mcp_server_phytomni/agents/evolution/graph.py:134-197",
             "src/mcp_server_phytomni/agents/deep_genome/agent.py:450-457",
@@ -3933,7 +3963,7 @@
       "id": "shared.submit_analyst_analysis",
       "classification": "dormant_unreachable",
       "evidence": [
-        "src/mcp_server_phytomni/agents/shared/analysis.py:341"
+        "src/mcp_server_phytomni/agents/shared/analysis.py:353"
       ],
       "notes": "Exported helper with zero production callers in src/."
     },
@@ -3966,9 +3996,10 @@
       "id": "relay_analysis_lifecycle_routes",
       "classification": "non_creating",
       "evidence": [
-        "src/mcp_server_phytomni/api/relay/routes.py:594-616"
+        "src/mcp_server_phytomni/api/relay/routes.py:767-790",
+        "src/mcp_server_phytomni/api/relay/routes.py:934"
       ],
-      "notes": "GET status/logs and POST terminate only."
+      "notes": "GET status/logs, POST terminate, and POST analysis/prebind only (none creates a remote analysis job)."
     },
     {
       "id": "mcp_client_phytomni",

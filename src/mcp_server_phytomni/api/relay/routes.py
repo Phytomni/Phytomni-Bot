@@ -346,14 +346,22 @@ def _analysis_prebind_handler() -> Callable[..., Awaitable[Response]]:
         config = ApiConfig()
         body = await read_relay_body(request, config.RELAY_REQUEST_MAX_BYTES)
         try:
+            dg_cfg = DeepGenomeConfig()
+            cfg_isolated = bool(
+                getattr(dg_cfg, "ISOLATED_EXECUTION", False)
+                or getattr(config, "ISOLATED_EXECUTION", False)
+            )
             proof = mint_relay_prebind_proof(
                 body,
                 RelayMintContext(
                     owner_id=principal.user_id,
                     key_prefix=principal.key_prefix,
-                    config=DeepGenomeConfig(),
+                    config=dg_cfg,
                     now=_prebind_now_epoch(),
-                    authority=get_relay_authority(),
+                    authority=get_relay_authority(
+                        isolated=cfg_isolated, config=dg_cfg
+                    ),
+                    isolated=cfg_isolated,
                 ),
             )
         except PlatformPrebindError as exc:
@@ -414,12 +422,13 @@ def _verify_analysis_prebind(
     """Reject prebound analysis submits if proof or operator app drifted."""
     owner_scope = f"{principal.user_id}:{principal.key_prefix}"
     cfg = DeepGenomeConfig()
+    cfg_isolated = bool(
+        getattr(cfg, "ISOLATED_EXECUTION", False)
+        or getattr(ApiConfig(), "ISOLATED_EXECUTION", False)
+    )
     if request is not None:
         iso_hdr = (request.headers.get(RELAY_ISOLATED_HEADER) or "").strip()
-        eff_isolated = iso_hdr == "1" or bool(
-            getattr(cfg, "ISOLATED_EXECUTION", False)
-            or getattr(ApiConfig(), "ISOLATED_EXECUTION", False)
-        )
+        eff_isolated = iso_hdr == "1" or cfg_isolated
         srv_auth, srv_maint = _resolve_relay_server_generations(cfg)
         final_check = verify_relay_final_binding(
             request.headers,
@@ -443,7 +452,10 @@ def _verify_analysis_prebind(
                 owner_id=principal.user_id,
                 config=cfg,
                 now=_prebind_now_epoch(),
-                authority=get_relay_authority(),
+                authority=get_relay_authority(
+                    isolated=cfg_isolated, config=cfg
+                ),
+                isolated=cfg_isolated,
             ),
         )
     except PlatformPrebindError as exc:

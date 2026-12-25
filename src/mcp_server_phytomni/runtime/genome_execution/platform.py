@@ -14,11 +14,9 @@ import hashlib
 import hmac
 import json
 import re
-import secrets
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from functools import cache
 from typing import Any, Final, NamedTuple
 
 from ...contracts.canonical_json import (
@@ -35,6 +33,15 @@ from ...contracts.genome_execution import (
     RetryController,
 )
 from ...storage.path_policy import PathPolicyError, StartKey
+from ._platform_config import (
+    PlatformPrebindError,
+    ephemeral_direct_key,
+    ephemeral_relay_key,
+    is_isolated_config,
+    resolve_persistent_signing_key,
+    validate_isolated_platform_config,
+    validate_isolated_time_policy,
+)
 from .supervision import start_key_digest
 from .workspace import MountRequest
 
@@ -68,6 +75,7 @@ __all__ = [
     "prebind",
     "resolve_operator_app_mapping",
     "sign_prebind_proof",
+    "validate_isolated_platform_config",
     "verify_prebind_proof",
     "verify_relay_prebind_request",
 ]
@@ -117,16 +125,6 @@ _AUTH_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "proof_start_digest_mismatch",
     }
 )
-
-
-class PlatformPrebindError(ValueError):
-    """Fail-closed platform prebind error carrying an HTTP-mappable status."""
-
-    def __init__(self, code: str, detail: str, status_code: int = 400) -> None:
-        super().__init__(f"{code}: {detail}")
-        self.code = code
-        self.detail = detail
-        self.status_code = status_code
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,6 +259,9 @@ class PrebindOptions(NamedTuple):
     ttl_seconds: int = DEFAULT_PREBIND_TTL_SECONDS
     required_capabilities: tuple[str, ...] = ()
     caller_app_id: str | None = None
+    isolated: bool = False
+    config: object = None
+    sensitive_config: object = None
 
 
 class Proof(NamedTuple):
@@ -294,6 +295,7 @@ class RelayMintContext(NamedTuple):
     config: object
     now: int
     authority: TrustedAuthority | None = None
+    isolated: bool = False
 
 
 class RelayVerifyContext(NamedTuple):
@@ -304,6 +306,7 @@ class RelayVerifyContext(NamedTuple):
     config: object
     now: int
     authority: TrustedAuthority | None = None
+    isolated: bool = False
 
 
 class _SignMeta(NamedTuple):
@@ -316,19 +319,53 @@ class _SignMeta(NamedTuple):
     ttl_seconds: int
 
 
-@cache
-def get_default_authority() -> TrustedAuthority:
-    """Return the process-scoped direct trusted-mapping signing authority."""
+def get_default_authority(
+    *,
+    isolated: bool = False,
+    config: object = None,
+    sensitive_config: object = None,
+) -> TrustedAuthority:
+    """Return the direct trusted-mapping signing authority.
+
+    Uses the persistent ``PREBIND_SIGNING_KEY`` when configured. When
+    ``isolated`` or ``config.ISOLATED_EXECUTION`` is true, missing or weak
+    signing keys fail closed instead of generating ephemeral random bytes.
+    """
+    eff_isolated = bool(isolated or is_isolated_config(config))
+    key = resolve_persistent_signing_key(
+        for_relay=False,
+        isolated=eff_isolated,
+        sensitive_config=sensitive_config,
+    )
     return TrustedAuthority(
-        "direct-local", "direct_trusted_mapping", secrets.token_bytes(32)
+        "direct-local",
+        "direct_trusted_mapping",
+        key if key is not None else ephemeral_direct_key(),
     )
 
 
-@cache
-def get_relay_authority() -> TrustedAuthority:
-    """Return the process-scoped operator-relay signing authority."""
+def get_relay_authority(
+    *,
+    isolated: bool = False,
+    config: object = None,
+    sensitive_config: object = None,
+) -> TrustedAuthority:
+    """Return the operator-relay signing authority.
+
+    Uses persistent ``RELAY_PREBIND_SIGNING_KEY`` (or domain-separated
+    ``PREBIND_SIGNING_KEY``) when configured. Fails closed when isolated
+    execution is enabled without a persistent signing key.
+    """
+    eff_isolated = bool(isolated or is_isolated_config(config))
+    key = resolve_persistent_signing_key(
+        for_relay=True,
+        isolated=eff_isolated,
+        sensitive_config=sensitive_config,
+    )
     return TrustedAuthority(
-        "relay-operator-local", "relay_operator", secrets.token_bytes(32)
+        "relay-operator-local",
+        "relay_operator",
+        key if key is not None else ephemeral_relay_key(),
     )
 
 
@@ -443,6 +480,7 @@ def resolve_operator_app_mapping(
     app_ids: Mapping[str, str],
     *,
     config: object = None,
+    require_non_synthetic: bool = False,
 ) -> AppMapping:
     """Resolve one semantic tier into validated operator-owned app metadata."""
     if (
@@ -463,17 +501,28 @@ def resolve_operator_app_mapping(
     _validate_mapping_metadata(mapping, bad)
     if bad:
         raise PlatformPrebindError(sorted(bad)[0], "invalid operator mapping")
+    eff_isolated = bool(require_non_synthetic or is_isolated_config(config))
+    if eff_isolated and mapping.synthetic_metadata:
+        raise PlatformPrebindError(
+            "synthetic_metadata_forbidden",
+            "isolated execution forbids synthetic operator app metadata",
+            status_code=409,
+        )
+    if eff_isolated and config is not None:
+        validate_isolated_time_policy(config)
     return mapping
 
 
 def _pick_runtime_digest(config: object, app_id: str) -> tuple[str, bool]:
     if config is not None and hasattr(config, "RUNTIME_MANIFEST_DIGEST"):
         rt_raw = getattr(config, "RUNTIME_MANIFEST_DIGEST")
-        if not _is_hex64(rt_raw):
-            raise PlatformPrebindError(
-                "invalid_runtime_manifest_digest", "invalid runtime digest"
-            )
-        return str(rt_raw), False
+        if rt_raw is not None:
+            if not _is_hex64(rt_raw):
+                raise PlatformPrebindError(
+                    "invalid_runtime_manifest_digest",
+                    "invalid runtime digest",
+                )
+            return str(rt_raw), False
     fallback = {"app_id": app_id, "contract_generation": CONTRACT_GENERATION}
     return canonical_sha256(fallback), True
 
@@ -543,6 +592,36 @@ def _build_signed_prebind(
     return prelim._replace(attestation_mac=mac)
 
 
+def _resolve_prebind_authority(
+    opts: PrebindOptions, eff_isolated: bool, reasons: set[str]
+) -> TrustedAuthority | None:
+    if opts.authority is not None:
+        return opts.authority
+    try:
+        return get_default_authority(
+            isolated=eff_isolated,
+            config=opts.config,
+            sensitive_config=opts.sensitive_config,
+        )
+    except PlatformPrebindError as exc:
+        reasons.add(exc.code)
+        return None
+
+
+def _check_isolated_prebind_opts(
+    opts: PrebindOptions, eff_isolated: bool, reasons: set[str]
+) -> None:
+    if not eff_isolated:
+        return
+    if opts.mapping is not None and opts.mapping.synthetic_metadata:
+        reasons.add("synthetic_metadata_forbidden")
+    if opts.config is not None:
+        try:
+            validate_isolated_time_policy(opts.config)
+        except PlatformPrebindError as exc:
+            reasons.add(exc.code)
+
+
 def prebind(
     start: StartKey,
     binding: Binding,
@@ -552,14 +631,17 @@ def prebind(
     """Mint an immutable, authority-attested prebind proof for ``start``."""
     opts = options or PrebindOptions()
     effective_now = int(time.time()) if opts.now is None else opts.now
-    authority = opts.authority or get_default_authority()
+    eff_isolated = bool(opts.isolated or is_isolated_config(opts.config))
     reasons: set[str] = set()
+    authority = _resolve_prebind_authority(opts, eff_isolated, reasons)
     if not isinstance(start, StartKey):
         reasons.add("invalid_start_key")
     if not _is_strict_int(effective_now):
         reasons.add("invalid_timestamp")
-    _check_authority(authority, reasons)
+    if authority is not None:
+        _check_authority(authority, reasons)
     _validate_binding_and_mapping(binding, opts, reasons)
+    _check_isolated_prebind_opts(opts, eff_isolated, reasons)
     owner_scope = ""
     if opts.owner_scope is not None:
         if (
@@ -577,7 +659,12 @@ def prebind(
             owner_scope = opts.owner_scope
     elif isinstance(start, StartKey):
         owner_scope = start.owner_id
-    if reasons or opts.mapping is None or binding.digest is None:
+    if (
+        reasons
+        or authority is None
+        or opts.mapping is None
+        or binding.digest is None
+    ):
         return Proof(
             False,
             None,
@@ -757,13 +844,18 @@ def mint_relay_prebind_proof(
             "start owner does not match authenticated principal",
             status_code=403,
         )
+    eff_isolated = bool(ctx.isolated or is_isolated_config(ctx.config))
+    authority = ctx.authority or get_relay_authority(
+        isolated=eff_isolated, config=ctx.config
+    )
     mapping = resolve_operator_app_mapping(
         payload["compute_resource"],
         getattr(ctx.config, "APP_ID", {}),
         config=ctx.config,
+        require_non_synthetic=eff_isolated,
     )
     meta = _SignMeta(
-        ctx.authority or get_relay_authority(),
+        authority,
         f"{ctx.owner_id}:{ctx.key_prefix}",
         payload["binding_digest"],
         ctx.now,
@@ -856,9 +948,13 @@ def verify_relay_prebind_request(
     except CanonicalJsonError as exc:
         raise PlatformPrebindError("invalid_proof", str(exc)) from None
     proof = PrebindProof.from_dict(parsed)
+    eff_isolated = bool(ctx.isolated or is_isolated_config(ctx.config))
+    authority = ctx.authority or get_relay_authority(
+        isolated=eff_isolated, config=ctx.config
+    )
     reasons = verify_prebind_proof(
         proof,
-        authority=ctx.authority or get_relay_authority(),
+        authority=authority,
         now=ctx.now,
         expected_owner_scope=ctx.owner_scope,
     )
@@ -885,6 +981,7 @@ def verify_relay_prebind_request(
         token.compute_resource,
         getattr(ctx.config, "APP_ID", {}),
         config=ctx.config,
+        require_non_synthetic=eff_isolated,
     )
     drift = compare_mapping_to_prebind(proof, live)
     if drift or bound_tool_id != proof.app_id:

@@ -225,6 +225,31 @@ def test_relay_api_key_defaults_empty_outside_relay():
     config = settings.SensitiveConfig.load()
 
     assert config.RELAY_API_KEY.get_secret_value() == ""
+    assert config.PREBIND_SIGNING_KEY.get_secret_value() == ""
+    assert config.RELAY_PREBIND_SIGNING_KEY.get_secret_value() == ""
+
+
+def test_prebind_signing_keys_load_and_redact(monkeypatch):
+    """Persistent HMAC prebind keys load as SecretStr and redact in repr."""
+    monkeypatch.setenv(
+        "PHYTOMNI_PREBIND_SIGNING_KEY", "direct-hmac-secret-0123456789"
+    )
+    monkeypatch.setenv(
+        "PHYTOMNI_RELAY_PREBIND_SIGNING_KEY", "relay-hmac-secret-0123456789"
+    )
+
+    config = settings.SensitiveConfig.load()
+
+    assert (
+        config.PREBIND_SIGNING_KEY.get_secret_value()
+        == "direct-hmac-secret-0123456789"
+    )
+    assert (
+        config.RELAY_PREBIND_SIGNING_KEY.get_secret_value()
+        == "relay-hmac-secret-0123456789"
+    )
+    assert "direct-hmac-secret" not in repr(config)
+    assert "relay-hmac-secret" not in repr(config)
 
 
 def test_relay_mode_imports_config_building_module_without_secrets():

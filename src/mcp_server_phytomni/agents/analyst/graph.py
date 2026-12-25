@@ -46,8 +46,7 @@ from ...runtime.genome_execution.coordinator import (
 )
 from ...runtime.genome_execution.platform import (
     PrebindProof,
-    get_default_authority,
-    verify_prebind_proof,
+    validate_isolated_platform_config,
 )
 from ...runtime.genome_execution.time_budget import (
     TIMEOUT_PROJECTION_FIELD,
@@ -70,9 +69,19 @@ from ...runtime.result_run_layout import (
     result_run_root_from_child,
     reusable_caller_output_dir,
 )
-from ...storage.path_policy import RunIdentity, task_tmp_key
+from ...storage.path_policy import RunIdentity
 from ..knowledge.retrieval import retrieve
-from ..shared.analysis_storage import ensure_run_output_dir
+from ..shared.analysis_storage import (
+    ensure_run_output_dir,
+    verify_isolated_prebind_proof,
+)
+from ._isolated_submit import (
+    acquire_relay_prebind_if_needed,
+    build_relay_submit_headers,
+    resolve_isolated_meta_keys,
+    resolve_isolated_working_dir,
+    verify_relay_prebound_proof,
+)
 from .model_yaml import build_isolated_model_yaml, build_model_yaml
 from .storage import upload_analyst_agents_content
 
@@ -199,17 +208,35 @@ class AnalystGraphMixin:
         Raises:
             McpError: If task submission fails after all retries.
         """
-        _enforce_state_prebind(getattr(self, "analyst_config", None), state)
+        cfg = getattr(self, "analyst_config", None)
+        isolated = _is_isolated_state(cfg, state)
+        effective_state = cast(
+            AnalystAgentsState,
+            await acquire_relay_prebind_if_needed(
+                cfg,
+                state,
+                isolated=isolated,
+                relay_mode=relay_mode_enabled(),
+                relay_client_fn=current_relay_client,
+            ),
+        )
+        _enforce_state_prebind(
+            cfg,
+            effective_state,
+            sensitive_config=getattr(self, "sensitive_config", None),
+        )
         run_identity = self._submit_run_identity()
-        output_dir = await self._submit_output_dir(state, run_identity)
+        output_dir = await self._submit_output_dir(
+            effective_state, run_identity
+        )
         obs_task_path, obs_model_path = await self._upload_submit_meta(
-            state,
+            effective_state,
             output_dir,
             run_identity,
         )
         job_headers = await self._submit_headers()
         job_name, job_data = self._submit_job_data(
-            state,
+            effective_state,
             obs_task_path,
             obs_model_path,
         )
@@ -221,11 +248,33 @@ class AnalystGraphMixin:
                 job_data,
                 job_name,
                 output_dir,
-                research_grant_sidecar=state.get("research_grant_sidecar"),
-                genome_final_binding=state.get("genome_final_binding"),
-                isolated_execution=_is_isolated_state(
-                    getattr(self, "analyst_config", None), state
+                research_grant_sidecar=effective_state.get(
+                    "research_grant_sidecar"
                 ),
+                genome_final_binding=effective_state.get(
+                    "genome_final_binding"
+                ),
+                genome_prebind_proof=effective_state.get(
+                    "genome_prebind_proof"
+                ),
+                auth_generation=effective_state.get("auth_generation"),
+                expected_auth_generation=effective_state.get(
+                    "expected_auth_generation"
+                ),
+                maintenance_generation=effective_state.get(
+                    "maintenance_generation"
+                ),
+                expected_maintenance_generation=effective_state.get(
+                    "expected_maintenance_generation"
+                ),
+                expected_owner_scope=effective_state.get(
+                    "expected_owner_scope"
+                ),
+                relay_prebound=bool(effective_state.get("_relay_prebound")),
+                timeout_projection=effective_state.get(
+                    TIMEOUT_PROJECTION_FIELD
+                ),
+                isolated_execution=isolated,
             ),
             identity_from_result=lambda value: str(value.get("task_id") or ""),
             max_attempts=1,
@@ -244,7 +293,9 @@ class AnalystGraphMixin:
         run_identity: RunIdentity,
     ) -> str:
         """Return an existing or newly created submit output directory."""
-        _enforce_state_prebind(getattr(self, "analyst_config", None), state)
+        cfg = getattr(self, "analyst_config", None)
+        sens = getattr(self, "sensitive_config", None)
+        _enforce_state_prebind(cfg, state, sensitive_config=sens)
         output_dir = str(state.get("output_dir") or "")
         default = str(getattr(self.analyst_config, "OUTPUT_DIR", "") or "")
         if state.get("output_dir_is_result_child") is True:
@@ -261,7 +312,6 @@ class AnalystGraphMixin:
             with suppress(ValueError):
                 run_root = result_run_root_from_child(output_dir)
         fingerprint, job_id = _public_job_allocation(state, run_identity)
-        cfg = getattr(self, "analyst_config", None)
         isolated = _is_isolated_state(cfg, state)
         return result_child_output_dir(
             await ensure_run_output_dir(
@@ -272,9 +322,12 @@ class AnalystGraphMixin:
                 fingerprint=fingerprint,
                 job_id=job_id,
                 isolated_execution=isolated,
+                start_key=state.get("start_key"),
                 prebind_proof=state.get("genome_prebind_proof"),
                 prebind_guard=(
-                    _build_storage_prebind_guard(cfg, state)
+                    _build_storage_prebind_guard(
+                        cfg, state, sensitive_config=sens
+                    )
                     if isolated
                     else None
                 ),
@@ -293,28 +346,19 @@ class AnalystGraphMixin:
         Returns:
             Tuple of OBS paths ``(task_yaml_path, model_yaml_path)``.
         """
-        _enforce_state_prebind(getattr(self, "analyst_config", None), state)
-        isolated = _is_isolated_state(
-            getattr(self, "analyst_config", None), state
-        )
-        task_object_name = "task.yaml"
-        task_key = task_tmp_key(
-            run_identity,
-            "analysis_agents_task",
-            task_object_name,
-        )
-        model_object_name = "model.yaml"
-        model_key = task_tmp_key(
-            run_identity,
-            "analysis_agents_config",
-            model_object_name,
-        )
+        cfg = getattr(self, "analyst_config", None)
+        sens = getattr(self, "sensitive_config", None)
+        _enforce_state_prebind(cfg, state, sensitive_config=sens)
+        isolated = _is_isolated_state(cfg, state)
         state_map: Mapping[str, Any] = state
+        task_key, model_key = resolve_isolated_meta_keys(
+            run_identity, state_map, isolated=isolated
+        )
         if isolated:
             _validate_isolated_meta_paths(state_map, task_key, model_key)
         task_path = await upload_analyst_agents_content(
             content=self._submit_payload(state, output_dir),
-            object_name=task_object_name,
+            object_name="task.yaml",
             object_key=task_key,
             bucket_name=self.analyst_config.BUCKET_NAME,
         )
@@ -330,7 +374,7 @@ class AnalystGraphMixin:
             model_content = self._submit_coder_payload()
         model_path = await upload_analyst_agents_content(
             content=model_content,
-            object_name=model_object_name,
+            object_name="model.yaml",
             object_key=model_key,
             bucket_name=self.analyst_config.BUCKET_NAME,
         )
@@ -345,6 +389,11 @@ class AnalystGraphMixin:
         json_format = get_prompt(
             self.analyst_config.PROMPT_FILE, "user/analysis_output_format"
         )
+        cfg = getattr(self, "analyst_config", None)
+        isolated = _is_isolated_state(cfg, state)
+        working_dir = resolve_isolated_working_dir(
+            cfg, state, isolated=isolated
+        )
         task_config_dict = {
             "json_output_format": LiteralString(json_format.strip()),
             "goal_description": LiteralString(
@@ -353,7 +402,7 @@ class AnalystGraphMixin:
             "meta": LiteralString(self._submit_meta(state).strip()),
             "data_list": self._processed_data_list(state),
             "output_dir": str(output_dir),
-            "working_dir": "/obs",
+            "working_dir": working_dir,
         }
         task_config = yaml.dump(
             task_config_dict,
@@ -426,7 +475,13 @@ class AnalystGraphMixin:
             getattr(self, "analyst_config", None), state
         )
         _verify_optional_final_binding(
-            state.get("genome_final_binding"), isolated=isolated
+            state.get("genome_final_binding"),
+            isolated=isolated,
+            relay_prebound=(
+                relay_mode_enabled()
+                and bool(state.get("_relay_prebound"))
+                and isinstance(state.get("genome_prebind_proof"), PrebindProof)
+            ),
         )
         time_stamp = datetime.datetime.now().strftime("%H%M%S-%f")
         job_name = (
@@ -497,29 +552,32 @@ class AnalystGraphMixin:
         has been built; direct platform requests and ordinary relay requests
         therefore retain their historical request bytes.
         """
+        cfg = getattr(self, "analyst_config", None)
         isolated = bool(
             options.get("isolated_execution")
-            or getattr(
-                getattr(self, "analyst_config", None),
-                "ISOLATED_EXECUTION",
-                False,
-            )
+            or getattr(cfg, "ISOLATED_EXECUTION", False)
             or options.get("genome_final_binding") is not None
         )
         _verify_optional_final_binding(
-            options.get("genome_final_binding"), isolated=isolated
+            options.get("genome_final_binding"),
+            isolated=isolated,
+            relay_prebound=bool(
+                relay_mode_enabled()
+                and options.get("relay_prebound")
+                and isinstance(
+                    options.get("genome_prebind_proof"), PrebindProof
+                )
+            ),
         )
-        research_grant_sidecar = options.get("research_grant_sidecar")
         if relay_mode_enabled():
-            relay_body = _relay_analysis_body(job_data, research_grant_sidecar)
+            relay_body, relay_options = _build_relay_submit_args(
+                cfg, job_data, isolated, options
+            )
             payload = await current_relay_client().post_json(
                 "analysis/tasks",
                 relay_body,
                 pool=OutboundPoolName.ANALYSIS_CONTROL,
-                options=RelayRequestOptions(
-                    message="Failed to submit task",
-                    max_retries=0,
-                ),
+                options=relay_options,
             )
             logger.info(
                 "Submit (relay): job_name=%s task_id=%s output_dir=%s "
@@ -534,24 +592,24 @@ class AnalystGraphMixin:
                 "job_name": job_name,
                 "output_dir": output_dir,
             }
-        timeout = self.analyst_config.TIMEOUT
-        analysis_url = self.analyst_config.ANALYSIS_URL
+        if isolated and getattr(cfg, "ISOLATED_EXECUTION", False):
+            validate_isolated_platform_config(
+                cfg,
+                sensitive_config=getattr(self, "sensitive_config", None),
+                for_relay=False,
+            )
         outbound_body = _prepare_direct_analysis_body(
             job_data, self.analyst_config
         )
-
-        client = current_outbound_http_client(
-            OutboundPoolName.ANALYSIS_CONTROL
-        )
         response = await request_response_with_retries(
-            client,
+            current_outbound_http_client(OutboundPoolName.ANALYSIS_CONTROL),
             JsonPostRequest(
-                url=analysis_url,
+                url=self.analyst_config.ANALYSIS_URL,
                 headers=job_headers,
                 json_body=outbound_body,
             ),
             JsonPostRetry(
-                timeout=timeout,
+                timeout=self.analyst_config.TIMEOUT,
                 max_retries=0,
                 retriable_codes=self.analyst_config.RETRIABLE_CODES,
                 message="Failed to submit task",
@@ -578,6 +636,31 @@ class AnalystGraphMixin:
                 code=INTERNAL_ERROR, message="Submission failed after retries"
             )
         )
+
+
+def _build_relay_submit_args(
+    config: Any,
+    job_data: dict[str, Any],
+    isolated: bool,
+    options: Mapping[str, Any],
+) -> tuple[dict[str, Any], RelayRequestOptions]:
+    """Build Relay analysis submission body and request options."""
+    relay_body = _relay_analysis_body(
+        job_data, options.get("research_grant_sidecar")
+    )
+    extra_headers = (
+        build_relay_submit_headers(config, options, job_data)
+        if isolated
+        else None
+    )
+    return (
+        relay_body,
+        RelayRequestOptions(
+            message="Failed to submit task",
+            extra_headers=extra_headers,
+            max_retries=0,
+        ),
+    )
 
 
 def _validate_isolated_meta_paths(
@@ -660,12 +743,19 @@ def _is_isolated_state(config: Any, state: Mapping[str, Any]) -> bool:
     )
 
 
-def _build_storage_prebind_guard(config: Any, state: Mapping[str, Any]) -> Any:
+def _build_storage_prebind_guard(
+    config: Any,
+    state: Mapping[str, Any],
+    *,
+    sensitive_config: Any = None,
+) -> Any:
     """Return a zero-arg guard rechecking prebind and generation on write."""
 
     def _guard() -> tuple[bool, str]:
         try:
-            _enforce_state_prebind(config, state)
+            _enforce_state_prebind(
+                config, state, sensitive_config=sensitive_config
+            )
         except CoordinatorError as exc:
             return False, exc.code
         return True, "ok"
@@ -673,7 +763,12 @@ def _build_storage_prebind_guard(config: Any, state: Mapping[str, Any]) -> Any:
     return _guard
 
 
-def _enforce_state_prebind(config: Any, state: Mapping[str, Any]) -> None:
+def _enforce_state_prebind(
+    config: Any,
+    state: Mapping[str, Any],
+    *,
+    sensitive_config: Any = None,
+) -> None:
     """Require valid prebind and auth generation before isolated writes."""
     if not _is_isolated_state(config, state):
         return
@@ -688,20 +783,25 @@ def _enforce_state_prebind(config: Any, state: Mapping[str, Any]) -> None:
             "invalid_prebind_proof",
             "isolated submit requires a verified PrebindProof instance",
         )
-    reasons = verify_prebind_proof(
-        proof,
-        authority=state.get("genome_authority") or get_default_authority(),
-        now=int(
-            state["now_epoch"]
-            if state.get("now_epoch") is not None
-            else _direct_now_epoch()
-        ),
-        expected_owner_scope=state.get("expected_owner_scope"),
+    now_epoch = int(
+        state["now_epoch"]
+        if state.get("now_epoch") is not None
+        else _direct_now_epoch()
     )
-    if reasons:
-        raise PrebindRequiredError(
-            reasons[0],
-            "isolated submit prebind proof verification failed",
+    explicit_authority = state.get("genome_authority")
+    if (
+        explicit_authority is None
+        and relay_mode_enabled()
+        and bool(state.get("_relay_prebound"))
+    ):
+        verify_relay_prebound_proof(proof, state, now_epoch)
+    else:
+        verify_isolated_prebind_proof(
+            proof,
+            state,
+            config=config,
+            now_epoch=now_epoch,
+            sensitive_config=sensitive_config,
         )
     expected_gen = state.get("expected_auth_generation")
     current_gen = state.get("auth_generation")
@@ -729,11 +829,14 @@ def _enforce_state_prebind(config: Any, state: Mapping[str, Any]) -> None:
 
 
 def _verify_optional_final_binding(
-    binding: Any, *, isolated: bool = False
+    binding: Any,
+    *,
+    isolated: bool = False,
+    relay_prebound: bool = False,
 ) -> None:
     """Re-verify final binding when supplied or required in isolated mode."""
     if binding is None:
-        if isolated:
+        if isolated and not relay_prebound:
             raise PrebindRequiredError(
                 "missing_final_binding",
                 "isolated submit requires verified final binding",
