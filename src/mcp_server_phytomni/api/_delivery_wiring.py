@@ -39,6 +39,7 @@ __all__ = [
     "enforce_delivery_controls",
     "enforce_expert_delivery_controls",
     "project_http_record_delivery",
+    "require_supported_delivery_headers",
     "sanitize_event_response",
     "sanitize_json_response",
     "sanitize_response_for_request",
@@ -65,6 +66,13 @@ def bind_delivery_headers(
 def current_delivery_headers() -> Mapping[str, str] | None:
     """Return delivery headers bound to the active request scope, if any."""
     return _DELIVERY_HEADERS_VAR.get()
+
+
+def require_supported_delivery_headers(
+    headers: Mapping[str, str] | None,
+) -> ConsumerNegotiation | None:
+    """Validate delivery contract headers and fail closed with HTTP 406."""
+    return _require_supported_contract_headers(headers)
 
 
 def _require_supported_contract_headers(

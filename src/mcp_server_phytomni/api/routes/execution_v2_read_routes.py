@@ -57,6 +57,13 @@ from ...runtime.execution_work_store_v2 import (
     SQLiteExecutionWorkRepository,
 )
 from ...runtime.sqlite import sqlite_transaction
+from .._execution_v2_delivery import (
+    V2DeliveryContext,
+    attach_v2_delivery_view,
+    require_v2_delivery_headers,
+    sanitize_v2_event_payload,
+    sanitize_v2_json_payload,
+)
 from ..lifecycle_contract import SafeApiError
 
 _IDENTIFIER_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
@@ -255,10 +262,12 @@ def _register_snapshot_routes(
     @app.get("/v2/executions/{execution_id}")
     async def get_execution_snapshot(
         execution_id: str,
+        request: Request,
         _service: None = Depends(dependencies.require_service),
         owner: str = Depends(dependencies.owner_header),
     ) -> JSONResponse:
         del _service
+        require_v2_delivery_headers(request.headers)
         record = dependencies.reservation(owner, execution_id)
         projection = dependencies.journal(owner, execution_id).get_projection(
             execution_id, owner=owner
@@ -286,11 +295,23 @@ def _register_snapshot_routes(
             record=record,
             db_path=dependencies.tasks_db_path(),
         )
-        return JSONResponse(projection.model_dump(mode="json"))
+        return JSONResponse(
+            attach_v2_delivery_view(
+                projection.model_dump(mode="json"),
+                context=V2DeliveryContext(
+                    owner=owner,
+                    run_id=record.run_id,
+                    db_path=dependencies.tasks_db_path(),
+                    surface="polling",
+                ),
+                headers=request.headers,
+            )
+        )
 
     @app.get("/v2/executions/{execution_id}/events")
     async def get_execution_events(
         execution_id: str,
+        request: Request,
         _service: None = Depends(dependencies.require_service),
         owner: str = Depends(dependencies.owner_header),
         after_seq: int = Query(default=0, ge=0),
@@ -301,6 +322,7 @@ def _register_snapshot_routes(
         ),
     ) -> JSONResponse:
         del _service
+        require_v2_delivery_headers(request.headers)
         page = dependencies.journal(owner, execution_id).list_events(
             execution_id,
             owner=owner,
@@ -312,7 +334,12 @@ def _register_snapshot_routes(
             {
                 "schema_version": 2,
                 "execution_id": execution_id,
-                "items": [item.to_public_dict() for item in page.items],
+                "items": [
+                    sanitize_v2_event_payload(
+                        item.to_public_dict(), headers=request.headers
+                    )
+                    for item in page.items
+                ],
                 "next_after_seq": page.next_after_seq,
                 "has_more": page.has_more,
                 "gaps": [
@@ -342,6 +369,7 @@ def _register_stream_route(
     ) -> StreamingResponse:
         """Flush a snapshot, drain committed history, and follow commits."""
         del _service
+        require_v2_delivery_headers(request.headers)
         record = dependencies.reservation(owner, execution_id)
         store = dependencies.journal(owner, execution_id)
         work_repository = SQLiteExecutionWorkRepository(
@@ -385,7 +413,16 @@ def _register_stream_route(
             delivered_contact_at = stage_clocks.last_provider_contact_at
             yield _sse_frame(
                 event="execution_snapshot",
-                data=initial_projection.model_dump(mode="json"),
+                data=attach_v2_delivery_view(
+                    initial_projection.model_dump(mode="json"),
+                    context=V2DeliveryContext(
+                        owner=owner,
+                        run_id=record.run_id,
+                        db_path=dependencies.tasks_db_path(),
+                        surface="stream",
+                    ),
+                    headers=request.headers,
+                ),
             )
             while True:
                 try:
@@ -437,6 +474,7 @@ def _register_stream_route(
                             after_seq=current,
                             item=item,
                             delivered=delivered,
+                            headers=request.headers,
                         )
                         if (
                             delivered
@@ -475,7 +513,16 @@ def _register_stream_route(
                     delivered_contact_at = provider_contact_at
                     yield _sse_frame(
                         event="execution_snapshot",
-                        data=projection.model_dump(mode="json"),
+                        data=attach_v2_delivery_view(
+                            projection.model_dump(mode="json"),
+                            context=V2DeliveryContext(
+                                owner=owner,
+                                run_id=record.run_id,
+                                db_path=dependencies.tasks_db_path(),
+                                surface="stream",
+                            ),
+                            headers=request.headers,
+                        ),
                     )
                 if (
                     projection.terminal is not None
@@ -509,20 +556,27 @@ def _register_detail_routes(
     async def get_execution_event_detail(
         execution_id: str,
         event_id: str,
+        request: Request,
         _service: None = Depends(dependencies.require_service),
         owner: str = Depends(dependencies.owner_header),
     ) -> JSONResponse:
         del _service
+        require_v2_delivery_headers(request.headers)
         event = dependencies.journal(owner, execution_id).get_event(
             execution_id, event_id, owner=owner
         )
         if event is None:
             raise _not_found()
-        return JSONResponse(event.to_public_dict())
+        return JSONResponse(
+            sanitize_v2_event_payload(
+                event.to_public_dict(), headers=request.headers
+            )
+        )
 
     @app.get("/v2/executions/{execution_id}/operations/{operation_id}")
     async def get_execution_operation_detail(
         execution_id: str,
+        request: Request,
         operation_id: str = Path(
             min_length=1, max_length=128, pattern=_IDENTIFIER_PATTERN
         ),
@@ -531,6 +585,7 @@ def _register_detail_routes(
     ) -> JSONResponse:
         """Return one grouped operation after execution-owner authorization."""
         del _service
+        require_v2_delivery_headers(request.headers)
         projection = dependencies.journal(owner, execution_id).get_projection(
             execution_id, owner=owner
         )
@@ -544,7 +599,11 @@ def _register_detail_routes(
         )
         if operation is None:
             raise _not_found()
-        return JSONResponse(operation.model_dump(mode="json"))
+        return JSONResponse(
+            sanitize_v2_json_payload(
+                operation.model_dump(mode="json"), headers=request.headers
+            )
+        )
 
 
 def _register_target_route(
@@ -555,11 +614,13 @@ def _register_target_route(
 
     @app.get("/v2/executions/{execution_id}/targets/{kind}/{target_id}")
     async def get_execution_target(
+        request: Request,
         lookup: _TargetLookupQuery = Depends(_build_target_lookup_query),
         _service: None = Depends(dependencies.require_service),
         owner: str = Depends(dependencies.owner_header),
     ) -> JSONResponse:
         del _service
+        require_v2_delivery_headers(request.headers)
         execution_id = lookup["execution_id"]
         kind = lookup["kind"]
         target_id = lookup["target_id"]
@@ -677,6 +738,7 @@ def _register_target_content_route(
     ) -> Response:
         """Materialize one private binding after owner reauthorization."""
         del _service
+        require_v2_delivery_headers(request.headers)
         projection = dependencies.journal(
             owner, addr["execution_id"]
         ).get_projection(addr["execution_id"], owner=owner)
@@ -859,6 +921,7 @@ def _event_delivery_frame(
     after_seq: int,
     item: Any,
     delivered: int,
+    headers: Any = None,
 ) -> str:
     """Render one event or the bounded-backlog terminal control frame."""
     backlog_exceeded = (
@@ -875,7 +938,7 @@ def _event_delivery_frame(
         return _sse_frame(event="execution_gap", data=payload)
     return _sse_frame(
         event="execution_event",
-        data=item.to_public_dict(),
+        data=sanitize_v2_event_payload(item.to_public_dict(), headers=headers),
         event_id=item.seq,
     )
 

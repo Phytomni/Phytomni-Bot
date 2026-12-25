@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, Header
+from fastapi import Depends, FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -59,6 +59,10 @@ from ...runtime.execution_runtime_v2 import ExecutionRuntime
 from ...runtime.execution_target_store_v2 import SQLiteExecutionTargetStore
 from ...runtime.execution_work_store_v2 import SQLiteExecutionWorkRepository
 from ...storage.downloads import download_obs_file
+from .._execution_v2_delivery import (
+    enforce_v2_admission_controls,
+    require_v2_delivery_headers,
+)
 from ..lifecycle_contract import SafeApiError
 from .execution_v2_read_routes import register_execution_v2_read_routes
 
@@ -220,11 +224,16 @@ def _register_admission_route(
     @app.post("/v2/executions", status_code=202)
     async def admit_execution(
         body: ExecutionAdmissionV2,
+        request: Request,
         _service: None = Depends(dependencies.require_service),
     ) -> JSONResponse:
         del _service
         if body.schema_version != 2:
             raise _unsupported_contract()
+        enforce_v2_admission_controls(
+            body.arguments,
+            headers=request.headers,
+        )
         spec = public_agent_spec(body.agent_slug)
         if spec is None and body.agent_slug != EXPERT_ROUTER_AGENT_SLUG:
             raise SafeApiError(
@@ -338,10 +347,12 @@ def _register_action_route(
     async def post_execution_action(
         execution_id: str,
         body: ExecutionActionV2,
+        request: Request,
         _service: None = Depends(dependencies.require_service),
         owner: str = Depends(context.owner_header),
     ) -> JSONResponse:
         del _service
+        require_v2_delivery_headers(request.headers)
         record = context.reservation(owner, execution_id)
         spec = public_agent_spec(record.agent_slug)
         if (
@@ -432,10 +443,12 @@ def _register_cancel_route(
     async def cancel_execution(
         execution_id: str,
         body: ExecutionCancellationV2,
+        request: Request,
         _service: None = Depends(dependencies.require_service),
         owner: str = Depends(context.owner_header),
     ) -> JSONResponse:
         del _service
+        require_v2_delivery_headers(request.headers)
         record = context.reservation(owner, execution_id)
         if record.supervisor_revision != body.expected_revision:
             raise _revision_conflict()
