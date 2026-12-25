@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse, Response
 from ..contracts.genome_delivery import (
     Actor,
     ConsumerNegotiation,
+    ControlIntent,
     GenomeDeliveryContractError,
     RunView,
     classify_active_delivery_controls,
@@ -36,6 +37,7 @@ from .lifecycle_contract import SafeApiError
 __all__ = [
     "bind_delivery_headers",
     "current_delivery_headers",
+    "delivery_validation_error",
     "enforce_delivery_controls",
     "enforce_expert_delivery_controls",
     "project_http_record_delivery",
@@ -43,6 +45,7 @@ __all__ = [
     "sanitize_event_response",
     "sanitize_json_response",
     "sanitize_response_for_request",
+    "validate_delivery_controls",
 ]
 
 _DELIVERY_HEADERS_VAR: ContextVar[Mapping[str, str] | None] = ContextVar(
@@ -90,7 +93,8 @@ def _require_supported_contract_headers(
     return consumer
 
 
-def _control_error(code: str, message: str) -> SafeApiError:
+def delivery_validation_error(code: str, message: str) -> SafeApiError:
+    """Build a standard 422 SafeApiError for delivery validation failures."""
     return SafeApiError(
         status_code=422,
         code=code,
@@ -100,43 +104,61 @@ def _control_error(code: str, message: str) -> SafeApiError:
     )
 
 
+def validate_delivery_controls(
+    raw_controls: Any,
+    *,
+    query: str | None = None,
+    headers: Mapping[str, str] | None = None,
+    allowed_actions: frozenset[str] = frozenset(),
+) -> tuple[ControlIntent, ...]:
+    """Validate delivery controls and return allowed active intents."""
+    if headers is not None:
+        _require_supported_contract_headers(headers)
+    if raw_controls is None:
+        return ()
+    try:
+        active = classify_active_delivery_controls(raw_controls, query=query)
+    except GenomeDeliveryContractError as exc:
+        raise delivery_validation_error(
+            exc.code, "Invalid delivery controls."
+        ) from exc
+    for intent in active:
+        if intent.raw_conflicts:
+            raise delivery_validation_error(
+                "delivery_control_conflict",
+                f"Conflicting delivery control for {intent.action}.",
+            )
+    for intent in active:
+        if intent.clarification_required or intent.ambiguous:
+            raise delivery_validation_error(
+                "delivery_control_clarification_required",
+                f"Delivery control {intent.action} requires clarification.",
+            )
+    for intent in active:
+        if intent.action not in allowed_actions:
+            raise delivery_validation_error(
+                "unsupported_delivery_control",
+                f"Delivery control {intent.action} is not supported on this "
+                "submission path.",
+            )
+    return active
+
+
 def enforce_delivery_controls(
     arguments: Mapping[str, Any],
     *,
     drop_keys: tuple[str, ...] = ("delivery_controls",),
     query: str | None = None,
     headers: Mapping[str, str] | None = None,
+    allowed_actions: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Validate delivery controls and fail closed on unwired active actions."""
-    if headers is not None:
-        _require_supported_contract_headers(headers)
-    raw_controls = arguments.get("delivery_controls")
-    if raw_controls is not None:
-        try:
-            active = classify_active_delivery_controls(
-                raw_controls, query=query
-            )
-        except GenomeDeliveryContractError as exc:
-            raise _control_error(
-                exc.code, "Invalid delivery controls."
-            ) from exc
-        if active:
-            first = active[0]
-            if first.raw_conflicts:
-                raise _control_error(
-                    "delivery_control_conflict",
-                    f"Conflicting delivery control for {first.action}.",
-                )
-            if first.clarification_required or first.ambiguous:
-                raise _control_error(
-                    "delivery_control_clarification_required",
-                    f"Delivery control {first.action} requires clarification.",
-                )
-            raise _control_error(
-                "unsupported_delivery_control",
-                f"Delivery control {first.action} is not supported on this "
-                "submission path.",
-            )
+    validate_delivery_controls(
+        arguments.get("delivery_controls"),
+        query=query,
+        headers=headers,
+        allowed_actions=allowed_actions,
+    )
     excluded = set(drop_keys) | {"delivery_controls"}
     return {k: v for k, v in arguments.items() if k not in excluded}
 

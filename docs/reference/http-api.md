@@ -3040,9 +3040,51 @@ consumer sign-off complete.
   `X-Phyto-Delivery-Confirmed`, and `X-Phyto-Delivery-Capabilities` capability
   flags fail closed to `legacy_readonly` rather than exposing separated
   delivery groups or axes. Unsupported contract versions fail closed with HTTP
-  `406` (`unsupported_delivery_contract`).
+  `406` (`unsupported_delivery_contract`) before admission, readback, or
+  control dispatch.
+- Legacy V2 callers that omit `X-Phyto-Delivery-Contract` keep strict wire
+  compatibility on `/v2/executions/*` without emitting `delivery_view`.
 - The `delivery_controls` object separates `recompute`, `reference`, `confirm`,
   and `stop_pending_late_delivery` without conflating actions or exposing
   internal transport fields.
-- See the [acceptance index](../contracts/genome-execution/acceptance.md) for
-  offline coverage boundaries and unverified live items.
+- Service-authenticated V2 admission (`POST /v2/executions`) validates
+  `arguments.delivery_controls` pre-dispatch and durably persists active
+  independent controls `recompute` (`bool`), `reference_ids` (`list[str]`,
+  non-empty strings), and `confirmation_id` (`str`, non-empty). Conflicts with
+  query text fail closed with `422` (`delivery_control_conflict`); empty or
+  ambiguous controls fail closed with `422`
+  (`delivery_control_clarification_required`); forbidden private keys fail
+  closed with `422` (`forbidden_private_field`); and
+  `stop_pending_late_delivery: true` on admission fails closed with `422`
+  (`unsupported_delivery_control`). Accepted active controls are echoed in the
+  `202` response under `delivery_controls`.
+- Owner readback confirmation uses
+  `POST /v2/executions/{execution_id}/delivery/readback` (service auth plus
+  `X-Phyto-Owner`; outsiders and delegated-file holders receive `404`
+  `not_found`). Request JSON requires `{"web_owner_readable": true}` and
+  accepts optional ISO-8601 UTC `web_effective_at` (defaults to server UTC;
+  `false`, unknown keys, forbidden private keys, or malformed/non-UTC
+  timestamps fail closed with `422`). Calls are idempotent, preserve the first
+  `web_effective_at`, never downgrade `web_owner_readable`, and return HTTP
+  `200` with `schema_version`, `execution_id`, `run_id`, `web_owner_readable`,
+  `web_effective_at`, `idempotent_replay`, and header-gated `delivery_view`.
+  Confirming readback clears the Bot-ready-without-Web-readback hold only when
+  underlying delivery and service axes permit, never turning `failed`,
+  `late_supplemented`, `retracted`, `isolated_hold`, or `legacy_record`
+  outcomes into `success` or `reusable`.
+- Pending late-delivery suppression uses
+  `POST /v2/executions/{execution_id}/delivery/stop-late-delivery` (service
+  auth plus `X-Phyto-Owner`; outsiders and delegated-file holders receive
+  `404` `not_found`). Request JSON is optional (`{}` or
+  `{"stop_pending_late_delivery": true, "reason": "..."}`; `false`, unknown
+  keys, or forbidden private keys fail closed with `422`). Calls idempotently
+  record `pending_late_delivery_stopped: true` and the first
+  `stop_pending_late_delivery_at` while keeping `historical_service`,
+  `axes.execution`, `formal_groups`, and prior terminal outcomes immutable,
+  returning HTTP `200` with `schema_version`, `execution_id`, `run_id`,
+  `pending_late_delivery_stopped`, `stop_pending_late_delivery_at`,
+  `idempotent_replay`, and header-gated `delivery_view`.
+- See the [acceptance index](../contracts/genome-execution/acceptance.md) and
+  the [versioned delivery contract pack](../contracts/genome-delivery/v1/README.md)
+  for offline coverage boundaries, cross-scenario wire fixtures, and
+  unverified live items.

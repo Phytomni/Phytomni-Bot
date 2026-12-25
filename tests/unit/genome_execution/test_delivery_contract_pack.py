@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
+from tests.support.r5_r6_cross_cases import build_r5_r6_cross_cases_pack
 
 from mcp_server_phytomni.contracts.genome_delivery import (
     assert_no_consumer_conflation,
@@ -23,6 +25,94 @@ _PACK_DIR = _REPO_ROOT / "docs" / "contracts" / "genome-delivery" / "v1"
 _EXEC_DELIVERY = (
     _REPO_ROOT / "docs" / "contracts" / "genome-execution" / "delivery.json"
 )
+
+
+def _assert_scenarios_01_to_06(by_id: dict[str, Any]) -> None:
+    s1 = by_id["r5_r6_01_late_receipt_and_first_late_delivery"]
+    assert s1["delivery_view"]["axes"]["delivery"] == "late"
+    assert s1["companions"]["on_time_late_receipt"]["late"] is False
+    assert (
+        s1["companions"]["post_deadline_unproven_blocked"]["complete"] is False
+    )
+
+    s2 = by_id["r5_r6_02_budget_and_stop_races"]
+    assert s2["delivery_view"]["late_delivery_eligible"] is False
+    assert s2["companions"]["isolation_hold_wins"]["can_download"] is False
+    assert (
+        s2["companions"]["stop_pending_blocks_unsent"]["axes"]["delivery"]
+        == "stopped"
+    )
+
+    s3 = by_id["r5_r6_03_parent_terminal_and_third_block_boundary"]
+    assert s3["delivery_view"]["formal_missing"] == ["report"]
+    assert (
+        s3["companions"]["parent_terminal_pending_staged"]["can_download"]
+        is False
+    )
+
+    s4 = by_id["r5_r6_04_late_evidence_selection_lock"]
+    assert s4["delivery_view"]["axes"]["delivery"] == "late_supplemented"
+    assert s4["companions"]["pre_lock_source_b_wins"]["complete"] is True
+
+    s5 = by_id["r5_r6_05_same_source_late_evidence_and_transfer_atomicity"]
+    assert s5["delivery_view"]["formal_groups"][0]["group_revision"] == 2
+    assert (
+        s5["companions"]["group_transfer_failed_atomic"]["formal_files"] == []
+    )
+
+    s6 = by_id["r5_r6_06_multi_failure_formal_vs_supplemental_invariance"]
+    assert len(s6["delivery_view"]["formal_files"]) == 2
+    assert s6["delivery_view"]["formal_missing"] == ["report"]
+    assert len(s6["delivery_view"]["supplements"]) == 1
+
+
+def _assert_scenarios_07_to_11(by_id: dict[str, Any]) -> None:
+    s7 = by_id["r5_r6_07_equal_coverage_tie_and_report_conflict_isolation"]
+    assert len(s7["delivery_view"]["candidates"]) == 2
+    assert s7["delivery_view"]["current_work_report_version"] == 3
+    assert (
+        s7["companions"]["supplemental_failure_keeps_formal"]["retracted"]
+        is False
+    )
+
+    s8 = by_id["r5_r6_08_entry_close_order_and_in_progress_stats"]
+    assert s8["delivery_view"]["axes"]["service"] == "failed"
+    assert (
+        s8["companions"]["formal_retry_in_progress"]["axes"]["execution"]
+        == "running"
+    )
+    assert (
+        s8["companions"]["expired_without_terminal_evidence"]["axes"][
+            "service"
+        ]
+        == "unknown"
+    )
+
+    s9 = by_id["r5_r6_09_expired_confirmation_and_supplemental_reuse"]
+    assert s9["delivery_view"]["reusable"] is False
+    assert (
+        s9["companions"]["supplemental_standalone_reuse_eligible"]["reusable"]
+        is True
+    )
+
+    s10 = by_id[
+        "r5_r6_10_supplemental_explicit_reference_and_exact_correction"
+    ]
+    assert s10["delivery_view"]["historical_service"] == "success"
+    assert s10["delivery_view"]["current_goal_met"] is False
+    assert s10["delivery_view"]["axes"]["reuse"] == "invalidated"
+    assert (
+        s10["companions"]["retracted_exact_version_blocked"]["can_download"]
+        is False
+    )
+
+    s11 = by_id["r5_r6_11_post_close_late_delivery_identity_and_frozen_batch"]
+    assert s11["delivery_view"]["historical_service"] == "failed"
+    assert s11["delivery_view"]["complete"] is False
+    assert (
+        s11["companions"]["open_delivery_verified_once"]["axes"]["service"]
+        == "success"
+    )
 
 
 def test_genome_delivery_pack_matches_canonical_delivery_json() -> None:
@@ -82,3 +172,29 @@ def test_genome_delivery_pack_fixtures_cover_all_cases_and_dual_cutoff() -> (
             "late_supplemented_runs_post_cutoff"
         ]
     )
+
+
+def test_r5_r6_cross_cases_fixture_matches_live_projection_and_is_clean() -> (
+    None
+):
+    """All 11 R5 x R6 scenarios match live project() with zero leaks."""
+    fixture_path = _PACK_DIR / "fixtures" / "r5_r6_cross_cases.json"
+    assert fixture_path.is_file(), "missing r5_r6_cross_cases.json"
+    stored = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert stored == build_r5_r6_cross_cases_pack()
+    assert stored["scenario_count"] == 11
+    assert len(stored["scenarios"]) == 11
+    assert not find_transport_private_fields(stored)
+
+    by_id = {entry["id"]: entry for entry in stored["scenarios"]}
+    assert len(by_id) == 11
+    for entry in stored["scenarios"]:
+        primary = entry["delivery_view"]
+        assert not find_transport_private_fields(primary)
+        assert not assert_no_consumer_conflation(primary)
+        for companion in entry["companions"].values():
+            assert not find_transport_private_fields(companion)
+            assert not assert_no_consumer_conflation(companion)
+
+    _assert_scenarios_01_to_06(by_id)
+    _assert_scenarios_07_to_11(by_id)

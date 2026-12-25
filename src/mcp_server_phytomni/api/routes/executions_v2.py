@@ -10,6 +10,7 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Header, Request
@@ -25,6 +26,11 @@ from ...runtime.decision_events import (
     record_a2ui_proposal,
     record_approval_steps,
     record_decision_event_best_effort,
+)
+from ...runtime.execution_delivery_store_v2 import (
+    ReadbackConfirmWrite,
+    SQLiteExecutionDeliveryStateStore,
+    StopLateDeliveryWrite,
 )
 from ...runtime.execution_drivers_v2 import CANONICAL_DRIVER_TYPES
 from ...runtime.execution_event_flags import execution_log_artifact_enabled
@@ -60,8 +66,13 @@ from ...runtime.execution_target_store_v2 import SQLiteExecutionTargetStore
 from ...runtime.execution_work_store_v2 import SQLiteExecutionWorkRepository
 from ...storage.downloads import download_obs_file
 from .._execution_v2_delivery import (
+    V2DeliveryContext,
+    attach_v2_delivery_view,
     enforce_v2_admission_controls,
+    parse_v2_readback_payload,
+    parse_v2_stop_late_delivery_payload,
     require_v2_delivery_headers,
+    serialize_admission_controls,
 )
 from ..lifecycle_contract import SafeApiError
 from .execution_v2_read_routes import register_execution_v2_read_routes
@@ -230,7 +241,7 @@ def _register_admission_route(
         del _service
         if body.schema_version != 2:
             raise _unsupported_contract()
-        enforce_v2_admission_controls(
+        active_controls = enforce_v2_admission_controls(
             body.arguments,
             headers=request.headers,
         )
@@ -283,19 +294,29 @@ def _register_admission_route(
                 stage="execution_admission",
                 retryable=False,
             ) from exc
-        return JSONResponse(
-            status_code=202,
-            content={
-                "schema_version": 2,
-                "execution_id": record.execution_id,
-                "run_id": record.run_id,
-                "agent_slug": record.agent_slug,
-                "status": record.status.value,
-                "event_cursor": 0,
-                "supervisor_revision": record.supervisor_revision,
-                "idempotent_replay": replay,
-            },
-        )
+        response_content: dict[str, Any] = {
+            "schema_version": 2,
+            "execution_id": record.execution_id,
+            "run_id": record.run_id,
+            "agent_slug": record.agent_slug,
+            "status": record.status.value,
+            "event_cursor": 0,
+            "supervisor_revision": record.supervisor_revision,
+            "idempotent_replay": replay,
+        }
+        if active_controls:
+            SQLiteExecutionDeliveryStateStore(
+                dependencies.tasks_db_path()
+            ).record_admission_controls(
+                owner=body.owner_ref,
+                execution_id=record.execution_id,
+                run_id=record.run_id,
+                intents=active_controls,
+            )
+            response_content["delivery_controls"] = (
+                serialize_admission_controls(active_controls)
+            )
+        return JSONResponse(status_code=202, content=response_content)
 
 
 def _record_v2_action_approval(
@@ -530,6 +551,143 @@ def _register_cancel_route(
         )
 
 
+async def _read_json_body(
+    request: Request,
+    *,
+    allow_empty: bool,
+    error_code: str,
+) -> Any:
+    raw_bytes = await request.body()
+    if not raw_bytes or not raw_bytes.strip():
+        if allow_empty:
+            return None
+        raise _safe_error(
+            422,
+            error_code,
+            "request body must be a JSON object",
+            "request_validation",
+        )
+    try:
+        return json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise _safe_error(
+            422,
+            error_code,
+            "request body must be valid JSON",
+            "request_validation",
+        ) from exc
+
+
+def _register_delivery_routes(
+    app: FastAPI,
+    dependencies: ExecutionV2RouteDependencies,
+    context: _ExecutionV2RouteContext,
+) -> None:
+    """Register owner-scoped delivery readback and stop-late routes."""
+
+    @app.post("/v2/executions/{execution_id}/delivery/readback")
+    async def confirm_execution_delivery_readback(
+        execution_id: str,
+        request: Request,
+        _service: None = Depends(dependencies.require_service),
+        owner: str = Depends(context.owner_header),
+    ) -> JSONResponse:
+        del _service
+        require_v2_delivery_headers(request.headers)
+        raw_body = await _read_json_body(
+            request,
+            allow_empty=False,
+            error_code="invalid_readback_payload",
+        )
+        effective_at, effective_epoch = parse_v2_readback_payload(raw_body)
+        record = context.reservation(owner, execution_id)
+        db_path = context.tasks_db_path()
+        result = SQLiteExecutionDeliveryStateStore(
+            db_path
+        ).confirm_owner_readback(
+            ReadbackConfirmWrite(
+                owner=owner,
+                execution_id=execution_id,
+                run_id=record.run_id,
+                web_effective_at=effective_at,
+                web_effective_at_epoch=effective_epoch,
+            )
+        )
+        body = attach_v2_delivery_view(
+            {
+                "schema_version": 2,
+                "execution_id": execution_id,
+                "run_id": record.run_id,
+                "web_owner_readable": result.state.web_owner_readable,
+                "web_effective_at": result.state.web_effective_at,
+                "idempotent_replay": result.idempotent_replay,
+            },
+            context=V2DeliveryContext(
+                owner=owner,
+                run_id=record.run_id,
+                db_path=db_path,
+                surface="polling",
+                execution_id=execution_id,
+            ),
+            headers=request.headers,
+        )
+        return JSONResponse(status_code=200, content=body)
+
+    @app.post("/v2/executions/{execution_id}/delivery/stop-late-delivery")
+    async def stop_execution_pending_late_delivery(
+        execution_id: str,
+        request: Request,
+        _service: None = Depends(dependencies.require_service),
+        owner: str = Depends(context.owner_header),
+    ) -> JSONResponse:
+        del _service
+        require_v2_delivery_headers(request.headers)
+        raw_body = await _read_json_body(
+            request,
+            allow_empty=True,
+            error_code="invalid_delivery_controls",
+        )
+        reason = parse_v2_stop_late_delivery_payload(raw_body)
+        record = context.reservation(owner, execution_id)
+        db_path = context.tasks_db_path()
+        now_dt = datetime.now(UTC)
+        result = SQLiteExecutionDeliveryStateStore(
+            db_path
+        ).stop_pending_late_delivery(
+            StopLateDeliveryWrite(
+                owner=owner,
+                execution_id=execution_id,
+                run_id=record.run_id,
+                stopped_at=now_dt.isoformat().replace("+00:00", "Z"),
+                stopped_at_epoch=int(now_dt.timestamp()),
+                reason=reason,
+            )
+        )
+        body = attach_v2_delivery_view(
+            {
+                "schema_version": 2,
+                "execution_id": execution_id,
+                "run_id": record.run_id,
+                "pending_late_delivery_stopped": (
+                    result.state.pending_late_delivery_stopped
+                ),
+                "stop_pending_late_delivery_at": (
+                    result.state.stop_pending_late_delivery_at
+                ),
+                "idempotent_replay": result.idempotent_replay,
+            },
+            context=V2DeliveryContext(
+                owner=owner,
+                run_id=record.run_id,
+                db_path=db_path,
+                surface="polling",
+                execution_id=execution_id,
+            ),
+            headers=request.headers,
+        )
+        return JSONResponse(status_code=200, content=body)
+
+
 def register_execution_v2_routes(
     app: FastAPI,
     dependencies: ExecutionV2RouteDependencies,
@@ -543,6 +701,7 @@ def register_execution_v2_routes(
     )
     _register_action_route(app, dependencies, context)
     _register_cancel_route(app, dependencies, context)
+    _register_delivery_routes(app, dependencies, context)
 
 
 def _safe_error(

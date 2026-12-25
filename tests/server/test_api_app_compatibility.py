@@ -42,13 +42,13 @@ _REAL_ASYNC_REQUEST = httpx.AsyncClient.request
 # routes, the always-on interop capabilities route, and the recheck-only
 # optionality on ChatCompletionRequest/ExpertQueryRequest (enforced by
 # model validators when request_kind != "recheck"). The
-# owner-scoped private execution-target content route and the
-# ``/v1/relay/analysis/prebind`` route are also part of this
-# literal public surface. The
-# ``_normalized_openapi`` helper removes only unstable version/server
-# fields.
+# owner-scoped private execution-target content route, the
+# ``/v1/relay/analysis/prebind`` route, and the owner-scoped V2 delivery
+# readback and stop-late-delivery routes are also part of this literal
+# public surface. The ``_normalized_openapi`` helper removes only unstable
+# version/server fields.
 _OPENAPI_HASH = (
-    "d2e7516db4f207e9556b507a23ea32ffa6b2babe510ad9fc303b2dcd7a061c54"
+    "2218317e873820099208f5ad593ec5814c277a674cbc5d16780aa9edb47afa4a"
 )
 
 
@@ -473,6 +473,22 @@ _DEFAULT_ROUTES = (
         "cancel_execution",
     ),
     _route(
+        "/v2/executions/{execution_id}/delivery/readback",
+        ("POST",),
+        200,
+        None,
+        ("service",),
+        "confirm_execution_delivery_readback",
+    ),
+    _route(
+        "/v2/executions/{execution_id}/delivery/stop-late-delivery",
+        ("POST",),
+        200,
+        None,
+        ("service",),
+        "stop_execution_pending_late_delivery",
+    ),
+    _route(
         "/v1/relay/healthz",
         ("GET",),
         200,
@@ -719,9 +735,9 @@ def _all_flag_routes() -> tuple[_RouteContract, ...]:
     return (
         _DEFAULT_ROUTES[:4]
         + _MEMORY_ROUTES
-        + _DEFAULT_ROUTES[4:48]
+        + _DEFAULT_ROUTES[4:50]
         + _A2A_ROUTES
-        + _DEFAULT_ROUTES[48:]
+        + _DEFAULT_ROUTES[50:]
     )
 
 
