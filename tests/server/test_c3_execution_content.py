@@ -477,6 +477,13 @@ class _RevokingStore(ClaimEvidenceStore):
         return _gen()
 
 
+def _unwrap_single_exception(exc: BaseException) -> BaseException:
+    """Unwrap nested single-leaf ExceptionGroups from older Starlette."""
+    while isinstance(exc, ExceptionGroup) and len(exc.exceptions) == 1:
+        exc = exc.exceptions[0]
+    return exc
+
+
 async def test_target_content_aborts_on_midstream_revocation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -525,8 +532,13 @@ async def test_target_content_aborts_on_midstream_revocation(
     async with open_asgi_client(
         monkeypatch, app, base_url="http://testserver"
     ) as client:
-        with pytest.raises(ClaimAccessDeniedError):
+        with pytest.raises(
+            (ClaimAccessDeniedError, ExceptionGroup)
+        ) as exc_info:
             await client.get(url, headers=_OWNER_HEADERS)
+    leaf = _unwrap_single_exception(exc_info.value)
+    assert isinstance(leaf, ClaimAccessDeniedError)
+    assert leaf.reason_code == "view_authorization_changed"
 
 
 async def test_unpublished_c3_binding_returns_404_on_content(

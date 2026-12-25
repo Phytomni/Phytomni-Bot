@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
+from tests.support.http_fakes import open_asgi_client
 from tests.unit.genome_execution.test_publication import (
     BASE_NOW,
     DEADLINE,
@@ -102,7 +102,7 @@ def _ledger(tmp_path: Path, name: str = "edges.db") -> GenomeLedger:
     )
 
 
-def _dummy_run_routes(db_path: str) -> TestClient:
+def _dummy_run_routes(db_path: str) -> FastAPI:
     app = FastAPI()
 
     async def _noop_async(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
@@ -141,7 +141,7 @@ def _dummy_run_routes(db_path: str) -> TestClient:
     )
     runs_routes.register_run_routes(app, deps)
     del db_path
-    return TestClient(app)
+    return app
 
 
 def _assert_pure_reuse_replay_and_cancel(tx: Any, p: Any) -> None:
@@ -442,7 +442,7 @@ def test_deadline_mismatch_supp_unattached_and_pin_hold(
         )
 
 
-def test_http_cancel_conflict_and_download_gate(
+async def test_http_cancel_conflict_and_download_gate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """HTTP cancel returns 409 after publish; downloads block staged refs."""
@@ -468,7 +468,12 @@ def test_http_cancel_conflict_and_download_gate(
     assert verdict.visible and verdict.downloadable
     assert verdict.to_visibility_dict()["revision_id"] == rev_id
     monkeypatch.setattr(runs_routes, "_tasks_db_path", lambda: db_path)
-    resp = _dummy_run_routes(db_path).post(f"/v1/runs/{run_id}/cancel")
+    async with open_asgi_client(
+        monkeypatch,
+        _dummy_run_routes(db_path),
+        base_url="http://testserver",
+    ) as client:
+        resp = await client.post(f"/v1/runs/{run_id}/cancel")
     assert resp.status_code == 409
     assert resp.json()["code"] == "publication_cancel_conflict"
     assert resp.json()["visible"] is True
@@ -480,17 +485,15 @@ def test_http_cancel_conflict_and_download_gate(
     )
 
     with pytest.raises(DownloadAuthorizationError):
-        asyncio.run(
-            download_obs_source(
-                "obs://bucket/file.tsv",
-                str(tmp_path),
-                visibility=DownloadVisibilityStatus(
-                    allowed=False,
-                    visible=False,
-                    prepared=True,
-                    reason="staged_not_visible",
-                ),
-            )
+        await download_obs_source(
+            "obs://bucket/file.tsv",
+            str(tmp_path),
+            visibility=DownloadVisibilityStatus(
+                allowed=False,
+                visible=False,
+                prepared=True,
+                reason="staged_not_visible",
+            ),
         )
 
 
