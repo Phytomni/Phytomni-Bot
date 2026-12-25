@@ -14,7 +14,6 @@ from typing import Any, cast
 
 import pytest
 from httpx import TimeoutException
-from langgraph.errors import NodeCancelledError
 from mcp.shared.exceptions import McpError
 
 from mcp_server_phytomni.agents.knowledge._c5_evidence import (
@@ -44,6 +43,7 @@ from mcp_server_phytomni.experiments import (
     resolve_evidence,
 )
 from mcp_server_phytomni.runtime.agent_registry import clear_agent_registry
+from tests.support.asyncio_helpers import GRAPH_CANCELLATION
 from tests.support.c5_cases import SECRET_PROMPT_CANARY, make_budget_policy
 from tests.support.c5_knowledge_fakes import (
     KnowledgeArmSpec,
@@ -545,7 +545,7 @@ async def test_m1_failure_and_cancellation_observations(
             agent = KnowledgeAgent(
                 knowledge_config=knowledge_config_for_test()
             )
-            with pytest.raises((asyncio.CancelledError, NodeCancelledError)):
+            with pytest.raises(GRAPH_CANCELLATION):
                 await agent.arun("m1 cancel", is_generate=False)
     c_atts = _retrieval_attempts(obs_c)
     assert len(c_atts) == 1
