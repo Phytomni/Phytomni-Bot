@@ -326,8 +326,9 @@ async def _precreate_three_repo_dirs(
     if relay_mode_enabled():
         client = current_relay_client()
         for key in (work_key, out_key):
+            marker_key = f"{key.rstrip('/')}/.keep"
             await client.put_obs_object(
-                obs_path_from_key(bucket_name, key),
+                obs_path_from_key(bucket_name, marker_key),
                 b"",
                 message="Failed to pre-create three-repo workspace marker",
             )

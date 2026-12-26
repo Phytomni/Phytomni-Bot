@@ -778,6 +778,13 @@ _ANALYSIS_LIFECYCLE = (
         pool=OutboundPoolName.ANALYSIS_STATUS,
     ),
     _AnalysisLifecycleSpec(
+        path="/{task_id}/tasks/{task_name}/instances",
+        method="GET",
+        query_allow=(),
+        operation="analysis_task_instances",
+        pool=OutboundPoolName.ANALYSIS_STATUS,
+    ),
+    _AnalysisLifecycleSpec(
         path="/{task_id}/terminate",
         method="POST",
         query_allow=(),
@@ -787,51 +794,84 @@ _ANALYSIS_LIFECYCLE = (
 )
 
 
+async def _forward_analysis_lifecycle(
+    spec: _AnalysisLifecycleSpec,
+    lifecycle_path: str,
+    request: Request,
+    principal: ApiPrincipal,
+) -> Response:
+    """Forward one validated analysis lifecycle path with IAM injection."""
+    config = ApiConfig()
+    body = await read_relay_body(request, config.RELAY_REQUEST_MAX_BYTES)
+    platform = DeepGenomeConfig()
+    url = f"{platform.ANALYSIS_URL}{lifecycle_path}"
+    query = build_relay_query(request.url.query, spec.query_allow)
+    if query:
+        url = f"{url}?{query}"
+    upstream = RelayUpstream(
+        url=url,
+        error_mode=RelayErrorMode.ENVELOPE,
+        service="analysis",
+        inject_headers=_build_platform_inject("iam", platform.ANALYSIS_REGION),
+        pool=spec.pool,
+        operation=spec.operation,
+    )
+    return await forward_relay_request(
+        request=request,
+        body=body,
+        upstream=upstream,
+        principal=principal,
+        audit_store=get_audit_store(config.RELAY_AUDIT_DB_PATH),
+    )
+
+
 def _analysis_lifecycle_handler(
     spec: _AnalysisLifecycleSpec,
 ) -> Callable[..., Awaitable[Response]]:
     """Build an IAM-injected handler for one analysis-lifecycle op.
 
     Scope-gated on ``relay:analysis``, the handler validates the client
-    task id, appends ``suffix`` (and the allowlisted query, if any) to the
-    config ANALYSIS_URL, and injects the operator IAM token for the
+    path segments, appends ``suffix`` (and the allowlisted query, if any)
+    to the config ANALYSIS_URL, and injects the operator IAM token for the
     analysis region. The upstream URL is server-resolved: the only
-    client-derived part is the validated task id plus allowlisted keys.
+    client-derived parts are validated path segments plus allowlisted keys.
     """
+    if "{task_name}" in spec.path:
 
-    async def _handler(
+        async def _handler(
+            task_id: str,
+            task_name: str,
+            request: Request,
+            principal: ApiPrincipal = Depends(
+                require_relay_access("analysis")
+            ),
+        ) -> Response:
+            safe_id = validate_relay_path_segment(task_id, field="task_id")
+            safe_task = validate_relay_path_segment(
+                task_name, field="task_name"
+            )
+            lifecycle_path = spec.path.format(
+                task_id=safe_id, task_name=safe_task
+            )
+            return await _forward_analysis_lifecycle(
+                spec, lifecycle_path, request, principal
+            )
+
+        return _handler
+
+    async def _single_handler(
         task_id: str,
         request: Request,
         principal: ApiPrincipal = Depends(require_relay_access("analysis")),
     ) -> Response:
         safe_id = validate_relay_path_segment(task_id, field="task_id")
-        config = ApiConfig()
-        body = await read_relay_body(request, config.RELAY_REQUEST_MAX_BYTES)
-        platform = DeepGenomeConfig()
         lifecycle_path = spec.path.format(task_id=safe_id)
-        url = f"{platform.ANALYSIS_URL}{lifecycle_path}"
-        query = build_relay_query(request.url.query, spec.query_allow)
-        if query:
-            url = f"{url}?{query}"
-        upstream = RelayUpstream(
-            url=url,
-            error_mode=RelayErrorMode.ENVELOPE,
-            service="analysis",
-            inject_headers=_build_platform_inject(
-                "iam", platform.ANALYSIS_REGION
-            ),
-            pool=spec.pool,
-            operation=spec.operation,
-        )
-        return await forward_relay_request(
-            request=request,
-            body=body,
-            upstream=upstream,
-            principal=principal,
-            audit_store=get_audit_store(config.RELAY_AUDIT_DB_PATH),
+        return await _forward_analysis_lifecycle(
+            spec, lifecycle_path, request, principal
         )
 
-    return _handler
+    _single_handler.__name__ = "_handler"
+    return _single_handler
 
 
 def _bi_query_handler() -> Callable[..., Awaitable[Response]]:

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -41,6 +42,8 @@ from mcp_server_phytomni.runtime.genome_execution.cutover import (
 from mcp_server_phytomni.runtime.genome_execution.three_repo_runtime import (
     build_three_repo_workspace_layout,
 )
+from mcp_server_phytomni.storage import obs_relay_ops
+from mcp_server_phytomni.storage.obs_relay_ops import ObsAccessOptions
 from mcp_server_phytomni.storage.path_policy import RunIdentity
 
 pytestmark = pytest.mark.unit
@@ -162,33 +165,35 @@ def test_dual_profile_cutover_freeze_and_delivery_projection() -> None:
 
 
 @pytest.mark.asyncio
-async def test_three_repo_relay_storage_and_task_instances_branches(
+async def test_three_repo_relay_storage_precreates_obsfs_dirs(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
-    """Cover relay marker pre-creation, relay task_instances, and errors."""
+    """Cover relay .keep pre-creation leaving real obsfs directories."""
     monkeypatch.setenv("PREBIND_SIGNING_KEY", _DIRECT_HMAC)
     cfg = make_three_repo_cfg()
     sens = SimpleNamespace(PREBIND_SIGNING_KEY=SecretStr(_DIRECT_HMAC))
     start, proof = mint_three_repo_proof(cfg, sens)
     layout = build_three_repo_workspace_layout(start, "phytomni")
+    mount_root = tmp_path / "obs"
+    (mount_root / "phytomni").mkdir(parents=True)
     put_paths: list[str] = []
 
-    class _FakeRelay:
-        """Minimal fake relay client recording marker writes and reads."""
+    async def _put_obs_object(path: str, data: bytes, **_kw: Any) -> None:
+        assert not data
+        put_paths.append(path)
+        obs_relay_ops.put_object_bytes(
+            "phytomni",
+            path,
+            data,
+            access=ObsAccessOptions(mount_root=str(mount_root)),
+        )
 
-        async def put_obs_object(
-            self, path: str, data: bytes, **_kw: Any
-        ) -> None:
-            """Record one pre-created zero-byte directory marker."""
-            assert not data
-            put_paths.append(path)
-
-        async def get_json(self, path: str, **_kw: Any) -> dict[str, Any]:
-            """Return an empty ShowTaskInstances response."""
-            return {"path": path, "instances": []}
-
+    fake_relay = SimpleNamespace(put_obs_object=_put_obs_object)
     monkeypatch.setattr(analysis_storage, "relay_mode_enabled", lambda: True)
-    monkeypatch.setattr(analysis_storage, "current_relay_client", _FakeRelay)
+    monkeypatch.setattr(
+        analysis_storage, "current_relay_client", lambda: fake_relay
+    )
     identity = RunIdentity.create(user_id="user-a", scope="relay_markers")
     out_dir = await analysis_storage.ensure_run_output_dir(
         cfg,
@@ -200,12 +205,31 @@ async def test_three_repo_relay_storage_and_task_instances_branches(
     )
     assert out_dir == layout.output_dir_obs_path
     assert put_paths == [
-        f"/obs/phytomni/{layout.work_key}",
-        f"/obs/phytomni/{layout.out_key}",
+        f"/obs/phytomni/{layout.work_key}.keep",
+        f"/obs/phytomni/{layout.out_key}.keep",
     ]
+    work_fs = mount_root / "phytomni" / layout.work_key.rstrip("/")
+    out_fs = mount_root / "phytomni" / layout.out_key.rstrip("/")
+    assert work_fs.is_dir() is True
+    assert work_fs.is_file() is False
+    assert (work_fs / ".keep").is_file() is True
+    assert out_fs.is_dir() is True
+    assert out_fs.is_file() is False
+    assert (out_fs / ".keep").is_file() is True
 
+
+@pytest.mark.asyncio
+async def test_three_repo_task_instances_relay_and_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover relay task_instances call path and direct HTTP error handling."""
+
+    async def _get_json(path: str, **_kw: Any) -> dict[str, Any]:
+        return {"path": path, "instances": []}
+
+    relay_stub = SimpleNamespace(get_json=_get_json)
     monkeypatch.setattr(task_ops, "relay_mode_enabled", lambda: True)
-    monkeypatch.setattr(task_ops, "current_relay_client", _FakeRelay)
+    monkeypatch.setattr(task_ops, "current_relay_client", lambda: relay_stub)
     res = await task_ops.task_instances("job-7", compute_resource="small")
     assert res["path"] == "analysis/job-7/tasks/analyst-agents-small/instances"
 

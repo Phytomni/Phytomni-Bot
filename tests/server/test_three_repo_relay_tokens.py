@@ -252,3 +252,65 @@ def test_run_relay_token_expired_rejected(tmp_path: Path) -> None:
     with pytest.raises(HTTPException) as exc_info:
         store.resolve_key(expired.token)
     assert exc_info.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_relay_analysis_task_instances_route_and_scope_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    client: httpx.AsyncClient,
+) -> None:
+    """Verify ShowTaskInstances relay route forwards, validates, and gates."""
+    store, seen = _setup_asgi_store(tmp_path, monkeypatch, "instances.sqlite")
+    platform_cfg = SimpleNamespace(
+        ANALYSIS_URL="https://ei-tr.test/jobs",
+        ANALYSIS_REGION="cn-east-3",
+    )
+    monkeypatch.setattr(
+        routes_module, "DeepGenomeConfig", lambda: platform_cfg
+    )
+
+    async def _fake_iam_token(region: str, **_kw: Any) -> str:
+        return f"iam-tr:{region}"
+
+    monkeypatch.setattr(routes_module, "get_token", _fake_iam_token)
+    analysis_key = store.create(user_id="bob", scopes=["relay:analysis"])
+    run_tok = store.mint_run_relay_token(
+        user_id="bob",
+        start_key_digest=_DIGEST_B,
+        ttl_seconds=300,
+        max_requests=10,
+    )
+    analysis_hdr = {"Authorization": f"Bearer {analysis_key.api_key}"}
+
+    ok_resp = await client.get(
+        "/v1/relay/analysis/job-42/tasks/analyst-agents-small/instances",
+        headers=analysis_hdr,
+    )
+    assert ok_resp.status_code == 200
+    assert len(seen) == 1
+    assert seen[0].method == "GET"
+    assert str(seen[0].url) == (
+        "https://ei-tr.test/jobs/job-42/tasks/"
+        "analyst-agents-small/instances"
+    )
+    assert seen[0].headers["x-auth-token"] == "iam-tr:cn-east-3"
+
+    bad_task = await client.get(
+        "/v1/relay/analysis/job-42/tasks/bad@name/instances",
+        headers=analysis_hdr,
+    )
+    assert bad_task.status_code == 400
+    bad_job = await client.get(
+        "/v1/relay/analysis/bad@id/tasks/analyst-agents-small/instances",
+        headers=analysis_hdr,
+    )
+    assert bad_job.status_code == 400
+
+    run_resp = await client.get(
+        "/v1/relay/analysis/job-42/tasks/analyst-agents-small/instances",
+        headers={"Authorization": f"Bearer {run_tok.token}"},
+    )
+    assert run_resp.status_code == 403
+    assert len(seen) == 1
+    get_key_store.cache_clear()

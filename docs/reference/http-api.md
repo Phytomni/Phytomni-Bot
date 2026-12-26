@@ -549,6 +549,12 @@ keeps operator probes and does not repeat the full list.
   **Purpose:** Analysis task-log relay (envelope); injects IAM `X-Auth-Token`
   and forwards only the `task_name` query key.
 
+- **Method:** `GET`
+  **Path:** `/v1/relay/analysis/{task_id}/tasks/{task_name}/instances`
+  **Auth:** relay
+  **Purpose:** Analysis task-instance relay (envelope); validates both
+  `task_id` and `task_name` and injects the operator IAM `X-Auth-Token`.
+
 - **Method:** `POST`
   **Path:** `/v1/relay/analysis/{task_id}/terminate`
   **Auth:** relay

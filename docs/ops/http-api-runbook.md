@@ -696,6 +696,12 @@ Operator probes used in the deployment checklist:
   **Operational use:** Analysis task-log relay (envelope, IAM; only the
   `task_name` query key is forwarded).
 
+- **Method:** `GET`
+  **Path:** `/v1/relay/analysis/{task_id}/tasks/{task_name}/instances`
+  **Auth:** relay
+  **Operational use:** Analysis task-instance relay (envelope, IAM
+  `X-Auth-Token`; both `task_id` and `task_name` validated).
+
 - **Method:** `POST`
   **Path:** `/v1/relay/analysis/{task_id}/terminate`
   **Auth:** relay

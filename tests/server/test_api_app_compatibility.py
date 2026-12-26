@@ -601,6 +601,14 @@ _DEFAULT_ROUTES = (
         "_handler",
     ),
     _route(
+        "/v1/relay/analysis/{task_id}/tasks/{task_name}/instances",
+        ("GET",),
+        200,
+        None,
+        ("relay:analysis", "relay_enabled"),
+        "_handler",
+    ),
+    _route(
         "/v1/relay/analysis/{task_id}/terminate",
         ("POST",),
         200,

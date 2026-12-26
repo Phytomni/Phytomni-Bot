@@ -80,6 +80,7 @@
       "lifecycle_routes_non_creating": [
         "GET /v1/relay/analysis/{task_id}",
         "GET /v1/relay/analysis/{task_id}/logs",
+        "GET /v1/relay/analysis/{task_id}/tasks/{task_name}/instances",
         "POST /v1/relay/analysis/{task_id}/terminate"
       ],
       "prebind_route": "POST /v1/relay/analysis/prebind",

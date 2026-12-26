@@ -263,6 +263,11 @@ OPERATOR_FORWARD_ROUTES = (
         OutboundPoolName.ANALYSIS_STATUS,
     ),
     OperatorForwardRoute(
+        "/v1/relay/analysis/{task_id}/tasks/{task_name}/instances",
+        "GET",
+        OutboundPoolName.ANALYSIS_STATUS,
+    ),
+    OperatorForwardRoute(
         "/v1/relay/analysis/{task_id}/terminate",
         "POST",
         OutboundPoolName.ANALYSIS_CONTROL,

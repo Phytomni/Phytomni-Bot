@@ -469,8 +469,10 @@ async def _drive_operator_route(
     method: str,
 ) -> None:
     """Invoke one registered forwarding handler with explicit dependencies."""
-    concrete_path = path.replace("{task_id}", "task-marker").replace(
-        "{repo_id}", "repo-marker"
+    concrete_path = (
+        path.replace("{task_id}", "task-marker")
+        .replace("{task_name}", "analyst-agents-small")
+        .replace("{repo_id}", "repo-marker")
     )
     scope = relay_request_scope()
     scope.update({"method": method, "path": concrete_path})
@@ -480,6 +482,8 @@ async def _drive_operator_route(
     }
     if "{task_id}" in path:
         kwargs["task_id"] = "task-marker"
+    if "{task_name}" in path:
+        kwargs["task_name"] = "analyst-agents-small"
     if "{repo_id}" in path:
         kwargs["repo_id"] = "repo-marker"
     if path == "/v1/relay/analysis/tasks":
