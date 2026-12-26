@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from ...common.relay_client import (
@@ -39,6 +39,7 @@ from ...runtime.genome_execution.three_repo_runtime import (
     ThreeRepoRuntimeError,
     build_three_repo_workspace_layout,
     normalize_abs_posix_path,
+    validate_three_repo_data_list_paths,
     validate_three_repo_metadata_destination,
     validate_three_repo_paths,
 )
@@ -70,6 +71,7 @@ __all__ = [
     "resolve_isolated_meta_keys",
     "resolve_isolated_working_dir",
     "resolve_state_isolation_profile",
+    "validate_profiled_data_list",
     "validate_profiled_meta_paths",
     "verify_relay_prebound_proof",
 ]
@@ -253,19 +255,42 @@ def _resolve_three_repo_working_dir(
     return norm_work
 
 
+def validate_profiled_data_list(
+    data_list: Sequence[str] | Mapping[str, Any],
+    *,
+    working_dir: str,
+    profile: str,
+) -> tuple[str, ...]:
+    """Fail fast when ``three_repo_enforced`` data_list escapes working_dir."""
+    if profile != ExecutionIsolationProfile.THREE_REPO_ENFORCED.value:
+        return ()
+    try:
+        return validate_three_repo_data_list_paths(
+            data_list, working_dir=working_dir
+        )
+    except ThreeRepoRuntimeError as exc:
+        raise PrebindRequiredError(exc.code, exc.detail) from None
+
+
 def resolve_isolated_working_dir(
     config: Any,
     state: Mapping[str, Any],
     *,
     isolated: bool,
     output_dir: str | None = None,
+    data_list: Sequence[str] | Mapping[str, Any] | None = None,
 ) -> str:
     """Return ``/obs`` when default-off, or a validated isolated work dir."""
     if not isolated:
         return "/obs"
     profile = resolve_state_isolation_profile(config, state)
     if profile == ExecutionIsolationProfile.THREE_REPO_ENFORCED.value:
-        return _resolve_three_repo_working_dir(config, state, output_dir)
+        norm_work = _resolve_three_repo_working_dir(config, state, output_dir)
+        if data_list is not None:
+            validate_profiled_data_list(
+                data_list, working_dir=norm_work, profile=profile
+            )
+        return norm_work
     raw = _raw_working_dir_candidate(config, state)
     candidate = DEFAULT_ISOLATED_WORKING_DIR if raw is None else raw
     try:

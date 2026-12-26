@@ -50,10 +50,20 @@ from ._three_repo_models import (
     SentinelContainmentContext,
     SharedTreeDriftReport,
     SharedTreeSnapshot,
+    StagedWorkspaceInput,
     TaskInstanceRecord,
     ThreeRepoRuntimeError,
     ThreeRepoWorkspaceLayout,
     VerifiedPriorArtifact,
+)
+from ._three_repo_staging import (
+    PriorArtifactStageOptions,
+    build_staged_input_key,
+    sanitize_staged_input_filename,
+    stage_or_plan_prior_artifact,
+    stage_three_repo_data_list,
+    stage_three_repo_input_bytes,
+    validate_three_repo_data_list_paths,
 )
 from .exit_obligations import (
     record_accepted_instance,
@@ -80,12 +90,14 @@ __all__ = [
     "SentinelContainmentContext",
     "SharedTreeDriftReport",
     "SharedTreeSnapshot",
+    "StagedWorkspaceInput",
     "TaskInstanceRecord",
     "ThreeRepoRuntimeError",
     "ThreeRepoWorkspaceLayout",
     "VerifiedPriorArtifact",
     "build_delivery_object_key",
     "build_fresh_start_artifact_seeded_continuation",
+    "build_staged_input_key",
     "build_three_repo_workspace_layout",
     "capture_shared_tree_snapshot",
     "freeze_artifact_post_exit",
@@ -94,6 +106,10 @@ __all__ = [
     "parse_task_instances_payload",
     "precreate_three_repo_workspace_markers",
     "revoke_run_relay_token_on_exit",
+    "sanitize_staged_input_filename",
+    "stage_three_repo_data_list",
+    "stage_three_repo_input_bytes",
+    "validate_three_repo_data_list_paths",
     "validate_three_repo_metadata_destination",
     "validate_three_repo_paths",
     "verify_shared_tree_integrity",
@@ -203,11 +219,13 @@ def build_three_repo_workspace_layout(
         start_segment=start_seg,
         root_key=root_key,
         work_key=f"{root_key}/work/",
+        in_key=f"{root_key}/work/in/",
         out_key=f"{root_key}/work/out/",
         meta_key=f"{root_key}/meta/",
         task_yaml_key=f"{root_key}/meta/task.yaml",
         model_yaml_key=f"{root_key}/meta/model.yaml",
         working_dir_obs_path=f"/obs/{bucket}/{root_key}/work",
+        input_dir_obs_path=f"/obs/{bucket}/{root_key}/work/in",
         output_dir_obs_path=f"/obs/{bucket}/{root_key}/work/out",
     )
 
@@ -289,11 +307,16 @@ def validate_three_repo_metadata_destination(
 def precreate_three_repo_workspace_markers(
     layout: ThreeRepoWorkspaceLayout,
     put_marker: Callable[[str], object],
-) -> tuple[str, str]:
-    """Pre-create ``work/`` and nested ``work/out/`` markers before submit."""
-    put_marker(layout.work_key)
-    put_marker(layout.out_key)
-    return (layout.work_key, layout.out_key)
+) -> tuple[str, str, str]:
+    """Pre-create ``work/.keep``, ``work/in/.keep``, and ``work/out/.keep``."""
+    markers = (
+        f"{layout.work_key.rstrip('/')}/.keep",
+        f"{layout.in_key.rstrip('/')}/.keep",
+        f"{layout.out_key.rstrip('/')}/.keep",
+    )
+    for marker in markers:
+        put_marker(marker)
+    return markers
 
 
 def capture_shared_tree_snapshot(
@@ -719,18 +742,7 @@ def _validate_prior_artifact(
     )
 
 
-def build_fresh_start_artifact_seeded_continuation(
-    req: FreshStartContinuationRequest,
-    *,
-    verify_sha256: Callable[[str], str] | None = None,
-) -> FreshStartContinuationPlan:
-    """Build a fresh-StartKey ``task.yaml`` seeded from verified artifacts.
-
-    Replaces unreachable frozen-GA ``load_round`` with a clean fresh start
-    under a new ``StartKey`` workspace (nested ``work/out``) referencing only
-    immutable verified prior delivery artifacts without mutating the prior
-    attempt workspace.
-    """
+def _validate_continuation_request(req: FreshStartContinuationRequest) -> None:
     if req.next_start == req.prior_start:
         raise ThreeRepoRuntimeError(
             "continuation_requires_fresh_start_key",
@@ -752,35 +764,95 @@ def build_fresh_start_artifact_seeded_continuation(
             "fresh_start_artifact_seeded requires at least one verified "
             "prior artifact",
         )
+
+
+def _merge_continuation_extra_data(
+    next_layout: ThreeRepoWorkspaceLayout,
+    extra_data_list: Mapping[str, str],
+    seeded_data: dict[str, str],
+    staged_records: list[StagedWorkspaceInput],
+    io_opts: PriorArtifactStageOptions,
+) -> None:
+    if not extra_data_list:
+        return
+    read_bytes = io_opts.get("read_bytes")
+    write_bytes = io_opts.get("write_bytes")
+    if read_bytes is not None and write_bytes is not None:
+        extra_map, extra_staged = stage_three_repo_data_list(
+            next_layout,
+            extra_data_list,
+            read_bytes=read_bytes,
+            write_bytes=write_bytes,
+            read_staged_bytes=io_opts.get("read_staged_bytes"),
+        )
+        staged_records.extend(extra_staged)
+        for key, val in extra_map.items():
+            seeded_data.setdefault(key, val)
+        return
+    validate_three_repo_data_list_paths(
+        extra_data_list, working_dir=next_layout.working_dir_obs_path
+    )
+    for key, val in extra_data_list.items():
+        seeded_data.setdefault(key, val)
+
+
+def build_fresh_start_artifact_seeded_continuation(
+    req: FreshStartContinuationRequest,
+    *,
+    verify_sha256: Callable[[str], str] | None = None,
+    **io_opts: Unpack[PriorArtifactStageOptions],
+) -> FreshStartContinuationPlan:
+    """Build a fresh-StartKey ``task.yaml`` seeded from verified artifacts.
+
+    Replaces unreachable frozen-GA ``load_round`` with a clean fresh start
+    under a new ``StartKey`` workspace (nested ``work/in`` and ``work/out``),
+    staging verified immutable ``ge_delivery`` artifacts into
+    ``.../work/in/<sha256[:12]>-<filename>`` without mutating prior
+    workspaces or delivery objects.
+    """
+    _validate_continuation_request(req)
     next_layout = build_three_repo_workspace_layout(
         req.next_start, req.bucket_name
     )
     seeded_data: dict[str, str] = {}
+    staged_records: list[StagedWorkspaceInput] = []
     handoff_lines = [
         f"Continuation strategy: {THREE_REPO_CONTINUATION_STRATEGY}",
         f"Prior start digest: {start_key_digest(req.prior_start)}",
         f"Handoff summary: {req.handoff_summary.strip()}",
-        "Verified immutable prior artifacts (read-only; do NOT modify):",
+        "Verified immutable prior artifacts staged read-only under work/in/:",
     ]
     for artifact in req.prior_artifacts:
-        obs_path, desc = _validate_prior_artifact(
+        _, desc = _validate_prior_artifact(
             artifact,
             req.prior_start.owner_id,
             next_layout.bucket_name,
             verify_sha256,
         )
-        seeded_data[obs_path] = desc
-        handoff_lines.append(
-            f"- {obs_path} (sha256={artifact.sha256}): {artifact.description}"
+        staged = stage_or_plan_prior_artifact(
+            next_layout,
+            delivery_key=artifact.delivery_key,
+            sha256=artifact.sha256,
+            **io_opts,
         )
-    for key, val in req.extra_data_list.items():
-        if key not in seeded_data:
-            seeded_data[key] = val
+        staged_records.append(staged)
+        seeded_data[staged.staged_obs_path] = desc
+        handoff_lines.append(
+            f"- {staged.staged_obs_path} (source={artifact.obs_path}, "
+            f"sha256={artifact.sha256}): {artifact.description}"
+        )
+    _merge_continuation_extra_data(
+        next_layout, req.extra_data_list, seeded_data, staged_records, io_opts
+    )
     handoff_lines.append(
         "Write all new outputs strictly under "
         f"{next_layout.output_dir_obs_path}."
     )
     handoff_context = "\n".join(handoff_lines)
+    data_entries = [f"{k}: {v}" for k, v in seeded_data.items()]
+    validate_three_repo_data_list_paths(
+        data_entries, working_dir=next_layout.working_dir_obs_path
+    )
     task_doc: dict[str, Any] = {
         "json_output_format": req.json_output_format.strip(),
         "goal_description": req.goal_description.strip(),
@@ -788,7 +860,7 @@ def build_fresh_start_artifact_seeded_continuation(
             f"### CONTINUATION HANDOFF\n{handoff_context}\n\n"
             f"### TOOL USAGE\n{req.tool_usages.strip()}"
         ),
-        "data_list": [f"{k}: {v}" for k, v in seeded_data.items()],
+        "data_list": data_entries,
         "output_dir": next_layout.output_dir_obs_path,
         "working_dir": next_layout.working_dir_obs_path,
     }
@@ -803,6 +875,7 @@ def build_fresh_start_artifact_seeded_continuation(
         seeded_data_list=seeded_data,
         handoff_context=handoff_context,
         task_yaml=task_yaml,
+        staged_inputs=tuple(staged_records),
     )
 
 

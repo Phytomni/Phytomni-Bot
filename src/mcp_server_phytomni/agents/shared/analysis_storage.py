@@ -12,6 +12,7 @@ mount is unavailable.
 
 from __future__ import annotations
 
+import functools
 import logging
 import time
 from collections.abc import Mapping
@@ -316,17 +317,27 @@ def _verify_storage_guards(config: Any, kwargs: dict[str, Any]) -> None:
     )
 
 
+def _create_three_repo_dir_obsfs(
+    dir_key: str, bucket_name: str, obsfs_mount_root: str
+) -> None:
+    _create_output_dir_obsfs(dir_key, bucket_name, obsfs_mount_root)
+    marker = obsfs_path_for(dir_key, bucket_name, obsfs_mount_root) / ".keep"
+    marker.write_bytes(b"")
+
+
 async def _precreate_three_repo_dirs(
     work_key: str,
+    in_key: str,
     out_key: str,
     bucket_name: str,
     obsfs_mount_root: str,
 ) -> str:
-    """Pre-create both ``work/`` and nested ``work/out/`` before submit."""
+    """Pre-create ``work/.keep``, ``work/in/.keep``, and ``work/out/.keep``."""
+    dir_keys = (work_key, in_key, out_key)
+    marker_keys = tuple(f"{key.rstrip('/')}/.keep" for key in dir_keys)
     if relay_mode_enabled():
         client = current_relay_client()
-        for key in (work_key, out_key):
-            marker_key = f"{key.rstrip('/')}/.keep"
+        for marker_key in marker_keys:
             await client.put_obs_object(
                 obs_path_from_key(bucket_name, marker_key),
                 b"",
@@ -334,26 +345,25 @@ async def _precreate_three_repo_dirs(
             )
         return obs_path_from_key(bucket_name, out_key).rstrip("/")
     try:
-        _create_output_dir_obsfs(work_key, bucket_name, obsfs_mount_root)
-        _create_output_dir_obsfs(out_key, bucket_name, obsfs_mount_root)
+        for dir_key in dir_keys:
+            _create_three_repo_dir_obsfs(
+                dir_key, bucket_name, obsfs_mount_root
+            )
         return obs_path_from_key(bucket_name, out_key).rstrip("/")
     except OSError as exc:
         runtime = current_outbound_runtime().obs
         if runtime is None:
             raise OSError("OBS runtime is unavailable") from exc
-        await runtime.run(
-            ObsProfileName.PRIMARY,
-            lambda client: _create_output_dir_sdk(
-                client, work_key, bucket_name
-            ),
-        )
-        created = await runtime.run(
-            ObsProfileName.PRIMARY,
-            lambda client: _create_output_dir_sdk(
-                client, out_key, bucket_name
-            ),
-        )
-        return created.rstrip("/")
+        for marker_key in marker_keys:
+            await runtime.run(
+                ObsProfileName.PRIMARY,
+                functools.partial(
+                    _create_output_dir_sdk,
+                    output_dir=marker_key,
+                    bucket_name=bucket_name,
+                ),
+            )
+        return obs_path_from_key(bucket_name, out_key).rstrip("/")
 
 
 async def _create_three_repo_output_dir(
@@ -368,7 +378,11 @@ async def _create_three_repo_output_dir(
         resolved_start, bucket_name=bucket_name
     )
     return await _precreate_three_repo_dirs(
-        layout.work_key, layout.out_key, bucket_name, obsfs_mount_root
+        layout.work_key,
+        layout.in_key,
+        layout.out_key,
+        bucket_name,
+        obsfs_mount_root,
     )
 
 

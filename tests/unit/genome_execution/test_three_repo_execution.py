@@ -277,14 +277,21 @@ def test_workspace_layout_nested_work_out_and_markers() -> None:
     start = make_start("user-a", "11223344")
     layout = build_three_repo_workspace_layout(start, "phytomni")
     assert layout.working_dir_obs_path.endswith("/work")
+    assert layout.input_dir_obs_path == f"{layout.working_dir_obs_path}/in"
     assert layout.output_dir_obs_path == f"{layout.working_dir_obs_path}/out"
     assert layout.work_key.startswith("agent_data/user_data/user-a/ge_runs/")
+    assert layout.in_key == f"{layout.work_key}in/"
     assert layout.out_key == f"{layout.work_key}out/"
 
     created: list[str] = []
     markers = precreate_three_repo_workspace_markers(layout, created.append)
-    assert markers == (layout.work_key, layout.out_key)
-    assert created == [layout.work_key, layout.out_key]
+    expected_markers = (
+        f"{layout.work_key}.keep",
+        f"{layout.in_key}.keep",
+        f"{layout.out_key}.keep",
+    )
+    assert markers == expected_markers
+    assert created == list(expected_markers)
 
     w_dir, o_dir = validate_three_repo_paths(
         working_dir=layout.working_dir_obs_path,
@@ -590,7 +597,20 @@ def test_fresh_start_artifact_seeded_continuation() -> None:
     assert task_doc["working_dir"] == plan.next_layout.working_dir_obs_path
     assert task_doc["output_dir"] == plan.next_layout.output_dir_obs_path
     assert task_doc["output_dir"].startswith(f"{task_doc['working_dir']}/")
-    assert any(prior_art.obs_path in item for item in task_doc["data_list"])
+    expected_staged = (
+        f"{plan.next_layout.input_dir_obs_path}/{sha[:12]}-results.csv"
+    )
+    assert any(
+        item.startswith(f"{expected_staged}: ")
+        for item in task_doc["data_list"]
+    )
+    assert all(
+        item.startswith(f"{task_doc['working_dir']}/")
+        for item in task_doc["data_list"]
+    )
+    assert len(plan.staged_inputs) == 1
+    assert plan.staged_inputs[0].staged_obs_path == expected_staged
+    assert prior_art.obs_path in plan.handoff_context
 
     mutable_key = (
         "agent_data/user_data/user-a/ge_runs/r/c/s/work/out/results.csv"
@@ -668,8 +688,10 @@ async def test_analyst_three_repo_storage_markers(
     )
     layout = build_three_repo_workspace_layout(start, "phytomni")
     assert out_dir == layout.output_dir_obs_path
-    assert (obs_root / "phytomni" / layout.work_key).is_dir()
-    assert (obs_root / "phytomni" / layout.out_key).is_dir()
+    for key in (layout.work_key, layout.in_key, layout.out_key):
+        dir_path = obs_root / "phytomni" / key.rstrip("/")
+        assert dir_path.is_dir()
+        assert (dir_path / ".keep").is_file()
 
     # Reusing valid nested out_dir succeeds; sibling out fails closed.
     assert (

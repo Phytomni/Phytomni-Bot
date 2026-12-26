@@ -43,12 +43,13 @@ _REAL_ASYNC_REQUEST = httpx.AsyncClient.request
 # optionality on ChatCompletionRequest/ExpertQueryRequest (enforced by
 # model validators when request_kind != "recheck"). The
 # owner-scoped private execution-target content route, the
-# ``/v1/relay/analysis/prebind`` route, and the owner-scoped V2 delivery
-# readback and stop-late-delivery routes are also part of this literal
-# public surface. The ``_normalized_openapi`` helper removes only unstable
-# version/server fields.
+# ``/v1/relay/analysis/prebind`` and
+# ``/v1/relay/analysis/{task_id}/tasks/{task_name}/instances`` routes, and the
+# owner-scoped V2 delivery readback and stop-late-delivery routes are also part
+# of this literal public surface. The ``_normalized_openapi`` helper removes
+# only unstable version/server fields.
 _OPENAPI_HASH = (
-    "2218317e873820099208f5ad593ec5814c277a674cbc5d16780aa9edb47afa4a"
+    "f1a11fee355abb077698ebd7574f3c56350cba5687a86acf4e75bd76ad8958f4"
 )
 
 

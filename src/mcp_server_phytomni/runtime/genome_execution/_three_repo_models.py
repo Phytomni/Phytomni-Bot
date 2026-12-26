@@ -41,12 +41,26 @@ class ThreeRepoWorkspaceLayout(NamedTuple):
     start_segment: str
     root_key: str
     work_key: str
+    in_key: str
     out_key: str
     meta_key: str
     task_yaml_key: str
     model_yaml_key: str
     working_dir_obs_path: str
+    input_dir_obs_path: str
     output_dir_obs_path: str
+
+
+class StagedWorkspaceInput(NamedTuple):
+    """Immutable record of one verified input staged under ``work/in/``."""
+
+    source_key: str
+    source_obs_path: str
+    staged_key: str
+    staged_obs_path: str
+    sha256: str
+    size_bytes: int
+    filename: str
 
 
 class SharedTreeSnapshot(NamedTuple):
@@ -203,3 +217,4 @@ class FreshStartContinuationPlan(NamedTuple):
     seeded_data_list: dict[str, str]
     handoff_context: str
     task_yaml: str
+    staged_inputs: tuple[StagedWorkspaceInput, ...] = ()

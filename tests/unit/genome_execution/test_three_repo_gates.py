@@ -206,16 +206,14 @@ async def test_three_repo_relay_storage_precreates_obsfs_dirs(
     assert out_dir == layout.output_dir_obs_path
     assert put_paths == [
         f"/obs/phytomni/{layout.work_key}.keep",
+        f"/obs/phytomni/{layout.in_key}.keep",
         f"/obs/phytomni/{layout.out_key}.keep",
     ]
-    work_fs = mount_root / "phytomni" / layout.work_key.rstrip("/")
-    out_fs = mount_root / "phytomni" / layout.out_key.rstrip("/")
-    assert work_fs.is_dir() is True
-    assert work_fs.is_file() is False
-    assert (work_fs / ".keep").is_file() is True
-    assert out_fs.is_dir() is True
-    assert out_fs.is_file() is False
-    assert (out_fs / ".keep").is_file() is True
+    for dir_key in (layout.work_key, layout.in_key, layout.out_key):
+        dir_fs = mount_root / "phytomni" / dir_key.rstrip("/")
+        assert dir_fs.is_dir() is True
+        assert dir_fs.is_file() is False
+        assert (dir_fs / ".keep").is_file() is True
 
 
 @pytest.mark.asyncio

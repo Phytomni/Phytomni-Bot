@@ -390,8 +390,13 @@ class AnalystGraphMixin:
         )
         cfg = getattr(self, "analyst_config", None)
         isolated = _is_isolated_state(cfg, state)
+        data_items = self._processed_data_list(state)
         working_dir = resolve_isolated_working_dir(
-            cfg, state, isolated=isolated, output_dir=str(output_dir)
+            cfg,
+            state,
+            isolated=isolated,
+            output_dir=str(output_dir),
+            data_list=data_items,
         )
         task_config_dict = {
             "json_output_format": LiteralString(json_format.strip()),
@@ -399,7 +404,7 @@ class AnalystGraphMixin:
                 state.get("goal_description", "").strip()
             ),
             "meta": LiteralString(self._submit_meta(state).strip()),
-            "data_list": self._processed_data_list(state),
+            "data_list": data_items,
             "output_dir": str(output_dir),
             "working_dir": working_dir,
         }
