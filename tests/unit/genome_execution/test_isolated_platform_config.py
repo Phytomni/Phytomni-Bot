@@ -80,6 +80,7 @@ def test_configuration_docs_cover_all_isolation_fields() -> None:
         encoding="utf-8"
     )
     for name in (
+        "EXECUTION_ISOLATION_PROFILE",
         "ISOLATED_EXECUTION",
         "ISOLATED_WORKING_DIR",
         "ANALYSIS_TIME_UNIT",

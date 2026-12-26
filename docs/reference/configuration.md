@@ -1105,6 +1105,20 @@ by default in production deployments. Every variable below accepts an
 unprefixed or `PHYTOMNI_`-prefixed alias and stays dark while
 `ISOLATED_EXECUTION=false`:
 
+- **Variable:** `EXECUTION_ISOLATION_PROFILE`
+  **Default:** `legacy`
+  **Sensitive?:** no
+  **Purpose:** Explicit deployment isolation profile on `AnalystConfig`
+  (and subclasses) and `ApiConfig`: `legacy` (default-off),
+  `three_repo_enforced` (empirical three-repo profile requiring
+  `PREBIND_SIGNING_KEY`, `ANALYSIS_TIME_UNIT=minutes` + positive cap, real
+  non-synthetic app/image/runtime digests, logical per-start subdirectory
+  under `agent_data/user_data/<uid>/ge_runs/<run>/<child>/<start_key>/work`
+  with nested `.../work/out`, and ephemeral per-run Relay tokens), or
+  `full_hard_isolated` (strict container-level hard isolation). Backward
+  compatible with `ISOLATED_EXECUTION=true`, which maps `legacy` to
+  `full_hard_isolated`. Accepts `PHYTOMNI_EXECUTION_ISOLATION_PROFILE`.
+
 - **Variable:** `ISOLATED_EXECUTION`
   **Default:** `false`
   **Sensitive?:** no
@@ -1114,11 +1128,17 @@ unprefixed or `PHYTOMNI_`-prefixed alias and stays dark while
   `PHYTOMNI_ISOLATED_EXECUTION`.
 
 - **Variable:** `ISOLATED_WORKING_DIR`
-  **Default:** unset (resolves to `/exec/w/work` when isolated)
+  **Default:** unset (resolves to `/exec/w/work` under `full_hard_isolated`
+  or `/obs/<bucket>/agent_data/user_data/<uid>/ge_runs/<run>/<child>/<start_key>/work`
+  under `three_repo_enforced`)
   **Sensitive?:** no
   **Purpose:** Container `working_dir` written into isolated `task.yaml`
-  metadata; rejects `/obs`, `/agent_data`, `/shared`, and `..` traversal.
-  Accepts `PHYTOMNI_ISOLATED_WORKING_DIR`.
+  metadata. Under `full_hard_isolated` (and `legacy`), rejects `/obs`,
+  `/agent_data`, `/shared`, and `..` traversal. Under `three_repo_enforced`,
+  accepts only a logical per-start `.../ge_runs/<run>/<child>/<start_key>/work`
+  path (rejecting top-level `/obs`, `/obs/<bucket>/agent_data`, `scripts/`,
+  `GenomeAgent2_config/`, and traversal). Accepts
+  `PHYTOMNI_ISOLATED_WORKING_DIR`.
 
 - **Variable:** `ANALYSIS_TIME_UNIT`
   **Default:** unset (`None`)

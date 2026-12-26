@@ -19,6 +19,7 @@ import textwrap
 import time
 from collections.abc import Mapping, Sequence
 from typing import Any, TypedDict, Unpack
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -26,6 +27,10 @@ from ...config.relay_mode import relay_mode_enabled
 from ...runtime.genome_execution._materials_scope import (
     CredentialGrant,
     check_secret_value,
+)
+from ...runtime.genome_execution._platform_config import (
+    is_isolated_config,
+    is_three_repo_enforced_config,
 )
 from ...runtime.genome_execution._policy import WorkspacePolicyError
 from ...runtime.genome_execution.coordinator import (
@@ -37,6 +42,7 @@ __all__ = [
     "IsolatedModelYamlOptions",
     "build_isolated_model_yaml",
     "build_model_yaml",
+    "build_three_repo_brokered_model_yaml",
 ]
 
 
@@ -218,11 +224,184 @@ def build_isolated_model_yaml(
     return yaml.safe_dump(doc, sort_keys=False, allow_unicode=True).strip()
 
 
+def _validated_relay_base(
+    analyst_config: Any, relay_base_url: str | None
+) -> str:
+    raw = (
+        relay_base_url
+        if relay_base_url is not None
+        else getattr(analyst_config, "RELAY_BASE_URL", "")
+    )
+    cleaned = str(raw or "").strip().rstrip("/")
+    parsed = urlsplit(cleaned)
+    bad_origin = (
+        not cleaned
+        or parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+    )
+    has_forbidden_parts = (
+        parsed.username is not None
+        or parsed.password is not None
+        or bool(parsed.query)
+        or bool(parsed.fragment)
+    )
+    if bad_origin or has_forbidden_parts:
+        raise PrebindRequiredError(
+            "missing_relay_base_url",
+            "three_repo_enforced model YAML requires a valid RELAY_BASE_URL",
+        )
+    return cleaned
+
+
+def _validated_ephemeral_token(
+    ephemeral_token: object, raw_secrets: tuple[str, ...]
+) -> str:
+    if not isinstance(ephemeral_token, str) or not ephemeral_token:
+        raise PrebindRequiredError(
+            "missing_ephemeral_relay_token",
+            "three_repo_enforced model YAML requires a minted Relay token",
+        )
+    cleaned = ephemeral_token.strip()
+    if (
+        not cleaned
+        or cleaned != ephemeral_token
+        or any(
+            ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned
+        )
+    ):
+        raise PrebindRequiredError(
+            "invalid_ephemeral_relay_token",
+            "ephemeral Relay token must be a single-line non-empty token",
+        )
+    if any(marker in cleaned for marker in raw_secrets):
+        raise WorkspacePolicyError(
+            "forbidden_secret_value",
+            "three_repo_model_yaml.ephemeral_token",
+        )
+    return cleaned
+
+
+_THREE_REPO_LLM_STATIC: tuple[tuple[str, Any], ...] = (
+    ("max_tokens", 32768),
+    ("url_header_user_agent", ""),
+    ("inference_endpoint", "completions"),
+    ("chat_api_endpoint", "chat/completions"),
+    ("server", "openai"),
+    ("proxy", ""),
+    ("proxy_verify", False),
+)
+_THREE_REPO_EMBED_STATIC: tuple[tuple[str, Any], ...] = (
+    ("batch_size", 16),
+    ("url_header_user_agent", ""),
+    ("proxy", ""),
+    ("proxy_verify", False),
+)
+_THREE_REPO_BLACKLIST: tuple[str, ...] = (
+    "bioconductor-deseq2",
+    "r-deseq2",
+    "deseq2",
+    "r",
+    "r-base",
+)
+_THREE_REPO_CONTEXT_STATIC: tuple[tuple[str, Any], ...] = (
+    ("running_env", "local"),
+    ("terminal_interactive", False),
+    ("black_list", _THREE_REPO_BLACKLIST),
+    ("conda_home", "/opt/miniconda3"),
+    ("conda_bioenv", "bioenv"),
+    ("conda_renv", "bioenv"),
+    ("do_execute", True),
+    ("debug", False),
+    ("max_round", 300),
+    ("max_times_per_round", 10),
+    ("proxy", ""),
+    ("proxy_verify", False),
+)
+
+
+def _three_repo_llm_doc(
+    model_name: str, relay_base: str, safe_token: str
+) -> dict[str, Any]:
+    entries: list[tuple[str, Any]] = [
+        ("model_name", model_name),
+        ("api_base", f"{relay_base}/v1/relay/coder"),
+        ("api_key", safe_token),
+        *_THREE_REPO_LLM_STATIC,
+        ("header", {"Content-Type": "application/json"}),
+    ]
+    return dict(entries)
+
+
+def _three_repo_embed_doc(
+    model_id: str, relay_base: str, safe_token: str
+) -> dict[str, Any]:
+    entries: list[tuple[str, Any]] = [
+        ("model_id", model_id),
+        ("api_token", safe_token),
+        ("inference_url", f"{relay_base}/v1/relay/embed/embeddings"),
+        *_THREE_REPO_EMBED_STATIC,
+    ]
+    return dict(entries)
+
+
+def _three_repo_context_doc() -> dict[str, Any]:
+    return {
+        key: list(val) if key == "black_list" else val
+        for key, val in _THREE_REPO_CONTEXT_STATIC
+    }
+
+
+def build_three_repo_brokered_model_yaml(
+    sensitive_config: Any,
+    analyst_config: Any,
+    *,
+    ephemeral_token: str,
+    relay_base_url: str | None = None,
+    include_biomcp: bool = False,
+) -> str:
+    """Build unmodified-GA native YAML using a short-lived Relay token.
+
+    Emits native ``llm:`` and ``embed:`` sections pointing at the HTTPS Relay
+    (including ``/v1/relay/embed/embeddings``) with the per-run revocable
+    Bearer token. Never writes master ``CODER_API_KEY``, ``EMBED_API_KEY``,
+    or ``RELAY_API_KEY`` to disk, and omits optional ``mcp: biomcp`` unless
+    explicitly requested.
+    """
+    raw_secrets = _extract_raw_secrets(sensitive_config)
+    safe_token = _validated_ephemeral_token(ephemeral_token, raw_secrets)
+    relay_base = _validated_relay_base(analyst_config, relay_base_url)
+    doc: dict[str, Any] = {
+        "llm": _three_repo_llm_doc(
+            sensitive_config.CODER_MODEL, relay_base, safe_token
+        ),
+        "embed": _three_repo_embed_doc(
+            sensitive_config.EMBED_MODEL, relay_base, safe_token
+        ),
+        "context_variables": _three_repo_context_doc(),
+    }
+    if include_biomcp:
+        doc["mcp"] = {
+            "biomcp": {
+                "type": "stdio",
+                "command": "uv",
+                "args": ["run", "--with", "biomcp-python", "biomcp", "run"],
+            }
+        }
+    _reject_literal_secrets(doc, raw_secrets, "three_repo_model_yaml")
+    rendered = yaml.safe_dump(doc, sort_keys=False, allow_unicode=True).strip()
+    if any(marker in rendered for marker in raw_secrets):
+        raise WorkspacePolicyError(
+            "forbidden_secret_value", "three_repo_model_yaml"
+        )
+    return rendered
+
+
 def build_model_yaml(
     sensitive_config: Any,
     analyst_config: Any,
     *,
     isolated_config: Any = None,
+    ephemeral_token: str | None = None,
 ) -> str:
     """Build the coder/embed model YAML payload for the compute task.
 
@@ -231,15 +410,23 @@ def build_model_yaml(
             endpoints + keys and (in relay mode) ``RELAY_API_KEY``.
         analyst_config: Config exposing ``RELAY_BASE_URL`` for relay mode.
         isolated_config: Optional ``IsolatedModelConfig``; when supplied or
-            when ``analyst_config.ISOLATED_EXECUTION`` is true, plaintext
+            when ``analyst_config`` selects ``full_hard_isolated``, plaintext
             API keys are omitted and only scoped capability refs are emitted.
+        ephemeral_token: Optional per-run revocable Relay Bearer token used
+            when ``analyst_config`` selects ``three_repo_enforced``.
 
     Returns:
         The model-config YAML string the compute task consumes.
     """
-    if isolated_config is not None or bool(
-        getattr(analyst_config, "ISOLATED_EXECUTION", False)
+    if isolated_config is None and is_three_repo_enforced_config(
+        analyst_config
     ):
+        return build_three_repo_brokered_model_yaml(
+            sensitive_config,
+            analyst_config,
+            ephemeral_token=ephemeral_token or "",
+        )
+    if isolated_config is not None or is_isolated_config(analyst_config):
         refs = (
             getattr(isolated_config, "credential_refs", ())
             if isolated_config is not None
@@ -268,9 +455,9 @@ def build_model_yaml(
     embed_key = sensitive_config.EMBED_API_KEY.get_secret_value()
     if relay_mode_enabled():
         relay_key = sensitive_config.RELAY_API_KEY.get_secret_value()
-        relay_base = analyst_config.RELAY_BASE_URL
+        relay_base = analyst_config.RELAY_BASE_URL.rstrip("/")
         coder_url = f"{relay_base}/v1/relay/coder"
-        embed_url = f"{relay_base}/v1/relay/embed"
+        embed_url = f"{relay_base}/v1/relay/embed/embeddings"
         coder_key = embed_key = relay_key
     model_config = textwrap.dedent(f"""\
         llm:

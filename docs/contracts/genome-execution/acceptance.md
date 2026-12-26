@@ -306,15 +306,42 @@ Every record maps to real pytest node IDs verified programmatically by
 
 ## Unverified Items and External Gates
 
-- **`A20` (live environment and scientific delivery):** `unverified`.
+- **`A20` (live hard isolation and scientific delivery):** `unverified`.
   Offline checks cannot verify live platform mount isolation, native retry
   suppression, object-storage immutability, actual resource limits, timeout
   unit enforcement, representative task delivery, or owner readback.
 - **Web consumer sign-off:** `pending_signoff`
   (`docs/contracts/genome-execution/delivery.json`).
 - **Manuscript consumer sign-off:** `pending_signoff`.
-- **Platform enforcement verification:** `unverified`.
+- **Platform enforcement verification:** `unverified` under
+  `full_hard_isolated`; `empirically_probed_partial` under
+  `three_repo_enforced` (pinned empirical probe SHA-256
+  `06930f267f56d5afd1717dae5a22ea0eae246f71ad56414cd00a9a60036c5c06`).
 - **Operations / release owner approval:** `pending_signoff`.
+
+## Dual-Profile Release Gate (`three_repo_enforced` vs `full_hard_isolated`)
+
+`evaluate_candidate_freeze` remains untouched and fail-closed for
+`full_hard_isolated` (`full_hard_isolated_release_allowed=false`,
+`a20_hard_isolation_status="unverified"`).
+
+`evaluate_three_repo_freeze` provides an explicit, machine-readable gate for
+the `three_repo_enforced` empirical profile without ever falsifying hard
+isolation:
+
+- Always asserts `a20_hard_isolation_status="unverified"` and
+  `full_hard_isolated_release_allowed=false` (rejecting any attempt to pass
+  `live_a20_verified=true` under `three_repo_enforced`).
+- Requires all offline candidate checks (`A01`–`A19`, wheel and runtime bundle
+  digests, retirement rehearsal), a valid 64-hex `empirical_probe_digest`
+  (`06930f267f56d5afd1717dae5a22ea0eae246f71ad56414cd00a9a60036c5c06`),
+  `live_three_repo_delivery_verified=true`, explicit sign-offs from
+  `web_consumer`, `manuscript_consumer`, and `release_owner`, and
+  `residual_risks_acknowledged=true` covering every required residual risk:
+  - `logical_subdir_shared_pvc`
+  - `unsupported_frozen_ga_load_round`
+  - `platform_backfill_10s_window`
+  - `pfs_no_worm`
 
 ## Stop Conditions
 

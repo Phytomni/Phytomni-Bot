@@ -35,9 +35,6 @@ from ...common.prompts import get_prompt
 from ...common.relay_client import RelayRequestOptions, current_relay_client
 from ...config.relay_mode import relay_mode_enabled
 from ...runtime.artifact_roles import append_artifact_manifest_contract
-from ...runtime.genome_execution._coordinator_checks import (
-    validate_isolated_metadata_destination,
-)
 from ...runtime.genome_execution.coordinator import (
     CoordinatorError,
     FinalBindingContext,
@@ -77,12 +74,15 @@ from ..shared.analysis_storage import (
 )
 from ._isolated_submit import (
     acquire_relay_prebind_if_needed,
+    build_profiled_model_payload,
+    build_profiled_task_inputs,
     build_relay_submit_headers,
     resolve_isolated_meta_keys,
     resolve_isolated_working_dir,
+    resolve_state_isolation_profile,
     verify_relay_prebound_proof,
 )
-from .model_yaml import build_isolated_model_yaml, build_model_yaml
+from .model_yaml import build_model_yaml
 from .storage import upload_analyst_agents_content
 
 _PRIVATE_INPUT_MARKERS = ("/uploads/", "/user_data/")
@@ -312,28 +312,28 @@ class AnalystGraphMixin:
             with suppress(ValueError):
                 run_root = result_run_root_from_child(output_dir)
         fingerprint, job_id = _public_job_allocation(state, run_identity)
-        isolated = _is_isolated_state(cfg, state)
-        return result_child_output_dir(
-            await ensure_run_output_dir(
-                self.analyst_config,
-                "analysis_agents_task",
-                run_identity,
-                run_root,
-                fingerprint=fingerprint,
-                job_id=job_id,
-                isolated_execution=isolated,
-                start_key=state.get("start_key"),
-                prebind_proof=state.get("genome_prebind_proof"),
-                prebind_guard=(
-                    _build_storage_prebind_guard(
-                        cfg, state, sensitive_config=sens
-                    )
-                    if isolated
-                    else None
-                ),
+        profile = resolve_state_isolation_profile(cfg, state)
+        isolated = profile != "legacy"
+        ensured = await ensure_run_output_dir(
+            self.analyst_config,
+            "analysis_agents_task",
+            run_identity,
+            run_root,
+            fingerprint=fingerprint,
+            job_id=job_id,
+            isolated_execution=isolated,
+            isolation_profile=profile,
+            start_key=state.get("start_key"),
+            prebind_proof=state.get("genome_prebind_proof"),
+            prebind_guard=(
+                _build_storage_prebind_guard(cfg, state, sensitive_config=sens)
+                if isolated
+                else None
             ),
-            0,
         )
+        if profile == "three_repo_enforced":
+            return ensured
+        return result_child_output_dir(ensured, 0)
 
     async def _upload_submit_meta(
         self: Any,
@@ -349,13 +349,12 @@ class AnalystGraphMixin:
         cfg = getattr(self, "analyst_config", None)
         sens = getattr(self, "sensitive_config", None)
         _enforce_state_prebind(cfg, state, sensitive_config=sens)
-        isolated = _is_isolated_state(cfg, state)
+        profile = resolve_state_isolation_profile(cfg, state)
+        isolated = profile != "legacy"
         state_map: Mapping[str, Any] = state
         task_key, model_key = resolve_isolated_meta_keys(
-            run_identity, state_map, isolated=isolated
+            run_identity, state_map, isolated=isolated, config=cfg
         )
-        if isolated:
-            _validate_isolated_meta_paths(state_map, task_key, model_key)
         task_path = await upload_analyst_agents_content(
             content=self._submit_payload(state, output_dir),
             object_name="task.yaml",
@@ -364,11 +363,11 @@ class AnalystGraphMixin:
         )
         iso_model = state.get("isolated_model_config")
         if iso_model is not None or isolated:
-            model_content = _build_isolated_model_payload(
+            model_content = build_profiled_model_payload(
                 self.sensitive_config,
                 self.analyst_config,
-                iso_model,
                 state_map,
+                profile=profile,
             )
         else:
             model_content = self._submit_coder_payload()
@@ -392,7 +391,7 @@ class AnalystGraphMixin:
         cfg = getattr(self, "analyst_config", None)
         isolated = _is_isolated_state(cfg, state)
         working_dir = resolve_isolated_working_dir(
-            cfg, state, isolated=isolated
+            cfg, state, isolated=isolated, output_dir=str(output_dir)
         )
         task_config_dict = {
             "json_output_format": LiteralString(json_format.strip()),
@@ -471,12 +470,12 @@ class AnalystGraphMixin:
         timeout_projection: TimeoutProjection | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Build analysis platform job name and payload."""
-        isolated = _is_isolated_state(
+        profile = resolve_state_isolation_profile(
             getattr(self, "analyst_config", None), state
         )
         _verify_optional_final_binding(
             state.get("genome_final_binding"),
-            isolated=isolated,
+            isolated=profile != "legacy",
             relay_prebound=(
                 relay_mode_enabled()
                 and bool(state.get("_relay_prebound"))
@@ -501,9 +500,8 @@ class AnalystGraphMixin:
             if timeout_projection is not None
             else state.get(TIMEOUT_PROJECTION_FIELD)
         )
-        timeout_fields: dict[str, Any]
         if raw_projection is None:
-            timeout_fields = {
+            timeout_fields: dict[str, Any] = {
                 "timeout": self.analyst_config.ANALYSIS_JOB_TIMEOUT
             }
         else:
@@ -521,8 +519,11 @@ class AnalystGraphMixin:
                 {
                     "task_name": f"analyst-agents-{compute_res}",
                     "display_name": job_name,
-                    "inputs": _build_submit_task_inputs(
-                        isolated, obs_model_path, obs_task_path
+                    "inputs": build_profiled_task_inputs(
+                        isolated=profile != "legacy",
+                        profile=profile,
+                        obs_model_path=obs_model_path,
+                        obs_task_path=obs_task_path,
                     ),
                     "resources": {
                         "cpu": f"{resource['cpu']}C",
@@ -533,7 +534,7 @@ class AnalystGraphMixin:
             ],
             "automatic": True,
         }
-        if isolated:
+        if profile != "legacy":
             payload["automatic"] = False
         return job_name, payload
 
@@ -555,8 +556,7 @@ class AnalystGraphMixin:
         cfg = getattr(self, "analyst_config", None)
         isolated = bool(
             options.get("isolated_execution")
-            or getattr(cfg, "ISOLATED_EXECUTION", False)
-            or options.get("genome_final_binding") is not None
+            or resolve_state_isolation_profile(cfg, options) != "legacy"
         )
         _verify_optional_final_binding(
             options.get("genome_final_binding"),
@@ -592,7 +592,7 @@ class AnalystGraphMixin:
                 "job_name": job_name,
                 "output_dir": output_dir,
             }
-        if isolated and getattr(cfg, "ISOLATED_EXECUTION", False):
+        if isolated and resolve_state_isolation_profile(cfg, {}) != "legacy":
             validate_isolated_platform_config(
                 cfg,
                 sensitive_config=getattr(self, "sensitive_config", None),
@@ -663,84 +663,9 @@ def _build_relay_submit_args(
     )
 
 
-def _validate_isolated_meta_paths(
-    state: Mapping[str, Any], task_key: str, model_key: str
-) -> None:
-    raw_meta_dest = state.get("metadata_destination")
-    meta_dest = str(raw_meta_dest) if raw_meta_dest is not None else None
-    for dest in (meta_dest, task_key, model_key):
-        dest_errs = validate_isolated_metadata_destination(dest)
-        if dest_errs:
-            raise PrebindRequiredError(
-                dest_errs[0],
-                "isolated metadata destination rejected",
-            )
-
-
-def _build_submit_task_inputs(
-    isolated: bool, obs_model_path: str, obs_task_path: str
-) -> list[dict[str, Any]]:
-    inputs: list[dict[str, Any]] = []
-    if not isolated:
-        inputs.append(
-            {
-                "name": "obs-mount",
-                "type": "DIRECTORY",
-                "values": ["phytomni:/agent_data/"],
-            }
-        )
-    inputs.extend(
-        [
-            {
-                "name": "config-file",
-                "type": "FILE",
-                "values": [obs_model_path],
-            },
-            {
-                "name": "task-yaml",
-                "type": "FILE",
-                "values": [obs_task_path],
-            },
-        ]
-    )
-    return inputs
-
-
-def _build_isolated_model_payload(
-    sensitive_config: Any,
-    analyst_config: Any,
-    iso_model: Any,
-    state_map: Mapping[str, Any],
-) -> str:
-    raw_now = state_map.get("now_epoch")
-    return build_isolated_model_yaml(
-        sensitive_config,
-        analyst_config,
-        capability_refs=(
-            getattr(iso_model, "credential_refs", ())
-            if iso_model is not None
-            else ()
-        ),
-        model_params=(
-            getattr(iso_model, "parameters", None)
-            if iso_model is not None
-            else None
-        ),
-        grants=(
-            getattr(iso_model, "grants", ()) if iso_model is not None else ()
-        ),
-        now=int(raw_now) if raw_now is not None else None,
-    )
-
-
 def _is_isolated_state(config: Any, state: Mapping[str, Any]) -> bool:
     """Return True when the submit runs on the isolated execution path."""
-    return bool(
-        state.get("isolated_execution")
-        or state.get("genome_prebind_proof") is not None
-        or state.get("genome_final_binding") is not None
-        or getattr(config, "ISOLATED_EXECUTION", False)
-    )
+    return resolve_state_isolation_profile(config, state) != "legacy"
 
 
 def _build_storage_prebind_guard(

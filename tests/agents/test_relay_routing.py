@@ -294,7 +294,10 @@ def test_model_yaml_relay_mode_uses_relay_routes(monkeypatch):
     yaml_text = build_model_yaml(sensitive, analyst)
 
     assert "api_base: https://relay.test/v1/relay/coder" in yaml_text
-    assert "inference_url: https://relay.test/v1/relay/embed" in yaml_text
+    assert (
+        "inference_url: https://relay.test/v1/relay/embed/embeddings"
+        in yaml_text
+    )
     assert "api_key: relay-key" in yaml_text
     assert "api_token: relay-key" in yaml_text
     assert "coder-secret" not in yaml_text

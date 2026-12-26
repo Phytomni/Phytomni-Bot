@@ -9,7 +9,13 @@ from __future__ import annotations
 import re
 from typing import Final, NamedTuple
 
-from ...contracts.genome_execution import Policy, RetentionPolicy
+from ...contracts.genome_execution import (
+    THREE_REPO_PLATFORM_ENFORCEMENT,
+    THREE_REPO_REQUIRED_RESIDUAL_RISKS,
+    ExecutionIsolationProfile,
+    Policy,
+    RetentionPolicy,
+)
 from ._admission_sql import require_active_and_fence
 from ._cutover_fence import (
     FENCE_MODE_DRAINING,
@@ -73,6 +79,8 @@ __all__ = [
     "Receipt",
     "RetirementRehearsal",
     "SignOffStatus",
+    "ThreeRepoFreeze",
+    "ThreeRepoInputs",
     "advance_generation",
     "check_persisted_fence",
     "check_switch_readiness",
@@ -81,6 +89,7 @@ __all__ = [
     "ensure_fence_schema",
     "evaluate_candidate_freeze",
     "evaluate_offline_index",
+    "evaluate_three_repo_freeze",
     "fence",
     "init_maintenance_fence",
     "read_maintenance_fence",
@@ -159,6 +168,32 @@ class CandidateFreeze(NamedTuple):
     release_allowed: bool
     live_verified_by_offline: bool
     a20_status: str
+    blocking_reasons: tuple[str, ...]
+
+
+class ThreeRepoInputs(NamedTuple):
+    """Frozen candidate, empirical probe, and three-repo sign-off inputs."""
+
+    base: CandidateInputs
+    empirical_probe_digest: str
+    live_three_repo_delivery_verified: bool
+    residual_risks_acknowledged: bool
+    acknowledged_residual_risks: tuple[str, ...]
+    release_owner_signed: bool = False
+
+
+class ThreeRepoFreeze(NamedTuple):
+    """Dual-profile release gate summary never falsifying hard isolation."""
+
+    deployment_profile: str
+    three_repo_release_allowed: bool
+    full_hard_isolated_release_allowed: bool
+    a20_hard_isolation_status: str
+    a20_three_repo_delivery_status: str
+    platform_enforcement: str
+    empirical_probe_digest: str | None
+    residual_risks_acknowledged: bool
+    acknowledged_residual_risks: tuple[str, ...]
     blocking_reasons: tuple[str, ...]
 
 
@@ -649,4 +684,83 @@ def evaluate_candidate_freeze(inputs: CandidateInputs) -> CandidateFreeze:
         live_verified_by_offline=False,
         a20_status=a20_status,
         blocking_reasons=tuple(release_blockers),
+    )
+
+
+def _validate_three_repo_residual_risks(
+    risks: tuple[str, ...],
+) -> tuple[str, ...] | None:
+    if not isinstance(risks, tuple) or not risks:
+        return None
+    cleaned: list[str] = []
+    for item in risks:
+        if not isinstance(item, str) or not item.strip():
+            return None
+        token = item.strip()
+        if token in cleaned:
+            return None
+        cleaned.append(token)
+    if not set(THREE_REPO_REQUIRED_RESIDUAL_RISKS).issubset(set(cleaned)):
+        return None
+    return tuple(cleaned)
+
+
+def evaluate_three_repo_freeze(inputs: ThreeRepoInputs) -> ThreeRepoFreeze:
+    """Evaluate honest three-repo release readiness without falsifying A20.
+
+    Always keeps ``a20_hard_isolation_status="unverified"`` and
+    ``full_hard_isolated_release_allowed=False``. Permits
+    ``three_repo_release_allowed=True`` only when offline gates pass, a valid
+    64-hex empirical probe digest is pinned, live three-repo representative
+    delivery is verified, explicit residual risks are acknowledged, and
+    ``web_consumer``, ``manuscript_consumer``, and ``release_owner`` signed.
+    """
+    blockers = [
+        reason
+        for reason in _candidate_offline_blockers(inputs.base)
+        if reason != "platform_backfill_unblocked"
+    ]
+    if inputs.base.live_a20_verified:
+        blockers.append("hard_isolation_falsification_forbidden")
+    valid_probe = isinstance(inputs.empirical_probe_digest, str) and bool(
+        _HEX64_RE.fullmatch(inputs.empirical_probe_digest)
+    )
+    if not valid_probe:
+        blockers.append("invalid_empirical_probe_digest")
+    if not inputs.live_three_repo_delivery_verified:
+        blockers.append("live_three_repo_delivery_unverified")
+    if not inputs.residual_risks_acknowledged:
+        blockers.append("residual_risks_unacknowledged")
+    valid_risks = _validate_three_repo_residual_risks(
+        inputs.acknowledged_residual_risks
+    )
+    if valid_risks is None:
+        blockers.append("required_residual_risks_incomplete")
+    signs = inputs.base.sign_offs
+    if not (
+        signs.web_consumer
+        and signs.manuscript_consumer
+        and inputs.release_owner_signed
+    ):
+        blockers.append("three_repo_signoff_incomplete")
+    delivery_status = (
+        "verified"
+        if inputs.live_three_repo_delivery_verified
+        else OFFLINE_A20_STATUS
+    )
+    return ThreeRepoFreeze(
+        deployment_profile=(
+            ExecutionIsolationProfile.THREE_REPO_ENFORCED.value
+        ),
+        three_repo_release_allowed=not blockers,
+        full_hard_isolated_release_allowed=False,
+        a20_hard_isolation_status=OFFLINE_A20_STATUS,
+        a20_three_repo_delivery_status=delivery_status,
+        platform_enforcement=THREE_REPO_PLATFORM_ENFORCEMENT,
+        empirical_probe_digest=(
+            inputs.empirical_probe_digest if valid_probe else None
+        ),
+        residual_risks_acknowledged=bool(inputs.residual_risks_acknowledged),
+        acknowledged_residual_risks=valid_risks or (),
+        blocking_reasons=tuple(blockers),
     )

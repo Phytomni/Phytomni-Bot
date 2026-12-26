@@ -24,7 +24,12 @@ from pydantic import (
 
 from ...runtime.resumable_uploads import MAX_UPLOAD_BYTES, PART_SIZE_BYTES
 from ..api_limits import ApiLimitsConfig
-from .base import DeploymentManifestPathField, normalize_optional_path
+from .base import (
+    DeploymentManifestPathField,
+    ExecutionIsolationProfileField,
+    IsolatedExecutionField,
+    normalize_optional_path,
+)
 
 _API_CACHE_DIR = Path(".cache") / "phytomni"
 
@@ -263,12 +268,8 @@ class ApiConfig(ApiLimitsConfig):
             "RELAY_ENABLED", "PHYTOMNI_RELAY_ENABLED"
         ),
     )
-    ISOLATED_EXECUTION: bool = Field(
-        default=False,
-        validation_alias=AliasChoices(
-            "ISOLATED_EXECUTION", "PHYTOMNI_ISOLATED_EXECUTION"
-        ),
-    )
+    EXECUTION_ISOLATION_PROFILE: ExecutionIsolationProfileField = "legacy"
+    ISOLATED_EXECUTION: IsolatedExecutionField = False
 
     @field_validator("A2A_PUBLIC_BASE_URL", mode="after")
     @classmethod

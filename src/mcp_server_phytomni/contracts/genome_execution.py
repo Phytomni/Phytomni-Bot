@@ -31,12 +31,17 @@ __all__ = [
     "CONTRACT_GENERATION",
     "CONTRACT_NAME",
     "FORBIDDEN_VERSION_TOKENS",
+    "KNOWN_EXECUTION_ISOLATION_PROFILES",
     "KNOWN_SUPERVISION_STATES",
     "KNOWN_TIME_UNITS",
+    "THREE_REPO_CONTINUATION_STRATEGY",
+    "THREE_REPO_PLATFORM_ENFORCEMENT",
+    "THREE_REPO_REQUIRED_RESIDUAL_RISKS",
     "Binding",
     "Capability",
     "CapabilityName",
     "CompatibilityVoucher",
+    "ExecutionIsolationProfile",
     "GenomeExecutionContractError",
     "IdentityIsolationMode",
     "MountIsolationMode",
@@ -132,6 +137,14 @@ class PublicationProtocol(StrEnum):
     MERGED_BEST_EFFORT = "merged_best_effort"
 
 
+class ExecutionIsolationProfile(StrEnum):
+    """Deployment isolation profile for GenomeAgent execution."""
+
+    LEGACY = "legacy"
+    THREE_REPO_ENFORCED = "three_repo_enforced"
+    FULL_HARD_ISOLATED = "full_hard_isolated"
+
+
 class SupervisionState(StrEnum):
     """Readiness state reported for an optional execution supervisor."""
 
@@ -186,6 +199,17 @@ ACCEPTABLE_PUBLICATION_PROTOCOLS: Final[frozenset[str]] = frozenset(
 )
 KNOWN_SUPERVISION_STATES: Final[frozenset[str]] = frozenset(
     m.value for m in SupervisionState
+)
+KNOWN_EXECUTION_ISOLATION_PROFILES: Final[frozenset[str]] = frozenset(
+    m.value for m in ExecutionIsolationProfile
+)
+THREE_REPO_PLATFORM_ENFORCEMENT: Final[str] = "empirically_probed_partial"
+THREE_REPO_CONTINUATION_STRATEGY: Final[str] = "fresh_start_artifact_seeded"
+THREE_REPO_REQUIRED_RESIDUAL_RISKS: Final[tuple[str, ...]] = (
+    "logical_subdir_shared_pvc",
+    "unsupported_frozen_ga_load_round",
+    "platform_backfill_10s_window",
+    "pfs_no_worm",
 )
 
 

@@ -98,6 +98,13 @@ RELAY_GENERIC_CALLS = (
     ),
     RelayGenericCall(
         "agents/analyst/task_ops.py",
+        "task_instances",
+        "get_json",
+        "analysis/{}/tasks/{}/instances",
+        OutboundPoolName.ANALYSIS_STATUS,
+    ),
+    RelayGenericCall(
+        "agents/analyst/task_ops.py",
         "task_delete",
         "post_json",
         "analysis/{}/terminate",

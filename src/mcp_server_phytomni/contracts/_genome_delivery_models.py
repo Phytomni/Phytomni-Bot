@@ -366,6 +366,10 @@ class RunView(NamedTuple):
     target_surface_auth_ok: bool = True
     control_intents: tuple[ControlIntent, ...] = ()
     private_metadata: Mapping[str, Any] = MappingProxyType({})
+    deployment_profile: (
+        Literal["three_repo_enforced", "full_hard_isolated"] | None
+    ) = None
+    residual_risks: tuple[str, ...] = ()
 
 
 class DeliveryView(NamedTuple):
@@ -408,6 +412,10 @@ class DeliveryView(NamedTuple):
     rejection_reasons: tuple[str, ...]
     bot_ready: bool = False
     web_owner_readable: bool = False
+    deployment_profile: (
+        Literal["three_repo_enforced", "full_hard_isolated"] | None
+    ) = None
+    residual_risks: tuple[str, ...] = ()
 
     def to_public_dict(self) -> dict[str, Any]:
         """Serialize the full v2 view with separated output lists."""
@@ -455,6 +463,10 @@ class DeliveryView(NamedTuple):
             "control_intents": [i.to_dict() for i in self.control_intents],
             "rejection_reasons": list(self.rejection_reasons),
         }
+        if self.deployment_profile is not None:
+            payload["deployment_profile"] = self.deployment_profile
+        if self.residual_risks:
+            payload["residual_risks"] = list(self.residual_risks)
         return strip_private_keys(payload)
 
     def to_legacy_dict(self) -> dict[str, Any]:

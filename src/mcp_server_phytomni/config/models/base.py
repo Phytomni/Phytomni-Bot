@@ -5,7 +5,7 @@
 """Base settings model and deployment endpoint validation."""
 
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from pydantic import AliasChoices, Field, ValidationInfo, field_validator
@@ -38,6 +38,28 @@ DeploymentManifestPathField = Annotated[
         validation_alias=AliasChoices(
             "DEPLOYMENT_MANIFEST_PATH",
             "PHYTOMNI_DEPLOYMENT_MANIFEST_PATH",
+        ),
+    ),
+]
+
+ExecutionIsolationProfileField = Annotated[
+    Literal["legacy", "three_repo_enforced", "full_hard_isolated"],
+    Field(
+        default="legacy",
+        validation_alias=AliasChoices(
+            "EXECUTION_ISOLATION_PROFILE",
+            "PHYTOMNI_EXECUTION_ISOLATION_PROFILE",
+        ),
+    ),
+]
+
+IsolatedExecutionField = Annotated[
+    bool,
+    Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "ISOLATED_EXECUTION",
+            "PHYTOMNI_ISOLATED_EXECUTION",
         ),
     ),
 ]

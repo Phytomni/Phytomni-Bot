@@ -335,6 +335,8 @@ def _delegated_result(
         rejection_reasons=neg_reasons,
         bot_ready=False,
         web_owner_readable=False,
+        deployment_profile=view.deployment_profile,
+        residual_risks=view.residual_risks,
     )
 
 
@@ -628,6 +630,8 @@ def _project_owner(
         rejection_reasons=_owner_reasons(view, meta[2]),
         bot_ready=view.bot_ready,
         web_owner_readable=view.web_owner_readable,
+        deployment_profile=view.deployment_profile,
+        residual_risks=view.residual_risks,
     )
 
 

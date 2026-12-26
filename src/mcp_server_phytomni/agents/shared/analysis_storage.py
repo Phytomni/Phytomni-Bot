@@ -18,9 +18,14 @@ from collections.abc import Mapping
 from typing import Any
 
 from ...common.prompts import file_cache_fingerprint
+from ...common.relay_client import current_relay_client
 from ...config.data_loaders import load_species_data
 from ...config.defaults import AnalystConfig
 from ...config.relay_mode import relay_mode_enabled
+from ...contracts.genome_execution import ExecutionIsolationProfile
+from ...runtime.genome_execution._platform_config import (
+    resolve_isolation_profile,
+)
 from ...runtime.genome_execution.coordinator import (
     PrebindRequiredError,
 )
@@ -29,6 +34,11 @@ from ...runtime.genome_execution.platform import (
     PrebindProof,
     get_default_authority,
     verify_prebind_proof,
+)
+from ...runtime.genome_execution.three_repo_runtime import (
+    ThreeRepoRuntimeError,
+    build_three_repo_workspace_layout,
+    validate_three_repo_paths,
 )
 from ...runtime.outbound import (
     ObsProfileName,
@@ -172,11 +182,24 @@ def resolve_data_list_key(analysis_type: str) -> str:
     return resolved
 
 
-def _is_isolated_storage(config: Any, kwargs: Mapping[str, Any]) -> bool:
-    """Return True when storage resolution runs on the isolated path."""
-    return bool(
+def _resolve_storage_profile(config: Any, kwargs: Mapping[str, Any]) -> str:
+    """Resolve effective storage isolation profile from kwargs or config."""
+    explicit = kwargs.get("isolation_profile")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    profile = resolve_isolation_profile(config)
+    if profile == ExecutionIsolationProfile.LEGACY.value and bool(
         kwargs.get("isolated_execution")
-        or getattr(config, "ISOLATED_EXECUTION", False)
+    ):
+        return ExecutionIsolationProfile.FULL_HARD_ISOLATED.value
+    return profile
+
+
+def _is_isolated_storage(config: Any, kwargs: Mapping[str, Any]) -> bool:
+    """Return True when storage resolution runs on an isolated path."""
+    return (
+        _resolve_storage_profile(config, kwargs)
+        != ExecutionIsolationProfile.LEGACY.value
     )
 
 
@@ -293,6 +316,61 @@ def _verify_storage_guards(config: Any, kwargs: dict[str, Any]) -> None:
     )
 
 
+async def _precreate_three_repo_dirs(
+    work_key: str,
+    out_key: str,
+    bucket_name: str,
+    obsfs_mount_root: str,
+) -> str:
+    """Pre-create both ``work/`` and nested ``work/out/`` before submit."""
+    if relay_mode_enabled():
+        client = current_relay_client()
+        for key in (work_key, out_key):
+            await client.put_obs_object(
+                obs_path_from_key(bucket_name, key),
+                b"",
+                message="Failed to pre-create three-repo workspace marker",
+            )
+        return obs_path_from_key(bucket_name, out_key).rstrip("/")
+    try:
+        _create_output_dir_obsfs(work_key, bucket_name, obsfs_mount_root)
+        _create_output_dir_obsfs(out_key, bucket_name, obsfs_mount_root)
+        return obs_path_from_key(bucket_name, out_key).rstrip("/")
+    except OSError as exc:
+        runtime = current_outbound_runtime().obs
+        if runtime is None:
+            raise OSError("OBS runtime is unavailable") from exc
+        await runtime.run(
+            ObsProfileName.PRIMARY,
+            lambda client: _create_output_dir_sdk(
+                client, work_key, bucket_name
+            ),
+        )
+        created = await runtime.run(
+            ObsProfileName.PRIMARY,
+            lambda client: _create_output_dir_sdk(
+                client, out_key, bucket_name
+            ),
+        )
+        return created.rstrip("/")
+
+
+async def _create_three_repo_output_dir(
+    kwargs: Mapping[str, Any], bucket_name: str, obsfs_mount_root: str
+) -> str:
+    resolved_start = resolve_isolated_start_key(
+        kwargs.get("prebind_proof"),
+        kwargs.get("start_key"),
+        context="three-repo storage",
+    )
+    layout = build_three_repo_workspace_layout(
+        resolved_start, bucket_name=bucket_name
+    )
+    return await _precreate_three_repo_dirs(
+        layout.work_key, layout.out_key, bucket_name, obsfs_mount_root
+    )
+
+
 async def create_output_dir(user_id: str, task: str, **kwargs: Any) -> str:
     """Create a unique OBS output directory for analysis tasks.
 
@@ -313,7 +391,7 @@ async def create_output_dir(user_id: str, task: str, **kwargs: Any) -> str:
     """
     cfg = kwargs.get("config", ANALYST_CONFIG)
     _verify_storage_guards(cfg, kwargs)
-    isolated = _is_isolated_storage(cfg, kwargs)
+    profile = _resolve_storage_profile(cfg, kwargs)
     bucket_name = kwargs.get(
         "bucket_name", getattr(cfg, "BUCKET_NAME", ANALYST_CONFIG.BUCKET_NAME)
     )
@@ -321,10 +399,14 @@ async def create_output_dir(user_id: str, task: str, **kwargs: Any) -> str:
         "obsfs_mount_root",
         DEFAULT_OBSFS_MOUNT_ROOT,
     )
+    if profile == ExecutionIsolationProfile.THREE_REPO_ENFORCED.value:
+        return await _create_three_repo_output_dir(
+            kwargs, bucket_name, obsfs_mount_root
+        )
     run_identity = kwargs.get("run_identity")
     if not isinstance(run_identity, RunIdentity):
         run_identity = RunIdentity.create(user_id=user_id, scope=task)
-    if isolated:
+    if profile != ExecutionIsolationProfile.LEGACY.value:
         output_dir = _resolve_isolated_output_key(kwargs)
     else:
         fingerprint = kwargs.get("fingerprint")
@@ -389,9 +471,28 @@ async def ensure_run_output_dir(
         OSError: If output directory creation fails.
     """
     _verify_storage_guards(config, kwargs)
-    isolated = _is_isolated_storage(config, kwargs)
+    profile = _resolve_storage_profile(config, kwargs)
+    isolated = profile != ExecutionIsolationProfile.LEGACY.value
     if output_dir:
-        if isolated:
+        if profile == ExecutionIsolationProfile.THREE_REPO_ENFORCED.value:
+            resolved_start = resolve_isolated_start_key(
+                kwargs.get("prebind_proof"),
+                kwargs.get("start_key"),
+                context="three-repo storage",
+            )
+            layout = build_three_repo_workspace_layout(
+                resolved_start, bucket_name=config.BUCKET_NAME
+            )
+            try:
+                validate_three_repo_paths(
+                    working_dir=layout.working_dir_obs_path,
+                    output_dir=output_dir,
+                    start=resolved_start,
+                    bucket_name=config.BUCKET_NAME,
+                )
+            except ThreeRepoRuntimeError as exc:
+                raise PrebindRequiredError(exc.code, exc.detail) from None
+        elif isolated:
             _reject_legacy_isolated_output_dir(output_dir)
         return output_dir
     return await create_output_dir(
@@ -399,10 +500,14 @@ async def ensure_run_output_dir(
         task=task,
         config=config,
         bucket_name=config.BUCKET_NAME,
+        obsfs_mount_root=kwargs.get(
+            "obsfs_mount_root", DEFAULT_OBSFS_MOUNT_ROOT
+        ),
         run_identity=run_identity,
         fingerprint=kwargs.get("fingerprint"),
         job_id=kwargs.get("job_id"),
         isolated_execution=isolated,
+        isolation_profile=profile,
         start_key=kwargs.get("start_key"),
         prebind_proof=kwargs.get("prebind_proof"),
         prebind_guard=kwargs.get("prebind_guard"),

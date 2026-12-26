@@ -8,11 +8,18 @@ import posixpath
 import re
 from typing import Annotated, Any, ClassVar, Literal
 
-from pydantic import AliasChoices, Field, ValidationInfo, field_validator
+from pydantic import (
+    AliasChoices,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from ...contracts.genome_execution import (
     FORBIDDEN_VERSION_TOKENS,
     KNOWN_TIME_UNITS,
+    ExecutionIsolationProfile,
 )
 from ..required_env import (
     ANALYST_REQUIRED_ENDPOINT_FIELDS,
@@ -23,6 +30,8 @@ from .base import (
     DOWNLOAD_PATH,
     PRE_PREPARED_DATA_PATH,
     PRE_PREPARED_REGION_PATH,
+    ExecutionIsolationProfileField,
+    IsolatedExecutionField,
     ServerConfig,
     _require_non_empty_endpoint,
     normalize_optional_path,
@@ -35,6 +44,16 @@ _IMAGE_DIGEST_RE = re.compile(
     r"(?:/[A-Za-z0-9._-]+)*@)?sha256:[a-f0-9]{64}$"
 )
 _FORBIDDEN_ISOLATED_WORK_ROOTS = ("/obs", "/agent_data", "/shared")
+_THREE_REPO_WORK_DIR_RE = re.compile(
+    r"^/obs/[A-Za-z0-9][A-Za-z0-9._-]*/agent_data/user_data/"
+    r"[A-Za-z0-9][A-Za-z0-9._-]*/ge_runs/"
+    r"[A-Za-z0-9][A-Za-z0-9._-]*/"
+    r"[A-Za-z0-9][A-Za-z0-9._-]*/"
+    r"[A-Za-z0-9][A-Za-z0-9._-]*/work$"
+)
+_THREE_REPO_FORBIDDEN_SEGMENTS = frozenset(
+    {"scripts", "genomeagent2_config", "shared"}
+)
 
 
 def _blank_to_none(value: Any) -> Any:
@@ -44,8 +63,10 @@ def _blank_to_none(value: Any) -> Any:
     return value
 
 
-def _validate_isolated_working_dir(value: str | None) -> str | None:
-    """Validate optional isolated ``working_dir`` without ``/obs``."""
+def _validate_isolated_working_dir(
+    value: str | None, *, profile: str = ExecutionIsolationProfile.LEGACY.value
+) -> str | None:
+    """Validate optional isolated ``working_dir`` for the active profile."""
     cleaned = normalize_optional_path(value)
     if cleaned is None:
         return None
@@ -59,6 +80,21 @@ def _validate_isolated_working_dir(value: str | None) -> str | None:
     if ".." in parts:
         raise ValueError("ISOLATED_WORKING_DIR cannot contain '..' segments")
     normalized = posixpath.normpath(cleaned)
+    if profile == ExecutionIsolationProfile.THREE_REPO_ENFORCED.value:
+        lowered_parts = {
+            part.lower() for part in normalized.split("/") if part
+        }
+        if lowered_parts & _THREE_REPO_FORBIDDEN_SEGMENTS:
+            raise ValueError(
+                "ISOLATED_WORKING_DIR cannot target shared runtime trees"
+            )
+        if not _THREE_REPO_WORK_DIR_RE.fullmatch(normalized):
+            raise ValueError(
+                "ISOLATED_WORKING_DIR under three_repo_enforced must target "
+                "/obs/<bucket>/agent_data/user_data/<uid>/ge_runs/<run>/"
+                "<child>/<start_key>/work"
+            )
+        return normalized
     for forbidden in _FORBIDDEN_ISOLATED_WORK_ROOTS:
         if normalized == forbidden or normalized.startswith(f"{forbidden}/"):
             raise ValueError(
@@ -225,12 +261,8 @@ class AnalystConfig(KnowledgeConfig):
     MAX_POLL: float = 86400
     ANALYSIS_JOB_TIMEOUT: float = 86400
     PLAN_MIN_SCORE: int = 0
-    ISOLATED_EXECUTION: bool = Field(
-        default=False,
-        validation_alias=AliasChoices(
-            "ISOLATED_EXECUTION", "PHYTOMNI_ISOLATED_EXECUTION"
-        ),
-    )
+    EXECUTION_ISOLATION_PROFILE: ExecutionIsolationProfileField = "legacy"
+    ISOLATED_EXECUTION: IsolatedExecutionField = False
     ISOLATED_WORKING_DIR: str | None = Field(
         default=None,
         validation_alias=AliasChoices(
@@ -325,9 +357,34 @@ class AnalystConfig(KnowledgeConfig):
 
     @field_validator("ISOLATED_WORKING_DIR", mode="after")
     @classmethod
-    def _validate_isolated_work_dir(cls, value: str | None) -> str | None:
-        """Reject legacy shared prefixes in ``ISOLATED_WORKING_DIR``."""
-        return _validate_isolated_working_dir(value)
+    def _normalize_isolated_work_dir(cls, value: str | None) -> str | None:
+        """Normalize blank or trailing-slash ``ISOLATED_WORKING_DIR``."""
+        cleaned = normalize_optional_path(value)
+        if cleaned is None:
+            return None
+        if (
+            "\\" in cleaned
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+            or not cleaned.startswith("/")
+        ):
+            raise ValueError(
+                "ISOLATED_WORKING_DIR must be an absolute POSIX path"
+            )
+        parts = [part for part in cleaned.split("/") if part]
+        if ".." in parts:
+            raise ValueError(
+                "ISOLATED_WORKING_DIR cannot contain '..' segments"
+            )
+        return posixpath.normpath(cleaned)
+
+    @model_validator(mode="after")
+    def _validate_profile_isolated_work_dir(self) -> "AnalystConfig":
+        """Validate ``ISOLATED_WORKING_DIR`` against the isolation profile."""
+        _validate_isolated_working_dir(
+            self.ISOLATED_WORKING_DIR,
+            profile=self.EXECUTION_ISOLATION_PROFILE,
+        )
+        return self
 
     @field_validator("RUNTIME_MANIFEST_DIGEST", mode="after")
     @classmethod

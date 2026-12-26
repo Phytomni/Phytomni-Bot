@@ -15,12 +15,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
+import sqlite3
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from functools import cache
 from pathlib import Path
+from typing import Final, TypedDict, Unpack
 
 from fastapi import Depends, Header, HTTPException
 from pydantic import BaseModel, ConfigDict
@@ -34,6 +37,11 @@ __all__ = [
     "CreatedApiKey",
     "ApiKeyRecord",
     "ApiKeyStore",
+    "MintedRunRelayToken",
+    "RunRelayTokenOptions",
+    "RUN_RELAY_DEFAULT_MAX_REQUESTS",
+    "RUN_RELAY_MAX_TTL_SECONDS",
+    "RUN_RELAY_TOKEN_SCOPES",
     "get_key_store",
     "resolve_principal",
     "require_principal",
@@ -48,7 +56,17 @@ _KEY_PREFIX = "ptm_"
 _PREFIX_LEN = 12
 _PBKDF2_ITERATIONS = 200_000
 _UNAUTHORIZED_HEADERS = {"WWW-Authenticate": "Bearer"}
+_HEX64_RE: Final[re.Pattern[str]] = re.compile(r"^[a-f0-9]{64}$")
 RELAY_RESEARCH_INPUT_SERVICE = "research-input"
+RUN_RELAY_TOKEN_SCOPES: Final[tuple[str, ...]] = (
+    "relay:coder",
+    "relay:embed",
+)
+_ALLOWED_RUN_RELAY_SCOPES: Final[frozenset[str]] = frozenset(
+    RUN_RELAY_TOKEN_SCOPES
+)
+RUN_RELAY_DEFAULT_MAX_REQUESTS: Final[int] = 1000
+RUN_RELAY_MAX_TTL_SECONDS: Final[int] = 86_400
 
 
 def _now_iso() -> str:
@@ -181,11 +199,81 @@ class ApiPrincipal:
         key_prefix: The presented key's public prefix, for audit/logging.
         scopes: The granted scopes; an empty set means all access
             (back-compat for keys minted before scopes existed).
+        start_key_digest: Optional 64-hex StartKey digest for ephemeral
+            run-bound Relay tokens.
     """
 
     user_id: str
     key_prefix: str
     scopes: frozenset[str] = frozenset()
+    start_key_digest: str | None = None
+
+
+class RunRelayTokenOptions(TypedDict, total=False):
+    """Optional deadline, request cap, scope subset, and clock overrides."""
+
+    job_deadline_epoch: int | None
+    max_requests: int
+    now: datetime | None
+    scopes: Sequence[str] | None
+
+
+@dataclass(frozen=True)
+class MintedRunRelayToken:
+    """One short-lived StartKey-bound Relay token (coder+embed only)."""
+
+    token: str = field(repr=False)
+    prefix: str
+    user_id: str
+    start_key_digest: str
+    scopes: frozenset[str]
+    expires_at: str
+    max_requests: int
+
+
+def _validate_run_token_scopes(
+    scopes: Sequence[str] | None,
+) -> tuple[str, ...]:
+    """Enforce that run tokens carry only coder/embed relay scopes."""
+    if scopes is None:
+        return RUN_RELAY_TOKEN_SCOPES
+    cleaned = tuple(sorted({str(scope).strip() for scope in scopes}))
+    if not cleaned or not set(cleaned).issubset(_ALLOWED_RUN_RELAY_SCOPES):
+        raise ValueError(
+            "run relay token scopes are strictly limited to "
+            "relay:coder and relay:embed"
+        )
+    return cleaned
+
+
+def _resolve_run_token_expiry(
+    ttl_seconds: int,
+    job_deadline_epoch: int | None,
+    now: datetime | None,
+) -> str:
+    """Compute ISO expiry clamped to ``min(now + ttl, job_deadline)``."""
+    if (
+        isinstance(ttl_seconds, bool)
+        or not isinstance(ttl_seconds, int)
+        or not 1 <= ttl_seconds <= RUN_RELAY_MAX_TTL_SECONDS
+    ):
+        raise ValueError(f"ttl_seconds must be 1..{RUN_RELAY_MAX_TTL_SECONDS}")
+    now_utc = (
+        datetime.now(UTC)
+        if now is None
+        else (now.replace(tzinfo=UTC) if now.tzinfo is None else now)
+    )
+    expires_dt = now_utc + timedelta(seconds=ttl_seconds)
+    if job_deadline_epoch is not None:
+        if isinstance(job_deadline_epoch, bool) or not isinstance(
+            job_deadline_epoch, int
+        ):
+            raise ValueError("job_deadline_epoch must be an integer epoch")
+        deadline_dt = datetime.fromtimestamp(job_deadline_epoch, tz=UTC)
+        if deadline_dt <= now_utc:
+            raise ValueError("job deadline already passed")
+        expires_dt = min(expires_dt, deadline_dt)
+    return expires_dt.isoformat()
 
 
 @dataclass(frozen=True)
@@ -283,6 +371,23 @@ class ApiKeyStore:
             }
             if "scopes" not in columns:
                 conn.execute("ALTER TABLE api_keys ADD COLUMN scopes TEXT")
+            if "start_key_digest" not in columns:
+                conn.execute(
+                    "ALTER TABLE api_keys ADD COLUMN start_key_digest TEXT"
+                )
+            if "max_requests" not in columns:
+                conn.execute(
+                    "ALTER TABLE api_keys ADD COLUMN max_requests INTEGER"
+                )
+            if "request_count" not in columns:
+                conn.execute(
+                    "ALTER TABLE api_keys "
+                    "ADD COLUMN request_count INTEGER NOT NULL DEFAULT 0"
+                )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_api_keys_start_digest "
+                "ON api_keys(start_key_digest)"
+            )
 
     def create(
         self,
@@ -328,6 +433,129 @@ class ApiKeyStore:
             )
         return CreatedApiKey(api_key=api_key, prefix=prefix, user_id=user_id)
 
+    def mint_run_relay_token(
+        self,
+        *,
+        user_id: str,
+        start_key_digest: str,
+        ttl_seconds: int,
+        **options: Unpack[RunRelayTokenOptions],
+    ) -> MintedRunRelayToken:
+        """Mint one short-lived StartKey-bound Relay token (coder+embed).
+
+        The token is strictly confined to ``relay:coder`` and ``relay:embed``,
+        expires no later than ``job_deadline_epoch`` when provided, enforces
+        ``max_requests``, and is revocable by prefix or ``start_key_digest``.
+        """
+        clean_user = user_id.strip() if isinstance(user_id, str) else ""
+        if not clean_user:
+            raise ValueError("user_id must be a non-empty string")
+        if not isinstance(start_key_digest, str) or not _HEX64_RE.fullmatch(
+            start_key_digest
+        ):
+            raise ValueError("start_key_digest must be a 64-char hex sha256")
+        max_requests = options.get(
+            "max_requests", RUN_RELAY_DEFAULT_MAX_REQUESTS
+        )
+        if (
+            isinstance(max_requests, bool)
+            or not isinstance(max_requests, int)
+            or max_requests < 1
+        ):
+            raise ValueError("max_requests must be a positive integer")
+        granted = _validate_run_token_scopes(options.get("scopes"))
+        expires_iso = _resolve_run_token_expiry(
+            ttl_seconds,
+            options.get("job_deadline_epoch"),
+            options.get("now"),
+        )
+        token = _KEY_PREFIX + secrets.token_urlsafe(32)
+        prefix = token[:_PREFIX_LEN]
+        salt = secrets.token_hex(16)
+        with sqlite_connection(self.db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO api_keys (
+                    user_id, name, key_prefix, salt, key_hash,
+                    created_at, expires_at, scopes,
+                    start_key_digest, max_requests, request_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                """,
+                (
+                    clean_user,
+                    f"ge-run:{start_key_digest[:12]}",
+                    prefix,
+                    salt,
+                    _pbkdf2(token, salt),
+                    _now_iso(),
+                    expires_iso,
+                    _serialize_scopes(granted),
+                    start_key_digest,
+                    max_requests,
+                ),
+            )
+        return MintedRunRelayToken(
+            token=token,
+            prefix=prefix,
+            user_id=clean_user,
+            start_key_digest=start_key_digest,
+            scopes=frozenset(granted),
+            expires_at=expires_iso,
+            max_requests=max_requests,
+        )
+
+    def revoke_run_relay_token(
+        self,
+        *,
+        prefix: str | None = None,
+        start_key_digest: str | None = None,
+    ) -> int:
+        """Idempotently revoke StartKey-bound run Relay token(s).
+
+        Only rows carrying a non-null ``start_key_digest`` can be revoked by
+        this helper, protecting ordinary long-lived user API keys.
+        """
+        if not prefix and not start_key_digest:
+            raise ValueError("prefix or start_key_digest is required")
+        clauses = ["revoked_at IS NULL", "start_key_digest IS NOT NULL"]
+        params: list[str] = [_now_iso()]
+        if prefix:
+            clauses.append("key_prefix = ?")
+            params.append(prefix)
+        if start_key_digest:
+            clauses.append("start_key_digest = ?")
+            params.append(start_key_digest)
+        with sqlite_connection(self.db_path) as conn:
+            cursor = conn.execute(
+                f"UPDATE api_keys SET revoked_at = ? "
+                f"WHERE {' AND '.join(clauses)}",
+                params,
+            )
+            return int(cursor.rowcount)
+
+    @staticmethod
+    def _record_key_usage(
+        conn: sqlite3.Connection, row_id: int, max_requests: int | None
+    ) -> None:
+        if max_requests is None:
+            conn.execute(
+                "UPDATE api_keys SET last_used_at = ? WHERE id = ?",
+                (_now_iso(), row_id),
+            )
+            return
+        updated = conn.execute(
+            "UPDATE api_keys "
+            "SET last_used_at = ?, request_count = request_count + 1 "
+            "WHERE id = ? AND revoked_at IS NULL "
+            "AND request_count < max_requests",
+            (_now_iso(), row_id),
+        )
+        if updated.rowcount == 0:
+            raise HTTPException(
+                status_code=429,
+                detail="run relay token request cap exceeded",
+            )
+
     def resolve_key(self, presented_key: str) -> ApiPrincipal:
         """Resolve a plaintext key to its principal or raise 401.
 
@@ -339,34 +567,31 @@ class ApiKeyStore:
 
         Raises:
             HTTPException: 401 when the key is unknown, revoked, or
-                expired.
+                expired; 429 when a run token exceeds ``max_requests``.
         """
         prefix = presented_key[:_PREFIX_LEN]
         with sqlite_connection(self.db_path) as conn:
             rows = conn.execute(
                 """
                 SELECT id, user_id, salt, key_hash, revoked_at,
-                       expires_at, scopes
+                       expires_at, scopes, start_key_digest, max_requests
                 FROM api_keys WHERE key_prefix = ?
                 """,
                 (prefix,),
             ).fetchall()
             for row in rows:
-                row_id, user_id, salt, key_hash, revoked, expires, scopes = row
                 if not secrets.compare_digest(
-                    _pbkdf2(presented_key, salt), key_hash
+                    _pbkdf2(presented_key, row[2]), row[3]
                 ):
                     continue
-                if revoked is not None or _is_expired(expires):
+                if row[4] is not None or _is_expired(row[5]):
                     raise _unauthorized()
-                conn.execute(
-                    "UPDATE api_keys SET last_used_at = ? WHERE id = ?",
-                    (_now_iso(), row_id),
-                )
+                self._record_key_usage(conn, row[0], row[8])
                 return ApiPrincipal(
-                    user_id=user_id,
+                    user_id=row[1],
                     key_prefix=prefix,
-                    scopes=_parse_scopes(scopes),
+                    scopes=_parse_scopes(row[6]),
+                    start_key_digest=row[7],
                 )
         raise _unauthorized()
 

@@ -16,7 +16,12 @@ from typing import Final
 from pydantic import SecretStr
 
 from ...config.settings import get_sensitive_config
-from ...contracts.genome_execution import KNOWN_TIME_UNITS, TimeUnit
+from ...contracts.genome_execution import (
+    KNOWN_EXECUTION_ISOLATION_PROFILES,
+    KNOWN_TIME_UNITS,
+    ExecutionIsolationProfile,
+    TimeUnit,
+)
 
 __all__ = [
     "MIN_SIGNING_KEY_BYTES",
@@ -24,6 +29,8 @@ __all__ = [
     "ephemeral_direct_key",
     "ephemeral_relay_key",
     "is_isolated_config",
+    "is_three_repo_enforced_config",
+    "resolve_isolation_profile",
     "resolve_persistent_signing_key",
     "validate_isolated_platform_config",
     "validate_isolated_time_policy",
@@ -55,10 +62,44 @@ def ephemeral_relay_key() -> bytes:
     return secrets.token_bytes(32)
 
 
+def resolve_isolation_profile(config: object) -> str:
+    """Resolve the effective execution isolation profile from ``config``.
+
+    Maintains backward compatibility with boolean ``ISOLATED_EXECUTION``:
+    when ``EXECUTION_ISOLATION_PROFILE`` is unset or ``"legacy"`` and
+    ``ISOLATED_EXECUTION`` is truthy, resolves to ``"full_hard_isolated"``.
+    """
+    if config is None:
+        return ExecutionIsolationProfile.LEGACY.value
+    raw = getattr(config, "EXECUTION_ISOLATION_PROFILE", None)
+    if raw is not None:
+        profile = str(raw).strip()
+        if profile not in KNOWN_EXECUTION_ISOLATION_PROFILES:
+            raise PlatformPrebindError(
+                "invalid_isolation_profile",
+                f"unknown execution isolation profile: {raw!r}",
+                status_code=400,
+            )
+        if profile != ExecutionIsolationProfile.LEGACY.value:
+            return profile
+    if bool(getattr(config, "ISOLATED_EXECUTION", False)):
+        return ExecutionIsolationProfile.FULL_HARD_ISOLATED.value
+    return ExecutionIsolationProfile.LEGACY.value
+
+
+def is_three_repo_enforced_config(config: object) -> bool:
+    """Return True when ``config`` selects ``three_repo_enforced``."""
+    return (
+        resolve_isolation_profile(config)
+        == ExecutionIsolationProfile.THREE_REPO_ENFORCED.value
+    )
+
+
 def is_isolated_config(config: object) -> bool:
-    """Return True when ``config`` explicitly enables isolated execution."""
-    return bool(
-        config is not None and getattr(config, "ISOLATED_EXECUTION", False)
+    """Return True when ``config`` enables any non-legacy isolation profile."""
+    return (
+        resolve_isolation_profile(config)
+        != ExecutionIsolationProfile.LEGACY.value
     )
 
 
@@ -160,6 +201,15 @@ def validate_isolated_time_policy(config: object) -> tuple[str, int]:
             "unknown_time_unit",
             f"invalid platform unit: {raw_unit!r}",
             status_code=400,
+        )
+    if (
+        is_three_repo_enforced_config(config)
+        and raw_unit != TimeUnit.MINUTES.value
+    ):
+        raise PlatformPrebindError(
+            "three_repo_requires_minutes_unit",
+            "ANALYSIS_TIME_UNIT must be 'minutes' under three_repo_enforced",
+            status_code=409,
         )
     cap_attr = (
         "ANALYSIS_TIMEOUT_CAP_MINUTES"

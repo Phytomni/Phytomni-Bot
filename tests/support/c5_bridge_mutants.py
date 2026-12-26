@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -271,10 +272,17 @@ def _assert_mutant_roles(
         canonical_json_bytes(thaw_row(bind7)) + b"\n"
     )
     t7_path = work / "m7-trust.json"
+    now7 = datetime.now(UTC)
     t7_lock = {
         **thaw_row(trust7),
         "producer_sha": full_mod.resolve_head_commit(),
         "allowed_scope": "offline_synthetic",
+        "valid_from_ts": (now7 - timedelta(hours=1)).strftime(
+            "%Y-%m-%dT%H:%M:%S.000Z"
+        ),
+        "valid_until_ts": (now7 + timedelta(hours=24)).strftime(
+            "%Y-%m-%dT%H:%M:%S.000Z"
+        ),
     }
     t7_path.write_bytes(canonical_json_bytes(t7_lock) + b"\n")
     with monkeypatch.context() as mp:

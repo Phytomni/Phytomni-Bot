@@ -31,6 +31,7 @@ from ...auth.iam import get_token
 from ...common.relay_client import is_opaque_relay_text
 from ...config.defaults import ApiConfig, DeepGenomeConfig
 from ...config.settings import get_sensitive_config
+from ...runtime.genome_execution._platform_config import is_isolated_config
 from ...runtime.genome_execution.coordinator import (
     verify_relay_final_binding,
 )
@@ -348,8 +349,7 @@ def _analysis_prebind_handler() -> Callable[..., Awaitable[Response]]:
         try:
             dg_cfg = DeepGenomeConfig()
             cfg_isolated = bool(
-                getattr(dg_cfg, "ISOLATED_EXECUTION", False)
-                or getattr(config, "ISOLATED_EXECUTION", False)
+                is_isolated_config(dg_cfg) or is_isolated_config(config)
             )
             proof = mint_relay_prebind_proof(
                 body,
@@ -423,8 +423,7 @@ def _verify_analysis_prebind(
     owner_scope = f"{principal.user_id}:{principal.key_prefix}"
     cfg = DeepGenomeConfig()
     cfg_isolated = bool(
-        getattr(cfg, "ISOLATED_EXECUTION", False)
-        or getattr(ApiConfig(), "ISOLATED_EXECUTION", False)
+        is_isolated_config(cfg) or is_isolated_config(ApiConfig())
     )
     if request is not None:
         iso_hdr = (request.headers.get(RELAY_ISOLATED_HEADER) or "").strip()

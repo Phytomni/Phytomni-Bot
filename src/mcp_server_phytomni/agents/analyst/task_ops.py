@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from json import JSONDecodeError
 from typing import Any
 
@@ -32,6 +32,9 @@ from ...common.http import (
 )
 from ...common.relay_client import RelayRequestOptions, current_relay_client
 from ...config.relay_mode import relay_mode_enabled
+from ...runtime.genome_execution.three_repo_runtime import (
+    revoke_run_relay_token_on_exit,
+)
 from ...runtime.outbound import (
     OutboundPoolName,
     current_outbound_http_client,
@@ -262,6 +265,84 @@ async def task_log(
     )
 
 
+def _revoke_optional_run_token(kwargs: Mapping[str, Any]) -> None:
+    """Idempotently revoke an optional run-scoped Relay token on teardown."""
+    revoke_run_relay_token_on_exit(
+        kwargs.get("run_token_store"),
+        prefix=(
+            str(kwargs["run_token_prefix"])
+            if kwargs.get("run_token_prefix")
+            else None
+        ),
+        start_key_digest_value=(
+            str(kwargs["start_key_digest"])
+            if kwargs.get("start_key_digest")
+            else None
+        ),
+    )
+
+
+async def task_instances(
+    task_id: str,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Query ``ShowTaskInstances`` for CCE backfill detection.
+
+    Args:
+        task_id: Analysis-platform job id.
+        **kwargs: ``analysis_url`` / ``region`` / ``timeout`` /
+            ``retriable_codes`` / ``max_retries`` overrides plus optional
+            ``task_name`` or ``compute_resource``.
+
+    Returns:
+        Raw platform ``ShowTaskInstances`` JSON dictionary.
+    """
+    compute_resource = kwargs.get(
+        "compute_resource", ANALYST_CONFIG.COMPUTE_RESOURCE
+    )
+    task_name = str(
+        kwargs.get("task_name") or f"analyst-agents-{compute_resource}"
+    )
+    if relay_mode_enabled():
+        return await current_relay_client().get_json(
+            f"analysis/{task_id}/tasks/{task_name}/instances",
+            pool=OutboundPoolName.ANALYSIS_STATUS,
+            options=RelayRequestOptions(
+                message=f"Check task {task_id} instances failed"
+            ),
+        )
+    req = _common_request_kwargs(kwargs)
+    client = current_outbound_http_client(OutboundPoolName.ANALYSIS_STATUS)
+    response = await request_response_with_retries(
+        client,
+        JsonPostRequest(
+            url=f"{req['analysis_url']}/{task_id}/tasks/{task_name}/instances",
+            method="GET",
+            headers={
+                "Content-Type": "application/json",
+                "X-Auth-Token": await get_token(
+                    request_timeout=req["timeout"], region=req["region"]
+                ),
+            },
+        ),
+        JsonPostRetry(
+            timeout=req["timeout"],
+            max_retries=req["max_retries"],
+            retriable_codes=req["retriable_codes"],
+            message=f"Check task {task_id} instances failed",
+        ),
+    )
+    if response is not None and response.status_code == 200:
+        return response.json()
+
+    raise McpError(
+        ErrorData(
+            code=INTERNAL_ERROR,
+            message="Failed to check task instances after all retries",
+        )
+    )
+
+
 async def task_delete(
     task_id: str,
     **kwargs: Any,
@@ -271,7 +352,9 @@ async def task_delete(
     Args:
         task_id: The unique identifier of the task to delete.
         **kwargs: ``analysis_url`` / ``region`` / ``timeout`` /
-            ``retriable_codes`` / ``max_retries`` overrides.
+            ``retriable_codes`` / ``max_retries`` overrides plus optional
+            ``run_token_store`` and ``run_token_prefix`` / ``start_key_digest``
+            for idempotent ephemeral Relay token revocation.
 
     Returns:
         Success message naming the deleted task id.
@@ -279,44 +362,49 @@ async def task_delete(
     Raises:
         McpError: If the task deletion fails after all retries.
     """
-    if relay_mode_enabled():
-        await current_relay_client().post_json(
-            f"analysis/{task_id}/terminate",
-            {"force": True},
-            pool=OutboundPoolName.ANALYSIS_CONTROL,
-            options=RelayRequestOptions(message="Failed to delete task"),
+    try:
+        if relay_mode_enabled():
+            await current_relay_client().post_json(
+                f"analysis/{task_id}/terminate",
+                {"force": True},
+                pool=OutboundPoolName.ANALYSIS_CONTROL,
+                options=RelayRequestOptions(message="Failed to delete task"),
+            )
+            return f"Delete task {task_id} success."
+        req = _common_request_kwargs(kwargs)
+        client = current_outbound_http_client(
+            OutboundPoolName.ANALYSIS_CONTROL
         )
-        return f"Delete task {task_id} success."
-    req = _common_request_kwargs(kwargs)
-    client = current_outbound_http_client(OutboundPoolName.ANALYSIS_CONTROL)
-    response = await request_response_with_retries(
-        client,
-        JsonPostRequest(
-            url=f"{req['analysis_url']}/{task_id}/terminate",
-            headers={
-                "Content-Type": "application/json",
-                "X-Auth-Token": await get_token(
-                    request_timeout=req["timeout"], region=req["region"]
-                ),
-            },
-            json_body={"force": True},
-        ),
-        JsonPostRetry(
-            timeout=req["timeout"],
-            max_retries=req["max_retries"],
-            retriable_codes=req["retriable_codes"],
-            message="Failed to delete task",
-        ),
-    )
-    if response is not None and response.status_code == 200:
-        return f"Delete task {task_id} success."
+        response = await request_response_with_retries(
+            client,
+            JsonPostRequest(
+                url=f"{req['analysis_url']}/{task_id}/terminate",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Auth-Token": await get_token(
+                        request_timeout=req["timeout"], region=req["region"]
+                    ),
+                },
+                json_body={"force": True},
+            ),
+            JsonPostRetry(
+                timeout=req["timeout"],
+                max_retries=req["max_retries"],
+                retriable_codes=req["retriable_codes"],
+                message="Failed to delete task",
+            ),
+        )
+        if response is not None and response.status_code == 200:
+            return f"Delete task {task_id} success."
 
-    raise McpError(
-        ErrorData(
-            code=INTERNAL_ERROR,
-            message="Failed to delete task after all retries",
+        raise McpError(
+            ErrorData(
+                code=INTERNAL_ERROR,
+                message="Failed to delete task after all retries",
+            )
         )
-    )
+    finally:
+        _revoke_optional_run_token(kwargs)
 
 
 async def wait_for_completion(
@@ -327,8 +415,8 @@ async def wait_for_completion(
 
     Args:
         task_id: Analysis platform task id to poll.
-        **kwargs: Same overrides as ``task_status`` plus ``poll_interval``
-            and ``max_poll``.
+        **kwargs: Same overrides as ``task_status`` plus ``poll_interval``,
+            ``max_poll``, and optional run-token revocation kwargs.
 
     Returns:
         Final task status payload when the task succeeds.
@@ -342,31 +430,41 @@ async def wait_for_completion(
     poll_interval = kwargs.get("poll_interval", ANALYST_CONFIG.POLL_INTERVAL)
     max_poll = kwargs.get("max_poll", ANALYST_CONFIG.MAX_POLL)
     start_time = time.time()
-    while (time.time() - start_time) < max_poll:
-        status_data = await task_status(task_id, **req)
-        match status_data.get("status"):
-            case "CANCELLED":
-                raise McpError(
-                    ErrorData(code=INTERNAL_ERROR, message="Task cancelled")
-                )
-            case "FAILED":
-                raise McpError(
-                    ErrorData(code=INTERNAL_ERROR, message="Task failed")
-                )
-            case "PENDING" | "RUNNING":
-                await asyncio.sleep(poll_interval)
-            case "SUCCEEDED":
-                return status_data
-            case _:
-                raise McpError(
-                    ErrorData(code=INTERNAL_ERROR, message="Task status error")
-                )
-    raise TimeoutError(f"Exceeded max polling time {max_poll / 60} minutes")
+    try:
+        while (time.time() - start_time) < max_poll:
+            status_data = await task_status(task_id, **req)
+            match status_data.get("status"):
+                case "CANCELLED":
+                    raise McpError(
+                        ErrorData(
+                            code=INTERNAL_ERROR, message="Task cancelled"
+                        )
+                    )
+                case "FAILED":
+                    raise McpError(
+                        ErrorData(code=INTERNAL_ERROR, message="Task failed")
+                    )
+                case "PENDING" | "RUNNING":
+                    await asyncio.sleep(poll_interval)
+                case "SUCCEEDED":
+                    return status_data
+                case _:
+                    raise McpError(
+                        ErrorData(
+                            code=INTERNAL_ERROR, message="Task status error"
+                        )
+                    )
+        raise TimeoutError(
+            f"Exceeded max polling time {max_poll / 60} minutes"
+        )
+    finally:
+        _revoke_optional_run_token(kwargs)
 
 
 __all__ = [
     "probe_live_status",
     "task_delete",
+    "task_instances",
     "task_log",
     "task_status",
     "wait_for_completion",

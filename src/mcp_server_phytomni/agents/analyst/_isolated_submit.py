@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import posixpath
 import re
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -15,7 +14,17 @@ from ...common.relay_client import (
     IsolatedRelaySubmitBinding,
     build_isolated_analysis_headers,
 )
-from ...contracts.genome_execution import CONTRACT_GENERATION, CONTRACT_NAME
+from ...contracts.genome_execution import (
+    CONTRACT_GENERATION,
+    CONTRACT_NAME,
+    ExecutionIsolationProfile,
+)
+from ...runtime.genome_execution._coordinator_checks import (
+    validate_isolated_metadata_destination,
+)
+from ...runtime.genome_execution._platform_config import (
+    resolve_isolation_profile,
+)
 from ...runtime.genome_execution.coordinator import (
     FinalBindingContext,
     PrebindRequiredError,
@@ -25,6 +34,14 @@ from ...runtime.genome_execution.platform import (
     PrebindProof,
 )
 from ...runtime.genome_execution.supervision import start_key_digest
+from ...runtime.genome_execution.three_repo_runtime import (
+    THREE_REPO_APP_OBS_MOUNT,
+    ThreeRepoRuntimeError,
+    build_three_repo_workspace_layout,
+    normalize_abs_posix_path,
+    validate_three_repo_metadata_destination,
+    validate_three_repo_paths,
+)
 from ...runtime.genome_execution.time_budget import (
     TIMEOUT_PROJECTION_FIELD,
     TimeoutProjection,
@@ -39,13 +56,21 @@ from ...storage.path_policy import (
     task_tmp_key,
 )
 from ..shared.analysis_storage import resolve_isolated_start_key
+from .model_yaml import (
+    build_isolated_model_yaml,
+    build_three_repo_brokered_model_yaml,
+)
 
 __all__ = [
     "DEFAULT_ISOLATED_WORKING_DIR",
     "acquire_relay_prebind_if_needed",
+    "build_profiled_model_payload",
+    "build_profiled_task_inputs",
     "build_relay_submit_headers",
     "resolve_isolated_meta_keys",
     "resolve_isolated_working_dir",
+    "resolve_state_isolation_profile",
+    "validate_profiled_meta_paths",
     "verify_relay_prebound_proof",
 ]
 
@@ -54,44 +79,203 @@ _HEX64_RE = re.compile(r"^[a-f0-9]{64}$")
 _FORBIDDEN_WORK_ROOTS = ("/obs", "/agent_data", "/shared")
 
 
+def resolve_state_isolation_profile(
+    config: Any, state: Mapping[str, Any]
+) -> str:
+    """Resolve effective profile from explicit state override or config."""
+    raw = state.get("execution_isolation_profile")
+    if isinstance(raw, str) and raw.strip():
+        profile = raw.strip()
+        if profile in {
+            ExecutionIsolationProfile.LEGACY.value,
+            ExecutionIsolationProfile.THREE_REPO_ENFORCED.value,
+            ExecutionIsolationProfile.FULL_HARD_ISOLATED.value,
+        }:
+            return profile
+        raise PrebindRequiredError(
+            "invalid_isolation_profile",
+            f"unknown execution isolation profile: {raw!r}",
+        )
+    profile = resolve_isolation_profile(config)
+    if profile != ExecutionIsolationProfile.LEGACY.value:
+        return profile
+    if bool(
+        state.get("isolated_execution")
+        or state.get("genome_prebind_proof") is not None
+        or state.get("genome_final_binding") is not None
+    ):
+        return ExecutionIsolationProfile.FULL_HARD_ISOLATED.value
+    return ExecutionIsolationProfile.LEGACY.value
+
+
+def validate_profiled_meta_paths(
+    state: Mapping[str, Any],
+    task_key: str,
+    model_key: str,
+    *,
+    profile: str,
+) -> None:
+    """Validate metadata target paths for the active isolation profile."""
+    raw_meta_dest = state.get("metadata_destination")
+    meta_dest = str(raw_meta_dest) if raw_meta_dest is not None else None
+    if profile == ExecutionIsolationProfile.THREE_REPO_ENFORCED.value:
+        start = resolve_isolated_start_key(
+            state.get("genome_prebind_proof"),
+            state.get("start_key"),
+            context="three-repo metadata",
+        )
+        for dest in (meta_dest, task_key, model_key):
+            errs = validate_three_repo_metadata_destination(dest, start=start)
+            if errs:
+                raise PrebindRequiredError(
+                    errs[0], "three-repo metadata destination rejected"
+                )
+        return
+    for dest in (meta_dest, task_key, model_key):
+        dest_errs = validate_isolated_metadata_destination(dest)
+        if dest_errs:
+            raise PrebindRequiredError(
+                dest_errs[0],
+                "isolated metadata destination rejected",
+            )
+
+
+def build_profiled_task_inputs(
+    *,
+    isolated: bool,
+    profile: str,
+    obs_model_path: str,
+    obs_task_path: str,
+) -> list[dict[str, Any]]:
+    """Build task inputs retaining ``obs-mount`` under three_repo_enforced."""
+    inputs: list[dict[str, Any]] = []
+    if (
+        not isolated
+        or profile == ExecutionIsolationProfile.THREE_REPO_ENFORCED.value
+    ):
+        inputs.append(
+            {
+                "name": "obs-mount",
+                "type": "DIRECTORY",
+                "values": [THREE_REPO_APP_OBS_MOUNT],
+            }
+        )
+    inputs.extend(
+        [
+            {
+                "name": "config-file",
+                "type": "FILE",
+                "values": [obs_model_path],
+            },
+            {
+                "name": "task-yaml",
+                "type": "FILE",
+                "values": [obs_task_path],
+            },
+        ]
+    )
+    return inputs
+
+
+def build_profiled_model_payload(
+    sensitive_config: Any,
+    analyst_config: Any,
+    state_map: Mapping[str, Any],
+    *,
+    profile: str,
+) -> str:
+    """Build model YAML matching either three-repo or hard-isolated mode."""
+    if profile == ExecutionIsolationProfile.THREE_REPO_ENFORCED.value:
+        raw_base = state_map.get("relay_base_url")
+        return build_three_repo_brokered_model_yaml(
+            sensitive_config,
+            analyst_config,
+            ephemeral_token=str(state_map.get("ephemeral_relay_token") or ""),
+            relay_base_url=str(raw_base) if raw_base is not None else None,
+            include_biomcp=bool(state_map.get("include_biomcp", False)),
+        )
+    iso_model = state_map.get("isolated_model_config")
+    raw_now = state_map.get("now_epoch")
+    return build_isolated_model_yaml(
+        sensitive_config,
+        analyst_config,
+        capability_refs=(
+            getattr(iso_model, "credential_refs", ())
+            if iso_model is not None
+            else ()
+        ),
+        model_params=(
+            getattr(iso_model, "parameters", None)
+            if iso_model is not None
+            else None
+        ),
+        grants=(
+            getattr(iso_model, "grants", ()) if iso_model is not None else ()
+        ),
+        now=int(raw_now) if raw_now is not None else None,
+    )
+
+
+def _raw_working_dir_candidate(
+    config: Any, state: Mapping[str, Any]
+) -> object:
+    if state.get("isolated_working_dir") is not None:
+        return state.get("isolated_working_dir")
+    if state.get("working_dir") is not None:
+        return state.get("working_dir")
+    return getattr(config, "ISOLATED_WORKING_DIR", None)
+
+
+def _resolve_three_repo_working_dir(
+    config: Any, state: Mapping[str, Any], output_dir: str | None
+) -> str:
+    start = resolve_isolated_start_key(
+        state.get("genome_prebind_proof"),
+        state.get("start_key"),
+        context="three-repo working_dir",
+    )
+    bucket = str(getattr(config, "BUCKET_NAME", None) or "phytomni")
+    layout = build_three_repo_workspace_layout(start, bucket_name=bucket)
+    raw_wd = _raw_working_dir_candidate(config, state)
+    candidate = layout.working_dir_obs_path if raw_wd is None else str(raw_wd)
+    out_target = (
+        output_dir if output_dir is not None else layout.output_dir_obs_path
+    )
+    try:
+        norm_work, _ = validate_three_repo_paths(
+            working_dir=candidate,
+            output_dir=out_target,
+            start=start,
+            bucket_name=bucket,
+        )
+    except ThreeRepoRuntimeError as exc:
+        raise PrebindRequiredError(exc.code, exc.detail) from None
+    return norm_work
+
+
 def resolve_isolated_working_dir(
-    config: Any, state: Mapping[str, Any], *, isolated: bool
+    config: Any,
+    state: Mapping[str, Any],
+    *,
+    isolated: bool,
+    output_dir: str | None = None,
 ) -> str:
     """Return ``/obs`` when default-off, or a validated isolated work dir."""
     if not isolated:
         return "/obs"
-    raw = (
-        state.get("isolated_working_dir")
-        if state.get("isolated_working_dir") is not None
-        else (
-            state.get("working_dir")
-            if state.get("working_dir") is not None
-            else getattr(config, "ISOLATED_WORKING_DIR", None)
-        )
-    )
+    profile = resolve_state_isolation_profile(config, state)
+    if profile == ExecutionIsolationProfile.THREE_REPO_ENFORCED.value:
+        return _resolve_three_repo_working_dir(config, state, output_dir)
+    raw = _raw_working_dir_candidate(config, state)
     candidate = DEFAULT_ISOLATED_WORKING_DIR if raw is None else raw
-    if not isinstance(candidate, str):
-        raise PrebindRequiredError(
-            "invalid_isolated_working_dir",
-            "isolated working_dir must be a POSIX path string",
+    try:
+        normalized = normalize_abs_posix_path(
+            candidate, "isolated_working_dir"
         )
-    cleaned = candidate.strip()
-    if (
-        not cleaned
-        or "\\" in cleaned
-        or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
-        or not cleaned.startswith("/")
-    ):
+    except ThreeRepoRuntimeError as exc:
         raise PrebindRequiredError(
-            "invalid_isolated_working_dir",
-            "isolated working_dir must be an absolute POSIX path",
-        )
-    if ".." in [part for part in cleaned.split("/") if part]:
-        raise PrebindRequiredError(
-            "invalid_isolated_working_dir",
-            "isolated working_dir cannot contain '..' segments",
-        )
-    normalized = posixpath.normpath(cleaned)
+            "invalid_isolated_working_dir", exc.detail
+        ) from None
     lowered = normalized.lower()
     for forbidden in _FORBIDDEN_WORK_ROOTS:
         if lowered == forbidden or lowered.startswith(f"{forbidden}/"):
@@ -107,20 +291,29 @@ def resolve_isolated_meta_keys(
     state: Mapping[str, Any],
     *,
     isolated: bool,
+    config: Any = None,
 ) -> tuple[str, str]:
-    """Resolve ``(task_key, model_key)`` under private workspace."""
+    """Resolve ``(task_key, model_key)`` under the active workspace layout."""
     if not isolated:
         return (
             task_tmp_key(run_identity, "analysis_agents_task", "task.yaml"),
             task_tmp_key(run_identity, "analysis_agents_config", "model.yaml"),
         )
+    profile = resolve_state_isolation_profile(config, state)
     start = resolve_isolated_start_key(
         state.get("genome_prebind_proof"),
         state.get("start_key"),
         context="isolated metadata",
     )
-    ws_root = private_workspace_root_key(start)
-    return (f"{ws_root}/meta/task.yaml", f"{ws_root}/meta/model.yaml")
+    if profile == ExecutionIsolationProfile.THREE_REPO_ENFORCED.value:
+        bucket = str(getattr(config, "BUCKET_NAME", None) or "phytomni")
+        layout = build_three_repo_workspace_layout(start, bucket_name=bucket)
+        keys = (layout.task_yaml_key, layout.model_yaml_key)
+    else:
+        ws_root = private_workspace_root_key(start)
+        keys = (f"{ws_root}/meta/task.yaml", f"{ws_root}/meta/model.yaml")
+    validate_profiled_meta_paths(state, keys[0], keys[1], profile=profile)
+    return keys
 
 
 def _extract_prebind_request(

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -198,3 +199,53 @@ def test_r5_r6_cross_cases_fixture_matches_live_projection_and_is_clean() -> (
 
     _assert_scenarios_01_to_06(by_id)
     _assert_scenarios_07_to_11(by_id)
+
+
+def test_genome_delivery_pack_manifest_and_deployment_profiles() -> None:
+    """MANIFEST.sha256 validates all 11 files and pins deployment_profiles."""
+    manifest_lines = [
+        line.strip()
+        for line in (_PACK_DIR / "MANIFEST.sha256")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    assert len(manifest_lines) == 11
+    for line in manifest_lines:
+        expected_sha, rel_path = line.split("  ", maxsplit=1)
+        actual_sha = hashlib.sha256(
+            (_PACK_DIR / rel_path).read_bytes()
+        ).hexdigest()
+        assert actual_sha == expected_sha, f"checksum mismatch: {rel_path}"
+
+    doc = json.loads((_PACK_DIR / "delivery.json").read_text(encoding="utf-8"))
+    profiles = doc["deployment_profiles"]
+    assert profiles["default_profile"] == "legacy"
+    assert set(profiles["supported_profiles"]) == {
+        "legacy",
+        "three_repo_enforced",
+        "full_hard_isolated",
+    }
+    full = profiles["full_hard_isolated"]
+    assert full["a20_hard_isolation_status"] == "unverified"
+    assert full["full_hard_isolated_release_allowed"] is False
+
+    three = profiles["three_repo_enforced"]
+    assert three["a20_hard_isolation_status"] == "unverified"
+    assert three["a20_three_repo_delivery_status"] == "unverified"
+    assert three["full_hard_isolated_release_allowed"] is False
+    assert three["three_repo_release_allowed"] is False
+    assert three["platform_enforcement"] == "empirically_probed_partial"
+    assert three["empirical_probe_digest"] == (
+        "06930f267f56d5afd1717dae5a22ea0eae246f71ad56414cd00a9a60036c5c06"
+    )
+    assert three["continuation_strategy"] == "fresh_start_artifact_seeded"
+    assert three["analysis_time_unit"] == "minutes"
+    assert three["stop_reserve_seconds_min"] >= 60
+    assert three["residual_risks_acknowledged"] is False
+    assert set(three["residual_risks"]) == {
+        "logical_subdir_shared_pvc",
+        "unsupported_frozen_ga_load_round",
+        "platform_backfill_10s_window",
+        "pfs_no_worm",
+    }

@@ -487,6 +487,12 @@ _EXPECTED_DIRECT_POOL_BINDINGS: Counter[_PoolBindingSite] = Counter(
         ),
         (
             "mcp_server_phytomni/agents/analyst/task_ops.py",
+            "task_instances",
+            "current_outbound_http_client",
+            OutboundPoolName.ANALYSIS_STATUS,
+        ),
+        (
+            "mcp_server_phytomni/agents/analyst/task_ops.py",
             "task_delete",
             "current_outbound_http_client",
             OutboundPoolName.ANALYSIS_CONTROL,
