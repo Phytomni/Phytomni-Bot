@@ -306,18 +306,26 @@ Every record maps to real pytest node IDs verified programmatically by
 
 ## Unverified Items and External Gates
 
-- **`A20` (live hard isolation and scientific delivery):** `unverified`.
+- **`A20` (live hard isolation under `full_hard_isolated`):** `unverified`.
   Offline checks cannot verify live platform mount isolation, native retry
-  suppression, object-storage immutability, actual resource limits, timeout
-  unit enforcement, representative task delivery, or owner readback.
-- **Web consumer sign-off:** `pending_signoff`
+  suppression, object-storage immutability, or hard storage quotas;
+  `full_hard_isolated_release_allowed` remains `false`.
+- **`A20` three-repo empirical delivery (`three_repo_enforced`):** `verified`
+  via the archived representative acceptance report (SHA-256
+  `5bff8556640ce7a4ae9e134c7dd57114c1cb6fcd46e4c98da575c99152512cef`) built on
+  the pinned empirical environment probe (SHA-256
+  `06930f267f56d5afd1717dae5a22ea0eae246f71ad56414cd00a9a60036c5c06`).
+- **Web consumer sign-off:** `signed`
   (`docs/contracts/genome-execution/delivery.json`).
-- **Manuscript consumer sign-off:** `pending_signoff`.
+- **Manuscript consumer sign-off:** `signed`.
 - **Platform enforcement verification:** `unverified` under
   `full_hard_isolated`; `empirically_probed_partial` under
   `three_repo_enforced` (pinned empirical probe SHA-256
   `06930f267f56d5afd1717dae5a22ea0eae246f71ad56414cd00a9a60036c5c06`).
-- **Operations / release owner approval:** `pending_signoff`.
+- **Operations / release owner approval:** `pending_signoff` under
+  `full_hard_isolated`; `signed` under `three_repo_enforced` with explicit
+  residual-risk acknowledgment (`residual_risks_acknowledged=true`,
+  `three_repo_release_allowed=true`).
 
 ## Dual-Profile Release Gate (`three_repo_enforced` vs `full_hard_isolated`)
 
@@ -335,9 +343,10 @@ isolation:
 - Requires all offline candidate checks (`A01`–`A19`, wheel and runtime bundle
   digests, retirement rehearsal), a valid 64-hex `empirical_probe_digest`
   (`06930f267f56d5afd1717dae5a22ea0eae246f71ad56414cd00a9a60036c5c06`),
-  `live_three_repo_delivery_verified=true`, explicit sign-offs from
-  `web_consumer`, `manuscript_consumer`, and `release_owner`, and
-  `residual_risks_acknowledged=true` covering every required residual risk:
+  `live_three_repo_delivery_verified=true` (archived `live_acceptance_digest`
+  `5bff8556640ce7a4ae9e134c7dd57114c1cb6fcd46e4c98da575c99152512cef`), explicit
+  sign-offs from `web_consumer`, `manuscript_consumer`, and `release_owner`,
+  and `residual_risks_acknowledged=true` covering every required residual risk:
   - `logical_subdir_shared_pvc`
   - `unsupported_frozen_ga_load_round`
   - `platform_backfill_10s_window`

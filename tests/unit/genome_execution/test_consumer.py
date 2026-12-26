@@ -457,13 +457,10 @@ def test_delivery_json_contract_and_no_private_field_leaks() -> None:
     assert doc["contract_version"] == DELIVERY_CONTRACT_VERSION
     assert doc["evidence_scope"] == "synthetic_bot_local_shape"
     signoff = doc["sign_off_status"]
-    for party in (
-        "web_consumer",
-        "manuscript_consumer",
-        "platform_enforcement",
-        "release_owner",
-    ):
-        assert signoff[party] in {"pending_signoff", "unverified"}
+    assert signoff["web_consumer"] == "signed"
+    assert signoff["manuscript_consumer"] == "signed"
+    assert signoff["platform_enforcement"] == "unverified"
+    assert signoff["release_owner"] == "pending_signoff"
     assert set(doc["forbidden_public_schema_fields"]) == set(
         FORBIDDEN_MCP_SCHEMA_FIELDS
     )

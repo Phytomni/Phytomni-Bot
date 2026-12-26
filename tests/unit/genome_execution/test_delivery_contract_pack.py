@@ -219,6 +219,12 @@ def test_genome_delivery_pack_manifest_and_deployment_profiles() -> None:
         assert actual_sha == expected_sha, f"checksum mismatch: {rel_path}"
 
     doc = json.loads((_PACK_DIR / "delivery.json").read_text(encoding="utf-8"))
+    assert doc["sign_off_status"] == {
+        "web_consumer": "signed",
+        "manuscript_consumer": "signed",
+        "platform_enforcement": "unverified",
+        "release_owner": "pending_signoff",
+    }
     profiles = doc["deployment_profiles"]
     assert profiles["default_profile"] == "legacy"
     assert set(profiles["supported_profiles"]) == {
@@ -228,21 +234,30 @@ def test_genome_delivery_pack_manifest_and_deployment_profiles() -> None:
     }
     full = profiles["full_hard_isolated"]
     assert full["a20_hard_isolation_status"] == "unverified"
+    assert full["platform_enforcement"] == "unverified"
     assert full["full_hard_isolated_release_allowed"] is False
 
     three = profiles["three_repo_enforced"]
     assert three["a20_hard_isolation_status"] == "unverified"
-    assert three["a20_three_repo_delivery_status"] == "unverified"
+    assert three["a20_three_repo_delivery_status"] == "verified"
     assert three["full_hard_isolated_release_allowed"] is False
-    assert three["three_repo_release_allowed"] is False
+    assert three["three_repo_release_allowed"] is True
     assert three["platform_enforcement"] == "empirically_probed_partial"
     assert three["empirical_probe_digest"] == (
         "06930f267f56d5afd1717dae5a22ea0eae246f71ad56414cd00a9a60036c5c06"
     )
+    assert three["live_acceptance_digest"] == (
+        "5bff8556640ce7a4ae9e134c7dd57114c1cb6fcd46e4c98da575c99152512cef"
+    )
     assert three["continuation_strategy"] == "fresh_start_artifact_seeded"
     assert three["analysis_time_unit"] == "minutes"
     assert three["stop_reserve_seconds_min"] >= 60
-    assert three["residual_risks_acknowledged"] is False
+    assert three["residual_risks_acknowledged"] is True
+    assert three["sign_off_status"] == {
+        "web_consumer": "signed",
+        "manuscript_consumer": "signed",
+        "release_owner": "signed",
+    }
     assert set(three["residual_risks"]) == {
         "logical_subdir_shared_pvc",
         "unsupported_frozen_ga_load_round",
